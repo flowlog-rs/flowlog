@@ -164,6 +164,7 @@ impl Codegen {
         // Phase 2: feedback variables, after the entered bindings so that a
         // variable shadows the entered binding of its own relation.
         let variable_stmts = self.gen_variables(stratum, &mut recursion, plan_graph)?;
+        self.has_loops |= !variable_stmts.is_empty();
 
         // Phase 3: the bodies, over the entered bindings and the variables.
         let body_stmts: Vec<TokenStream> = stratum
@@ -254,10 +255,10 @@ impl Codegen {
 
     /// Declares an empty feedback variable for each feedback collection,
     /// holding that collection's rows at the loop's weight, and registers
-    /// it in `recursion`, after the loop's last iteration, which reserves
-    /// an iteration for each variable. A variable records a row its loop
-    /// cannot advance into the dataflow's `failure`, under its relation's
-    /// name.
+    /// it in `recursion`, after the loop's last iteration: the recursion
+    /// limit of the dataflow's `loops`, less an iteration in reserve for
+    /// each variable. A variable reports there a row it cannot advance,
+    /// under its relation's name.
     fn gen_variables(
         &self,
         stratum: &StratumPlanner,
@@ -271,7 +272,7 @@ impl Codegen {
         let string_intern = self.config.str_intern_enabled();
         let variables = stratum.recursion_feedback_collections().len();
         let mut stmts = vec![quote! {
-            let last_iteration = ::flowlog_runtime::time::last_iteration(#variables);
+            let last_iteration = loops.last_iteration(#variables);
         }];
         for collection in stratum.recursion_feedback_collections() {
             let fp = collection.fingerprint();
@@ -289,7 +290,7 @@ impl Codegen {
             stmts.push(quote! {
                 let (#var_name, #name) =
                     Variable::<_, #kv_type, #weight>::new(
-                        inner, #relation, last_iteration, &failure,
+                        inner, #relation, last_iteration, &loops,
                     );
             });
             recursion.variables.insert(fp, name);
@@ -631,10 +632,10 @@ mod tests {
             .gen_variables(stratum, &mut recursion, &mut None)
             .unwrap();
         let expected = quote! {
-            let last_iteration = ::flowlog_runtime::time::last_iteration(1usize);
+            let last_iteration = loops.last_iteration(1usize);
             let (recursive_rel_0_r_var, recursive_rel_0_r) =
                 Variable::<_, (i32, String, i64), ::flowlog_runtime::diff::Static>::new(
-                    inner, "R", last_iteration, &failure,
+                    inner, "R", last_iteration, &loops,
                 );
         };
         let statements: TokenStream = statements.into_iter().collect();
