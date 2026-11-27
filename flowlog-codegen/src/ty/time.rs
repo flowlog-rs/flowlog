@@ -75,17 +75,6 @@ impl LoopTime {
         }
     }
 
-    /// Returns the summary a feedback edge advances a time by: one
-    /// iteration, at the same outer time.
-    #[must_use]
-    pub(crate) fn step_tokens(self) -> TokenStream {
-        match self {
-            Self::Once => quote! { ::flowlog_runtime::timely::order::Product::new((), 1) },
-            Self::Lex => quote! { (0, 1) },
-            Self::Epoch => quote! { ::flowlog_runtime::timely::order::Product::new(0, 1) },
-        }
-    }
-
     /// Returns how the loop's times are ordered: totally for every loop
     /// time but `EpochLoop`. An operator that reads changes in time order
     /// needs a total one.
@@ -183,42 +172,29 @@ mod tests {
         assert_eq!(time, expected);
     }
 
-    /// Each feedback edge steps one iteration at the same outer time, and
-    /// the product is the one time whose pairs are not all ordered.
-    // Cases: loop time, (runtime type, feedback step, order).
+    /// The product is the one loop time whose pairs are not all ordered.
+    // Cases: loop time, (runtime type, order).
     #[rstest]
     #[case(
         LoopTime::Once,
-        (
-            quote! { ::flowlog_runtime::time::OnceLoop },
-            quote! { ::flowlog_runtime::timely::order::Product::new((), 1) },
-            TimeOrder::Total,
-        )
+        (quote! { ::flowlog_runtime::time::OnceLoop }, TimeOrder::Total)
     )]
     #[case(
         LoopTime::Lex,
-        (quote! { ::flowlog_runtime::time::LexLoop }, quote! { (0, 1) }, TimeOrder::Total)
+        (quote! { ::flowlog_runtime::time::LexLoop }, TimeOrder::Total)
     )]
     #[case(
         LoopTime::Epoch,
-        (
-            quote! { ::flowlog_runtime::time::EpochLoop },
-            quote! { ::flowlog_runtime::timely::order::Product::new(0, 1) },
-            TimeOrder::Partial,
-        )
+        (quote! { ::flowlog_runtime::time::EpochLoop }, TimeOrder::Partial)
     )]
-    fn a_loop_time_names_its_type_step_and_order(
+    fn a_loop_time_names_its_type_and_order(
         #[case] time: LoopTime,
-        #[case] expected: (TokenStream, TokenStream, TimeOrder),
+        #[case] expected: (TokenStream, TimeOrder),
     ) {
-        let (inner_time, step, order) = expected;
+        let (inner_time, order) = expected;
         assert_eq!(
-            (
-                time.time_tokens().to_string(),
-                time.step_tokens().to_string(),
-                time.order(),
-            ),
-            (inner_time.to_string(), step.to_string(), order),
+            (time.time_tokens().to_string(), time.order()),
+            (inner_time.to_string(), order),
         );
     }
 
