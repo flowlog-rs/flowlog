@@ -16,6 +16,7 @@ use flowlog_parser::FlowLogRule;
 use flowlog_parser::Mutability;
 use flowlog_parser::Program;
 use flowlog_parser::Relation;
+use flowlog_parser::Variable;
 use flowlog_profiler::PlanGraph;
 use flowlog_profiler::with_plan_graph;
 use tracing::debug;
@@ -133,7 +134,9 @@ impl StratumPlanner {
 
         // Phase 1 plans each rule's body to one atom. A body that reads no
         // rows reads the unit instead, a static relation.
+        let mut kept = Self::sibling_variables(&stratum, declarations).into_iter();
         for (i, rule) in stratum.iter().enumerate() {
+            let kept = kept.next().unwrap_or_default();
             let rule = match rule.to_unit_reading() {
                 Some(rule) => {
                     mutabilities.insert(Atom::unit_fingerprint(), Mutability::Static);
@@ -141,7 +144,7 @@ impl StratumPlanner {
                 }
                 None => rule.clone(),
             };
-            let mut catalog = Catalog::from_rule(&rule, &BTreeSet::new())?;
+            let mut catalog = Catalog::from_rule_keeping(&rule, &BTreeSet::new(), kept)?;
             let mut planner = RulePlanner::new(rule, stratified.recursive_relations());
             planner.plan_body(&mut catalog, optimizer)?;
             planner.debug_assert_wired_by_content("plan_body");
@@ -284,6 +287,56 @@ impl StratumPlanner {
         debug!("\n{}", stratum_planner);
 
         Ok(stratum_planner)
+    }
+
+    /// For each rule, the variables its plan keeps for the other heads of
+    /// its source clause, when they are heads of an e-graph. The parser
+    /// gives each head of `a, b :- body.` a rule of its own; each would
+    /// project the body down to its own head, so the heads would join the
+    /// body once each. Keeping every head's variables in every one gives
+    /// them one body, which sharing computes once and maps to each head.
+    /// An e-graph's heads read most of their body anyway, so the shared
+    /// join is about as large as each of theirs; elsewhere a projected
+    /// join can be far smaller, so other rules keep nothing.
+    fn sibling_variables(
+        stratum: &[FlowLogRule],
+        declarations: &HashMap<u64, &Relation>,
+    ) -> Vec<BTreeSet<Variable>> {
+        let in_egraph = |rule: &FlowLogRule| {
+            declarations
+                .get(&rule.head().head_fingerprint())
+                .is_some_and(|relation| relation.in_egraph())
+        };
+        let head_variables = |rule: &FlowLogRule| -> BTreeSet<Variable> {
+            rule.head()
+                .head_arguments()
+                .iter()
+                .flat_map(|argument| argument.vars().into_iter().cloned())
+                .collect()
+        };
+        stratum
+            .iter()
+            .map(|rule| {
+                if !in_egraph(rule) {
+                    return BTreeSet::new();
+                }
+                let siblings: Vec<&FlowLogRule> = stratum
+                    .iter()
+                    .filter(|other| {
+                        other.span() == rule.span() && other.rhs() == rule.rhs() && in_egraph(other)
+                    })
+                    .collect();
+                if siblings.len() < 2 {
+                    return BTreeSet::new();
+                }
+                let bound = rule.bound_vars();
+                siblings
+                    .into_iter()
+                    .flat_map(head_variables)
+                    .filter(|variable| bound.contains(variable))
+                    .collect()
+            })
+            .collect()
     }
 
     /// The preludes, then this stratum's own transformations: everything
@@ -1308,5 +1361,30 @@ mod tests {
                 .iter()
                 .all(|collection| collection.mutability().is_static())
         );
+    }
+
+    /// The parser gives each head of an e-graph clause a rule of its own;
+    /// each keeps the variables of the others, so their plans read one join
+    /// of the body rather than one each.
+    #[test]
+    fn an_egraph_clauses_heads_share_one_join() {
+        let pp = program_planner(
+            ".type Id <: int64\n\
+             .decl Mul(a: Id, b: Id, e: union<Id>)\n.output Mul\n\
+             Mul(1, 1, 2).\nMul(2, 1, 3).\n\
+             Mul(y, z, n), Mul(x, n, e) :- \
+             Mul(m, z, e), Mul(x, y, m), n = skolem(2, y, z).\n",
+        );
+        let joins = pp
+            .strata()
+            .iter()
+            .flat_map(|stratum| {
+                stratum
+                    .non_recursive_transformations()
+                    .chain(stratum.recursive_transformations())
+            })
+            .filter(|tx| !tx.is_unary())
+            .count();
+        assert_eq!(joins, 1);
     }
 }

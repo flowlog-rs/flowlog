@@ -21,7 +21,8 @@ use crate::profiling::Profiling;
 /// The fragments name what the frontend must have in scope where it splices
 /// them: `worker` inside the worker closure, `Ts` from `declarations`, and
 /// in an incremental engine `ProbeHandle` for `dataflow` and the epoch's
-/// `time_stamp` for `step_loop` and `metrics_write`.
+/// `time_stamp` for `step_loop` and `metrics_write`, and in a batch engine
+/// the runtime's `idle` for `step_loop`.
 pub struct Skeleton {
     /// File-level declarations: `type Ts` when there is a `dataflow`, and the
     /// profiler's plan graph const.
@@ -84,7 +85,8 @@ impl Codegen {
         // An incremental engine steps until both scopes' outputs are
         // complete: `probe` tells for the `Epoch` scope's, and `once_probe`
         // for the `Once` scope's, which the first epoch completes. A batch
-        // engine runs to completion instead.
+        // engine runs to completion instead, an idle worker waiting as the
+        // runtime's `idle` says.
         let step_loop = if self.program.is_incremental() {
             quote! {
                 while probe.less_than(&time_stamp) || !once_probe.done() {
@@ -93,7 +95,7 @@ impl Codegen {
                 }
             }
         } else {
-            quote! { while worker.step() { #periodic_flush } }
+            quote! { while worker.step_or_park(idle) { #periodic_flush } }
         };
         // Only a dataflow names `Ts`.
         let outer_time = (!dataflow.is_empty()).then(|| self.outer_time_tokens());

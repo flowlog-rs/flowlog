@@ -128,6 +128,11 @@ pub(crate) struct Catalog {
     /// Projectable argument positions whose variable is used by exactly
     /// one body predicate and not in the head. Grouped by atom.
     unused_arguments_per_atom: BTreeMap<AtomSignature, Vec<AtomArgumentSignature>>,
+
+    /// Variables the plan keeps as if the head named them: those the other
+    /// heads of a multi-head e-graph rule name, so each head's plan
+    /// computes one body that sharing then runs once for all of them.
+    kept: BTreeSet<Variable>,
 }
 
 // =============================================================================
@@ -135,7 +140,7 @@ pub(crate) struct Catalog {
 // =============================================================================
 
 impl Catalog {
-    fn with_empty_metadata(rule: &FlowLogRule) -> Self {
+    fn with_empty_metadata(rule: &FlowLogRule, kept: BTreeSet<Variable>) -> Self {
         Self {
             rule: rule.clone(),
             argument_variables: BTreeMap::new(),
@@ -163,6 +168,7 @@ impl Catalog {
             aggregate_supersets: Vec::new(),
             original_head_fingerprint: rule.head().head_fingerprint(),
             unused_arguments_per_atom: BTreeMap::new(),
+            kept,
         }
     }
 
@@ -179,7 +185,21 @@ impl Catalog {
         rule: &FlowLogRule,
         produced: &BTreeSet<u64>,
     ) -> Result<Self, CatalogError> {
-        let mut catalog = Self::with_empty_metadata(rule);
+        Self::from_rule_keeping(rule, produced, BTreeSet::new())
+    }
+
+    /// [`Self::from_rule`], keeping the variables `kept` through the plan
+    /// as if the head named them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error if derived metadata is inconsistent.
+    pub(crate) fn from_rule_keeping(
+        rule: &FlowLogRule,
+        produced: &BTreeSet<u64>,
+        kept: BTreeSet<Variable>,
+    ) -> Result<Self, CatalogError> {
+        let mut catalog = Self::with_empty_metadata(rule, kept);
         catalog.populate_all_metadata()?;
 
         catalog.original_atom_fingerprints = rule
@@ -203,7 +223,7 @@ impl Catalog {
     ///
     /// Returns an internal error if derived metadata is inconsistent.
     pub(crate) fn update_rule(&mut self, rule: &FlowLogRule) -> Result<(), CatalogError> {
-        let mut replacement = Self::with_empty_metadata(rule);
+        let mut replacement = Self::with_empty_metadata(rule, self.kept.clone());
         replacement.populate_all_metadata()?;
         replacement.original_atom_fingerprints = self.original_atom_fingerprints.clone();
         replacement.original_head_fingerprint = self.original_head_fingerprint;
@@ -788,11 +808,18 @@ impl Catalog {
         self.rule.head().head_arguments()
     }
 
-    /// Returns every variable named in the head.
+    /// Whether the plan keeps variables for the other heads of its clause.
+    pub(crate) fn keeps_sibling_variables(&self) -> bool {
+        !self.kept.is_empty()
+    }
+
+    /// Returns every variable named in the head, and those the plan keeps
+    /// as if it did.
     pub(crate) fn head_variables(&self) -> BTreeSet<Variable> {
         self.head_arguments()
             .iter()
             .flat_map(|argument| argument.vars().into_iter().cloned())
+            .chain(self.kept.iter().cloned())
             .collect()
     }
 

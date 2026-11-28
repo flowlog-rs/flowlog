@@ -46,8 +46,10 @@ impl Compiler {
 
         let fact_dir = self.program.has_file_inputs().then(|| quote! { fact_dir, });
         let output_dir = self.program.has_outputs().then(|| quote! { output_dir, });
+        // Only a batch engine's step loop waits as `idle` says.
+        let idle = (!self.program.is_incremental()).then(|| quote! { idle, });
         quote! {
-            let ::flowlog_runtime::RuntimeArgs { config: timely_config, #fact_dir #output_dir .. } =
+            let ::flowlog_runtime::RuntimeArgs { config: timely_config, #idle #fact_dir #output_dir .. } =
                 ::flowlog_runtime::RuntimeArgs::from_env(#default_fact_dir, #default_output_dir);
         }
     }

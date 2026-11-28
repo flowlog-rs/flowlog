@@ -164,7 +164,9 @@ fn gen_run_body(
 
         #emitters
 
-        ::flowlog_runtime::timely::execute(::flowlog_runtime::timely::Config::process(workers), {
+        let timely_config = ::flowlog_runtime::timely::Config::process(workers);
+        let idle = ::flowlog_runtime::idle_wait(&timely_config);
+        ::flowlog_runtime::timely::execute(timely_config, {
             #emitter_captures
 
             move |worker| {

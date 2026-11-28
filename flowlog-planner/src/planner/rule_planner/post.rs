@@ -35,6 +35,8 @@ impl RulePlanner {
 
         if self.transformation_infos.is_empty() {
             self.create_post_transformation(catalog, head_args)?;
+        } else if catalog.keeps_sibling_variables() {
+            self.map_last_transformation_to_head(catalog, head_args)?;
         } else {
             self.update_last_transformation_layout(catalog, head_args)?;
         }
@@ -68,15 +70,41 @@ impl RulePlanner {
         Ok(())
     }
 
+    /// Leaves the last producer's output whole, as rows, and maps it to the
+    /// head. The heads of one e-graph clause plan the same body and keep
+    /// the same variables, so their last producers are one collection,
+    /// which sharing computes once and each head maps to its own row;
+    /// emitting each head straight from the producer would make them
+    /// differ and join the body once per head.
+    fn map_last_transformation_to_head(
+        &mut self,
+        catalog: &Catalog,
+        head_args: &[HeadArg],
+    ) -> Result<(), PlanError> {
+        let last_tx = self.transformation_infos.last_mut().ok_or_else(|| {
+            PlanError::internal("post: no transformations available before post phase")
+        })?;
+        // The planned body is the catalog's one atom, whose columns are the
+        // producer's key and then its value.
+        let layout = last_tx.output_kv_layout();
+        let whole = KeyValueLayout::new(
+            Vec::new(),
+            layout.key().iter().chain(layout.value()).cloned().collect(),
+        );
+        last_tx.update_row_output(true);
+        last_tx.update_output_key_value_layout(whole);
+        last_tx.refresh_output_fp();
+        let input_fp = last_tx.output_info_fp();
+        let input_name = last_tx.output_name().to_string();
+        self.push_head_map(catalog, head_args, input_fp, input_name)
+    }
+
     /// Creates the sole transformation of a rule that only reads an atom.
     fn create_post_transformation(
         &mut self,
         catalog: &Catalog,
         head_args: &[HeadArg],
     ) -> Result<(), PlanError> {
-        let name_to_sig = Self::build_name_to_output_signatures_from_atom(catalog)?;
-        let output_values = Self::resolve_head_arguments(catalog, &name_to_sig, head_args)?;
-
         // A head that reads the atom column for column gets this step too,
         // although it only copies the rows. Codegen emits the copy as an
         // alias of its input, so it costs nothing at run time, while the
@@ -84,19 +112,31 @@ impl RulePlanner {
         // collections enter it, which steps run inside it, and the weight
         // it runs at. A rule without a step would be a read the stratum
         // cannot see, and a loop of such rules would have no body at all.
-        let (input_fp, input_kv_layout) = (
-            catalog.positive_atom_fingerprint(0)?,
-            KeyValueLayout::new(
-                Vec::new(),
-                catalog
-                    .positive_atom_argument_signature(0)?
-                    .iter()
-                    .map(|&sig| ArithmeticPos::from_var_signature(sig))
-                    .collect(),
-            ),
+        let input_fp = catalog.positive_atom_fingerprint(0)?;
+        let input_name = catalog.positive_atom_name(0)?.to_string();
+        self.push_head_map(catalog, head_args, input_fp, input_name)
+    }
+
+    /// Appends the map from the rows of the catalog's first atom, produced
+    /// as `input_fp`, to the head.
+    fn push_head_map(
+        &mut self,
+        catalog: &Catalog,
+        head_args: &[HeadArg],
+        input_fp: u64,
+        input_name: String,
+    ) -> Result<(), PlanError> {
+        let name_to_sig = Self::build_name_to_output_signatures_from_atom(catalog)?;
+        let output_values = Self::resolve_head_arguments(catalog, &name_to_sig, head_args)?;
+        let input_kv_layout = KeyValueLayout::new(
+            Vec::new(),
+            catalog
+                .positive_atom_argument_signature(0)?
+                .iter()
+                .map(|&sig| ArithmeticPos::from_var_signature(sig))
+                .collect(),
         );
 
-        let input_name = catalog.positive_atom_name(0)?.to_string();
         let mut post_tx = TransformationInfo::kv_to_kv(
             input_fp,
             input_name.clone(),

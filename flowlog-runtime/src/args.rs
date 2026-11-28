@@ -3,6 +3,7 @@
 
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::Arg;
 use clap::ArgAction;
@@ -16,6 +17,10 @@ use clap::error::ErrorKind;
 #[derive(Debug)]
 pub struct RuntimeArgs {
     pub config: timely::Config,
+    /// How long an idle batch worker waits for work, as
+    /// `Worker::step_or_park` takes it: [`crate::idle_wait`]'s choice, or
+    /// `None`, parking, when `--idle-spin` sets how long to spin first.
+    pub idle: Option<Duration>,
     pub fact_dir: PathBuf,
     /// `None` selects stdout.
     pub output_dir: Option<PathBuf>,
@@ -44,11 +49,18 @@ impl RuntimeArgs {
             );
         let cli =
             Cli::from_arg_matches(&command.get_matches_mut()).unwrap_or_else(|error| error.exit());
+        let idle_spin = cli.timely.idle_spin.is_some();
         let config = timely::Config::from_args(cli.timely.into_args().into_iter())
             .unwrap_or_else(|error| command.error(ErrorKind::ValueValidation, error).exit());
+        let idle = if idle_spin {
+            None
+        } else {
+            crate::idle_wait(&config)
+        };
 
         Self {
             config,
+            idle,
             fact_dir: cli.fact_dir,
             output_dir: if cli.output_dir == Path::new("-") {
                 None

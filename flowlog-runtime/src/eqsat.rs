@@ -342,23 +342,34 @@ const fn seen_bit(shift: u32, id: i64) -> (usize, u64) {
 
 impl UnionFind {
     fn find(&mut self, id: i64) -> i64 {
-        let (word, bit) = seen_bit(self.shift, id);
-        if self.seen[word] & bit == 0 {
+        if !self.may_hold(id) {
             return id;
         }
         let Some(&first) = self.parent.get(&id) else {
             return id;
         };
+        if !self.may_hold(first) {
+            // Most ids point straight at their root, which the filter
+            // clears without a lookup.
+            return first;
+        }
         let mut root = first;
         while let Some(&next) = self.parent.get(&root) {
             root = next;
         }
-        let mut node = id;
-        while node != root {
-            let next = self.parent.insert(node, root).unwrap_or(root);
-            node = next;
+        if root != first {
+            let mut node = id;
+            while node != root {
+                node = self.parent.insert(node, root).unwrap_or(root);
+            }
         }
         root
+    }
+
+    /// Returns `false` if `parent` surely lacks `id`, a root then.
+    fn may_hold(&self, id: i64) -> bool {
+        let (word, bit) = seen_bit(self.shift, id);
+        self.seen[word] & bit != 0
     }
 
     /// Merges the classes of `a` and `b`, returning the root that lost.
@@ -401,8 +412,9 @@ struct Slot {
 struct Shard {
     schemas: Vec<Schema>,
     classes: UnionFind,
-    /// Per table, each canonical key's slot.
-    tables: Vec<FxHashMap<[i64; ARITY], u32>>,
+    /// Per table, each canonical key's union column (0 if it has none), as
+    /// last seen: an id of the row's class, not always its root.
+    tables: Vec<FxHashMap<[i64; ARITY], i64>>,
     slots: Vec<Slot>,
     /// Slots that died in an earlier round, for new rows to reuse.
     free: Vec<u32>,
@@ -531,7 +543,7 @@ impl Shard {
                 continue;
             }
             let key = schema.key(&row);
-            if route(row.rel, &key) % self.peers == self.index {
+            if self.peers == 1 || route(row.rel, &key) % self.peers == self.index {
                 self.store(row, key, schema, sent);
             } else {
                 sent.rows.push(row);
@@ -568,18 +580,21 @@ impl Shard {
     /// Stores a canonical row this worker owns, or merges its union column
     /// with the row already under its key.
     fn store(&mut self, row: Row, key: [i64; ARITY], schema: Schema, sent: &mut Sent) {
+        let value = schema.value.map(usize::from);
         match self.tables[row.rel as usize].entry(key) {
-            Entry::Occupied(held) => {
-                if let Some(value) = schema.value {
-                    let value = value as usize;
-                    let held = self.slots[*held.get() as usize].row.cols[value];
-                    let held = self.classes.find(held);
-                    if held != row.cols[value] {
-                        sent.unions.push((held, row.cols[value]));
+            Entry::Occupied(mut held) => {
+                if let Some(value) = value {
+                    // A repair leaves the table's id as it was, and so in
+                    // the row's class.
+                    let root = self.classes.find(*held.get());
+                    *held.get_mut() = root;
+                    if root != row.cols[value] {
+                        sent.unions.push((root, row.cols[value]));
                     }
                 }
             }
             Entry::Vacant(vacant) => {
+                vacant.insert(value.map_or(0, |value| row.cols[value]));
                 let stored = Slot {
                     row,
                     live: true,
@@ -593,7 +608,6 @@ impl Shard {
                     self.slots.push(stored);
                     u32::try_from(self.slots.len() - 1).expect("too many rows for one worker")
                 };
-                vacant.insert(slot);
                 self.changed.push(slot);
                 for column in 0..schema.arity as usize {
                     if schema.is_id(column) {
@@ -668,15 +682,18 @@ impl Gathered {
     ///
     /// A round retracts few rows next to those it asserts, so each
     /// retraction cancels assertions of its row by lookup rather than the
-    /// round's rows being sorted.
+    /// round's rows being sorted; only rows of a table the round retracts
+    /// from are looked up.
     fn assert(&mut self, schemas: &[Schema], round: u16) -> Asserted {
         let (made, rows) = (
             std::mem::take(&mut self.made),
             std::mem::take(&mut self.rows),
         );
         let mut retracted: FxHashMap<Row, i64> = FxHashMap::default();
+        let mut retracts = vec![false; schemas.len()];
         for &(row, weight) in &rows {
             if weight < 0 {
+                retracts[row.rel as usize] = true;
                 *retracted.entry(row).or_default() -= i64::from(weight);
             }
         }
@@ -691,7 +708,9 @@ impl Gathered {
             if weight <= 0 {
                 continue;
             }
-            if let Some(left) = retracted.get_mut(&row) {
+            if retracts[row.rel as usize]
+                && let Some(left) = retracted.get_mut(&row)
+            {
                 let weight = i64::from(weight);
                 if *left >= weight {
                     *left -= weight;
