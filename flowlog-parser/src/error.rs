@@ -590,9 +590,10 @@ pub enum ParseError {
         found: usize,
     },
 
-    /// Sibling subtypes joined at the same variable (no meet).
+    /// A variable used at two types neither of which refines the other:
+    /// sibling subtypes, or unions that only share members.
     #[error(
-        "variable `{var}` declared as `{first_ty}` but later used as `{later_ty}` (no common subtype)"
+        "variable `{var}` used as `{first_ty}` and as `{later_ty}` (neither type refines the other)"
     )]
     SubtypeMismatch {
         var: Variable,
@@ -602,8 +603,8 @@ pub enum ParseError {
         later_span: Span,
     },
 
-    /// Comparison operands with no common subtype; e.g. `x = y` where
-    /// `x: UserId` and `y: ProductId` are siblings of `number`.
+    /// Comparison operands neither of whose types refines the other; e.g.
+    /// `x = y` where `x: UserId` and `y: ProductId` are siblings of `number`.
     #[error("comparison operands have incompatible subtypes: `{left_ty}` and `{right_ty}`")]
     ComparisonSubtypeMismatch {
         span: Span,
@@ -1260,11 +1261,13 @@ impl Diagnostic for ParseError {
                     label_vec.push(l.with_message(format!("`{var}` used as `{later_ty}` here")));
                 }
                 if let Some(l) = secondary_label(*first_span) {
-                    label_vec.push(l.with_message(format!("`{var}` first bound as `{first_ty}`")));
+                    label_vec.push(l.with_message(format!("`{var}` used as `{first_ty}` here")));
                 }
                 base.with_labels(label_vec).with_notes(vec![
-                    "sibling subtypes of the same primitive are intentionally incompatible; \
-                     wrap one side with `as(expr, OtherType)` if you really mean to join them"
+                    "a variable joins columns only when one type among them refines all the \
+                     others: sibling subtypes do not join, nor do unions that only share \
+                     members; wrap one side with `as(expr, OtherType)` if you really mean to \
+                     join them"
                         .into(),
                 ])
             }
@@ -1276,7 +1279,7 @@ impl Diagnostic for ParseError {
             } => base
                 .with_labels(labels(
                     *span,
-                    format!("`{left_ty}` and `{right_ty}` have no common subtype"),
+                    format!("neither of `{left_ty}` and `{right_ty}` refines the other"),
                 ))
                 .with_notes(vec![
                     "wrap one side with `as(expr, OtherType)` to assert they should compare".into(),

@@ -147,10 +147,13 @@ fn bind_assigned_vars(
     Ok(())
 }
 
-/// Binds the variable of each `min` or `max` over a single value to that
-/// value's type: the extreme is one of the values. Every other aggregate
-/// computes a new number, which carries no subtype, like arithmetic. Nested
-/// aggregates are bound first, since a target may read their variables.
+/// Binds the variable of each `min` or `max` over a single value at that
+/// value's type, as [`bind_variable`] binds it at a column's: the extreme
+/// is one of the values. A type the variable is already bound at stays
+/// when it is the more specific, and one that shares no refinement with
+/// the value's is refused. Every other aggregate computes a new number,
+/// which carries no subtype, like arithmetic. Nested aggregates are bound
+/// first, since a target may read their variables.
 fn bind_aggregate_vars(
     predicates: &[Predicate],
     reg: &TypeRegistry,
@@ -172,7 +175,12 @@ fn bind_aggregate_vars(
             && let Some(target) = aggregate.target()
             && let Some(id) = single_var_type(target, reg, bindings)?
         {
-            bindings.insert(var.clone(), (id, aggregate.span()));
+            if let Some(&bound) = bindings.get(var)
+                && reg.meet(bound.0, id).is_none()
+            {
+                return Err(subtype_mismatch(var, bound, (id, aggregate.span()), reg));
+            }
+            bind_variable(bindings, var, id, aggregate.span(), reg);
         }
     }
     Ok(())
@@ -241,19 +249,37 @@ fn check_atom(
     bindings: &Bindings,
 ) -> Result<(), ParseError> {
     for (var, col_id) in variable_columns(atom, decls)? {
-        if let Some(&(bound_id, bound_span)) = bindings.get(var)
-            && reg.meet(bound_id, col_id).is_none()
+        if let Some(&bound) = bindings.get(var)
+            && reg.meet(bound.0, col_id).is_none()
         {
-            return Err(ParseError::SubtypeMismatch {
-                var: var.clone(),
-                first_ty: reg.name_of(bound_id).to_string(),
-                first_span: bound_span,
-                later_ty: reg.name_of(col_id).to_string(),
-                later_span: atom.span(),
-            });
+            return Err(subtype_mismatch(var, bound, (col_id, atom.span()), reg));
         }
     }
     Ok(())
+}
+
+/// The error for `var` used at two types neither of which refines the
+/// other, each given with the span of its use. The earlier use in the
+/// source is reported first: a variable's binding may come from an atom
+/// after the one that fails against it.
+fn subtype_mismatch(
+    var: &Variable,
+    a: (TypeId, Span),
+    b: (TypeId, Span),
+    reg: &TypeRegistry,
+) -> ParseError {
+    let (first, later) = if b.1.start() < a.1.start() {
+        (b, a)
+    } else {
+        (a, b)
+    };
+    ParseError::SubtypeMismatch {
+        var: var.clone(),
+        first_ty: reg.name_of(first.0).to_string(),
+        first_span: first.1,
+        later_ty: reg.name_of(later.0).to_string(),
+        later_span: later.1,
+    }
 }
 
 /// Checks that each head argument's type widens into its declared column:
@@ -646,6 +672,23 @@ mod tests {
         );
     }
 
+    /// The two types are reported in source order even when the variable
+    /// ends bound by an atom after the one that fails against it: `x` ends
+    /// at `B`, bound last, and it is `RightV` that cannot hold a `B`.
+    #[test]
+    fn a_mismatch_is_reported_in_source_order() {
+        let src = overlapping_unions_with(
+            ".decl ExactB(x: B)\n\
+             .input ExactB(IO=\"file\", filename=\"ExactB.csv\", delimiter=\",\")\n\
+             Out(as(x, A)) :- LeftU(x), RightV(x), ExactB(x).",
+        );
+        assert_err!(
+            checked(&src),
+            ParseError::SubtypeMismatch { first_ty, later_ty, .. }
+                if first_ty == "v" && later_ty == "b"
+        );
+    }
+
     /// Head narrowing with explicit `as()` is accepted.
     #[test]
     fn head_narrowing_with_cast_accepted() {
@@ -779,6 +822,47 @@ mod tests {
     #[test]
     fn a_count_carries_no_subtype() {
         checked(&order_ids_from("count : Users(_)")).unwrap();
+    }
+
+    /// `rule` over a plain relation and relations of two sibling subtypes,
+    /// each read into an aggregate.
+    fn sibling_columns_with(rule: &str) -> String {
+        format!(
+            ".type A <: number\n\
+             .type B <: number\n\
+             .decl N(y: number)\n\
+             .decl RA(t: A)\n\
+             .decl RB(t: B)\n\
+             .decl Out(v: number)\n\
+             .input N(IO=\"file\", filename=\"N.csv\", delimiter=\",\")\n\
+             .input RA(IO=\"file\", filename=\"RA.csv\", delimiter=\",\")\n\
+             .input RB(IO=\"file\", filename=\"RB.csv\", delimiter=\",\")\n\
+             .output Out\n\
+             {rule}\n"
+        )
+    }
+
+    /// An extreme's type does not replace the types its variable is bound
+    /// at elsewhere: the columns the variable joins still have to agree
+    /// with one another, and with the extreme.
+    // Cases: rule.
+    #[rstest]
+    #[case::sibling_columns("Out(v) :- t = min y : N(y), v = count : { RA(t), RB(t) }.")]
+    #[case::extreme_of_a_sibling("Out(v) :- t = min y : RA(y), v = count : { RB(t) }.")]
+    fn an_extreme_does_not_hide_a_sibling_join(#[case] rule: &str) {
+        assert_err!(
+            checked(&sibling_columns_with(rule)),
+            ParseError::SubtypeMismatch { .. }
+        );
+    }
+
+    /// A plain extreme leaves its variable at the subtype a column gives it.
+    #[test]
+    fn an_extreme_joins_a_column_refining_its_type() {
+        checked(&sibling_columns_with(
+            "Out(v) :- t = min y : N(y), v = count : { RA(t) }.",
+        ))
+        .unwrap();
     }
 
     /// `rule` over a plain relation and relations of two sibling subtypes.

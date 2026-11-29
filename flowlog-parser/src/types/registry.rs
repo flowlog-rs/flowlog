@@ -253,10 +253,13 @@ impl TypeRegistry {
         });
         self.by_name.insert(canonical, id);
 
+        // Source order, each scalar once. The set keeps the check for a
+        // repeat constant: a union over wide unions holds many scalars.
+        let mut seen = HashSet::new();
         let mut held = Vec::with_capacity(member_ids.len());
         for member_id in &member_ids {
             for &scalar in self.held(member_id) {
-                if !held.contains(&scalar) {
+                if seen.insert(scalar) {
                     held.push(scalar);
                 }
             }
@@ -391,6 +394,9 @@ impl TypeRegistry {
     /// handling.
     #[must_use]
     pub(crate) fn is_widening(&self, sub: TypeId, sup: TypeId) -> bool {
+        if sub == sup {
+            return true;
+        }
         let targets = self.held(&sup);
         self.held(&sub).iter().all(|&scalar| {
             // `scalar` and each type it refines, in turn. No union is among
