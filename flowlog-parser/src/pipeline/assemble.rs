@@ -249,6 +249,20 @@ mod tests {
         );
     }
 
+    /// The later directive in the source is the duplicate, though the
+    /// top-level one is collected before the instance expands.
+    #[test]
+    fn a_duplicate_directive_is_reported_against_the_earlier_one_in_the_source() {
+        let source = ".comp C { .decl R(x: number) .output R }\n.init c = C\n.output c.R";
+        let Err(ParseError::DuplicateDirective { span, prior, .. }) =
+            collect_program(source, FileId::new(0))
+        else {
+            panic!("the two `.output` directives name one relation");
+        };
+        // Byte offsets of `R` in the body and of `c.R` at top level.
+        assert_eq!((prior.start(), span.start()), (37, 61));
+    }
+
     /// Each kind of directive in a component body lands on the relation its
     /// instance declares, and on nothing else of that relation.
     // Cases: directive, (has_input, has_output, printsize).
