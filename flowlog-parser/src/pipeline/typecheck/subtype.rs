@@ -10,6 +10,7 @@
 //! - an `as()` between types of different primitive roots.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::mem;
 
 use flowlog_common::Span;
@@ -65,11 +66,18 @@ fn check_and_lower_rule(
     // Bind via positive atoms first, aggregate bodies included, then the
     // variables assignments define, so out-of-order body predicates can
     // resolve their variables. Binding refines and never refuses: only
-    // once every atom has bound its variables does `check_predicates`
-    // check the atoms, so a variable's type does not depend on their
-    // order.
+    // once every atom has bound its variables are the atoms checked, so a
+    // variable's type does not depend on their order.
+    //
+    // The atoms are checked twice. An extreme's type replaces the type the
+    // columns gave its variable, so the columns are checked against one
+    // another before it does, and `check_predicates` checks them against
+    // the extreme after.
     bind_positive_atoms(rule.rhs(), decls, reg, &mut bindings)?;
     bind_assigned_vars(rule, decls, reg, &mut bindings)?;
+    for atom in rule.body_atoms() {
+        check_atom(atom, decls, reg, &bindings)?;
+    }
     bind_aggregate_vars(rule.rhs(), reg, &mut bindings)?;
     check_predicates(rule.rhs(), decls, reg, &bindings)?;
     check_head(rule, decls, reg, &bindings)?;
@@ -126,15 +134,27 @@ fn bind_variable(
 }
 
 /// Binds each variable an assignment of `rule`'s body defines
-/// ([`FlowLogRule::assigned_vars`]) where a negated atom reads it, as
-/// [`bind_positive_atoms`] binds an atom's variables.
+/// ([`FlowLogRule::assigned_vars`]): at its value's type when the value
+/// carries one, as `t = as(x, A)` does, and where a negated atom reads it,
+/// as [`bind_positive_atoms`] binds an atom's variables.
 fn bind_assigned_vars(
     rule: &FlowLogRule,
     decls: &DeclIds,
     reg: &TypeRegistry,
     bindings: &mut Bindings,
 ) -> Result<(), ParseError> {
-    let assigned = rule.assigned_vars();
+    let bound = rule.bound_vars();
+    let mut assigned = HashSet::new();
+    for predicate in rule.rhs() {
+        if let Predicate::Compare(cmp) = predicate
+            && let Some((var, value)) = cmp.as_assignment(|v| bound.contains(v))
+        {
+            assigned.insert(var);
+            if let Some(id) = single_var_type(value, reg, bindings)? {
+                bind_variable(bindings, var, id, cmp.span(), reg);
+            }
+        }
+    }
     for predicate in rule.rhs() {
         if let Predicate::NegativeAtom(atom) = predicate {
             for (var, col_id) in variable_columns(atom, decls)? {
@@ -147,13 +167,13 @@ fn bind_assigned_vars(
     Ok(())
 }
 
-/// Binds the variable of each `min` or `max` over a single value at that
-/// value's type, as [`bind_variable`] binds it at a column's: the extreme
-/// is one of the values. A type the variable is already bound at stays
-/// when it is the more specific, and one that shares no refinement with
-/// the value's is refused. Every other aggregate computes a new number,
-/// which carries no subtype, like arithmetic. Nested aggregates are bound
-/// first, since a target may read their variables.
+/// Binds the variable of each `min` or `max` over a single value to that
+/// value's type: the extreme is one of the values. The type replaces any a
+/// column gave the variable: a column inside another aggregate's braces
+/// narrows what that aggregate reads, not the extreme. Every other
+/// aggregate computes a new number, which carries no subtype, like
+/// arithmetic. Nested aggregates are bound first, since a target may read
+/// their variables.
 fn bind_aggregate_vars(
     predicates: &[Predicate],
     reg: &TypeRegistry,
@@ -175,12 +195,7 @@ fn bind_aggregate_vars(
             && let Some(target) = aggregate.target()
             && let Some(id) = single_var_type(target, reg, bindings)?
         {
-            if let Some(&bound) = bindings.get(var)
-                && reg.meet(bound.0, id).is_none()
-            {
-                return Err(subtype_mismatch(var, bound, (id, aggregate.span()), reg));
-            }
-            bind_variable(bindings, var, id, aggregate.span(), reg);
+            bindings.insert(var.clone(), (id, aggregate.span()));
         }
     }
     Ok(())
@@ -689,6 +704,16 @@ mod tests {
         );
     }
 
+    /// A cast gives an assigned variable its type, which then settles the
+    /// negated atoms reading it as a positive atom at `A` would.
+    // Cases: rule.
+    #[rstest]
+    #[case("Out(as(x, A)) :- LeftU(x), t = as(x, A), !LeftU(t), !RightV(t).")]
+    #[case("Out(as(x, A)) :- LeftU(x), t = as(x, A), !RightV(t), !LeftU(t).")]
+    fn a_cast_assignment_types_the_negated_atoms_reading_it(#[case] rule: &str) {
+        checked(&overlapping_unions_with(rule)).expect("`t` is an `A`");
+    }
+
     /// Head narrowing with explicit `as()` is accepted.
     #[test]
     fn head_narrowing_with_cast_accepted() {
@@ -834,6 +859,7 @@ mod tests {
              .decl RA(t: A)\n\
              .decl RB(t: B)\n\
              .decl Out(v: number)\n\
+             .decl Narrow(t: A, c: number)\n\
              .input N(IO=\"file\", filename=\"N.csv\", delimiter=\",\")\n\
              .input RA(IO=\"file\", filename=\"RA.csv\", delimiter=\",\")\n\
              .input RB(IO=\"file\", filename=\"RB.csv\", delimiter=\",\")\n\
@@ -842,9 +868,8 @@ mod tests {
         )
     }
 
-    /// An extreme's type does not replace the types its variable is bound
-    /// at elsewhere: the columns the variable joins still have to agree
-    /// with one another, and with the extreme.
+    /// An extreme's type does not hide the columns its variable joins:
+    /// they still have to agree with one another, and with the extreme.
     // Cases: rule.
     #[rstest]
     #[case::sibling_columns("Out(v) :- t = min y : N(y), v = count : { RA(t), RB(t) }.")]
@@ -856,13 +881,17 @@ mod tests {
         );
     }
 
-    /// A plain extreme leaves its variable at the subtype a column gives it.
+    /// A column inside another aggregate's braces does not narrow an
+    /// extreme: a `count` answers `0` where nothing matches, so the
+    /// extreme reaches the head whether or not it is an `A`.
     #[test]
-    fn an_extreme_joins_a_column_refining_its_type() {
-        checked(&sibling_columns_with(
-            "Out(v) :- t = min y : N(y), v = count : { RA(t) }.",
-        ))
-        .unwrap();
+    fn an_extreme_is_not_narrowed_by_another_aggregates_column() {
+        let rule = |head| format!("{head} :- t = min y : N(y), c = count : {{ RA(t) }}.");
+        checked(&sibling_columns_with(&rule("Out(c)"))).unwrap();
+        assert_err!(
+            checked(&sibling_columns_with(&rule("Narrow(t, c)"))),
+            ParseError::HeadSubtypeMismatch { found, .. } if found == "int32"
+        );
     }
 
     /// `rule` over a plain relation and relations of two sibling subtypes.
@@ -882,9 +911,9 @@ mod tests {
         )
     }
 
-    /// A variable an assignment defines for a negated atom takes the
-    /// subtype of the column it fills there, so its value narrows to that
-    /// subtype, not to a sibling.
+    /// A variable an assignment defines for a negated atom is typed by its
+    /// value and by the column it fills there, so a value cast to the
+    /// column's subtype fills it and one cast to a sibling does not.
     #[test]
     fn an_assigned_value_narrows_to_its_negated_column_subtype() {
         checked(&banned_from(
@@ -895,7 +924,8 @@ mod tests {
             checked(&banned_from(
                 "Out(x) :- Plain(x), t = as(x, ProductId), !Banned(t).",
             )),
-            ParseError::ComparisonSubtypeMismatch { .. }
+            ParseError::SubtypeMismatch { first_ty, later_ty, .. }
+                if first_ty == "productid" && later_ty == "userid"
         );
     }
 
