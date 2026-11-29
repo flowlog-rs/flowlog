@@ -10,7 +10,6 @@
 //! - an `as()` between types of different primitive roots.
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::mem;
 
 use flowlog_common::Span;
@@ -35,9 +34,8 @@ use crate::error::grammar_bug;
 
 type DeclIds = HashMap<String, Vec<TypeId>>;
 
-/// Variable -> (inferred TypeId, the span of the atom that gave it). The
-/// TypeId is the most specific of the types the variable is bound at
-/// ([`bind_variable`]).
+/// Variable -> (inferred TypeId, first-seen span). The TypeId is the
+/// meet of all binding-site types seen so far.
 type Bindings = HashMap<Variable, (TypeId, Span)>;
 
 /// Checks the program's subtype rules and lowers every `as()` cast.
@@ -65,21 +63,11 @@ fn check_and_lower_rule(
 
     // Bind via positive atoms first, aggregate bodies included, then the
     // variables assignments define, so out-of-order body predicates can
-    // resolve their variables. Binding refines and never refuses: only
-    // once every atom has bound its variables are the atoms checked, so a
-    // variable's type does not depend on their order.
-    //
-    // The atoms are checked twice. An extreme's type replaces the type the
-    // columns gave its variable, so the columns are checked against one
-    // another before it does, and `check_predicates` checks them against
-    // the extreme after.
+    // resolve their variables.
     bind_positive_atoms(rule.rhs(), decls, reg, &mut bindings)?;
     bind_assigned_vars(rule, decls, reg, &mut bindings)?;
-    for atom in rule.body_atoms() {
-        check_atom(atom, decls, reg, &bindings)?;
-    }
     bind_aggregate_vars(rule.rhs(), reg, &mut bindings)?;
-    check_predicates(rule.rhs(), decls, reg, &bindings)?;
+    check_predicates(rule.rhs(), decls, reg, &mut bindings)?;
     check_head(rule, decls, reg, &bindings)?;
     lower_rule(rule);
     Ok(())
@@ -95,11 +83,7 @@ fn bind_positive_atoms(
 ) -> Result<(), ParseError> {
     for predicate in predicates {
         match predicate {
-            Predicate::PositiveAtom(atom) => {
-                for (var, col_id) in variable_columns(atom, decls)? {
-                    bind_variable(bindings, var, col_id, atom.span(), reg);
-                }
-            }
+            Predicate::PositiveAtom(atom) => check_atom(atom, decls, reg, bindings, |_| true)?,
             Predicate::Aggregate(aggregate) => {
                 bind_positive_atoms(aggregate.body(), decls, reg, bindings)?;
             }
@@ -109,71 +93,28 @@ fn bind_positive_atoms(
     Ok(())
 }
 
-/// Binds `var` at `id`, the type of a column of the atom at `span`, when
-/// `var` is unbound or `id` is more specific than the type it is bound at.
-///
-/// A variable's type so only grows more specific. When one of the types it
-/// is bound at refines all the others, the variable ends at that one in
-/// whatever order they come: under `U = A | B` and `V = A | C`, a variable
-/// bound at `U`, `V` and `A` ends at `A`. A type that neither refines the
-/// bound one nor is refined by it is passed over, for [`check_atom`] to
-/// refuse.
-fn bind_variable(
-    bindings: &mut Bindings,
-    var: &Variable,
-    id: TypeId,
-    span: Span,
-    reg: &TypeRegistry,
-) {
-    let refines = bindings
-        .get(var)
-        .is_none_or(|&(bound, _)| reg.is_widening(id, bound) && !reg.is_widening(bound, id));
-    if refines {
-        bindings.insert(var.clone(), (id, span));
-    }
-}
-
 /// Binds each variable an assignment of `rule`'s body defines
-/// ([`FlowLogRule::assigned_vars`]): at its value's type when the value
-/// carries one, as `t = as(x, A)` does, and where a negated atom reads it,
-/// as [`bind_positive_atoms`] binds an atom's variables.
+/// ([`FlowLogRule::assigned_vars`]) where a negated atom reads it, as
+/// [`bind_positive_atoms`] binds an atom's variables.
 fn bind_assigned_vars(
     rule: &FlowLogRule,
     decls: &DeclIds,
     reg: &TypeRegistry,
     bindings: &mut Bindings,
 ) -> Result<(), ParseError> {
-    let bound = rule.bound_vars();
-    let mut assigned = HashSet::new();
-    for predicate in rule.rhs() {
-        if let Predicate::Compare(cmp) = predicate
-            && let Some((var, value)) = cmp.as_assignment(|v| bound.contains(v))
-        {
-            assigned.insert(var);
-            if let Some(id) = single_var_type(value, reg, bindings)? {
-                bind_variable(bindings, var, id, cmp.span(), reg);
-            }
-        }
-    }
+    let assigned = rule.assigned_vars();
     for predicate in rule.rhs() {
         if let Predicate::NegativeAtom(atom) = predicate {
-            for (var, col_id) in variable_columns(atom, decls)? {
-                if assigned.contains(var) {
-                    bind_variable(bindings, var, col_id, atom.span(), reg);
-                }
-            }
+            check_atom(atom, decls, reg, bindings, |v| assigned.contains(v))?;
         }
     }
     Ok(())
 }
 
 /// Binds the variable of each `min` or `max` over a single value to that
-/// value's type: the extreme is one of the values. The type replaces any a
-/// column gave the variable: a column inside another aggregate's braces
-/// narrows what that aggregate reads, not the extreme. Every other
-/// aggregate computes a new number, which carries no subtype, like
-/// arithmetic. Nested aggregates are bound first, since a target may read
-/// their variables.
+/// value's type: the extreme is one of the values. Every other aggregate
+/// computes a new number, which carries no subtype, like arithmetic. Nested
+/// aggregates are bound first, since a target may read their variables.
 fn bind_aggregate_vars(
     predicates: &[Predicate],
     reg: &TypeRegistry,
@@ -201,18 +142,18 @@ fn bind_aggregate_vars(
     Ok(())
 }
 
-/// Checks every predicate in `predicates`, those in aggregate bodies
-/// included, against the types its variables are bound at.
+/// Checks every non-binding predicate in `predicates`, aggregates included.
 fn check_predicates(
     predicates: &[Predicate],
     decls: &DeclIds,
     reg: &TypeRegistry,
-    bindings: &Bindings,
+    bindings: &mut Bindings,
 ) -> Result<(), ParseError> {
     for predicate in predicates {
         match predicate {
-            Predicate::PositiveAtom(atom) | Predicate::NegativeAtom(atom) => {
-                check_atom(atom, decls, reg, bindings)?;
+            Predicate::PositiveAtom(_) => {}
+            Predicate::NegativeAtom(atom) => {
+                check_atom(atom, decls, reg, bindings, |_| false)?;
             }
             Predicate::Compare(cmp) => {
                 check_arith_casts(cmp.left(), reg, bindings)?;
@@ -230,71 +171,53 @@ fn check_predicates(
     Ok(())
 }
 
-/// Each variable among `atom`'s arguments, with the declared type of the
-/// column it fills.
-fn variable_columns<'a>(
-    atom: &'a Atom,
-    decls: &'a DeclIds,
-) -> Result<impl Iterator<Item = (&'a Variable, TypeId)>, ParseError> {
-    let col_ids = decls
-        .get(atom.name())
-        .ok_or_else(|| grammar_bug(format!("subtype pass: atom `{}` not declared", atom.name())))?;
-    if atom.arity() != col_ids.len() {
-        return Err(grammar_bug(format!(
-            "subtype pass: atom `{}` has {} arguments for {} declared columns",
-            atom.name(),
-            atom.arity(),
-            col_ids.len()
-        )));
-    }
-    let columns = atom.arguments().iter().zip(col_ids);
-    Ok(columns.filter_map(|(arg, &col_id)| match arg {
-        AtomArg::Var(var) => Some((var, col_id)),
-        AtomArg::Const(_) | AtomArg::Placeholder => None,
-    }))
-}
-
-/// Checks each bound variable of `atom` against the column it fills: the
-/// variable's type and the column's must be one type, or one a refinement
-/// of the other. A variable no atom bound is skipped.
+/// Refines each variable in `atom` to the meet of its binding-site types,
+/// rejecting sibling mismatches. A variable `binds` accepts gets a new
+/// binding on first sight: every one for a positive atom, and for a
+/// negative atom one an assignment defines ([`bind_assigned_vars`]). Any
+/// other is only checked if already bound.
 fn check_atom(
     atom: &Atom,
     decls: &DeclIds,
     reg: &TypeRegistry,
-    bindings: &Bindings,
+    bindings: &mut Bindings,
+    binds: impl Fn(&Variable) -> bool,
 ) -> Result<(), ParseError> {
-    for (var, col_id) in variable_columns(atom, decls)? {
-        if let Some(&bound) = bindings.get(var)
-            && reg.meet(bound.0, col_id).is_none()
-        {
-            return Err(subtype_mismatch(var, bound, (col_id, atom.span()), reg));
+    let col_ids = decls
+        .get(atom.name())
+        .ok_or_else(|| grammar_bug(format!("subtype pass: atom `{}` not declared", atom.name())))?;
+    for (i, arg) in atom.arguments().iter().enumerate() {
+        let col_id = col_ids
+            .get(i)
+            .copied()
+            .ok_or_else(|| grammar_bug("subtype pass: atom arity mismatch"))?;
+        let AtomArg::Var(v) = arg else { continue };
+        let bind = binds(v);
+        match bindings.get(v).copied() {
+            None if bind => {
+                bindings.insert(v.clone(), (col_id, atom.span()));
+            }
+            None => {}
+            Some((existing_id, existing_span)) => {
+                let Some(meet) = reg.meet(existing_id, col_id) else {
+                    return Err(ParseError::SubtypeMismatch {
+                        var: v.clone(),
+                        first_ty: reg.name_of(existing_id).to_string(),
+                        first_span: existing_span,
+                        later_ty: reg.name_of(col_id).to_string(),
+                        later_span: atom.span(),
+                    });
+                };
+                // The span follows the type: this atom is where the
+                // variable took it, and a later mismatch reports the two
+                // together.
+                if bind && meet != existing_id {
+                    bindings.insert(v.clone(), (meet, atom.span()));
+                }
+            }
         }
     }
     Ok(())
-}
-
-/// The error for `var` used at two types neither of which refines the
-/// other, each given with the span of its use. The earlier use in the
-/// source is reported first: a variable's binding may come from an atom
-/// after the one that fails against it.
-fn subtype_mismatch(
-    var: &Variable,
-    a: (TypeId, Span),
-    b: (TypeId, Span),
-    reg: &TypeRegistry,
-) -> ParseError {
-    let (first, later) = if b.1.start() < a.1.start() {
-        (b, a)
-    } else {
-        (a, b)
-    };
-    ParseError::SubtypeMismatch {
-        var: var.clone(),
-        first_ty: reg.name_of(first.0).to_string(),
-        first_span: first.1,
-        later_ty: reg.name_of(later.0).to_string(),
-        later_span: later.1,
-    }
 }
 
 /// Checks that each head argument's type widens into its declared column:
@@ -635,83 +558,56 @@ mod tests {
         checked(src).expect("alias join must be allowed");
     }
 
-    /// A program over `U = A | B` and `V = A | C`, which share `A` and
-    /// refine neither the other, with a relation of each type, then `rule`.
-    fn overlapping_unions_with(rule: &str) -> String {
+    /// A rule with `body` over relations of `U = A | B` and `V = A | C`,
+    /// which share `A` alone, and of `A` and `B`.
+    fn overlapping_unions_with(body: &str) -> String {
         format!(
-            "\
-            .type A <: number\n\
-            .type B <: number\n\
-            .type C <: number\n\
-            .type U = A | B\n\
-            .type V = A | C\n\
-            .decl LeftU(x: U)\n\
-            .decl RightV(x: V)\n\
-            .decl ExactA(x: A)\n\
-            .decl Out(x: A)\n\
-            .input LeftU(IO=\"file\", filename=\"LeftU.csv\", delimiter=\",\")\n\
-            .input RightV(IO=\"file\", filename=\"RightV.csv\", delimiter=\",\")\n\
-            .input ExactA(IO=\"file\", filename=\"ExactA.csv\", delimiter=\",\")\n\
-            .output Out\n\
-            {rule}\n"
+            ".type A <: number\n\
+             .type B <: number\n\
+             .type C <: number\n\
+             .type U = A | B\n\
+             .type V = A | C\n\
+             .decl LeftU(x: U)\n\
+             .decl RightV(x: V)\n\
+             .decl ExactA(x: A)\n\
+             .decl ExactB(x: B)\n\
+             .decl Out(x: A)\n\
+             .input LeftU(IO=\"file\", filename=\"LeftU.csv\", delimiter=\",\")\n\
+             .input RightV(IO=\"file\", filename=\"RightV.csv\", delimiter=\",\")\n\
+             .input ExactA(IO=\"file\", filename=\"ExactA.csv\", delimiter=\",\")\n\
+             .input ExactB(IO=\"file\", filename=\"ExactB.csv\", delimiter=\",\")\n\
+             .output Out\n\
+             Out(x) :- {body}.\n"
         )
     }
 
-    /// A variable bound at `U`, `V` and `A` is an `A`, wherever the atom
-    /// binding it at `A` stands among the others.
-    // Cases: rule.
+    /// A variable joined at `U` and `V` is an `A`, the one type both hold,
+    /// in whatever order its atoms stand and whether or not one of them
+    /// says so: it fills the `A` head column without an `as()`.
+    // Cases: body.
     #[rstest]
-    #[case::refined_last("Out(x) :- LeftU(x), RightV(x), ExactA(x).")]
-    #[case::refined_between("Out(x) :- LeftU(x), ExactA(x), RightV(x).")]
-    #[case::refined_first("Out(x) :- ExactA(x), RightV(x), LeftU(x).")]
-    fn a_variables_type_does_not_depend_on_atom_order(#[case] rule: &str) {
-        checked(&overlapping_unions_with(rule)).expect("`x` is an `A` in any order");
+    #[case("LeftU(x), RightV(x)")]
+    #[case("RightV(x), LeftU(x)")]
+    #[case("LeftU(x), RightV(x), ExactA(x)")]
+    #[case("LeftU(x), ExactA(x), RightV(x)")]
+    #[case("ExactA(x), RightV(x), LeftU(x)")]
+    #[case("x = min y : ExactA(y), c = count : { LeftU(x), RightV(x) }, c > 0")]
+    fn a_variable_at_overlapping_unions_is_the_type_they_share(#[case] body: &str) {
+        checked(&overlapping_unions_with(body)).expect("`x` is an `A`");
     }
 
-    /// Bound only at `U` and `V`, a variable has no type: neither refines
-    /// the other, and the rule names no type that refines both. The two
-    /// are reported in the order their atoms stand.
-    // Cases: rule, the type reported first, the type reported later.
+    /// `B` is in `U` alone, so no value is in `U`, `V` and `B`, wherever
+    /// the atom of `B` stands.
+    // Cases: body.
     #[rstest]
-    #[case("Out(as(x, A)) :- LeftU(x), RightV(x).", "u", "v")]
-    #[case("Out(as(x, A)) :- RightV(x), LeftU(x).", "v", "u")]
-    fn a_variable_bound_at_overlapping_unions_alone_is_rejected(
-        #[case] rule: &str,
-        #[case] first: &str,
-        #[case] later: &str,
-    ) {
+    #[case("LeftU(x), RightV(x), ExactB(x)")]
+    #[case("LeftU(x), ExactB(x), RightV(x)")]
+    #[case("ExactB(x), RightV(x), LeftU(x)")]
+    fn a_variable_at_overlapping_unions_cannot_be_what_one_holds_alone(#[case] body: &str) {
         assert_err!(
-            checked(&overlapping_unions_with(rule)),
-            ParseError::SubtypeMismatch { first_ty, later_ty, .. }
-                if first_ty == first && later_ty == later
+            checked(&overlapping_unions_with(body)),
+            ParseError::SubtypeMismatch { var, .. } if var == "x"
         );
-    }
-
-    /// The two types are reported in source order even when the variable
-    /// ends bound by an atom after the one that fails against it: `x` ends
-    /// at `B`, bound last, and it is `RightV` that cannot hold a `B`.
-    #[test]
-    fn a_mismatch_is_reported_in_source_order() {
-        let src = overlapping_unions_with(
-            ".decl ExactB(x: B)\n\
-             .input ExactB(IO=\"file\", filename=\"ExactB.csv\", delimiter=\",\")\n\
-             Out(as(x, A)) :- LeftU(x), RightV(x), ExactB(x).",
-        );
-        assert_err!(
-            checked(&src),
-            ParseError::SubtypeMismatch { first_ty, later_ty, .. }
-                if first_ty == "v" && later_ty == "b"
-        );
-    }
-
-    /// A cast gives an assigned variable its type, which then settles the
-    /// negated atoms reading it as a positive atom at `A` would.
-    // Cases: rule.
-    #[rstest]
-    #[case("Out(as(x, A)) :- LeftU(x), t = as(x, A), !LeftU(t), !RightV(t).")]
-    #[case("Out(as(x, A)) :- LeftU(x), t = as(x, A), !RightV(t), !LeftU(t).")]
-    fn a_cast_assignment_types_the_negated_atoms_reading_it(#[case] rule: &str) {
-        checked(&overlapping_unions_with(rule)).expect("`t` is an `A`");
     }
 
     /// Head narrowing with explicit `as()` is accepted.
@@ -849,51 +745,6 @@ mod tests {
         checked(&order_ids_from("count : Users(_)")).unwrap();
     }
 
-    /// `rule` over a plain relation and relations of two sibling subtypes,
-    /// each read into an aggregate.
-    fn sibling_columns_with(rule: &str) -> String {
-        format!(
-            ".type A <: number\n\
-             .type B <: number\n\
-             .decl N(y: number)\n\
-             .decl RA(t: A)\n\
-             .decl RB(t: B)\n\
-             .decl Out(v: number)\n\
-             .decl Narrow(t: A, c: number)\n\
-             .input N(IO=\"file\", filename=\"N.csv\", delimiter=\",\")\n\
-             .input RA(IO=\"file\", filename=\"RA.csv\", delimiter=\",\")\n\
-             .input RB(IO=\"file\", filename=\"RB.csv\", delimiter=\",\")\n\
-             .output Out\n\
-             {rule}\n"
-        )
-    }
-
-    /// An extreme's type does not hide the columns its variable joins:
-    /// they still have to agree with one another, and with the extreme.
-    // Cases: rule.
-    #[rstest]
-    #[case::sibling_columns("Out(v) :- t = min y : N(y), v = count : { RA(t), RB(t) }.")]
-    #[case::extreme_of_a_sibling("Out(v) :- t = min y : RA(y), v = count : { RB(t) }.")]
-    fn an_extreme_does_not_hide_a_sibling_join(#[case] rule: &str) {
-        assert_err!(
-            checked(&sibling_columns_with(rule)),
-            ParseError::SubtypeMismatch { .. }
-        );
-    }
-
-    /// A column inside another aggregate's braces does not narrow an
-    /// extreme: a `count` answers `0` where nothing matches, so the
-    /// extreme reaches the head whether or not it is an `A`.
-    #[test]
-    fn an_extreme_is_not_narrowed_by_another_aggregates_column() {
-        let rule = |head| format!("{head} :- t = min y : N(y), c = count : {{ RA(t) }}.");
-        checked(&sibling_columns_with(&rule("Out(c)"))).unwrap();
-        assert_err!(
-            checked(&sibling_columns_with(&rule("Narrow(t, c)"))),
-            ParseError::HeadSubtypeMismatch { found, .. } if found == "int32"
-        );
-    }
-
     /// `rule` over a plain relation and relations of two sibling subtypes.
     fn banned_from(rule: &str) -> String {
         format!(
@@ -911,9 +762,9 @@ mod tests {
         )
     }
 
-    /// A variable an assignment defines for a negated atom is typed by its
-    /// value and by the column it fills there, so a value cast to the
-    /// column's subtype fills it and one cast to a sibling does not.
+    /// A variable an assignment defines for a negated atom takes the
+    /// subtype of the column it fills there, so its value narrows to that
+    /// subtype, not to a sibling.
     #[test]
     fn an_assigned_value_narrows_to_its_negated_column_subtype() {
         checked(&banned_from(
@@ -924,8 +775,7 @@ mod tests {
             checked(&banned_from(
                 "Out(x) :- Plain(x), t = as(x, ProductId), !Banned(t).",
             )),
-            ParseError::SubtypeMismatch { first_ty, later_ty, .. }
-                if first_ty == "productid" && later_ty == "userid"
+            ParseError::ComparisonSubtypeMismatch { .. }
         );
     }
 

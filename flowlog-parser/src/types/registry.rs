@@ -414,19 +414,28 @@ impl TypeRegistry {
             .map_or_else(|| slice::from_ref(id), Vec::as_slice)
     }
 
-    /// Returns whichever of `a` and `b` is the more specific type when
-    /// one widens to the other, or `None` when neither does: sibling
-    /// subtypes, types with different primitive roots, and two unions
-    /// neither of which holds the other, even when they share members.
+    /// Returns the most general type that widens to both `a` and `b`:
+    /// whichever of the two is the more specific when one widens to the
+    /// other, and for two unions that only overlap, the one type they
+    /// share. `None` when no single declared type is it: sibling subtypes,
+    /// types with different primitive roots, and unions sharing no type or
+    /// more than one.
     #[must_use]
     pub(crate) fn meet(&self, a: TypeId, b: TypeId) -> Option<TypeId> {
         if self.is_widening(a, b) {
-            Some(a)
-        } else if self.is_widening(b, a) {
-            Some(b)
-        } else {
-            None
+            return Some(a);
         }
+        if self.is_widening(b, a) {
+            return Some(b);
+        }
+        let of_a = self.held(&a).iter();
+        let of_b = self.held(&b).iter();
+        let mut shared = of_a
+            .filter(|&&scalar| self.is_widening(scalar, b))
+            .chain(of_b.filter(|&&scalar| self.is_widening(scalar, a)))
+            .copied();
+        let first = shared.next()?;
+        shared.all(|scalar| scalar == first).then_some(first)
     }
 
     /// Canonical (lowercased) name for diagnostics.
@@ -627,9 +636,11 @@ mod tests {
     ///
     /// ```text
     /// .type A <: number    .type B <: A     .type C <: A
-    /// .type D <: number    .type Text <: symbol
+    /// .type D <: number    .type E <: number
+    /// .type Text <: symbol
     /// .type BC = B | C     .type BD = B | D
     /// .type BCD = BC | D   .type AD = A | D
+    /// .type BCE = B | C | E
     /// ```
     fn unions() -> TypeRegistry {
         let mut r = TypeRegistry::new();
@@ -638,20 +649,22 @@ mod tests {
             ("B", "A"),
             ("C", "A"),
             ("D", "number"),
+            ("E", "number"),
             ("Text", "symbol"),
         ];
         for (name, parent) in subtypes {
             r.register_subtype(name, parent, Span::DUMMY).unwrap();
         }
-        let unions = [
-            ("BC", ["B", "C"]),
-            ("BD", ["B", "D"]),
-            ("BCD", ["BC", "D"]),
-            ("AD", ["A", "D"]),
+        let unions: [(&str, &[&str]); 5] = [
+            ("BC", &["B", "C"]),
+            ("BD", &["B", "D"]),
+            ("BCD", &["BC", "D"]),
+            ("AD", &["A", "D"]),
+            ("BCE", &["B", "C", "E"]),
         ];
         for (name, members) in unions {
-            r.register_union(name, &members.map(String::from), Span::DUMMY)
-                .unwrap();
+            let members: Vec<String> = members.iter().map(ToString::to_string).collect();
+            r.register_union(name, &members, Span::DUMMY).unwrap();
         }
         r
     }
@@ -734,16 +747,18 @@ mod tests {
         assert!(!r.is_widening(other, top));
     }
 
-    /// The meet is the more specific of the two in either order, and two
-    /// unions sharing `B` have none: no one declared type holds exactly
-    /// what they share.
+    /// The meet is the more specific of the two, or for two unions that
+    /// only overlap the one type they share, in either order. Unions
+    /// sharing `B` and `C` have none: no one declared type holds exactly
+    /// the two.
     // Cases: a, b, their meet.
     #[rstest]
     #[case::a_member_and_its_union("B", "BC", Some("B"))]
     #[case::a_union_and_one_holding_it("BC", "BCD", Some("BC"))]
-    #[case::unions_sharing_a_member("BC", "BD", None)]
+    #[case::unions_sharing_one_member("BC", "BD", Some("B"))]
+    #[case::unions_sharing_two_members("BCD", "BCE", None)]
     #[case::a_union_and_a_subtype_outside_it("BC", "D", None)]
-    fn meet_of_a_union_is_the_more_specific_type(
+    fn meet_of_a_union_is_the_more_specific_type_or_the_one_shared(
         #[case] a: &str,
         #[case] b: &str,
         #[case] expected: Option<&str>,
