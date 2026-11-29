@@ -8,6 +8,8 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::iter;
+use std::slice;
 
 use flowlog_common::FileId;
 use flowlog_common::MAX_ROW_WIDTH;
@@ -66,8 +68,9 @@ pub(crate) struct TypeRegistry {
     by_name: HashMap<String, TypeId>,
     /// Field lists for the ids in `types` that are tuples.
     tuples: HashMap<TypeId, TupleDef>,
-    /// Member lists for the ids in `types` that are unions. A member's id
-    /// is smaller than its union's.
+    /// The scalar types each union holds, for the ids in `types` that are
+    /// unions: its members in source order, each member that is a union
+    /// replaced by the types that one holds, and none listed twice.
     unions: HashMap<TypeId, Vec<TypeId>>,
 }
 
@@ -162,7 +165,8 @@ impl TypeRegistry {
     }
 
     /// Registers `.type X <: Y`: `X` gets a fresh `TypeId` that the
-    /// typechecker treats as distinct from siblings.
+    /// typechecker treats as distinct from siblings. `Y` is a scalar type
+    /// other than a union, as in Souffle.
     pub(crate) fn register_subtype(
         &mut self,
         name: &str,
@@ -173,6 +177,13 @@ impl TypeRegistry {
         let parent_id = self.resolve_parent(name, parent_name, span)?;
         if self.tuples.contains_key(&parent_id) {
             return Err(ParseError::SubtypeOfTuple {
+                span,
+                name: name.to_string(),
+                parent: parent_name.to_string(),
+            });
+        }
+        if self.unions.contains_key(&parent_id) {
+            return Err(ParseError::SubtypeOfUnion {
                 span,
                 name: name.to_string(),
                 parent: parent_name.to_string(),
@@ -241,7 +252,16 @@ impl TypeRegistry {
             span,
         });
         self.by_name.insert(canonical, id);
-        self.unions.insert(id, member_ids);
+
+        let mut held = Vec::with_capacity(member_ids.len());
+        for member_id in &member_ids {
+            for &scalar in self.held(member_id) {
+                if !held.contains(&scalar) {
+                    held.push(scalar);
+                }
+            }
+        }
+        self.unions.insert(id, held);
         Ok(id)
     }
 
@@ -365,28 +385,27 @@ impl TypeRegistry {
     /// Returns `true` if a value of `sub` may stand where `sup` is
     /// expected: `sub` is `sup`, refines it through a chain of subtype
     /// declarations, or reaches it through a union. A union widens to
-    /// `sup` when every member does, and a type widens to a union when it
-    /// widens to one of the members. Aliases share their parent's
-    /// `TypeId`, so they are transparent here without extra handling.
+    /// `sup` when every type it holds does, and a type widens to a union
+    /// when it is one the union holds, or refines one. Aliases share their
+    /// parent's `TypeId`, so they are transparent here without extra
+    /// handling.
     #[must_use]
     pub(crate) fn is_widening(&self, sub: TypeId, sup: TypeId) -> bool {
-        if sub == sup {
-            return true;
-        }
-        // Each call below passes a parent or a member in place of the type
-        // naming it. Both have the smaller id, as a type names only types
-        // registered before it, so the recursion ends.
-        if let Some(members) = self.unions.get(&sub) {
-            return members.iter().all(|&member| self.is_widening(member, sup));
-        }
-        let through_parent = self.types[sub.0]
-            .parent
-            .is_some_and(|parent| self.is_widening(parent, sup));
-        through_parent
-            || self
-                .unions
-                .get(&sup)
-                .is_some_and(|members| members.iter().any(|&member| self.is_widening(sub, member)))
+        let targets = self.held(&sup);
+        self.held(&sub).iter().all(|&scalar| {
+            // `scalar` and each type it refines, in turn. No union is among
+            // them: a subtype's parent is never one.
+            let mut refined = iter::successors(Some(scalar), |&id| self.types[id.0].parent);
+            refined.any(|id| targets.contains(&id))
+        })
+    }
+
+    /// The scalar types `id` holds: a union's, and for any other type `id`
+    /// alone.
+    fn held<'a>(&'a self, id: &'a TypeId) -> &'a [TypeId] {
+        self.unions
+            .get(id)
+            .map_or_else(|| slice::from_ref(id), Vec::as_slice)
     }
 
     /// Returns whichever of `a` and `b` is the more specific type when
@@ -419,8 +438,8 @@ impl TypeRegistry {
 
 impl PartialEq for TypeRegistry {
     /// Structural equality on the type list: same length, each row
-    /// agreeing on name and parent, and each union on its members. Spans
-    /// and cached erasures are identity-irrelevant.
+    /// agreeing on name and parent, and each union on the types it holds.
+    /// Spans and cached erasures are identity-irrelevant.
     fn eq(&self, other: &Self) -> bool {
         self.unions == other.unions
             && self.types.len() == other.types.len()
@@ -604,7 +623,7 @@ mod tests {
     /// .type A <: number    .type B <: A     .type C <: A
     /// .type D <: number    .type Text <: symbol
     /// .type BC = B | C     .type BD = B | D
-    /// .type BCD = BC | D   .type Sub <: BC
+    /// .type BCD = BC | D   .type AD = A | D
     /// ```
     fn unions() -> TypeRegistry {
         let mut r = TypeRegistry::new();
@@ -618,12 +637,16 @@ mod tests {
         for (name, parent) in subtypes {
             r.register_subtype(name, parent, Span::DUMMY).unwrap();
         }
-        let unions = [("BC", ["B", "C"]), ("BD", ["B", "D"]), ("BCD", ["BC", "D"])];
+        let unions = [
+            ("BC", ["B", "C"]),
+            ("BD", ["B", "D"]),
+            ("BCD", ["BC", "D"]),
+            ("AD", ["A", "D"]),
+        ];
         for (name, members) in unions {
             r.register_union(name, &members.map(String::from), Span::DUMMY)
                 .unwrap();
         }
-        r.register_subtype("Sub", "BC", Span::DUMMY).unwrap();
         r
     }
 
@@ -647,10 +670,9 @@ mod tests {
     #[case::a_union_to_a_union_holding_each_member("BD", "BCD", true)]
     #[case::a_union_to_a_union_it_holds("BCD", "BC", false)]
     #[case::a_member_of_a_member("C", "BCD", true)]
-    #[case::a_subtype_of_a_union_to_that_union("Sub", "BC", true)]
-    #[case::a_subtype_of_a_union_past_that_union("Sub", "A", true)]
-    #[case::a_subtype_of_a_union_to_a_member("Sub", "B", false)]
-    #[case::a_union_to_its_subtype("BC", "Sub", false)]
+    #[case::a_subtype_of_a_member("B", "AD", true)]
+    #[case::a_union_of_subtypes_of_a_member("BC", "AD", true)]
+    #[case::a_union_to_itself("BD", "BD", true)]
     fn is_widening_follows_union_membership(
         #[case] sub: &str,
         #[case] sup: &str,
@@ -660,6 +682,50 @@ mod tests {
         let sub_id = r.lookup(sub).unwrap();
         let sup_id = r.lookup(sup).unwrap();
         assert_eq!(r.is_widening(sub_id, sup_id), expected);
+    }
+
+    /// A chain of subtypes widens end to end however long it is: walking
+    /// it by recursion would overflow the stack on this one.
+    #[test]
+    fn is_widening_walks_a_long_subtype_chain() {
+        let mut r = TypeRegistry::new();
+        let mut parent = "number".to_string();
+        // Picked to be far past the calls a test thread's stack holds;
+        // nothing was measured.
+        for depth in 0..200_000 {
+            let name = format!("T{depth}");
+            r.register_subtype(&name, &parent, Span::DUMMY).unwrap();
+            parent = name;
+        }
+        let bottom = r.lookup(&parent).unwrap();
+        let top = r.primitive_id(DataType::Int32).unwrap();
+        assert!(r.is_widening(bottom, top));
+        assert!(!r.is_widening(top, bottom));
+    }
+
+    /// Two unions at each level both hold the two below, so a path from
+    /// the top to a leaf turns either way at every level: `2^64` paths,
+    /// more than could be walked. A union holds each type once, however
+    /// many paths reach it.
+    #[test]
+    fn is_widening_holds_through_unions_nested_over_shared_members() {
+        let mut r = TypeRegistry::new();
+        for leaf in ["L0", "R0", "Other"] {
+            r.register_subtype(leaf, "number", Span::DUMMY).unwrap();
+        }
+        for level in 1..=64 {
+            let below = [format!("L{}", level - 1), format!("R{}", level - 1)];
+            for side in ["L", "R"] {
+                r.register_union(&format!("{side}{level}"), &below, Span::DUMMY)
+                    .unwrap();
+            }
+        }
+        let top = r.lookup("L64").unwrap();
+        let other_top = r.lookup("R64").unwrap();
+        let other = r.lookup("Other").unwrap();
+        assert!(r.is_widening(top, other_top));
+        assert!(!r.is_widening(top, other));
+        assert!(!r.is_widening(other, top));
     }
 
     /// The meet is the more specific of the two in either order, and two
@@ -682,6 +748,15 @@ mod tests {
         let expected_id = expected.map(|name| r.lookup(name).unwrap());
         assert_eq!(r.meet(a_id, b_id), expected_id);
         assert_eq!(r.meet(b_id, a_id), expected_id);
+    }
+
+    #[test]
+    fn subtype_of_a_union_is_rejected() {
+        let mut r = unions();
+        assert_err!(
+            r.register_subtype("Sub", "BC", Span::DUMMY),
+            ParseError::SubtypeOfUnion { name, parent, .. } if name == "Sub" && parent == "BC"
+        );
     }
 
     #[test]
@@ -752,7 +827,7 @@ mod tests {
     }
 
     #[test]
-    fn partial_eq_tells_unions_apart_by_their_members() {
+    fn partial_eq_tells_unions_apart_by_the_types_they_hold() {
         let with_union = |members: [&str; 2]| {
             let mut r = unions();
             r.register_union("U", &members.map(String::from), Span::DUMMY)
@@ -761,6 +836,8 @@ mod tests {
         };
         assert_eq!(with_union(["B", "C"]), with_union(["B", "C"]));
         assert_ne!(with_union(["B", "C"]), with_union(["B", "D"]));
+        // A member union stands for the types it holds.
+        assert_eq!(with_union(["BC", "D"]), with_union(["BCD", "B"]));
     }
 
     // --- Tuples ---

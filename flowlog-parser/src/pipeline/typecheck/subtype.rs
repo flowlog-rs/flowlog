@@ -34,8 +34,9 @@ use crate::error::grammar_bug;
 
 type DeclIds = HashMap<String, Vec<TypeId>>;
 
-/// Variable -> (inferred TypeId, first-seen span). The TypeId is the
-/// meet of all binding-site types seen so far.
+/// Variable -> (inferred TypeId, the span of the atom that gave it). The
+/// TypeId is the most specific of the types the variable is bound at
+/// ([`bind_variable`]).
 type Bindings = HashMap<Variable, (TypeId, Span)>;
 
 /// Checks the program's subtype rules and lowers every `as()` cast.
@@ -63,11 +64,14 @@ fn check_and_lower_rule(
 
     // Bind via positive atoms first, aggregate bodies included, then the
     // variables assignments define, so out-of-order body predicates can
-    // resolve their variables.
+    // resolve their variables. Binding refines and never refuses: only
+    // once every atom has bound its variables does `check_predicates`
+    // check the atoms, so a variable's type does not depend on their
+    // order.
     bind_positive_atoms(rule.rhs(), decls, reg, &mut bindings)?;
     bind_assigned_vars(rule, decls, reg, &mut bindings)?;
     bind_aggregate_vars(rule.rhs(), reg, &mut bindings)?;
-    check_predicates(rule.rhs(), decls, reg, &mut bindings)?;
+    check_predicates(rule.rhs(), decls, reg, &bindings)?;
     check_head(rule, decls, reg, &bindings)?;
     lower_rule(rule);
     Ok(())
@@ -83,7 +87,11 @@ fn bind_positive_atoms(
 ) -> Result<(), ParseError> {
     for predicate in predicates {
         match predicate {
-            Predicate::PositiveAtom(atom) => check_atom(atom, decls, reg, bindings, |_| true)?,
+            Predicate::PositiveAtom(atom) => {
+                for (var, col_id) in variable_columns(atom, decls)? {
+                    bind_variable(bindings, var, col_id, atom.span(), reg);
+                }
+            }
             Predicate::Aggregate(aggregate) => {
                 bind_positive_atoms(aggregate.body(), decls, reg, bindings)?;
             }
@@ -91,6 +99,30 @@ fn bind_positive_atoms(
         }
     }
     Ok(())
+}
+
+/// Binds `var` at `id`, the type of a column of the atom at `span`, when
+/// `var` is unbound or `id` is more specific than the type it is bound at.
+///
+/// A variable's type so only grows more specific. When one of the types it
+/// is bound at refines all the others, the variable ends at that one in
+/// whatever order they come: under `U = A | B` and `V = A | C`, a variable
+/// bound at `U`, `V` and `A` ends at `A`. A type that neither refines the
+/// bound one nor is refined by it is passed over, for [`check_atom`] to
+/// refuse.
+fn bind_variable(
+    bindings: &mut Bindings,
+    var: &Variable,
+    id: TypeId,
+    span: Span,
+    reg: &TypeRegistry,
+) {
+    let refines = bindings
+        .get(var)
+        .is_none_or(|&(bound, _)| reg.is_widening(id, bound) && !reg.is_widening(bound, id));
+    if refines {
+        bindings.insert(var.clone(), (id, span));
+    }
 }
 
 /// Binds each variable an assignment of `rule`'s body defines
@@ -105,7 +137,11 @@ fn bind_assigned_vars(
     let assigned = rule.assigned_vars();
     for predicate in rule.rhs() {
         if let Predicate::NegativeAtom(atom) = predicate {
-            check_atom(atom, decls, reg, bindings, |v| assigned.contains(v))?;
+            for (var, col_id) in variable_columns(atom, decls)? {
+                if assigned.contains(var) {
+                    bind_variable(bindings, var, col_id, atom.span(), reg);
+                }
+            }
         }
     }
     Ok(())
@@ -142,18 +178,18 @@ fn bind_aggregate_vars(
     Ok(())
 }
 
-/// Checks every non-binding predicate in `predicates`, aggregates included.
+/// Checks every predicate in `predicates`, those in aggregate bodies
+/// included, against the types its variables are bound at.
 fn check_predicates(
     predicates: &[Predicate],
     decls: &DeclIds,
     reg: &TypeRegistry,
-    bindings: &mut Bindings,
+    bindings: &Bindings,
 ) -> Result<(), ParseError> {
     for predicate in predicates {
         match predicate {
-            Predicate::PositiveAtom(_) => {}
-            Predicate::NegativeAtom(atom) => {
-                check_atom(atom, decls, reg, bindings, |_| false)?;
+            Predicate::PositiveAtom(atom) | Predicate::NegativeAtom(atom) => {
+                check_atom(atom, decls, reg, bindings)?;
             }
             Predicate::Compare(cmp) => {
                 check_arith_casts(cmp.left(), reg, bindings)?;
@@ -171,47 +207,50 @@ fn check_predicates(
     Ok(())
 }
 
-/// Refines each variable in `atom` to the meet of its binding-site types,
-/// rejecting sibling mismatches. A variable `binds` accepts gets a new
-/// binding on first sight: every one for a positive atom, and for a
-/// negative atom one an assignment defines ([`bind_assigned_vars`]). Any
-/// other is only checked if already bound.
+/// Each variable among `atom`'s arguments, with the declared type of the
+/// column it fills.
+fn variable_columns<'a>(
+    atom: &'a Atom,
+    decls: &'a DeclIds,
+) -> Result<impl Iterator<Item = (&'a Variable, TypeId)>, ParseError> {
+    let col_ids = decls
+        .get(atom.name())
+        .ok_or_else(|| grammar_bug(format!("subtype pass: atom `{}` not declared", atom.name())))?;
+    if atom.arity() != col_ids.len() {
+        return Err(grammar_bug(format!(
+            "subtype pass: atom `{}` has {} arguments for {} declared columns",
+            atom.name(),
+            atom.arity(),
+            col_ids.len()
+        )));
+    }
+    let columns = atom.arguments().iter().zip(col_ids);
+    Ok(columns.filter_map(|(arg, &col_id)| match arg {
+        AtomArg::Var(var) => Some((var, col_id)),
+        AtomArg::Const(_) | AtomArg::Placeholder => None,
+    }))
+}
+
+/// Checks each bound variable of `atom` against the column it fills: the
+/// variable's type and the column's must be one type, or one a refinement
+/// of the other. A variable no atom bound is skipped.
 fn check_atom(
     atom: &Atom,
     decls: &DeclIds,
     reg: &TypeRegistry,
-    bindings: &mut Bindings,
-    binds: impl Fn(&Variable) -> bool,
+    bindings: &Bindings,
 ) -> Result<(), ParseError> {
-    let col_ids = decls
-        .get(atom.name())
-        .ok_or_else(|| grammar_bug(format!("subtype pass: atom `{}` not declared", atom.name())))?;
-    for (i, arg) in atom.arguments().iter().enumerate() {
-        let col_id = col_ids
-            .get(i)
-            .copied()
-            .ok_or_else(|| grammar_bug("subtype pass: atom arity mismatch"))?;
-        let AtomArg::Var(v) = arg else { continue };
-        let bind = binds(v);
-        match bindings.get(v).copied() {
-            None if bind => {
-                bindings.insert(v.clone(), (col_id, atom.span()));
-            }
-            None => {}
-            Some((existing_id, existing_span)) => {
-                let Some(meet) = reg.meet(existing_id, col_id) else {
-                    return Err(ParseError::SubtypeMismatch {
-                        var: v.clone(),
-                        first_ty: reg.name_of(existing_id).to_string(),
-                        first_span: existing_span,
-                        later_ty: reg.name_of(col_id).to_string(),
-                        later_span: atom.span(),
-                    });
-                };
-                if bind && meet != existing_id {
-                    bindings.insert(v.clone(), (meet, existing_span));
-                }
-            }
+    for (var, col_id) in variable_columns(atom, decls)? {
+        if let Some(&(bound_id, bound_span)) = bindings.get(var)
+            && reg.meet(bound_id, col_id).is_none()
+        {
+            return Err(ParseError::SubtypeMismatch {
+                var: var.clone(),
+                first_ty: reg.name_of(bound_id).to_string(),
+                first_span: bound_span,
+                later_ty: reg.name_of(col_id).to_string(),
+                later_span: atom.span(),
+            });
         }
     }
     Ok(())
@@ -553,6 +592,58 @@ mod tests {
             .output Out\n\
             Out(x) :- R(x), S(x).\n";
         checked(src).expect("alias join must be allowed");
+    }
+
+    /// A program over `U = A | B` and `V = A | C`, which share `A` and
+    /// refine neither the other, with a relation of each type, then `rule`.
+    fn overlapping_unions_with(rule: &str) -> String {
+        format!(
+            "\
+            .type A <: number\n\
+            .type B <: number\n\
+            .type C <: number\n\
+            .type U = A | B\n\
+            .type V = A | C\n\
+            .decl LeftU(x: U)\n\
+            .decl RightV(x: V)\n\
+            .decl ExactA(x: A)\n\
+            .decl Out(x: A)\n\
+            .input LeftU(IO=\"file\", filename=\"LeftU.csv\", delimiter=\",\")\n\
+            .input RightV(IO=\"file\", filename=\"RightV.csv\", delimiter=\",\")\n\
+            .input ExactA(IO=\"file\", filename=\"ExactA.csv\", delimiter=\",\")\n\
+            .output Out\n\
+            {rule}\n"
+        )
+    }
+
+    /// A variable bound at `U`, `V` and `A` is an `A`, wherever the atom
+    /// binding it at `A` stands among the others.
+    // Cases: rule.
+    #[rstest]
+    #[case::refined_last("Out(x) :- LeftU(x), RightV(x), ExactA(x).")]
+    #[case::refined_between("Out(x) :- LeftU(x), ExactA(x), RightV(x).")]
+    #[case::refined_first("Out(x) :- ExactA(x), RightV(x), LeftU(x).")]
+    fn a_variables_type_does_not_depend_on_atom_order(#[case] rule: &str) {
+        checked(&overlapping_unions_with(rule)).expect("`x` is an `A` in any order");
+    }
+
+    /// Bound only at `U` and `V`, a variable has no type: neither refines
+    /// the other, and the rule names no type that refines both. The two
+    /// are reported in the order their atoms stand.
+    // Cases: rule, the type reported first, the type reported later.
+    #[rstest]
+    #[case("Out(as(x, A)) :- LeftU(x), RightV(x).", "u", "v")]
+    #[case("Out(as(x, A)) :- RightV(x), LeftU(x).", "v", "u")]
+    fn a_variable_bound_at_overlapping_unions_alone_is_rejected(
+        #[case] rule: &str,
+        #[case] first: &str,
+        #[case] later: &str,
+    ) {
+        assert_err!(
+            checked(&overlapping_unions_with(rule)),
+            ParseError::SubtypeMismatch { first_ty, later_ty, .. }
+                if first_ty == first && later_ty == later
+        );
     }
 
     /// Head narrowing with explicit `as()` is accepted.

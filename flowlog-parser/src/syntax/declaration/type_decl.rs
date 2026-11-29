@@ -212,6 +212,22 @@ mod tests {
         );
     }
 
+    /// A member is read whole, even one that begins as a primitive is
+    /// spelled, bare or qualified.
+    #[test]
+    fn a_union_member_may_begin_with_a_primitive_name() {
+        let (_, op, ..) =
+            split_type_alias(node(".type U = numberTag | symbol.Kind | int32")).unwrap();
+        assert_eq!(
+            op,
+            RawTypeOp::Union(vec![
+                "numberTag".to_string(),
+                "symbol.Kind".to_string(),
+                "int32".to_string(),
+            ])
+        );
+    }
+
     #[test]
     fn split_type_alias_rejects_subtype_op_on_union() {
         assert_err!(

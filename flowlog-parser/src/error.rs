@@ -231,6 +231,15 @@ pub enum ParseError {
         parent: String,
     },
 
+    /// `.type X <: Y` where `Y` is a union type. Unions are not
+    /// subtypeable.
+    #[error("`.type {name} <: {parent}`: unions cannot be subtyped")]
+    SubtypeOfUnion {
+        span: Span,
+        name: String,
+        parent: String,
+    },
+
     /// `.type T <: ( ... )`: an inline tuple RHS declared with `<:`. A tuple
     /// definition is its own kind of `.type` and must use `=`.
     #[error("`.type {name} <: ( ... )`: a tuple type must be defined with `=`, not `<:`")]
@@ -950,6 +959,12 @@ impl Diagnostic for ParseError {
                 .with_labels(primary_only(*span))
                 .with_notes(vec![format!(
                     "`{parent}` is a tuple type; use `=` to alias it instead of `<:` to subtype it"
+                )]),
+
+            ParseError::SubtypeOfUnion { span, parent, .. } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![format!(
+                    "`{parent}` is a union type; subtype one of its members instead"
                 )]),
 
             ParseError::TupleSubtypeDecl { span, .. } => base

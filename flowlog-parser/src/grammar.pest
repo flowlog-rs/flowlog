@@ -559,9 +559,11 @@ disjunction_group = { paren_factor }
 type_alias_decl = { ".type" ~ identifier ~ type_decl_op ~ (union_type | type_ref) }
 
 // Two or more scalar members; one name alone is an alias, and a tuple
-// cannot be a member. A member is spelled as a scalar `type_ref` is.
+// cannot be a member. A member is a whole name, a primitive's included:
+// `data_type` would match the `number` of a type named `numberTag` and
+// leave the rest unparsed.
 union_type = { union_member ~ ("|" ~ union_member)+ }
-union_member = { data_type | alias_name }
+union_member = { alias_name }
 type_decl_op = { subtype_op | alias_op }
 subtype_op = { "<:" }
 alias_op = { "=" }
