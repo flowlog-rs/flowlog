@@ -69,8 +69,6 @@ impl Assembler {
             self.output_directives,
             self.printsize_directives,
         )?;
-        // Component directives were applied while inlining, so only now is
-        // the full set of reported relations known.
         if !self.relations.iter().any(Relation::is_output_printsize) {
             return Err(ParseError::NoOutput);
         }
@@ -121,6 +119,7 @@ mod tests {
 
     use super::*;
     use crate::assert_err;
+    use crate::error::DirectiveKind;
 
     #[test]
     fn collect_program_rejects_duplicate_decl() {
@@ -225,6 +224,72 @@ mod tests {
                 FileId::new(0),
             ),
             ParseError::DuplicateDirective { .. }
+        );
+    }
+
+    /// A component's directives are checked with the top-level ones, so a
+    /// relation named twice is rejected wherever the two directives sit.
+    #[rstest]
+    #[case::in_one_body(".comp C { .decl R(x: number) .output R .output R }\n.init c = C")]
+    #[case::in_a_parent_and_its_child(
+        ".comp Base { .decl R(x: number) .output R }\n\
+         .comp Sub : Base { .output R }\n\
+         .init c = Sub"
+    )]
+    #[case::in_a_body_and_at_top_level(
+        ".comp C { .decl R(x: number) .output R }\n.init c = C\n.output c.R"
+    )]
+    fn a_component_relation_output_twice_is_rejected(#[case] source: &str) {
+        assert_err!(
+            collect_program(source, FileId::new(0)),
+            ParseError::DuplicateDirective {
+                kind: DirectiveKind::Output,
+                ..
+            }
+        );
+    }
+
+    /// Each kind of directive in a component body lands on the relation its
+    /// instance declares, and on nothing else of that relation.
+    // Cases: directive, (has_input, has_output, printsize).
+    #[rstest]
+    #[case(".input R", (true, false, false))]
+    #[case(".output R", (false, true, false))]
+    #[case(".printsize R", (false, false, true))]
+    fn a_component_directive_applies_to_its_instance_relation(
+        #[case] directive: &str,
+        #[case] expected: (bool, bool, bool),
+    ) {
+        let source = format!(
+            ".comp C {{ .decl R(x: number) {directive} }}\n.init c = C\n\
+             .decl Out(x: number)\n.output Out"
+        );
+        let program = collect_program(&source, FileId::new(0)).unwrap();
+        let relation = program
+            .relations()
+            .iter()
+            .find(|rel| rel.name() == "c\u{b7}r")
+            .expect("declared by the instance");
+        assert_eq!(
+            (
+                relation.has_input(),
+                relation.has_output(),
+                relation.printsize()
+            ),
+            expected
+        );
+    }
+
+    #[test]
+    fn a_component_input_on_a_tuple_column_is_rejected() {
+        assert_err!(
+            collect_program(
+                ".type Pair = (a: symbol, b: symbol)\n\
+                 .comp C { .decl In(p: Pair) .input In }\n\
+                 .init c = C",
+                FileId::new(0),
+            ),
+            ParseError::TupleInInput { .. }
         );
     }
 

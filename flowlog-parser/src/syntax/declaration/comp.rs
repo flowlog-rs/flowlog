@@ -3,18 +3,18 @@
 //! unbound type parameters; the inliner resolves them. Inlined and
 //! discarded before typechecking; see [`crate::pipeline::inline`].
 
-use std::collections::HashMap;
-
 use flowlog_common::Span;
 
 use crate::Node;
 use crate::Rule;
 use crate::ast::FlowLogRule;
 use crate::ast::Head;
+use crate::declaration::InputDirective;
 use crate::declaration::Lattice;
 use crate::declaration::Mutability;
+use crate::declaration::OutputDirective;
+use crate::declaration::PrintSizeDirective;
 use crate::declaration::attribute::split_attribute_decl;
-use crate::declaration::directive::parse_io_directive;
 use crate::declaration::relation::reject_wide_relation;
 use crate::declaration::relation::resolve_choice_domain;
 use crate::declaration::type_decl::RawTypeOp;
@@ -258,20 +258,11 @@ pub(crate) enum RawItem {
     Rule(FlowLogRule),
     /// A ground fact (`rel(c1, c2).`). Same rationale as `Rule`.
     Fact(FlowLogRule),
-    Input {
-        name: String,
-        params: HashMap<String, String>,
-        span: Span,
-    },
-    Output {
-        name: String,
-        params: HashMap<String, String>,
-        span: Span,
-    },
-    Printsize {
-        name: String,
-        span: Span,
-    },
+    /// A directive whose target is still the name as written, which each
+    /// instance resolves to a relation of its own.
+    Input(InputDirective),
+    Output(OutputDirective),
+    Printsize(PrintSizeDirective),
     /// Nested `.init` inside a component body.
     Init(InitDecl),
     /// Nested `.comp` inside a component body. Rare; hoisted to the
@@ -308,15 +299,9 @@ impl RawItem {
             }
             Rule::rule => return parse_raw_rule(node),
             Rule::fact => parse_raw_fact(node)?,
-            Rule::input_directive => {
-                let (name, params, span) = parse_io_directive(node)?;
-                RawItem::Input { name, params, span }
-            }
-            Rule::output_directive => {
-                let (name, params, span) = parse_io_directive(node)?;
-                RawItem::Output { name, params, span }
-            }
-            Rule::printsize_directive => parse_raw_printsize(node)?,
+            Rule::input_directive => RawItem::Input(node.lower()?),
+            Rule::output_directive => RawItem::Output(node.lower()?),
+            Rule::printsize_directive => RawItem::Printsize(node.lower()?),
             Rule::comp_decl => RawItem::Comp(CompDecl::from_parsed_rule(node)?),
             Rule::init_decl => RawItem::Init(InitDecl::from_parsed_rule(node)?),
             Rule::override_directive => parse_raw_override(node)?,
@@ -345,16 +330,6 @@ fn parse_raw_rule(node: Node) -> Result<Vec<RawItem>, ParseError> {
 fn parse_raw_fact(node: Node) -> Result<RawItem, ParseError> {
     let head = node.children().lower_next::<Head>("head")?;
     Ok(RawItem::Fact(FlowLogRule::new(head, vec![])))
-}
-
-fn parse_raw_printsize(node: Node) -> Result<RawItem, ParseError> {
-    let span = node.span();
-    let name = node
-        .children()
-        .next_any("relation name")?
-        .text()
-        .to_string();
-    Ok(RawItem::Printsize { name, span })
 }
 
 fn parse_raw_override(node: Node) -> Result<RawItem, ParseError> {
