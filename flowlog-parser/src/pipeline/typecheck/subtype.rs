@@ -15,6 +15,7 @@ use std::mem;
 
 use flowlog_common::Span;
 
+use crate::AggregateExpr;
 use crate::AggregationOperator;
 use crate::Arithmetic;
 use crate::Atom;
@@ -61,52 +62,76 @@ fn check_and_lower_rule(
     reg: &TypeRegistry,
     decls: &DeclIds,
 ) -> Result<(), ParseError> {
-    let mut bindings: Bindings = HashMap::new();
-
-    // Bind via positive atoms first, aggregate bodies included, then the
-    // variables assignments define, so out-of-order body predicates can
-    // resolve their variables. Binding refines and never refuses: only
-    // once every atom has bound its variables are the atoms checked, so a
-    // variable's type does not depend on their order.
-    //
-    // The atoms are checked twice. An extreme's type replaces the type the
-    // columns gave its variable, so the columns are checked against one
-    // another before it does, and `check_predicates` checks them against
-    // the extreme after.
-    bind_positive_atoms(rule.rhs(), decls, reg, &mut bindings)?;
+    // Bind every variable before checking any predicate, so out-of-order
+    // body predicates can resolve their variables. Binding refines and
+    // never refuses, so a variable's type does not depend on the order of
+    // the atoms that give it.
+    let mut bindings = bind_scope(rule.rhs(), &Bindings::new(), decls, reg)?;
     bind_assigned_vars(rule, decls, reg, &mut bindings)?;
-    for atom in rule.body_atoms() {
-        check_atom(atom, decls, reg, &bindings)?;
-    }
-    bind_aggregate_vars(rule.rhs(), reg, &mut bindings)?;
-    check_predicates(rule.rhs(), decls, reg, &bindings)?;
+    check_scope(rule.rhs(), decls, reg, &bindings)?;
     check_head(rule, decls, reg, &bindings)?;
     lower_rule(rule);
     Ok(())
 }
 
-/// Binds the variables of every positive atom in `predicates`, those in
-/// aggregate bodies included.
-fn bind_positive_atoms(
+/// The types of the variables in scope within `predicates`, a rule's body
+/// or an aggregate's braces: those of `outer`, the scope around it, refined
+/// by the positive atoms of `predicates`, then the variable of each of its
+/// aggregates.
+///
+/// Braces are a scope of their own. A column inside them narrows a variable
+/// for what the braces read and no further: in `c = count : { RA(t) }` the
+/// braces match `t` only where it is an `A`, but the `count` answers `0`
+/// where nothing matches, so `t` outside them is whatever it was. Only the
+/// aggregate's own variable leaves the braces.
+fn bind_scope(
     predicates: &[Predicate],
+    outer: &Bindings,
     decls: &DeclIds,
     reg: &TypeRegistry,
-    bindings: &mut Bindings,
-) -> Result<(), ParseError> {
+) -> Result<Bindings, ParseError> {
+    let mut bindings = outer.clone();
     for predicate in predicates {
-        match predicate {
-            Predicate::PositiveAtom(atom) => {
-                for (var, col_id) in variable_columns(atom, decls)? {
-                    bind_variable(bindings, var, col_id, atom.span(), reg);
-                }
+        if let Predicate::PositiveAtom(atom) = predicate {
+            for (var, col_id) in variable_columns(atom, decls)? {
+                bind_variable(&mut bindings, var, col_id, atom.span(), reg);
             }
-            Predicate::Aggregate(aggregate) => {
-                bind_positive_atoms(aggregate.body(), decls, reg, bindings)?;
-            }
-            Predicate::NegativeAtom(_) | Predicate::Compare(_) => {}
         }
     }
-    Ok(())
+    // After the atoms: braces read the variables of the scope around them.
+    for predicate in predicates {
+        if let Predicate::Aggregate(aggregate) = predicate
+            && let Some(var) = aggregate.var()
+        {
+            let braces = bind_scope(aggregate.body(), &bindings, decls, reg)?;
+            // No atom binds `var`: rule lowering made it for the aggregate.
+            if let Some(id) = extreme_type(aggregate, reg, &braces)? {
+                bindings.insert(var.clone(), (id, aggregate.span()));
+            }
+        }
+    }
+    Ok(bindings)
+}
+
+/// The type of the value `aggregate` answers, given the types within its
+/// braces: for a `min` or `max` over a single value, that value's type,
+/// the extreme being one of the values. Every other aggregate computes a
+/// new number, which carries no subtype, like arithmetic.
+fn extreme_type(
+    aggregate: &AggregateExpr,
+    reg: &TypeRegistry,
+    braces: &Bindings,
+) -> Result<Option<TypeId>, ParseError> {
+    match aggregate.operator() {
+        AggregationOperator::Min | AggregationOperator::Max => {}
+        AggregationOperator::Count | AggregationOperator::Sum | AggregationOperator::Mean => {
+            return Ok(None);
+        }
+    }
+    match aggregate.target() {
+        Some(target) => single_var_type(target, reg, braces),
+        None => Ok(None),
+    }
 }
 
 /// Binds `var` at `id`, the type of a column of the atom at `span`, when
@@ -116,7 +141,7 @@ fn bind_positive_atoms(
 /// is bound at refines all the others, the variable ends at that one in
 /// whatever order they come: under `U = A | B` and `V = A | C`, a variable
 /// bound at `U`, `V` and `A` ends at `A`. A type that neither refines the
-/// bound one nor is refined by it is passed over, for [`check_atom`] to
+/// bound one nor is refined by it is passed over, for [`check_scope`] to
 /// refuse.
 fn bind_variable(
     bindings: &mut Bindings,
@@ -136,7 +161,7 @@ fn bind_variable(
 /// Binds each variable an assignment of `rule`'s body defines
 /// ([`FlowLogRule::assigned_vars`]): at its value's type when the value
 /// carries one, as `t = as(x, A)` does, and where a negated atom reads it,
-/// as [`bind_positive_atoms`] binds an atom's variables.
+/// as [`bind_scope`] binds a positive atom's variables.
 fn bind_assigned_vars(
     rule: &FlowLogRule,
     decls: &DeclIds,
@@ -167,43 +192,10 @@ fn bind_assigned_vars(
     Ok(())
 }
 
-/// Binds the variable of each `min` or `max` over a single value to that
-/// value's type: the extreme is one of the values. The type replaces any a
-/// column gave the variable: a column inside another aggregate's braces
-/// narrows what that aggregate reads, not the extreme. Every other
-/// aggregate computes a new number, which carries no subtype, like
-/// arithmetic. Nested aggregates are bound first, since a target may read
-/// their variables.
-fn bind_aggregate_vars(
-    predicates: &[Predicate],
-    reg: &TypeRegistry,
-    bindings: &mut Bindings,
-) -> Result<(), ParseError> {
-    for predicate in predicates {
-        let Predicate::Aggregate(aggregate) = predicate else {
-            continue;
-        };
-        bind_aggregate_vars(aggregate.body(), reg, bindings)?;
-        let keeps_identity = match aggregate.operator() {
-            AggregationOperator::Min | AggregationOperator::Max => true,
-            AggregationOperator::Count | AggregationOperator::Sum | AggregationOperator::Mean => {
-                false
-            }
-        };
-        if keeps_identity
-            && let Some(var) = aggregate.var()
-            && let Some(target) = aggregate.target()
-            && let Some(id) = single_var_type(target, reg, bindings)?
-        {
-            bindings.insert(var.clone(), (id, aggregate.span()));
-        }
-    }
-    Ok(())
-}
-
-/// Checks every predicate in `predicates`, those in aggregate bodies
-/// included, against the types its variables are bound at.
-fn check_predicates(
+/// Checks every predicate in `predicates` against `bindings`, the types
+/// of the variables in scope within them, and each aggregate's braces
+/// against the types within those ([`bind_scope`]).
+fn check_scope(
     predicates: &[Predicate],
     decls: &DeclIds,
     reg: &TypeRegistry,
@@ -220,10 +212,11 @@ fn check_predicates(
                 check_comparison(cmp, reg, bindings)?;
             }
             Predicate::Aggregate(aggregate) => {
+                let braces = bind_scope(aggregate.body(), bindings, decls, reg)?;
                 if let Some(target) = aggregate.target() {
-                    check_arith_casts(target, reg, bindings)?;
+                    check_arith_casts(target, reg, &braces)?;
                 }
-                check_predicates(aggregate.body(), decls, reg, bindings)?;
+                check_scope(aggregate.body(), decls, reg, &braces)?;
             }
         }
     }
@@ -267,34 +260,24 @@ fn check_atom(
         if let Some(&bound) = bindings.get(var)
             && reg.meet(bound.0, col_id).is_none()
         {
-            return Err(subtype_mismatch(var, bound, (col_id, atom.span()), reg));
+            // The earlier use in the source is reported first: the
+            // variable's binding may come from an atom after this one.
+            let column = (col_id, atom.span());
+            let (first, later) = if column.1.start() < bound.1.start() {
+                (column, bound)
+            } else {
+                (bound, column)
+            };
+            return Err(ParseError::SubtypeMismatch {
+                var: var.clone(),
+                first_ty: reg.name_of(first.0).to_string(),
+                first_span: first.1,
+                later_ty: reg.name_of(later.0).to_string(),
+                later_span: later.1,
+            });
         }
     }
     Ok(())
-}
-
-/// The error for `var` used at two types neither of which refines the
-/// other, each given with the span of its use. The earlier use in the
-/// source is reported first: a variable's binding may come from an atom
-/// after the one that fails against it.
-fn subtype_mismatch(
-    var: &Variable,
-    a: (TypeId, Span),
-    b: (TypeId, Span),
-    reg: &TypeRegistry,
-) -> ParseError {
-    let (first, later) = if b.1.start() < a.1.start() {
-        (b, a)
-    } else {
-        (a, b)
-    };
-    ParseError::SubtypeMismatch {
-        var: var.clone(),
-        first_ty: reg.name_of(first.0).to_string(),
-        first_span: first.1,
-        later_ty: reg.name_of(later.0).to_string(),
-        later_span: later.1,
-    }
 }
 
 /// Checks that each head argument's type widens into its declared column:
@@ -881,17 +864,32 @@ mod tests {
         );
     }
 
-    /// A column inside another aggregate's braces does not narrow an
-    /// extreme: a `count` answers `0` where nothing matches, so the
-    /// extreme reaches the head whether or not it is an `A`.
-    #[test]
-    fn an_extreme_is_not_narrowed_by_another_aggregates_column() {
-        let rule = |head| format!("{head} :- t = min y : N(y), c = count : {{ RA(t) }}.");
-        checked(&sibling_columns_with(&rule("Out(c)"))).unwrap();
+    /// A column inside braces narrows a variable for the braces alone: a
+    /// `count` answers `0` where nothing matches, so the variable reaches
+    /// the head whether or not it is an `A`. So it is wherever the
+    /// aggregate stands, and whatever binds the variable outside.
+    // Cases: body.
+    #[rstest]
+    #[case::an_extreme("t = min y : N(y), c = count : { RA(t) }")]
+    #[case::an_extreme_bound_later("c = count : { RA(t) }, t = min y : N(y)")]
+    #[case::an_atom("N(t), c = count : { RA(t) }")]
+    #[case::inside_an_extreme("N(t), c = min y : { RA(t), N(y) }")]
+    fn a_column_inside_braces_narrows_nothing_outside(#[case] body: &str) {
+        checked(&sibling_columns_with(&format!("Out(c) :- {body}."))).unwrap();
         assert_err!(
-            checked(&sibling_columns_with(&rule("Narrow(t, c)"))),
+            checked(&sibling_columns_with(&format!("Narrow(t, c) :- {body}."))),
             ParseError::HeadSubtypeMismatch { found, .. } if found == "int32"
         );
+    }
+
+    /// A variable local to one aggregate's braces is no variable of
+    /// another's, though they share a name.
+    #[test]
+    fn braces_do_not_share_their_local_variables() {
+        checked(&sibling_columns_with(
+            "Out(a + b) :- a = count : { RA(y) }, b = count : { RB(y) }.",
+        ))
+        .unwrap();
     }
 
     /// `rule` over a plain relation and relations of two sibling subtypes.
