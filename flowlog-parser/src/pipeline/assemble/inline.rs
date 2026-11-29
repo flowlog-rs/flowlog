@@ -621,17 +621,18 @@ fn apply_type_env(env: &HashMap<String, String>, s: &str) -> String {
 ///    written inside the component instantiated as `configuration`)
 /// 5. *(types only)* dotted, head matches a type-param -> `bound.rest`
 /// 6. dotted, none of the above -> pass through (types) / error (relations)
-/// 7. single segment matching a local `.decl`, or *(types only)* a local
-///    `.type` alias declared in this comp -> `prefix.name`
+/// 7. single segment matching, for a relation, a local `.decl`, and for
+///    a type, a local `.type` declared in this comp -> `prefix.name`.
+///    Relations and types are named apart: a local relation does not
+///    take over the name of a type declared elsewhere, nor the reverse.
 /// 8. *(relations only)* single segment matching a relation declared in an
 ///    enclosing instance -> that instance's qualified name
 /// 9. otherwise -> unchanged, resolved later via the global registry
 ///
-/// Cases 1/4/5 and the alias half of 7 are gated on `!strict` so the
-/// relation path resolves a dotted head only via a nested-init (2) or a
-/// sibling/enclosing instance (3). The nested-init check (2) precedes the
-/// enclosing check (3) so an inner instance shadows an outer one of the
-/// same name.
+/// Cases 1/4/5 are gated on `!strict` so the relation path resolves a
+/// dotted head only via a nested-init (2) or a sibling/enclosing instance
+/// (3). The nested-init check (2) precedes the enclosing check (3) so an
+/// inner instance shadows an outer one of the same name.
 fn resolve_qualified(
     s: &str,
     span: Span,
@@ -664,7 +665,12 @@ fn resolve_qualified(
         });
     }
     let key = s.to_lowercase();
-    if scope.local_decls.contains(&key) || (!strict && scope.local_types.contains(&key)) {
+    let local_names = if strict {
+        scope.local_decls
+    } else {
+        scope.local_types
+    };
+    if local_names.contains(&key) {
         return Ok(qualify(scope.prefix, s));
     }
     // A bare relation reference that isn't local resolves to a relation
@@ -741,6 +747,7 @@ const INLINER_SEP: &str = "\u{b7}";
 #[cfg(test)]
 mod tests {
     use flowlog_common::FileId;
+    use rstest::rstest;
 
     use super::*;
     use crate::DataType;
@@ -855,6 +862,35 @@ mod tests {
         );
         assert_eq!(
             find_relation(&program, "both\u{b7}b").data_type(),
+            vec![DataType::Int32]
+        );
+    }
+
+    /// A relation a component declares does not take over a type's name
+    /// there: `City` in a type position still names the type declared
+    /// outside, whichever kind of type reference it is.
+    // Cases: the component's declarations of `P`.
+    #[rstest]
+    #[case::attribute(".decl P(x: City)")]
+    #[case::alias(".type Place = City  .decl P(x: Place)")]
+    #[case::subtype(".type Capital <: City  .decl P(x: Capital)")]
+    #[case::union_member(".type Place = City | Town  .decl P(x: Place)")]
+    fn a_local_relation_does_not_shadow_a_type(#[case] declarations: &str) {
+        let src = format!(
+            "
+            .type City <: symbol
+            .type Town <: symbol
+            .comp C {{ .decl City(x: number)  {declarations}  .output P }}
+            .init c = C
+            "
+        );
+        let program = assembled(&src).expect("assembles");
+        assert_eq!(
+            find_relation(&program, "c\u{b7}p").data_type(),
+            vec![DataType::String]
+        );
+        assert_eq!(
+            find_relation(&program, "c\u{b7}city").data_type(),
             vec![DataType::Int32]
         );
     }
