@@ -8,8 +8,9 @@
 //! tables of the round before, as in any loop, and every table's seed and
 //! rule results go to one [`rebuild`](flowlog_runtime::eqsat::rebuild),
 //! whose changes split back into the tables. What leaves is each table's
-//! final rows, as a set.
+//! final rows, which the rebuild hands out once the loop ends, each once.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 
 use flowlog_parser::Mutability;
@@ -64,9 +65,9 @@ impl Codegen {
         let enter_stmts = self.gen_enter(stratum, &mut recursion, plan_graph);
         let variable_stmts = self.gen_variables(stratum, &mut recursion, &step, plan_graph)?;
         let body_stmts = self.gen_bodies(stratum, &mut recursion, plan_graph)?;
-        let rebuild_stmts = self.gen_rebuild(stratum, leaving, &mut recursion)?;
+        let (rebuild_stmts, last) = self.gen_rebuild(stratum, leaving, &mut recursion)?;
         let set_stmts = self.gen_egraph_feedback(stratum, &recursion)?;
-        let (leave_pattern, leave_expr) = self.gen_egraph_leave(leaving, &recursion)?;
+        let (leave_pattern, leave_expr) = self.gen_egraph_leave(leaving, &last)?;
         for binding in leaving {
             self.global_fp_to_mutability
                 .insert(binding.output().fingerprint(), Mutability::Static);
@@ -94,31 +95,34 @@ impl Codegen {
     }
 
     /// Returns the rebuild of every table of `stratum` from its seed and
-    /// rule results, `let egraph_changes = rebuild(...)`, then `next_X`,
-    /// the changes to table `X`, for each table the loop feeds back or
-    /// `leaving` takes, which it records in `recursion`. A table is its
+    /// rule results, `let (egraph_changes, egraph_rows) = rebuild(...)`,
+    /// each per table, then `next_X`, the changes to table `X`, for each
+    /// table the loop feeds back, which it records in `recursion`, and
+    /// `last_X`, the rows `X` holds once the loop ends, for each table
+    /// `leaving` takes, by the collapse's fingerprint. A table is its
     /// binding's place in fingerprint order.
     fn gen_rebuild(
         &self,
         stratum: &StratumPlanner,
         leaving: &[&RelationBinding],
         recursion: &mut Recursion,
-    ) -> Result<Vec<TokenStream>, CodegenError> {
+    ) -> Result<(Vec<TokenStream>, HashMap<u64, Ident>), CodegenError> {
         let string_intern = self.config.str_intern_enabled();
         let changes = format_ident!("egraph_changes");
-        let read: HashSet<u64> = stratum
+        let held = format_ident!("egraph_rows");
+        let fed: HashSet<u64> = stratum
             .recursion_feedback_collections()
             .iter()
             .map(|collection| collection.fingerprint())
-            .chain(
-                leaving
-                    .iter()
-                    .map(|binding| binding.collapse().fingerprint()),
-            )
+            .collect();
+        let left: HashSet<u64> = leaving
+            .iter()
+            .map(|binding| binding.collapse().fingerprint())
             .collect();
         let mut schemas = Vec::new();
         let mut rows = Vec::new();
         let mut tables = Vec::new();
+        let mut last = HashMap::new();
         for (index, (&idb_fp, binding)) in stratum.relation_bindings().iter().enumerate() {
             let relation = self
                 .program
@@ -141,13 +145,25 @@ impl Codegen {
                 rows.push(quote! { ::flowlog_runtime::eqsat::rows(#part.clone(), #table) });
             }
             let collapse_fp = binding.collapse().fingerprint();
-            if read.contains(&collapse_fp) {
+            if !fed.contains(&collapse_fp) && !left.contains(&collapse_fp) {
+                continue;
+            }
+            let tuple = internal_kv_tokens(self.find_global_type(collapse_fp)?, string_intern);
+            if fed.contains(&collapse_fp) {
                 let next = format_ident!("next_{collapse_fp}");
-                let tuple = internal_kv_tokens(self.find_global_type(collapse_fp)?, string_intern);
                 tables.push(quote! {
-                    let #next = ::flowlog_runtime::eqsat::table::<#tuple>(#changes.clone(), #table);
+                    let #next =
+                        ::flowlog_runtime::eqsat::table::<#tuple, _>(#changes[#table].clone());
                 });
                 recursion.bindings.insert(collapse_fp, next);
+            }
+            if left.contains(&collapse_fp) {
+                let last_rows = format_ident!("last_{collapse_fp}");
+                tables.push(quote! {
+                    let #last_rows =
+                        ::flowlog_runtime::eqsat::table::<#tuple, _>(#held[#table].clone());
+                });
+                last.insert(collapse_fp, last_rows);
             }
         }
         let Some((first, rest)) = rows.split_first() else {
@@ -158,11 +174,22 @@ impl Codegen {
         } else {
             quote! { #first.concatenate([ #( #rest ),* ]) }
         };
+        let changes = if fed.is_empty() {
+            quote! { _ }
+        } else {
+            quote! { #changes }
+        };
+        let held = if left.is_empty() {
+            quote! { _ }
+        } else {
+            quote! { #held }
+        };
         let mut stmts = vec![quote! {
-            let #changes = ::flowlog_runtime::eqsat::rebuild(#rows, vec![ #( #schemas ),* ]);
+            let (#changes, #held) =
+                ::flowlog_runtime::eqsat::rebuild(#rows, vec![ #( #schemas ),* ]);
         }];
         stmts.extend(tables);
-        Ok(stmts)
+        Ok((stmts, last))
     }
 
     /// Returns `recursive_X_var.set(next_X);` for each feedback table of
@@ -202,19 +229,23 @@ impl Codegen {
 
     /// Returns the pattern binding the tables that leave the loop, the
     /// collapses of the `leaving` bindings, and the expression leaving
-    /// them, each as the set of its final rows.
+    /// them, each as the set of its final rows, `last` by fingerprint.
     fn gen_egraph_leave(
         &self,
         leaving: &[&RelationBinding],
-        recursion: &Recursion,
+        last: &HashMap<u64, Ident>,
     ) -> Result<(TokenStream, TokenStream), CodegenError> {
         let mut targets: Vec<Ident> = Vec::with_capacity(leaving.len());
         let mut exprs = Vec::with_capacity(leaving.len());
         for binding in leaving {
             let collapse_fp = binding.collapse().fingerprint();
             targets.push(self.find_global_ident(collapse_fp));
-            let next = recursion.binding(collapse_fp)?;
-            exprs.push(quote! { ::flowlog_runtime::eqsat::finish(#next.leave(scope)) });
+            let rows = last.get(&collapse_fp).ok_or_else(|| {
+                CodegenError::internal(format!(
+                    "leaving table 0x{collapse_fp:016x} has no final rows"
+                ))
+            })?;
+            exprs.push(quote! { #rows.leave(scope) });
         }
         Ok(match (targets.as_slice(), exprs.as_slice()) {
             ([target], [expr]) => (quote! { #target }, quote! { #expr }),
