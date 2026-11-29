@@ -236,6 +236,32 @@ pub enum ParseError {
     #[error("`.type {name} <: ( ... )`: a tuple type must be defined with `=`, not `<:`")]
     TupleSubtypeDecl { span: Span, name: String },
 
+    /// `.type T <: A | B`: a union RHS declared with `<:`. A union
+    /// definition is its own kind of `.type` and must use `=`.
+    #[error("`.type {name} <: ... | ...`: a union type must be defined with `=`, not `<:`")]
+    UnionSubtypeDecl { span: Span, name: String },
+
+    /// `.type T = A | B` where member `B` is a tuple type.
+    #[error("union type `{name}` has the tuple type `{member}` as a member")]
+    UnionOfTuple {
+        span: Span,
+        name: String,
+        member: String,
+    },
+
+    /// `.type T = A | B` where `B` lowers to another primitive than `A`,
+    /// whose primitive is `root`.
+    #[error(
+        "union type `{name}` mixes primitives: member `{member}` is a `{member_root}`, not a `{root}`"
+    )]
+    UnionRootMismatch {
+        span: Span,
+        name: String,
+        root: String,
+        member: String,
+        member_root: String,
+    },
+
     /// `.decl R(...)` with more columns than a row holds.
     #[error(
         "relation `{name}` declares {width} columns, more than the {MAX_ROW_WIDTH} a row holds"
@@ -930,6 +956,25 @@ impl Diagnostic for ParseError {
                 .with_labels(primary_only(*span))
                 .with_notes(vec![
                     "tuples cannot be subtyped; define the tuple with `=`".into(),
+                ]),
+
+            ParseError::UnionSubtypeDecl { span, .. } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![
+                    "`<:` names one parent; define the union with `=`".into(),
+                ]),
+
+            ParseError::UnionOfTuple { span, .. } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![
+                    "a union's members are scalar types: primitives, subtypes, and other unions"
+                        .into(),
+                ]),
+
+            ParseError::UnionRootMismatch { span, .. } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![
+                    "every member of a union must lower to the same primitive".into(),
                 ]),
 
             ParseError::RelationTooWide { span, .. } => base

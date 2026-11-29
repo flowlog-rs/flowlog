@@ -235,6 +235,14 @@ impl Assembler {
                         self.type_registry
                             .register_tuple(&prefixed, &resolved_fields, *span)?;
                     }
+                    RawTypeOp::Union(members) => {
+                        let resolved_members: Vec<String> = members
+                            .iter()
+                            .map(|member| resolve_qualified(member, *span, scope, false))
+                            .collect::<Result<_, _>>()?;
+                        self.type_registry
+                            .register_union(&prefixed, &resolved_members, *span)?;
+                    }
                 };
             }
         }
@@ -550,7 +558,15 @@ fn apply_type_env_to_item(item: RawItem, env: &HashMap<String, String>) -> RawIt
             span,
         } => RawItem::TypeAlias {
             name,
-            op,
+            op: match op {
+                RawTypeOp::Union(members) => RawTypeOp::Union(
+                    members
+                        .iter()
+                        .map(|member| apply_type_env(env, member))
+                        .collect(),
+                ),
+                other @ (RawTypeOp::Alias | RawTypeOp::Subtype | RawTypeOp::Tuple(_)) => other,
+            },
             parent: apply_type_env(env, &parent),
             span,
         },
@@ -840,6 +856,24 @@ mod tests {
         assert_eq!(
             find_relation(&program, "both\u{b7}b").data_type(),
             vec![DataType::Int32]
+        );
+    }
+
+    /// A parent's type argument reaches the members of a union the parent
+    /// declares, as it reaches an alias's parent type.
+    #[test]
+    fn a_parents_type_argument_binds_a_union_member() {
+        let src = "
+            .type City <: symbol
+            .type Town <: symbol
+            .comp Base<T> { .type Place = T | Town  .decl P(x: Place) }
+            .comp Derived : Base<City> { .decl D(x: number) .output D }
+            .init d = Derived
+        ";
+        let program = assembled(src).expect("assembles");
+        assert_eq!(
+            find_relation(&program, "d\u{b7}p").data_type(),
+            vec![DataType::String]
         );
     }
 

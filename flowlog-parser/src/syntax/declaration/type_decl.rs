@@ -2,8 +2,9 @@
 //!
 //! [`split_type_alias`] lowers a `type_alias_decl` node to its
 //! `(name, op, parent)` parts, with [`RawTypeOp`] distinguishing the
-//! alias (`=`), subtype (`<:`), and tuple forms. Referenced type names
-//! stay as source strings for [`crate::types::TypeRegistry`] to resolve.
+//! alias (`=`), subtype (`<:`), tuple, and union forms. Referenced type
+//! names stay as source strings for [`crate::types::TypeRegistry`] to
+//! resolve.
 
 use flowlog_common::Span;
 
@@ -12,13 +13,16 @@ use crate::Rule;
 use crate::error::ParseError;
 use crate::error::grammar_bug;
 
-/// `.type` operator: `=` (alias), `<:` (subtype), or a tuple declaration.
+/// `.type` operator: `=` (alias), `<:` (subtype), or a tuple or union
+/// declaration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RawTypeOp {
     Alias,
     Subtype,
     /// A tuple `.type`, as `(field_name, field_type_source)` pairs.
     Tuple(Vec<(String, String)>),
+    /// A union `.type`, as its member type names in source order.
+    Union(Vec<String>),
 }
 
 /// Split a `type_alias_decl` node into `(name, op, parent, span)`.
@@ -35,6 +39,20 @@ pub(crate) fn split_type_alias(
         .children()
         .next_any("inner op")?;
     let rhs = children.next_any("RHS type")?;
+
+    // A union RHS (`A | B`) is its own kind of `.type`. It must be defined
+    // with `=`: `<:` names one parent.
+    if rhs.rule() == Rule::union_type {
+        if op_inner.rule() != Rule::alias_op {
+            return Err(ParseError::UnionSubtypeDecl { span, name });
+        }
+        let members: Vec<String> = rhs
+            .children()
+            .map(|member| member.text().trim().to_string())
+            .collect();
+        return Ok((name, RawTypeOp::Union(members), String::new(), span));
+    }
+
     // `children()` consumes `rhs` below, so read its surface text (the
     // alias/subtype parent name) before walking into it.
     let parent = rhs.text().trim().to_string();
@@ -174,6 +192,42 @@ mod tests {
                 ("?as".to_string(), "number".to_string()),
             ])
         );
+    }
+
+    /// A union carries its members in source order, primitives included,
+    /// and has no parent type, so `parent` comes back empty.
+    #[test]
+    fn split_type_alias_reads_union_members() {
+        let (name, op, parent, _) =
+            split_type_alias(node(".type Place = City | cfg.Town\n  | symbol")).unwrap();
+        assert_eq!(name, "Place");
+        assert_eq!(parent, "");
+        assert_eq!(
+            op,
+            RawTypeOp::Union(vec![
+                "City".to_string(),
+                "cfg.Town".to_string(),
+                "symbol".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn split_type_alias_rejects_subtype_op_on_union() {
+        assert_err!(
+            split_type_alias(node(".type Place <: City | Town")),
+            ParseError::UnionSubtypeDecl { name, .. } if name == "Place"
+        );
+    }
+
+    /// A union's members are type names. An inline tuple is no member, so
+    /// the declaration ends at the tuple and the `|` after it does not
+    /// parse.
+    #[test]
+    fn inline_tuple_is_no_union_member() {
+        let source = ".type Pair = (a: number) | number";
+        let err = FlowLogParser::parse(Rule::main_grammar, source).unwrap_err();
+        assert!(matches!(err.variant, ErrorVariant::ParsingError { .. }));
     }
 
     /// `split_type_alias` rejects `<:` (subtype) on a tuple RHS: a tuple must

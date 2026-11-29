@@ -546,14 +546,22 @@ disjunction_group = { paren_factor }
 // =============================================================================
 // TYPE DECLARATIONS (.type)
 // =============================================================================
-//   .type NodeId  = number    alias (transparent equivalence)
-//   .type UserId <: number    subtype (distinct compile-time identity)
+//   .type NodeId  = number         alias (transparent equivalence)
+//   .type UserId <: number         subtype (distinct compile-time identity)
+//   .type Place   = City | Town    union (every member widens to it)
+//   .type Pair    = (a: T, b: U)   tuple (see `tuple_type`)
 //
-// Both forms are global, position-independent, and resolved at parse
-// time to a primitive root. Subtypes are zero-cost: only the type-
-// checker distinguishes them.
+// A `.type` is global, and names only types declared before it. Subtypes
+// and unions are zero-cost: only the type-checker distinguishes them.
 
-type_alias_decl = { ".type" ~ identifier ~ type_decl_op ~ type_ref }
+// union_type comes first: type_ref would match a union's first member and
+// leave the `|` unparsed.
+type_alias_decl = { ".type" ~ identifier ~ type_decl_op ~ (union_type | type_ref) }
+
+// Two or more scalar members; one name alone is an alias, and a tuple
+// cannot be a member. A member is spelled as a scalar `type_ref` is.
+union_type = { union_member ~ ("|" ~ union_member)+ }
+union_member = { data_type | alias_name }
 type_decl_op = { subtype_op | alias_op }
 subtype_op = { "<:" }
 alias_op = { "=" }
