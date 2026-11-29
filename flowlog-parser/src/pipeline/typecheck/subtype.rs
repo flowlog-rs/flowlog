@@ -651,6 +651,16 @@ mod tests {
         checked(&overlapping_unions_with(rule)).expect("`x` is an `A` in any order");
     }
 
+    /// An extreme's type settles overlapping unions inside another
+    /// aggregate's braces as an atom's does.
+    // Cases: rule.
+    #[rstest]
+    #[case("Out(as(t, A)) :- t = min y : ExactA(y), c = count : { LeftU(t), RightV(t) }, c > 0.")]
+    #[case("Out(as(t, A)) :- c = count : { LeftU(t), RightV(t) }, t = max y : ExactA(y), c > 0.")]
+    fn an_extreme_types_the_braces_reading_it(#[case] rule: &str) {
+        checked(&overlapping_unions_with(rule)).expect("`t` is an `A`");
+    }
+
     /// Bound only at `U` and `V`, a variable has no type: neither refines
     /// the other, and the rule names no type that refines both. The two
     /// are reported in the order their atoms stand.
