@@ -106,7 +106,6 @@ mod tests {
             dataflow: TokenStream::new(),
             has_loops,
             step_loop: quote! { skeleton_step_loop(); },
-            metrics_write: TokenStream::new(),
             publish: TokenStream::new(),
         };
         compiler.assemble(&skeleton, &TokenStream::new())

@@ -22,7 +22,7 @@ use crate::profiling::Profiling;
 /// them: `worker` inside the worker closure, `Ts` from `declarations`,
 /// `loops` for a `dataflow` that [has loops](Self::has_loops), and in an
 /// incremental engine `ProbeHandle` for `dataflow` and the epoch's
-/// `time_stamp` for `step_loop` and `metrics_write`.
+/// `time_stamp` for `step_loop`.
 ///
 /// `loops` is a `flowlog_runtime::Loops` every worker shares, at the run's
 /// recursion limit. A loop still changing at the limit reports into it,
@@ -53,14 +53,13 @@ pub struct Skeleton {
     /// Whether `dataflow` has a loop, and so names `loops`.
     pub has_loops: bool,
     /// Once the inputs of an epoch, or of the run, are in: steps the worker
-    /// until the work is done, flushing profiler metrics periodically when
-    /// profiled. An incremental engine's work includes its static outputs,
-    /// which complete only once every static input is closed: the frontend
-    /// closes them before its first step loop.
+    /// until the work is done. When profiled, it flushes the profiler's
+    /// metrics periodically and writes their tables as it ends, so a failed
+    /// run, which stops before `publish`, still leaves its profile. An
+    /// incremental engine's work includes its static outputs, which
+    /// complete only once every static input is closed: the frontend closes
+    /// them before its first step loop.
     pub step_loop: TokenStream,
-    /// After the step loop: writes the profiler's metrics; empty without
-    /// profiling.
-    pub metrics_write: TokenStream,
     /// After the step loop: publishes each worker-local emitter's buffered
     /// rows to its emitter.
     pub publish: TokenStream,
@@ -94,7 +93,7 @@ impl Codegen {
         // complete: `probe` tells for the `Epoch` scope's, and `once_probe`
         // for the `Once` scope's, which the first epoch completes. A batch
         // engine runs to completion instead.
-        let step_loop = if self.program.is_incremental() {
+        let steps = if self.program.is_incremental() {
             quote! {
                 while probe.less_than(&time_stamp) || !once_probe.done() {
                     worker.step();
@@ -120,8 +119,10 @@ impl Codegen {
             },
             dataflow,
             has_loops: strata.iter().any(StratumPlanner::is_recursive),
-            step_loop,
-            metrics_write,
+            step_loop: quote! {
+                #steps
+                #metrics_write
+            },
             publish: quote! { #(#publishes)* },
         })
     }
@@ -130,6 +131,7 @@ impl Codegen {
 #[cfg(test)]
 mod tests {
     use flowlog_planner::planner::ProgramPlanner;
+    use flowlog_profiler::PlanGraph;
     use proc_macro2::TokenStream;
     use quote::quote;
     use rstest::rstest;
@@ -222,5 +224,33 @@ mod tests {
         assert_eq!(skeleton.has_loops, has_loops);
         let dataflow = skeleton.dataflow.to_string();
         assert_eq!(dataflow.contains("& loops"), has_loops, "{dataflow}");
+    }
+
+    /// A frontend checks for a failure only once its step loop ends, so a
+    /// profiled step loop that ends by writing the profiler's tables leaves
+    /// a failed run its profile too.
+    // Cases: program, the transaction the tables belong to.
+    #[rstest]
+    #[case::batch(
+        ".decl E(x: int32)\n.input E\n.decl P(x: int32)\nP(x) :- E(x).\n.output P\n",
+        quote! { 0 },
+    )]
+    #[case::incremental(APPEND_PROGRAM, quote! { time_stamp - 1 })]
+    fn a_profiled_step_loop_ends_by_writing_the_tables(
+        #[case] source: &str,
+        #[case] transaction: TokenStream,
+    ) {
+        let mut codegen = codegen(source);
+        codegen.config.profile = true;
+        let mut plan_graph = Some(PlanGraph::new(codegen.program.is_incremental()));
+        let planner =
+            ProgramPlanner::from_program(&codegen.program, &mut plan_graph).expect("plans");
+        let step_loop = codegen
+            .generate(&planner, &mut plan_graph)
+            .expect("generates")
+            .step_loop
+            .to_string();
+        let write = quote! { profiler.end_transaction(#transaction); }.to_string();
+        assert!(step_loop.ends_with(&write), "{step_loop}");
     }
 }

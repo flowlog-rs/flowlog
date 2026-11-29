@@ -7,7 +7,7 @@
 //! into the binary, as the `ops.json` worker 0 writes out.
 //!
 //! [`Codegen::gen_profiling`] returns the fragments as a [`Profiling`],
-//! one per [`Skeleton`](crate::Skeleton) field they go into.
+//! which says where in the [`Skeleton`](crate::Skeleton) each one goes.
 
 use flowlog_profiler::PlanGraph;
 use proc_macro2::TokenStream;
@@ -29,7 +29,8 @@ pub(crate) struct Profiling {
     /// Inside the skeleton's `step_loop`, once per step: the profiler's
     /// periodic flush.
     pub periodic_flush: TokenStream,
-    /// After the step loop: the transaction's final tables.
+    /// At the end of the skeleton's `step_loop`: the transaction's final
+    /// tables.
     pub metrics_write: TokenStream,
 }
 
