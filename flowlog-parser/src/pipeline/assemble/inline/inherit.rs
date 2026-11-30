@@ -355,11 +355,7 @@ mod tests {
                 Item::Type(decl) => {
                     let mut decl = decl.clone();
                     let name = decl.name().to_string();
-                    let types: Vec<String> = decl
-                        .type_names_mut()
-                        .into_iter()
-                        .map(|ty| ty.clone())
-                        .collect();
+                    let types: Vec<String> = decl.type_names_mut().map(|ty| ty.clone()).collect();
                     format!(".type {name}({})", types.join(", "))
                 }
                 Item::Rule(rule) => rule.to_string(),
