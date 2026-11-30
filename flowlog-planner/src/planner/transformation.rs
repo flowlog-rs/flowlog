@@ -454,6 +454,28 @@ impl Transformation {
         tx
     }
 
+    /// Keeps this operation with rewritten inputs, flow, and output metadata.
+    /// The caller must preserve its input count and make the flow read the new
+    /// input slots. The output receives the resulting content fingerprint.
+    #[must_use]
+    pub(super) fn rebuilt(
+        &self,
+        left: Arc<Collection>,
+        right: Option<Arc<Collection>>,
+        output: Arc<Collection>,
+        flow: TransformationFlow,
+    ) -> Self {
+        let mut rebuilt = Self {
+            operation: self.operation,
+            left,
+            right,
+            output,
+            flow,
+        };
+        rebuilt.output = Arc::new(rebuilt.output.renamed(rebuilt.content_fingerprint()));
+        rebuilt
+    }
+
     /// This transformation with its keyed output held as rows, the key
     /// columns first, under the same fingerprint. A row output is
     /// returned as it is.
