@@ -4,6 +4,7 @@
 //! - [`resolve_qualified`]: resolves a type or relation reference against
 //!   a scope.
 //! - [`rewrite_rule`]: resolves every relation a rule names.
+//! - [`apply_type_env`]: what a type parameter is bound to, as written.
 //! - [`qualify`]: names a member under its instance's prefix.
 
 use std::collections::HashMap;
@@ -17,6 +18,8 @@ use crate::error::ParseError;
 /// Names and type parameters visible while resolving one component body.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Scope<'a> {
+    /// What each type parameter of the component is bound to: the argument
+    /// as written, not yet resolved.
     pub(super) env: &'a HashMap<String, String>,
     pub(super) prefix: &'a str,
     /// A dotted type beginning with this name refers to this instance itself.
@@ -43,20 +46,12 @@ pub(super) fn qualify(prefix: &str, name: &str) -> String {
     }
 }
 
-/// Returns `name` with the type parameter it is, or begins with, replaced
-/// by what `env` binds it to, and `name` itself when it involves no
-/// parameter. The result is a name as written, yet to be resolved in the
+/// Returns what `env` binds the type parameter `name` to, or `name` itself
+/// when it is no parameter. Only a whole name is one: `C.Item` is not a
+/// use of `C`. The result is a name as written, yet to be resolved in the
 /// scope that uses it.
 pub(super) fn apply_type_env(env: &HashMap<String, String>, name: &str) -> String {
-    if let Some(bound) = env.get(name) {
-        return bound.clone();
-    }
-    if let Some((head, rest)) = name.split_once('.')
-        && let Some(bound) = env.get(head)
-    {
-        return format!("{bound}.{rest}");
-    }
-    name.to_string()
+    env.get(name).cloned().unwrap_or_else(|| name.to_string())
 }
 
 /// Returns the name that `name`, written at `span` in `scope`, refers to.
@@ -71,7 +66,7 @@ pub(super) fn apply_type_env(env: &HashMap<String, String>, name: &str) -> Strin
 ///
 /// Resolution cases, in precedence order:
 /// 1. *(types only)* exact match against a type-param -> what the
-///    parameter is bound to, resolved by cases 2 to 9
+///    parameter is bound to, resolved by cases 2 to 8
 /// 2. dotted, head matches a nested-init -> `prefix.head.rest`
 /// 3. dotted, head matches a sibling/enclosing-scope instance ->
 ///    `that-instance-prefix.rest` (e.g. `basic.SubtypeOf` inside a
@@ -80,28 +75,25 @@ pub(super) fn apply_type_env(env: &HashMap<String, String>, name: &str) -> Strin
 ///    `prefix.rest` (self-reference: the member type is supplied by this
 ///    instance's own/inherited `.type`s, e.g. `configuration.Context`
 ///    written inside the component instantiated as `configuration`)
-/// 5. *(types only)* dotted, head matches a type-param -> `bound.rest`,
-///    resolved by cases 2 to 9
-/// 6. dotted, none of the above -> pass through (types) / error (relations)
-/// 7. single segment matching a local `.decl`, or *(types only)* a local
-///    `.type` alias declared in this comp -> `prefix.name`
-/// 8. *(relations only)* single segment matching a relation declared in an
+/// 5. dotted, none of the above -> pass through (types) / error (relations)
+/// 6. single segment matching a local `.type` *(types)* or a local `.decl`
+///    *(relations)* -> `prefix.name`
+/// 7. *(relations only)* single segment matching a relation declared in an
 ///    enclosing instance -> that instance's qualified name
-/// 9. otherwise -> unchanged, resolved later via the global registry
+/// 8. otherwise -> unchanged, resolved later via the global registry
 ///
-/// Cases 1/4/5 and the alias half of 7 are gated on `!strict` so the
-/// relation path resolves a dotted head only via a nested-init (2) or a
-/// sibling/enclosing instance (3). The nested-init check (2) precedes the
-/// enclosing check (3) so an inner instance shadows an outer one of the
-/// same name.
+/// The nested-init check (2) precedes the enclosing check (3) so an inner
+/// instance shadows an outer one of the same name.
 ///
-/// A parameter is bound to a name as written where the component is
-/// instantiated or inherited. That name is resolved here, in the scope
-/// that uses it, and is not looked up as a parameter again: it was never
-/// written where these parameters are in scope.
+/// Type parameters follow Souffle. Only a whole name is a parameter, so
+/// the head of a dotted name is an instance or nothing. A parameter is
+/// bound to a name as written where the component is instantiated or
+/// inherited; that name is resolved here, in the scope that uses it, and
+/// is not looked up as a parameter again. The two namespaces do not mix:
+/// a type is never taken for a member relation of its name.
 ///
 /// Errors only for a relation, when it is dotted and begins with no
-/// instance (6).
+/// instance (5).
 pub(super) fn resolve_qualified(
     name: &str,
     span: Span,
@@ -112,19 +104,16 @@ pub(super) fn resolve_qualified(
         return resolve_bound(bound, span, scope);
     }
     if let Some((head, rest)) = name.split_once('.') {
-        let head_lc = head.to_lowercase();
-        if scope.nested_inits.contains(&head_lc) {
+        let instance = head.to_lowercase();
+        if scope.nested_inits.contains(&instance) {
             return Ok(format!("{}.{}.{}", scope.prefix, head, rest));
         }
-        if let Some(inst_prefix) = scope.enclosing_instances.get(&head_lc) {
-            return Ok(format!("{inst_prefix}.{rest}"));
+        if let Some(instance_prefix) = scope.enclosing_instances.get(&instance) {
+            return Ok(format!("{instance_prefix}.{rest}"));
         }
         if !strict {
             if head.eq_ignore_ascii_case(scope.instance) {
                 return Ok(format!("{}.{}", scope.prefix, rest));
-            }
-            if let Some(bound) = scope.env.get(head) {
-                return resolve_bound(&format!("{bound}.{rest}"), span, scope);
             }
             return Ok(name.to_string());
         }
@@ -134,7 +123,12 @@ pub(super) fn resolve_qualified(
         });
     }
     let key = name.to_lowercase();
-    if scope.local_decls.contains(&key) || (!strict && scope.local_types.contains(&key)) {
+    let members = if strict {
+        scope.local_decls
+    } else {
+        scope.local_types
+    };
+    if members.contains(&key) {
         return Ok(qualify(scope.prefix, name));
     }
     // A bare relation reference that isn't local resolves to a relation
@@ -165,8 +159,7 @@ pub(super) fn rewrite_rule(rule: &mut FlowLogRule, scope: &Scope<'_>) -> Result<
     // Resolve on `raw_name()`, not `name()`: `resolve_qualified` reports its
     // input verbatim in `UnresolvedQualifiedRef`, so feeding it the surface
     // spelling makes that diagnostic echo what the user wrote. The result is
-    // canonicalized here: as the directive callers also do: so the
-    // `!= name()` check compares like with like.
+    // lowercased here so that the `!= name()` check compares like with like.
     let head = rule.head_mut();
     let rewritten =
         resolve_qualified(head.raw_name(), head.span(), scope, /* strict */ true)?.to_lowercase();
@@ -198,8 +191,8 @@ mod tests {
 
     /// Runs `check` on the scope of the instance `me`, nested in `outer`,
     /// of a component with the parameters `T` (bound to `number`), `C`
-    /// (to `cfg`), `L` (to `Node`), `A` (to `T`), and `S` (to `sib`). It
-    /// declares the relation `Edge` and the type
+    /// (to `cfg`), `L` (to `Node`), `A` (to `T`), `E` (to `Edge`), and
+    /// `basic` (to `symbol`). It declares the relation `Edge` and the type
     /// `Node`, and nests the instances `sub` and `shadow`. Around it are
     /// the instances `basic` (top level), `sib` and `shadow` (in `outer`),
     /// and the relation `Up` of `outer`.
@@ -218,7 +211,8 @@ mod tests {
             ("C", "cfg"),
             ("L", "Node"),
             ("A", "T"),
-            ("S", "sib"),
+            ("E", "Edge"),
+            ("basic", "symbol"),
         ]);
         let local_decls = owned(&["edge"]);
         let local_types = owned(&["node"]);
@@ -266,14 +260,15 @@ mod tests {
     #[case::member_of_an_enclosing_instance("sib.X", "outer.sib.X")]
     #[case::nested_instance_shadows_an_enclosing_one("shadow.X", "outer.me.shadow.X")]
     #[case::member_of_this_instance_by_its_name("me.X", "outer.me.X")]
-    #[case::member_of_a_type_parameter("C.Item", "cfg.Item")]
+    #[case::member_of_a_type_parameter_is_as_written("C.Item", "C.Item")]
+    #[case::type_parameter_named_as_an_instance("basic", "symbol")]
     #[case::type_parameter_bound_to_a_local_type("L", "outer.me.Node")]
     #[case::type_parameter_bound_to_a_parameters_name("A", "T")]
-    #[case::member_of_a_type_parameter_bound_to_an_instance("S.X", "outer.sib.X")]
+    #[case::type_parameter_bound_to_a_local_relations_name("E", "Edge")]
     #[case::member_of_nothing_known("other.X", "other.X")]
     #[case::local_type("Node", "outer.me.Node")]
     #[case::local_type_in_another_case("NODE", "outer.me.NODE")]
-    #[case::local_relation("Edge", "outer.me.Edge")]
+    #[case::local_relation_is_no_type("Edge", "Edge")]
     #[case::enclosing_relation_is_no_type("Up", "Up")]
     #[case::global_or_builtin("symbol", "symbol")]
     fn a_type_name_resolves_in_scope(#[case] written: &str, #[case] expected: &str) {

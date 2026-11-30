@@ -102,8 +102,9 @@ fn collect_lineage<'a>(
 ///
 /// A parent gets an `env` of its own, holding its parameters and nothing
 /// of `comp`'s, as in Souffle. Each is bound to the supertype argument as
-/// written, with a parameter of `comp` in it replaced: what the argument
-/// names is settled where the parent uses it.
+/// written, or to what `comp` binds the argument to when it is one of
+/// `comp`'s own parameters: what the name refers to is settled where the
+/// parent uses it.
 ///
 /// The `.override`s of `comp` are checked and applied, and none is left
 /// in the body.
@@ -515,14 +516,17 @@ mod tests {
         assert_eq!(rendered(&items), [expected]);
     }
 
-    /// An inherited body reaches a member of its own type parameter, here
-    /// one bound to the instance `cfg`.
+    /// Only a whole name is a parameter, as in Souffle: `C.Item` is not a
+    /// use of `C` and stays as written.
     // Cases: the member of `Base<C>`, the same member in `Derived`.
     #[rstest]
-    #[case::decl(".decl R(x: C.Item)", ".decl R(o.cfg.Item)")]
-    #[case::alias(".type M = C.Item", ".type M(o.cfg.Item)")]
-    #[case::tuple(".type M = (x: C.Item)", ".type M(o.cfg.Item)")]
-    fn flatten_binds_a_member_of_a_type_parameter(#[case] member: &str, #[case] expected: &str) {
+    #[case::decl(".decl R(x: C.Item)", ".decl R(C.Item)")]
+    #[case::alias(".type M = C.Item", ".type M(C.Item)")]
+    #[case::tuple(".type M = (x: C.Item)", ".type M(C.Item)")]
+    fn flatten_leaves_a_member_of_a_type_parameter_as_written(
+        #[case] member: &str,
+        #[case] expected: &str,
+    ) {
         let source = format!(".comp Base<C> {{ {member} }} .comp Derived : Base<cfg> {{ }}");
         let items = flattened(&source, "Derived", &[], &[]).unwrap();
         assert_eq!(rendered(&items), [expected]);
@@ -557,6 +561,30 @@ mod tests {
     fn flatten_resolves_a_type_argument_where_it_is_used(#[case] source: &str, #[case] name: &str) {
         let items = flattened(source, name, &[("U", "cfg.Item")], &[]).unwrap();
         assert_eq!(rendered(&items), [".decl R(o.cfg.Item)"]);
+    }
+
+    /// Only a whole name is a parameter, as in Souffle, so a dotted
+    /// argument is handed on as written even when it begins with one:
+    /// `c.Item` is a member of the instance `c`.
+    #[test]
+    fn flatten_hands_a_dotted_argument_on_as_written() {
+        let source = ".comp Reader<X> { } .comp Outer<c> { .init r = Reader<c.Item> }";
+        let items = flattened(source, "Outer", &[("c", "number")], &[]).unwrap();
+        assert_eq!(rendered(&items), [".init r = Reader<c.Item>"]);
+    }
+
+    /// What a parameter is bound to is resolved in the instance, as in
+    /// Souffle, so a member type of the same name takes it: here `T`,
+    /// bound to an outer `Value`, becomes the member `Value` and the
+    /// alias names itself.
+    #[test]
+    fn flatten_resolves_a_bound_name_to_a_member_type_of_that_name() {
+        let source = ".comp Box<T> { .type Value = T .decl R(x: Value) }";
+        let items = flattened(source, "Box", &[("T", "Value")], &["value"]).unwrap();
+        assert_eq!(
+            rendered(&items),
+            [".type Value(d.Value)", ".decl R(d.Value)"]
+        );
     }
 
     /// A parameter that names a component stays the component's name, even
