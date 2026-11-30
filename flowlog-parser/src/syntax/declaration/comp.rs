@@ -198,6 +198,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_component_decl_with_an_unknown_choice_column_is_rejected() {
+        let node = Node::new(
+            parse_pair(
+                Rule::comp_decl,
+                ".comp C { .decl T(u: number) choice-domain w }",
+            ),
+            FileId::new(0),
+        );
+        assert_err!(
+            CompDecl::from_parsed_rule(node),
+            ParseError::UnknownChoiceColumn { relation, column, .. }
+                if relation == "T" && column == "w"
+        );
+    }
+
     #[rstest]
     #[case::complete(true)]
     #[case::unclosed(false)]

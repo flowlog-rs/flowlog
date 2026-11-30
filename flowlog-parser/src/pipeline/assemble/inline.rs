@@ -1,38 +1,28 @@
 //! Component expansion: [`expand`] turns one `.init` into the plain items
 //! it stands for, with inheritance spliced and every name qualified by its
 //! instance.
+//!
+//! - `inherit`: the body of a component with those it inherits, each type
+//!   name in it resolved.
+//! - `scope`: what a name written in that body refers to.
+
+mod inherit;
+mod scope;
 
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use flowlog_common::Span;
-
+use self::inherit::find_component;
+use self::inherit::flatten;
+use self::inherit::lineage;
+use self::scope::Scope;
+use self::scope::qualify;
+use self::scope::resolve_qualified;
+use self::scope::rewrite_rule;
 use crate::Item;
-use crate::ast::FlowLogRule;
 use crate::declaration::CompDecl;
 use crate::declaration::InitDecl;
-use crate::declaration::Relation;
-use crate::declaration::SuperRef;
 use crate::error::ParseError;
-
-/// Names and type parameters visible while resolving one component body.
-#[derive(Debug)]
-struct Scope<'a> {
-    env: &'a HashMap<String, String>,
-    prefix: &'a str,
-    /// A dotted type beginning with this name refers to this instance itself.
-    instance: &'a str,
-    local_decls: &'a HashSet<String>,
-    /// Bare type names in this set resolve under the instance prefix.
-    local_types: &'a HashSet<String>,
-    nested_inits: &'a HashSet<String>,
-    /// Lowercase instance names mapped to absolute prefixes. Nested instances
-    /// shadow these names when resolving a dotted reference.
-    enclosing_instances: &'a HashMap<String, String>,
-    /// Lowercase relation names mapped to qualified names in enclosing scopes.
-    /// Bare references fall back here when no local declaration exists.
-    enclosing_decls: &'a HashMap<String, String>,
-}
 
 // =============================================================================
 // Instance expansion
@@ -49,55 +39,55 @@ struct Scope<'a> {
 /// `instances` maps each top-level instance's lowercased name to the name
 /// written, so siblings see each other whatever their order. A `.comp`
 /// nested in the component joins `components` under its instance's prefix.
+///
+/// Errors if the instance or one nested in it names an unknown component
+/// or gives it the wrong number of type arguments, if a component
+/// inherits from itself or misuses `.override`, or if a rule or directive
+/// refers to a relation through a name that is no instance.
 pub(super) fn expand(
     init: InitDecl,
     components: &mut HashMap<String, CompDecl>,
     instances: &HashMap<String, String>,
 ) -> Result<Vec<Item>, ParseError> {
+    // The top level: it has no name, no parameters, and no members an
+    // instance could reach unqualified, only its instances.
+    let (no_env, no_names, no_decls) = (HashMap::new(), HashSet::new(), HashMap::new());
+    let top_level = Scope {
+        env: &no_env,
+        prefix: "",
+        instance: "",
+        local_decls: &no_names,
+        local_types: &no_names,
+        nested_inits: &no_names,
+        enclosing_instances: instances,
+        enclosing_decls: &no_decls,
+    };
     let mut items = Vec::new();
-    expand_instance("", instances, &HashMap::new(), init, components, &mut items)?;
+    expand_instance(&top_level, init, components, &mut items)?;
     Ok(items)
 }
 
-/// Expands an instance under its enclosing scope, appending to `items`.
+/// Expands an instance written in the scope `parent`, appending its items
+/// to `items`.
 fn expand_instance(
-    parent_prefix: &str,
-    enclosing: &HashMap<String, String>,
-    enclosing_decls: &HashMap<String, String>,
+    parent: &Scope<'_>,
     init: InitDecl,
     components: &mut HashMap<String, CompDecl>,
     items: &mut Vec<Item>,
 ) -> Result<(), ParseError> {
-    let prefix = qualify(parent_prefix, &init.instance);
-    let instance = init.instance;
-
-    let comp = components
-        .get(&init.comp)
-        .cloned()
-        .ok_or_else(|| ParseError::UnknownComponent {
-            span: init.span,
-            name: init.comp.clone(),
-        })?;
-
-    if comp.type_params.len() != init.args.len() {
-        return Err(ParseError::ComponentArityMismatch {
-            span: init.span,
-            name: init.comp,
-            expected: comp.type_params.len(),
-            found: init.args.len(),
-        });
-    }
-
+    let prefix = qualify(parent.prefix, &init.instance);
+    let comp = find_component(components, &init.comp, init.args.len(), init.span)?.clone();
     let env: HashMap<String, String> = comp.type_params.iter().cloned().zip(init.args).collect();
 
-    let mut inheritance_stack = HashSet::new();
-    let body = resolve_inheritance(&comp, &env, components, &mut inheritance_stack)?;
-
-    // Hoist names so references within the body can precede declarations.
+    // Hoist the names every component in the lineage declares, so that a
+    // reference in the body can precede the declaration it names.
     let mut local_decls = HashSet::new();
     let mut local_types = HashSet::new();
     let mut nested_inits = HashSet::new();
-    for item in &body {
+    let mut nested_comps = Vec::new();
+    let ancestors = lineage(&comp, components)?;
+    let members = ancestors.iter().flat_map(|ancestor| &ancestor.body);
+    for item in members {
         match item {
             Item::Decl(relation) => {
                 local_decls.insert(relation.name().to_string());
@@ -108,16 +98,10 @@ fn expand_instance(
             Item::Init(nested) => {
                 nested_inits.insert(nested.instance.to_lowercase());
             }
-            Item::Comp(nested) => {
-                let mangled = qualify(&prefix, &nested.name);
-                components.insert(
-                    mangled.clone(),
-                    CompDecl {
-                        name: mangled,
-                        ..nested.clone()
-                    },
-                );
-            }
+            Item::Comp(nested) => nested_comps.push(CompDecl {
+                name: qualify(&prefix, &nested.name),
+                ..nested.clone()
+            }),
             Item::Rule(_)
             | Item::Fact(_)
             | Item::Input(_)
@@ -128,68 +112,54 @@ fn expand_instance(
         }
     }
 
+    // The enclosing names this instance sees are its parent's, shadowed by
+    // the parent's own members.
+    let mut enclosing_instances = parent.enclosing_instances.clone();
+    for name in parent.nested_inits {
+        enclosing_instances.insert(name.clone(), qualify(parent.prefix, name));
+    }
+    let mut enclosing_decls = parent.enclosing_decls.clone();
+    for name in parent.local_decls {
+        enclosing_decls.insert(name.clone(), qualify(parent.prefix, name));
+    }
+
     let scope = Scope {
         env: &env,
         prefix: &prefix,
-        instance: &instance,
+        instance: &init.instance,
         local_decls: &local_decls,
         local_types: &local_types,
         nested_inits: &nested_inits,
-        enclosing_instances: enclosing,
-        enclosing_decls,
+        enclosing_instances: &enclosing_instances,
+        enclosing_decls: &enclosing_decls,
     };
+    let body = flatten(&comp, &scope, components)?;
 
-    // This body's names shadow the enclosing names inherited by children.
-    let mut child_enclosing = enclosing.clone();
-    for name in &nested_inits {
-        child_enclosing.insert(name.clone(), qualify(&prefix, name));
-    }
-
-    let mut child_enclosing_decls = enclosing_decls.clone();
-    for name in &local_decls {
-        child_enclosing_decls.insert(name.clone(), qualify(&prefix, name));
+    // A component nested in the body is a component of this instance,
+    // which a type argument can name through the instance.
+    for nested in nested_comps {
+        components.insert(nested.name.clone(), nested);
     }
 
     // Nested instances and member types come before the items that may
     // name their types. Alias parents still follow declaration order.
     for item in &body {
         if let Item::Init(nested) = item {
-            expand_instance(
-                &prefix,
-                &child_enclosing,
-                &child_enclosing_decls,
-                resolve_init(nested.clone(), &env),
-                components,
-                items,
-            )?;
+            expand_instance(&scope, nested.clone(), components, items)?;
         }
     }
-    qualify_member_types(&body, &scope, items)?;
-    qualify_members(body, &scope, items)
-}
-
-/// Appends a body's `.type`s, each named under the instance's prefix.
-fn qualify_member_types(
-    body: &[Item],
-    scope: &Scope<'_>,
-    items: &mut Vec<Item>,
-) -> Result<(), ParseError> {
-    for item in body {
+    for item in &body {
         if let Item::Type(decl) = item {
             let mut decl = decl.clone();
-            decl.set_name(qualify(scope.prefix, decl.name()));
-            let span = decl.span();
-            for type_name in decl.type_names_mut() {
-                *type_name = resolve_qualified(type_name, span, scope, /* strict */ false)?;
-            }
+            decl.set_name(qualify(&prefix, decl.name()));
             items.push(Item::Type(decl));
         }
     }
-    Ok(())
+    qualify_members(body, &scope, items)
 }
 
-/// Appends a body's relations, rules, facts, and directives, each name
-/// in them qualified.
+/// Appends a body's relations, rules, facts, and directives, qualifying
+/// each relation they declare or name. Type names are already resolved.
 fn qualify_members(
     body: Vec<Item>,
     scope: &Scope<'_>,
@@ -199,15 +169,6 @@ fn qualify_members(
         match item {
             Item::Decl(mut relation) => {
                 relation.set_raw_name(qualify(scope.prefix, relation.raw_name()));
-                for attribute in relation.attributes_mut() {
-                    let type_name = resolve_qualified(
-                        attribute.type_name(),
-                        attribute.type_span(),
-                        scope,
-                        /* strict */ false,
-                    )?;
-                    attribute.set_type_name(type_name);
-                }
                 items.push(Item::Decl(relation));
             }
             Item::Rule(mut rule) => {
@@ -258,480 +219,28 @@ fn qualify_members(
     Ok(())
 }
 
-/// Substitute `env` into a nested `.init`'s comp name and type args so
-/// that outer type-params propagate through to the recursive call.
-fn resolve_init(init: InitDecl, env: &HashMap<String, String>) -> InitDecl {
-    InitDecl {
-        instance: init.instance,
-        comp: apply_type_env(env, &init.comp),
-        args: init.args.iter().map(|a| apply_type_env(env, a)).collect(),
-        span: init.span,
-    }
-}
-
 // =============================================================================
-// Inheritance
+// Tests
 // =============================================================================
-
-fn resolve_inheritance(
-    comp: &CompDecl,
-    env: &HashMap<String, String>,
-    comps: &HashMap<String, CompDecl>,
-    stack: &mut HashSet<String>,
-) -> Result<Vec<Item>, ParseError> {
-    if !stack.insert(comp.name.clone()) {
-        return Err(ParseError::CircularInheritance {
-            span: comp.span,
-            name: comp.name.clone(),
-        });
-    }
-
-    // Parents splice in the order written, so a later parent's rules
-    // follow an earlier one's exactly as if the bodies were concatenated.
-    let mut inherited = Vec::new();
-    for super_ref in &comp.supertypes {
-        let SuperRef {
-            name: super_name,
-            args: super_args,
-            span: super_span,
-        } = super_ref;
-        let super_comp = comps
-            .get(super_name)
-            .ok_or_else(|| ParseError::UnknownComponent {
-                span: *super_span,
-                name: super_name.clone(),
-            })?;
-        if super_comp.type_params.len() != super_args.len() {
-            return Err(ParseError::ComponentArityMismatch {
-                span: *super_span,
-                name: super_name.clone(),
-                expected: super_comp.type_params.len(),
-                found: super_args.len(),
-            });
-        }
-        let resolved_args: Vec<String> =
-            super_args.iter().map(|a| apply_type_env(env, a)).collect();
-        let super_env: HashMap<String, String> = super_comp
-            .type_params
-            .iter()
-            .cloned()
-            .zip(resolved_args)
-            .collect();
-        for item in resolve_inheritance(super_comp, &super_env, comps, stack)? {
-            inherited.push(apply_type_env_to_item(item, &super_env));
-        }
-    }
-
-    let overrides = collect_overrides(&comp.body);
-    validate_overrides(&overrides, &inherited, &comp.body)?;
-
-    let mut result = Vec::with_capacity(inherited.len() + comp.body.len());
-    for item in inherited {
-        if is_overridden_rule_or_fact(&item, &overrides) {
-            continue;
-        }
-        result.push(item);
-    }
-    // Overrides have served their purpose and must not reach an instance or
-    // a component that later inherits this body.
-    for item in &comp.body {
-        if matches!(item, Item::Override(_)) {
-            continue;
-        }
-        result.push(item.clone());
-    }
-
-    stack.remove(&comp.name);
-    Ok(result)
-}
-
-/// Map of override-target-name -> `(declaration span, raw spelling)`,
-/// keyed by the canonical (lowercased) name. Two `.override Foo`
-/// directives in the same comp collapse to one entry
-/// (Souffle-compatible). The raw spelling is kept for diagnostics.
-fn collect_overrides(body: &[Item]) -> HashMap<String, (Span, String)> {
-    let mut out: HashMap<String, (Span, String)> = HashMap::new();
-    for item in body {
-        if let Item::Override(decl) = item {
-            out.entry(decl.name.to_lowercase())
-                .or_insert_with(|| (decl.span, decl.name.clone()));
-        }
-    }
-    out
-}
-
-fn validate_overrides(
-    overrides: &HashMap<String, (Span, String)>,
-    inherited: &[Item],
-    own_body: &[Item],
-) -> Result<(), ParseError> {
-    let inherited_decls = decl_map(inherited);
-    let own_decls = decl_map(own_body);
-
-    for (name_lc, (span, raw_name)) in overrides {
-        // A local `.decl` would shadow the inherited one and make the
-        // override target ambiguous: reject.
-        if let Some(prior) = own_decls.get(name_lc.as_str()) {
-            return Err(ParseError::OverrideRedeclaresRelation {
-                span: *span,
-                prior: prior.span(),
-                name: raw_name.clone(),
-            });
-        }
-
-        let Some(decl) = inherited_decls.get(name_lc.as_str()) else {
-            return Err(ParseError::OverrideUnknownRelation {
-                span: *span,
-                name: raw_name.clone(),
-            });
-        };
-        if decl.overridable().is_none() {
-            return Err(ParseError::OverrideOfNonOverridable {
-                span: *span,
-                prior: decl.span(),
-                name: raw_name.clone(),
-            });
-        }
-    }
-    Ok(())
-}
-
-/// Returns a body's `.decl` items by canonical (lowercased) name.
-fn decl_map(items: &[Item]) -> HashMap<&str, &Relation> {
-    items
-        .iter()
-        .filter_map(|item| match item {
-            Item::Decl(relation) => Some((relation.name(), relation)),
-            Item::Type(_)
-            | Item::Rule(_)
-            | Item::Fact(_)
-            | Item::Input(_)
-            | Item::Output(_)
-            | Item::Printsize(_)
-            | Item::ExternFn(_)
-            | Item::Init(_)
-            | Item::Comp(_)
-            | Item::Override(_) => None,
-        })
-        .collect()
-}
-
-/// Returns `true` for an inherited rule or fact replaced by an override.
-fn is_overridden_rule_or_fact(item: &Item, overrides: &HashMap<String, (Span, String)>) -> bool {
-    if overrides.is_empty() {
-        return false;
-    }
-    let head_name = match item {
-        Item::Rule(r) | Item::Fact(r) => r.head().name(),
-        Item::Decl(_)
-        | Item::Type(_)
-        | Item::Input(_)
-        | Item::Output(_)
-        | Item::Printsize(_)
-        | Item::ExternFn(_)
-        | Item::Init(_)
-        | Item::Comp(_)
-        | Item::Override(_) => return false,
-    };
-    overrides.contains_key(head_name)
-}
-
-/// Apply the type-parameter env to a body item at the supertype splice
-/// site. Rules, facts, and directives carry no type-name references here;
-/// nested comps re-enter the inliner later and bind then.
-fn apply_type_env_to_item(item: Item, env: &HashMap<String, String>) -> Item {
-    match item {
-        Item::Decl(mut relation) => {
-            for attribute in relation.attributes_mut() {
-                attribute.set_type_name(apply_type_env(env, attribute.type_name()));
-            }
-            Item::Decl(relation)
-        }
-        Item::Type(mut decl) => {
-            for type_name in decl.type_names_mut() {
-                *type_name = apply_type_env(env, type_name);
-            }
-            Item::Type(decl)
-        }
-        Item::Init(init) => Item::Init(resolve_init(init, env)),
-        other @ (Item::Rule(_)
-        | Item::Fact(_)
-        | Item::Input(_)
-        | Item::Output(_)
-        | Item::Printsize(_)
-        | Item::ExternFn(_)
-        | Item::Comp(_)
-        | Item::Override(_)) => other,
-    }
-}
-
-// =============================================================================
-// Name & type resolution helpers
-// =============================================================================
-
-fn qualify(prefix: &str, name: &str) -> String {
-    if prefix.is_empty() {
-        name.to_string()
-    } else {
-        format!("{prefix}.{name}")
-    }
-}
-
-/// Resolve `s` against the type-parameter env, leaving any name that is not a
-/// bound parameter unchanged.
-fn apply_type_env(env: &HashMap<String, String>, s: &str) -> String {
-    env.get(s).cloned().unwrap_or_else(|| s.to_string())
-}
-
-/// Resolve a qualified name against the current scope. One resolver
-/// serves both namespaces; `strict` selects which:
-///
-/// - **types** (`strict = false`): attribute types, alias / `.type`
-///   parents. Lenient: an unrecognised name passes through to be
-///   resolved later by the global `TypeRegistry`.
-/// - **relations** (`strict = true`): rule heads, body atoms, directive
-///   targets. A dotted ref whose head is not a nested-init is rejected
-///   with [`ParseError::UnresolvedQualifiedRef`].
-///
-/// Resolution cases, in precedence order:
-/// 1. *(types only)* exact match against a type-param -> bound value
-/// 2. dotted, head matches a nested-init -> `prefix.head.rest`
-/// 3. dotted, head matches a sibling/enclosing-scope instance ->
-///    `that-instance-prefix.rest` (e.g. `basic.SubtypeOf` inside a
-///    component instantiated alongside the global `.init basic`)
-/// 4. *(types only)* dotted, head matches this instance's own name ->
-///    `prefix.rest` (self-reference: the member type is supplied by this
-///    instance's own/inherited `.type`s, e.g. `configuration.Context`
-///    written inside the component instantiated as `configuration`)
-/// 5. *(types only)* dotted, head matches a type-param -> `bound.rest`
-/// 6. dotted, none of the above -> pass through (types) / error (relations)
-/// 7. single segment matching a local `.decl`, or *(types only)* a local
-///    `.type` alias declared in this comp -> `prefix.name`
-/// 8. *(relations only)* single segment matching a relation declared in an
-///    enclosing instance -> that instance's qualified name
-/// 9. otherwise -> unchanged, resolved later via the global registry
-///
-/// Cases 1/4/5 and the alias half of 7 are gated on `!strict` so the
-/// relation path resolves a dotted head only via a nested-init (2) or a
-/// sibling/enclosing instance (3). The nested-init check (2) precedes the
-/// enclosing check (3) so an inner instance shadows an outer one of the
-/// same name.
-fn resolve_qualified(
-    s: &str,
-    span: Span,
-    scope: &Scope<'_>,
-    strict: bool,
-) -> Result<String, ParseError> {
-    if !strict && let Some(bound) = scope.env.get(s) {
-        return Ok(bound.clone());
-    }
-    if let Some((head, rest)) = s.split_once('.') {
-        let head_lc = head.to_lowercase();
-        if scope.nested_inits.contains(&head_lc) {
-            return Ok(format!("{}.{}.{}", scope.prefix, head, rest));
-        }
-        if let Some(inst_prefix) = scope.enclosing_instances.get(&head_lc) {
-            return Ok(format!("{inst_prefix}.{rest}"));
-        }
-        if !strict {
-            if head.eq_ignore_ascii_case(scope.instance) {
-                return Ok(format!("{}.{}", scope.prefix, rest));
-            }
-            if let Some(bound) = scope.env.get(head) {
-                return Ok(format!("{bound}.{rest}"));
-            }
-            return Ok(s.to_string());
-        }
-        return Err(ParseError::UnresolvedQualifiedRef {
-            span,
-            path: s.to_string(),
-        });
-    }
-    let key = s.to_lowercase();
-    if scope.local_decls.contains(&key) || (!strict && scope.local_types.contains(&key)) {
-        return Ok(qualify(scope.prefix, s));
-    }
-    // A bare relation reference that isn't local resolves to a relation
-    // declared in an enclosing instance, if one exists (Souffle lexical
-    // scoping). Types are excluded: they fall through to the registry.
-    if strict && let Some(qualified) = scope.enclosing_decls.get(&key) {
-        return Ok(qualified.clone());
-    }
-    Ok(s.to_string())
-}
-
-fn rewrite_rule(rule: &mut FlowLogRule, scope: &Scope<'_>) -> Result<(), ParseError> {
-    // Resolve on `raw_name()`, not `name()`: `resolve_qualified` reports its
-    // input verbatim in `UnresolvedQualifiedRef`, so feeding it the surface
-    // spelling makes that diagnostic echo what the user wrote. The result is
-    // canonicalized here: as the directive callers also do: so the
-    // `!= name()` check compares like with like.
-    let head = rule.head_mut();
-    let rewritten =
-        resolve_qualified(head.raw_name(), head.span(), scope, /* strict */ true)?.to_lowercase();
-    if rewritten != head.name() {
-        head.set_name(rewritten);
-    }
-    for atom in rule.body_atoms_mut() {
-        let rewritten =
-            resolve_qualified(atom.raw_name(), atom.span(), scope, /* strict */ true)?
-                .to_lowercase();
-        if rewritten != atom.name() {
-            atom.set_name(rewritten);
-        }
-    }
-    Ok(())
-}
 
 #[cfg(test)]
 mod tests {
-    use flowlog_common::FileId;
-    use rstest::rstest;
-
-    use super::*;
     use crate::DataType;
     use crate::Lattice;
-    use crate::Node;
-    use crate::Predicate;
     use crate::Program;
-    use crate::Rule;
-    use crate::assert_err;
-    use crate::declaration::OverrideDecl;
+    use crate::declaration::Relation;
     use crate::test_harness::assembled;
-    use crate::test_harness::parse_node;
-    use crate::test_harness::parse_pair;
 
-    fn init(instance: &str, comp: &str, args: &[&str]) -> InitDecl {
-        InitDecl {
-            instance: instance.to_string(),
-            comp: comp.to_string(),
-            args: args.iter().map(|s| (*s).to_string()).collect(),
-            span: Span::DUMMY,
-        }
-    }
+    // These tests parse a whole program and inspect what assembly makes of
+    // its instances. A relation of an instance is found by its canonical
+    // name, in which the `.` after the instance is `\u{b7}` (U+00B7).
 
-    fn comp(name: &str, type_params: &[&str], supertypes: Vec<SuperRef>) -> CompDecl {
-        CompDecl {
-            name: name.to_string(),
-            type_params: type_params.iter().map(|s| (*s).to_string()).collect(),
-            supertypes,
-            body: vec![],
-            span: Span::DUMMY,
-        }
-    }
-
-    fn sref(name: &str, args: &[&str]) -> SuperRef {
-        SuperRef {
-            name: name.to_string(),
-            args: args.iter().map(|s| (*s).to_string()).collect(),
-            span: Span::DUMMY,
-        }
-    }
-
-    fn inline(
-        init: InitDecl,
-        mut comps: HashMap<String, CompDecl>,
-    ) -> Result<Vec<Item>, ParseError> {
-        expand(init, &mut comps, &HashMap::new())
-    }
-
-    #[test]
-    fn inline_of_unknown_component_is_rejected() {
-        assert_err!(
-            inline(init("c", "Container", &[]), HashMap::new()),
-            ParseError::UnknownComponent { .. }
-        );
-    }
-
-    #[test]
-    fn inline_with_wrong_type_arg_count_is_rejected() {
-        let comps = HashMap::from([("Pair".to_string(), comp("Pair", &["T"], vec![]))]);
-        assert_err!(
-            inline(init("p", "Pair", &["number", "symbol"]), comps),
-            ParseError::ComponentArityMismatch { .. }
-        );
-    }
-
-    #[test]
-    fn inline_with_circular_inheritance_is_rejected() {
-        let comps = HashMap::from([
-            ("A".to_string(), comp("A", &[], vec![sref("B", &[])])),
-            ("B".to_string(), comp("B", &[], vec![sref("A", &[])])),
-        ]);
-        assert_err!(
-            inline(init("c", "A", &[]), comps),
-            ParseError::CircularInheritance { .. }
-        );
-    }
-
-    /// A cycle through the second parent is caught the same as through
-    /// the first.
-    #[test]
-    fn inline_with_circular_inheritance_via_second_parent_is_rejected() {
-        let comps = HashMap::from([
-            ("Leaf".to_string(), comp("Leaf", &[], vec![])),
-            (
-                "A".to_string(),
-                comp("A", &[], vec![sref("Leaf", &[]), sref("B", &[])]),
-            ),
-            ("B".to_string(), comp("B", &[], vec![sref("A", &[])])),
-        ]);
-        assert_err!(
-            inline(init("c", "A", &[]), comps),
-            ParseError::CircularInheritance { .. }
-        );
-    }
-
-    /// Each parent binds its own type arguments: `Left<number>` and
-    /// `Right<symbol>` splice into one instance with different column
-    /// types.
-    #[test]
-    fn each_parent_binds_its_own_type_arguments() {
-        let src = "
-            .comp Left<T> { .decl L(x: T) }
-            .comp Right<U> { .decl R(x: U) }
-            .comp Both : Left<number>, Right<symbol> { .decl B(x: number) .output B }
-            .init both = Both
-        ";
-        let program = assembled(src).expect("assembles");
-        assert_eq!(
-            find_relation(&program, "both\u{b7}l").data_type(),
-            vec![DataType::Int32]
-        );
-        assert_eq!(
-            find_relation(&program, "both\u{b7}r").data_type(),
-            vec![DataType::String]
-        );
-        assert_eq!(
-            find_relation(&program, "both\u{b7}b").data_type(),
-            vec![DataType::Int32]
-        );
-    }
-
-    /// A supertype's type argument reaches every form of `.type` in the
-    /// inherited body.
-    // Cases: inherited `.type`, the type of a column declared with it.
-    #[rstest]
-    #[case::alias(".type Member = T", DataType::Int32)]
-    #[case::subtype(".type Member <: T", DataType::Int32)]
-    #[case::tuple(
-        ".type Member = (x: T)",
-        DataType::FixedTuple(vec![DataType::Int32])
-    )]
-    fn an_inherited_type_decl_sees_the_supertype_argument(
-        #[case] type_decl: &str,
-        #[case] column: DataType,
-    ) {
-        let src = format!(
-            ".comp Base<T> {{ {type_decl} .decl R(m: Member) }}
-             .comp Derived : Base<number> {{ .decl Out(x: number) .output Out }}
-             .init d = Derived"
-        );
-        let program = assembled(&src).expect("assembles");
-        assert_eq!(
-            find_relation(&program, "d\u{b7}r").data_type(),
-            vec![column]
-        );
+    fn find_relation<'a>(program: &'a Program, name: &str) -> &'a Relation {
+        program
+            .relations()
+            .iter()
+            .find(|r| r.name() == name)
+            .unwrap_or_else(|| panic!("relation `{name}` not found"))
     }
 
     /// A `.comp` nested in a component is a component of each instance,
@@ -749,160 +258,6 @@ mod tests {
             find_relation(&program, "w\u{b7}c\u{b7}r").data_type(),
             vec![DataType::Int32]
         );
-    }
-
-    /// A relation declared by two parents is a redefinition, as in
-    /// Souffle, not a silent merge.
-    #[test]
-    fn two_parents_declaring_the_same_relation_are_rejected() {
-        let src = "
-            .comp Left { .decl Foo(x: number) }
-            .comp Right { .decl Foo(x: number) }
-            .comp Both : Left, Right { .decl B(x: number) }
-            .init both = Both
-        ";
-        assert_err!(assembled(src), ParseError::DuplicateDecl { .. });
-    }
-
-    /// `.override` reaches a relation declared by the second parent, and
-    /// leaves the first parent's rules alone.
-    #[test]
-    fn override_reaches_the_second_parents_rules() {
-        let src = "
-            .decl Src(x: number)
-            .decl Other(x: number)
-            .output Src
-            .comp Left { .decl Keep(x: number)  Keep(x) :- Src(x). }
-            .comp Right { .decl Foo(x: number) overridable  Foo(x) :- Src(x). }
-            .comp Both : Left, Right {
-              .override Foo
-              Foo(x) :- Other(x).
-            }
-            .init both = Both
-        ";
-        let program = assembled(src).expect("assembles");
-        let bodies_of = |head: &str| -> Vec<Vec<&str>> {
-            program
-                .rules()
-                .iter()
-                .filter(|r| r.head().name() == head)
-                .map(|r| r.rhs().iter().map(|p| p.name()).collect())
-                .collect()
-        };
-        assert_eq!(bodies_of("both\u{b7}foo"), vec![vec!["other"]]);
-        assert_eq!(bodies_of("both\u{b7}keep"), vec![vec!["src"]]);
-    }
-
-    /// A rule inside a comp body referencing `cfg.X`, where `cfg` is neither a
-    /// nested `.init` instance nor a bound type-param, is an unresolved
-    /// qualified reference. Parse a realistic comp, then inline it.
-    #[test]
-    fn inline_with_unresolved_qualified_ref_is_rejected() {
-        let holder = CompDecl::from_parsed_rule(Node::new(
-            parse_pair(
-                Rule::comp_decl,
-                ".comp Holder {\n  .decl R(x: symbol)\n  R(x) :- cfg.X(x).\n}",
-            ),
-            FileId::new(0),
-        ))
-        .expect("comp parses");
-        let comps = HashMap::from([("Holder".to_string(), holder)]);
-        assert_err!(
-            inline(init("h", "Holder", &[]), comps),
-            ParseError::UnresolvedQualifiedRef { .. }
-        );
-    }
-
-    /// An instance's names are qualified before any of its types is looked
-    /// up, so a reference that does not resolve is reported ahead of an
-    /// unknown attribute type, whichever is written first.
-    #[rstest]
-    #[case::reference_first("R(x) :- cfg.X(x). .decl S(x: Missing)")]
-    #[case::type_first(".decl S(x: Missing) R(x) :- cfg.X(x).")]
-    fn an_unresolved_reference_is_reported_before_an_unknown_type(#[case] body: &str) {
-        let src = format!(".comp Holder {{ .decl R(x: symbol) {body} }}\n.init h = Holder");
-        assert_err!(assembled(&src), ParseError::UnresolvedQualifiedRef { .. });
-    }
-
-    // --- `.override` validation (`validate_overrides`) ---
-
-    fn raw_decl(name: &str, overridable: bool) -> Item {
-        let keyword = if overridable { " overridable" } else { "" };
-        Item::Decl(parse_node(
-            Rule::declaration,
-            &format!(".decl {name}(){keyword}"),
-        ))
-    }
-
-    /// The `.override <name>` map `validate_overrides` consumes, built through
-    /// the real `collect_overrides` collapse.
-    fn override_of(name: &str) -> HashMap<String, (Span, String)> {
-        collect_overrides(&[Item::Override(OverrideDecl {
-            name: name.to_string(),
-            span: Span::DUMMY,
-        })])
-    }
-
-    /// `.override Foo` alongside a *local* `.decl Foo`: the local decl would
-    /// shadow the inherited target, making the override ambiguous.
-    #[test]
-    fn override_that_locally_redeclares_the_target_is_rejected() {
-        assert_err!(
-            validate_overrides(
-                &override_of("Foo"),
-                &[raw_decl("Foo", true)],
-                &[raw_decl("Foo", true)],
-            ),
-            ParseError::OverrideRedeclaresRelation { .. }
-        );
-    }
-
-    /// `.override Foo` with no inherited `Foo` to override.
-    #[test]
-    fn override_of_an_unknown_relation_is_rejected() {
-        assert_err!(
-            validate_overrides(&override_of("Foo"), &[], &[]),
-            ParseError::OverrideUnknownRelation { .. }
-        );
-    }
-
-    /// `.override Foo` where the inherited `Foo` was not declared `overridable`.
-    #[test]
-    fn override_of_a_non_overridable_relation_is_rejected() {
-        assert_err!(
-            validate_overrides(&override_of("Foo"), &[raw_decl("Foo", false)], &[]),
-            ParseError::OverrideOfNonOverridable { .. }
-        );
-    }
-
-    // --- End-to-end inlining (parse a whole program, inspect the inlined result) ---
-    //
-    // The inliner rewrites user-written `.` to `\u{b7}` (U+00B7) in prefixed
-    // relation names, so a `.init s = Sub` produces facts keyed by `s\u{b7}foo`
-    // rather than `s.foo`. These tests assert against the post-inliner form.
-
-    fn find_relation<'a>(program: &'a Program, name: &str) -> &'a Relation {
-        program
-            .relations()
-            .iter()
-            .find(|r| r.name() == name)
-            .unwrap_or_else(|| panic!("relation `{name}` not found"))
-    }
-
-    /// First-column integer values of `rel`'s facts. The override tests assert
-    /// by tuple value rather than by parsed-AST structure. Facts are read at the
-    /// assembled (pre-type-check) stage, so their columns are still `IntLit`.
-    fn fact_numbers(program: &Program, rel: &str) -> Vec<i64> {
-        program
-            .facts()
-            .get(rel)
-            .unwrap_or_else(|| panic!("no facts for `{rel}`"))
-            .iter()
-            .map(|fact| match fact.columns[0].ty() {
-                DataType::IntLit => fact.columns[0].text().parse().expect("integer spelling"),
-                other => panic!("expected number in `{rel}`, got {other:?}"),
-            })
-            .collect()
     }
 
     /// The inliner rewrites dotted instance names (`c.R` -> `c\u{b7}R`) on
@@ -1070,155 +425,6 @@ mod tests {
         );
     }
 
-    /// `.override Foo` drops the parent's ground facts.
-    #[test]
-    fn override_drops_parent_facts() {
-        let src = "
-            .comp Base {
-              .decl Foo(x: number) overridable
-              Foo(1).
-              Foo(2).
-            }
-            .comp Sub : Base {
-              .override Foo
-              Foo(10).
-            }
-            .init s = Sub
-            .output s.Foo
-        ";
-        let program = assembled(src).expect("assembles");
-        assert_eq!(fact_numbers(&program, "s\u{b7}foo"), vec![10]);
-    }
-
-    /// `.override` replaces a derived rule, not just facts.
-    #[test]
-    fn override_drops_parent_derived_rule() {
-        let src = "
-            .comp Base {
-              .decl Foo(x: number) overridable
-              .decl Seed(x: number)
-              Foo(x) :- Seed(x).
-            }
-            .comp Sub : Base {
-              .override Foo
-              Foo(x) :- Seed(x), x > 5.
-            }
-            .init s = Sub
-            .input s.Seed(IO=\"file\", filename=\"Seed.csv\", delimiter=\",\")
-            .output s.Foo
-        ";
-        let program = assembled(src).expect("assembles");
-        let rules: Vec<_> = program
-            .rules()
-            .iter()
-            .filter(|r| r.head().name() == "s\u{b7}foo")
-            .collect();
-        assert_eq!(rules.len(), 1, "exactly one s\u{b7}foo rule survives");
-        let has_compare = rules[0]
-            .rhs()
-            .iter()
-            .any(|p| matches!(p, Predicate::Compare(_)));
-        assert!(has_compare, "override's filtered rule should survive");
-    }
-
-    /// `overridable` without `.override` is a no-op: the parent's facts remain.
-    #[test]
-    fn overridable_without_override_keeps_parent_facts() {
-        let src = "
-            .comp Base {
-              .decl Foo(x: number) overridable
-              Foo(1).
-            }
-            .comp Sub : Base { }
-            .init s = Sub
-            .output s.Foo
-        ";
-        let program = assembled(src).expect("assembles");
-        let tuples = program.facts().get("s\u{b7}foo").expect("s\u{b7}foo facts");
-        assert_eq!(tuples.len(), 1);
-    }
-
-    /// Diamond inheritance: Mid's override wins through to Bot.
-    #[test]
-    fn override_propagates_through_inheritance_chain() {
-        let src = "
-            .comp Top  { .decl Foo(x: number) overridable  Foo(1). }
-            .comp Mid1 : Top { .override Foo  Foo(2). }
-            .comp Bot  : Mid1 { }
-            .init b = Bot
-            .output b.Foo
-        ";
-        let program = assembled(src).expect("assembles");
-        assert_eq!(fact_numbers(&program, "b\u{b7}foo"), vec![2]);
-    }
-
-    /// Parametric: `.comp X<T>` declares `Foo(x: T) overridable`, a subcomponent
-    /// overrides it, and type substitution still flows through.
-    #[test]
-    fn override_parametric_type_substitution() {
-        let src = "
-            .comp Base<T> {
-              .decl Foo(x: T) overridable
-              Foo(0).
-            }
-            .comp Sub<T> : Base<T> {
-              .override Foo
-              Foo(42).
-            }
-            .init s = Sub<number>
-            .output s.Foo
-        ";
-        let program = assembled(src).expect("assembles");
-        assert_eq!(fact_numbers(&program, "s\u{b7}foo"), vec![42]);
-    }
-
-    /// `.override` with zero replacement rules drops the parent's derivations
-    /// and leaves nothing in their place.
-    #[test]
-    fn override_to_empty_drops_parent_derivations() {
-        let src = "
-            .comp Base {
-              .decl Foo(x: number) overridable
-              Foo(1).
-            }
-            .comp Sub : Base {
-              .override Foo
-            }
-            .init s = Sub
-            .output s.Foo
-        ";
-        let program = assembled(src).expect("assembles");
-        assert!(program.facts().get("s\u{b7}foo").is_none());
-        assert!(
-            program
-                .rules()
-                .iter()
-                .all(|r| r.head().name() != "s\u{b7}foo")
-        );
-    }
-
-    /// Two `.override Foo` directives are redundant but not an error: they
-    /// collapse to a single override.
-    #[test]
-    fn double_override_is_accepted() {
-        let src = "
-            .comp Base {
-              .decl Foo(x: number) overridable
-              Foo(1).
-            }
-            .comp Sub : Base {
-              .override Foo
-              .override Foo
-              Foo(10).
-            }
-            .init s = Sub
-            .output s.Foo
-        ";
-        let program = assembled(src).expect("assembles");
-        let tuples = program.facts().get("s\u{b7}foo").expect("s\u{b7}foo facts");
-        assert_eq!(tuples.len(), 1);
-    }
-
     /// `.plan` inside a `.comp` body permutes the rule's positive atoms at parse
     /// time, so the inlined / prefixed rule reaches the planner already in hint
     /// order, and `plan_pinned` survives inlining.
@@ -1245,29 +451,6 @@ mod tests {
         let names: Vec<&str> = rule.rhs().iter().map(|p| p.name()).collect();
         assert_eq!(names, vec!["c\u{b7}d", "c\u{b7}a", "c\u{b7}b"]);
         assert!(rule.plan_pinned(), "plan_pinned should survive inlining");
-    }
-
-    /// Relation names inside an aggregate resolve in the component's scope,
-    /// like the rule's own atoms.
-    #[test]
-    fn atoms_inside_an_aggregate_are_qualified() {
-        let src = "
-            .comp C {
-              .decl E(x: number)
-              .decl H(x: number, n: number)
-              H(x, n) :- E(x), n = count : { E(y), y > x }.
-            }
-            .init c = C
-            .output c.H
-        ";
-        let program = assembled(src).expect("assembles");
-        let rule = program
-            .rules()
-            .iter()
-            .find(|r| r.head().name() == "c\u{b7}h")
-            .expect("instantiated H rule");
-        let names: Vec<&str> = rule.body_atoms().iter().map(|a| a.name()).collect();
-        assert_eq!(names, ["c\u{b7}e", "c\u{b7}e"]);
     }
 
     /// A component's declaration keeps its lattice column through inlining.
@@ -1306,20 +489,5 @@ mod tests {
             .find(|r| r.raw_name() == "c.T")
             .expect("the component relation is declared");
         assert_eq!(relation.choice_domain(), Some(&[1][..]));
-    }
-
-    #[test]
-    fn a_component_choice_domain_naming_no_column_is_rejected() {
-        let src = "
-            .comp C {
-              .decl T(u: number) choice-domain w
-            }
-            .init c = C
-        ";
-        assert_err!(
-            assembled(src),
-            ParseError::UnknownChoiceColumn { relation, column, .. }
-                if relation == "T" && column == "w"
-        );
     }
 }

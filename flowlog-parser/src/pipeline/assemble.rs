@@ -316,6 +316,20 @@ mod tests {
         );
     }
 
+    /// An instance's names are qualified before any of its types is looked
+    /// up, so a reference that does not resolve is reported ahead of an
+    /// unknown attribute type, whichever is written first.
+    #[rstest]
+    #[case::reference_first("R(x) :- cfg.X(x). .decl S(x: Missing)")]
+    #[case::type_first(".decl S(x: Missing) R(x) :- cfg.X(x).")]
+    fn an_unresolved_reference_is_reported_before_an_unknown_type(#[case] body: &str) {
+        let src = format!(".comp Holder {{ .decl R(x: symbol) {body} }}\n.init h = Holder");
+        assert_err!(
+            assemble(&src, FileId::new(0)),
+            ParseError::UnresolvedQualifiedRef { .. }
+        );
+    }
+
     #[test]
     fn a_component_decl_with_an_unknown_type_is_reported_at_the_type() {
         let source = ".comp C { .decl R(x: Missing) }\n.init c = C";

@@ -24,7 +24,6 @@ pub use attribute::Lattice;
 pub(crate) use comp::CompDecl;
 pub(crate) use comp::InitDecl;
 pub(crate) use comp::OverrideDecl;
-pub(crate) use comp::SuperRef;
 pub(crate) use directive::InputDirective;
 pub use directive::InputSource;
 pub use directive::OrderKey;
