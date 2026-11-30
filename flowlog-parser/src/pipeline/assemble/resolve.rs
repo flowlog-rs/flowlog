@@ -86,8 +86,7 @@ fn check_choice(relation: &Relation) -> Result<(), ParseError> {
     Ok(())
 }
 
-/// Applies `.input`, `.output`, and `.printsize` directives to `relations`,
-/// whose names are distinct.
+/// Applies `.input`, `.output`, and `.printsize` directives to `relations`.
 ///
 /// Errors if a directive names a relation with no corresponding `.decl`, or if
 /// two directives of the same kind name the same relation: the later one in
@@ -98,10 +97,6 @@ pub(super) fn apply_directives(
     mut output_directives: Vec<OutputDirective>,
     mut printsize_directives: Vec<PrintSizeDirective>,
 ) -> Result<(), ParseError> {
-    // Top-level directives are queued before any instance expands, so a
-    // queue is not in source order. Every span lies in the one combined
-    // source, where a start offset is a source position; the sort is stable,
-    // so copies of one directive from several instances keep their order.
     input_directives.sort_by_key(|d| d.span().start());
     output_directives.sort_by_key(|d| d.span().start());
     printsize_directives.sort_by_key(|d| d.span().start());
@@ -125,88 +120,54 @@ pub(super) fn apply_directives(
         |d| d.span(),
     )?;
 
-    // Targets are found for every directive before any relation changes:
-    // the positions borrow the relations' names.
-    let positions: HashMap<&str, usize> = relations
-        .iter()
-        .enumerate()
-        .map(|(position, relation)| (relation.name(), position))
-        .collect();
-    let input_targets: Vec<usize> = input_directives
-        .iter()
-        .map(|d| {
-            target(
-                &positions,
-                DirectiveKind::Input,
-                d.relation_name(),
-                d.span(),
-            )
-        })
-        .collect::<Result<_, _>>()?;
-    let output_targets: Vec<usize> = output_directives
-        .iter()
-        .map(|d| {
-            target(
-                &positions,
-                DirectiveKind::Output,
-                d.relation_name(),
-                d.span(),
-            )
-        })
-        .collect::<Result<_, _>>()?;
-    let printsize_targets: Vec<usize> = printsize_directives
-        .iter()
-        .map(|d| {
-            target(
-                &positions,
-                DirectiveKind::PrintSize,
-                d.relation_name(),
-                d.span(),
-            )
-        })
-        .collect::<Result<_, _>>()?;
-
-    for (d, target) in input_directives.iter().zip(input_targets) {
-        let relation = &mut relations[target];
-        // Tuples are constructed by rules, never read from EDB facts:
-        // reject `.input` on a tuple-column relation here rather than
-        // panicking the fact-reader codegen later.
-        if relation.data_type().iter().any(|dt| dt.is_tuple()) {
-            return Err(ParseError::TupleInInput {
-                span: d.span(),
-                name: relation.raw_name().to_string(),
-            });
+    for d in input_directives {
+        match relations.iter_mut().find(|r| r.name() == d.relation_name()) {
+            Some(rel) => {
+                // Tuples are constructed by rules, never read from EDB
+                // facts: reject `.input` on a tuple-column relation here
+                // rather than panicking the fact-reader codegen later.
+                if rel.data_type().iter().any(|dt| dt.is_tuple()) {
+                    return Err(ParseError::TupleInInput {
+                        span: d.span(),
+                        name: rel.raw_name().to_string(),
+                    });
+                }
+                rel.set_input(d.parameters(), d.span())?;
+            }
+            None => {
+                return Err(ParseError::UndeclaredInDirective {
+                    span: d.span(),
+                    kind: DirectiveKind::Input,
+                    name: d.relation_name().to_string(),
+                });
+            }
         }
-        relation.set_input(d.parameters(), d.span())?;
     }
-    for (d, target) in output_directives.iter().zip(output_targets) {
-        relations[target].set_output(d.parameters(), d.span())?;
+    for d in output_directives {
+        match relations.iter_mut().find(|r| r.name() == d.relation_name()) {
+            Some(rel) => rel.set_output(d.parameters(), d.span())?,
+            None => {
+                return Err(ParseError::UndeclaredInDirective {
+                    span: d.span(),
+                    kind: DirectiveKind::Output,
+                    name: d.relation_name().to_string(),
+                });
+            }
+        }
     }
-    for target in printsize_targets {
-        relations[target].set_printsize(true);
+    for d in printsize_directives {
+        match relations.iter_mut().find(|r| r.name() == d.relation_name()) {
+            Some(rel) => rel.set_printsize(true),
+            None => {
+                return Err(ParseError::UndeclaredInDirective {
+                    span: d.span(),
+                    kind: DirectiveKind::PrintSize,
+                    name: d.relation_name().to_string(),
+                });
+            }
+        }
     }
     Ok(())
-}
-
-/// Returns the position of the relation a directive of `kind` names, given
-/// each declared relation's position by canonical name.
-///
-/// Errors with [`ParseError::UndeclaredInDirective`], labeled at `span`, if
-/// no relation is declared under `name`.
-fn target(
-    positions: &HashMap<&str, usize>,
-    kind: DirectiveKind,
-    name: &str,
-    span: Span,
-) -> Result<usize, ParseError> {
-    positions
-        .get(name)
-        .copied()
-        .ok_or_else(|| ParseError::UndeclaredInDirective {
-            span,
-            kind,
-            name: name.to_string(),
-        })
 }
 
 /// Rejects a relation name repeated within one directive kind, reporting the
