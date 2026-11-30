@@ -13,7 +13,6 @@ use crate::ast::FlowLogRule;
 use crate::declaration::CompDecl;
 use crate::declaration::InitDecl;
 use crate::declaration::RawItem;
-use crate::declaration::RawTypeOp;
 use crate::declaration::Relation;
 use crate::declaration::SuperRef;
 use crate::error::ParseError;
@@ -109,8 +108,8 @@ impl Assembler {
                 RawItem::Decl(relation) => {
                     local_decls.insert(relation.name().to_string());
                 }
-                RawItem::TypeAlias { name, .. } => {
-                    local_types.insert(name.to_lowercase());
+                RawItem::Type(decl) => {
+                    local_types.insert(decl.name().to_lowercase());
                 }
                 RawItem::Init(j) => {
                     nested_inits.insert(j.instance.to_lowercase());
@@ -183,39 +182,15 @@ impl Assembler {
             }
         }
         for item in body {
-            if let RawItem::TypeAlias {
-                name,
-                op,
-                parent,
-                span,
-            } = item
-            {
-                let prefixed = qualify(scope.prefix, name);
-                match op {
-                    RawTypeOp::Alias => {
-                        let resolved = resolve_qualified(parent, *span, scope, false)?;
-                        self.type_registry
-                            .register_alias(&prefixed, &resolved, *span)?;
-                    }
-                    RawTypeOp::Subtype => {
-                        let resolved = resolve_qualified(parent, *span, scope, false)?;
-                        self.type_registry
-                            .register_subtype(&prefixed, &resolved, *span)?;
-                    }
-                    RawTypeOp::Tuple(fields) => {
-                        let resolved_fields = fields
-                            .iter()
-                            .map(|(fname, ftype)| {
-                                Ok::<_, ParseError>((
-                                    fname.clone(),
-                                    resolve_qualified(ftype, *span, scope, false)?,
-                                ))
-                            })
-                            .collect::<Result<Vec<_>, _>>()?;
-                        self.type_registry
-                            .register_tuple(&prefixed, &resolved_fields, *span)?;
-                    }
-                };
+            if let RawItem::Type(decl) = item {
+                let mut decl = decl.clone();
+                decl.set_name(qualify(scope.prefix, decl.name()));
+                let span = decl.span();
+                for type_name in decl.type_names_mut() {
+                    *type_name =
+                        resolve_qualified(type_name, span, scope, /* strict */ false)?;
+                }
+                self.type_registry.register(&decl)?;
             }
         }
         Ok(())
@@ -272,7 +247,7 @@ impl Assembler {
                     directive.set_relation_name(target);
                     self.printsize_directives.push(directive);
                 }
-                RawItem::TypeAlias { .. }
+                RawItem::Type(_)
                 | RawItem::Init(_)
                 | RawItem::Comp(_)
                 | RawItem::Override { .. } => {}
@@ -426,7 +401,7 @@ fn decl_map(items: &[RawItem]) -> HashMap<&str, &Relation> {
         .iter()
         .filter_map(|item| match item {
             RawItem::Decl(relation) => Some((relation.name(), relation)),
-            RawItem::TypeAlias { .. }
+            RawItem::Type(_)
             | RawItem::Rule(_)
             | RawItem::Fact(_)
             | RawItem::Input(_)
@@ -447,7 +422,7 @@ fn is_overridden_rule_or_fact(item: &RawItem, overrides: &HashMap<String, (Span,
     let head_name = match item {
         RawItem::Rule(r) | RawItem::Fact(r) => r.head().name(),
         RawItem::Decl(_)
-        | RawItem::TypeAlias { .. }
+        | RawItem::Type(_)
         | RawItem::Input(_)
         | RawItem::Output(_)
         | RawItem::Printsize(_)
@@ -469,17 +444,12 @@ fn apply_type_env_to_item(item: RawItem, env: &HashMap<String, String>) -> RawIt
             }
             RawItem::Decl(relation)
         }
-        RawItem::TypeAlias {
-            name,
-            op,
-            parent,
-            span,
-        } => RawItem::TypeAlias {
-            name,
-            op,
-            parent: apply_type_env(env, &parent),
-            span,
-        },
+        RawItem::Type(mut decl) => {
+            for type_name in decl.type_names_mut() {
+                *type_name = apply_type_env(env, type_name);
+            }
+            RawItem::Type(decl)
+        }
         RawItem::Init(init) => RawItem::Init(resolve_init(init, env)),
         other @ (RawItem::Rule(_)
         | RawItem::Fact(_)
@@ -651,6 +621,7 @@ const INLINER_SEP: &str = "\u{b7}";
 #[cfg(test)]
 mod tests {
     use flowlog_common::FileId;
+    use rstest::rstest;
 
     use super::*;
     use crate::DataType;
@@ -768,6 +739,32 @@ mod tests {
         assert_eq!(
             find_relation(&program, "both\u{b7}b").data_type(),
             vec![DataType::Int32]
+        );
+    }
+
+    /// A supertype's type argument reaches every form of `.type` in the
+    /// inherited body.
+    // Cases: inherited `.type`, the type of a column declared with it.
+    #[rstest]
+    #[case::alias(".type Member = T", DataType::Int32)]
+    #[case::subtype(".type Member <: T", DataType::Int32)]
+    #[case::tuple(
+        ".type Member = (x: T)",
+        DataType::FixedTuple(vec![DataType::Int32])
+    )]
+    fn an_inherited_type_decl_sees_the_supertype_argument(
+        #[case] type_decl: &str,
+        #[case] column: DataType,
+    ) {
+        let src = format!(
+            ".comp Base<T> {{ {type_decl} .decl R(m: Member) }}
+             .comp Derived : Base<number> {{ .decl Out(x: number) .output Out }}
+             .init d = Derived"
+        );
+        let program = assembled(&src).expect("assembles");
+        assert_eq!(
+            find_relation(&program, "d\u{b7}r").data_type(),
+            vec![column]
         );
     }
 

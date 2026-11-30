@@ -70,8 +70,8 @@ pub fn rule(source: &str) -> FlowLogRule {
 /// The single pest `Pair` from parsing `src` starting at grammar `start_rule`.
 ///
 /// The low-level entry for functions that consume a `Pair` directly (e.g.
-/// `split_type_alias`), so their error paths can be tested at the function
-/// level. `parse_node` builds on this.
+/// `FlowLogRule::expand_from_parsed_rule`), so their error paths can be
+/// tested at the function level. `parse_node` builds on this.
 #[cfg(test)]
 pub(crate) fn parse_pair(start_rule: Rule, src: &str) -> Pair<'_, Rule> {
     FlowLogParser::parse(start_rule, src)

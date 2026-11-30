@@ -1,65 +1,101 @@
-//! Raw parsing of `.type` declarations.
+//! A `.type` declaration as written.
 //!
-//! [`split_type_alias`] lowers a `type_alias_decl` node to its
-//! `(name, op, parent)` parts, with [`RawTypeOp`] distinguishing the
-//! alias (`=`), subtype (`<:`), and tuple forms. Referenced type names
-//! stay as source strings for [`crate::types::TypeRegistry`] to resolve.
+//! [`TypeDecl`] names the types it refers to without looking them up;
+//! [`crate::types::TypeRegistry::register`] resolves them.
 
 use flowlog_common::Span;
 
+use crate::Lexeme;
 use crate::Node;
 use crate::Rule;
 use crate::error::ParseError;
 use crate::error::grammar_bug;
 
-/// `.type` operator: `=` (alias), `<:` (subtype), or a tuple declaration.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum RawTypeOp {
-    Alias,
-    Subtype,
-    /// A tuple `.type`, as `(field_name, field_type_source)` pairs.
-    Tuple(Vec<(String, String)>),
+// =============================================================================
+// TypeDecl
+// =============================================================================
+
+/// One `.type` declaration.
+#[derive(Debug, Clone)]
+pub(crate) struct TypeDecl {
+    name: String,
+    kind: TypeDeclKind,
+    span: Span,
 }
 
-/// Split a `type_alias_decl` node into `(name, op, parent, span)`.
-pub(crate) fn split_type_alias(
-    node: Node,
-) -> Result<(String, RawTypeOp, String, Span), ParseError> {
-    debug_assert_eq!(node.rule(), Rule::type_alias_decl);
-    let span = node.span();
-    let mut children = node.children();
-
-    let name = children.next_any("name")?.text().to_string();
-    let op_inner = children
-        .next_any("operator")?
-        .children()
-        .next_any("inner op")?;
-    let rhs = children.next_any("RHS type")?;
-    // `children()` consumes `rhs` below, so read its surface text (the
-    // alias/subtype parent name) before walking into it.
-    let parent = rhs.text().trim().to_string();
-
-    // A tuple RHS (`( f0: T0, ... )`) is its own kind of `.type`. It must be
-    // defined with `=`: tuples cannot be subtyped.
-    if let Some(tuple_type) = rhs.children().take_if(Rule::tuple_type) {
-        if op_inner.rule() != Rule::alias_op {
-            return Err(ParseError::TupleSubtypeDecl { span, name });
-        }
-        let fields = parse_tuple_fields(tuple_type)?;
-        return Ok((name, RawTypeOp::Tuple(fields), String::new(), span));
+impl TypeDecl {
+    /// The declared type's name as written.
+    #[must_use]
+    #[inline]
+    pub(crate) fn name(&self) -> &str {
+        &self.name
     }
 
-    let op = match op_inner.rule() {
-        Rule::subtype_op => RawTypeOp::Subtype,
-        Rule::alias_op => RawTypeOp::Alias,
-        other => return Err(grammar_bug(format!("unexpected type op: {other:?}"))),
-    };
-    Ok((name, op, parent, span))
+    #[must_use]
+    #[inline]
+    pub(crate) fn kind(&self) -> &TypeDeclKind {
+        &self.kind
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn span(&self) -> Span {
+        self.span
+    }
+
+    pub(crate) fn set_name(&mut self, name: String) {
+        self.name = name;
+    }
+
+    /// The name of every type this declaration refers to: the parent of
+    /// an alias or subtype, or each field type of a tuple.
+    pub(crate) fn type_names_mut(&mut self) -> Vec<&mut String> {
+        match &mut self.kind {
+            TypeDeclKind::Alias(parent) | TypeDeclKind::Subtype(parent) => vec![parent],
+            TypeDeclKind::Tuple(fields) => fields
+                .iter_mut()
+                .map(|(_, field_type)| field_type)
+                .collect(),
+        }
+    }
 }
 
-/// Parse a `tuple_type` node into the field pairs of a [`RawTypeOp::Tuple`].
-/// Field types are kept as source strings and resolved (and recursion-checked)
-/// by [`crate::types::TypeRegistry::register_tuple`].
+impl Lexeme for TypeDecl {
+    fn from_parsed_rule(node: Node) -> Result<Self, ParseError> {
+        debug_assert_eq!(node.rule(), Rule::type_alias_decl);
+        let span = node.span();
+        let mut children = node.children();
+
+        let name = children.next_any("name")?.text().to_string();
+        let op = children
+            .next_any("operator")?
+            .children()
+            .next_any("inner op")?
+            .rule();
+        let rhs = children.next_any("RHS type")?;
+        // `children()` consumes `rhs` below, so read its text first. It is
+        // the parent's name unless the right side is a tuple.
+        let rhs_text = rhs.text().trim().to_string();
+
+        let kind = if let Some(tuple_type) = rhs.children().take_if(Rule::tuple_type) {
+            // A tuple cannot be subtyped, so it must be defined with `=`.
+            if op != Rule::alias_op {
+                return Err(ParseError::TupleSubtypeDecl { span, name });
+            }
+            TypeDeclKind::Tuple(parse_tuple_fields(tuple_type)?)
+        } else {
+            match op {
+                Rule::alias_op => TypeDeclKind::Alias(rhs_text),
+                Rule::subtype_op => TypeDeclKind::Subtype(rhs_text),
+                other => return Err(grammar_bug(format!("unexpected type op: {other:?}"))),
+            }
+        };
+        Ok(Self { name, kind, span })
+    }
+}
+
+/// Parse a `tuple_type` node into the field pairs of a
+/// [`TypeDeclKind::Tuple`].
 fn parse_tuple_fields(tuple_type: Node) -> Result<Vec<(String, String)>, ParseError> {
     debug_assert_eq!(tuple_type.rule(), Rule::tuple_type);
     let mut fields = Vec::new();
@@ -77,6 +113,26 @@ fn parse_tuple_fields(tuple_type: Node) -> Result<Vec<(String, String)>, ParseEr
     }
     Ok(fields)
 }
+
+// =============================================================================
+// TypeDeclKind
+// =============================================================================
+
+/// The form of a `.type` declaration, holding each type it refers to by
+/// the name written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TypeDeclKind {
+    /// `.type X = Parent`.
+    Alias(String),
+    /// `.type X <: Parent`.
+    Subtype(String),
+    /// `.type X = (f0: T0, ...)`, as `(field_name, field_type)` pairs.
+    Tuple(Vec<(String, String)>),
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
 
 #[cfg(test)]
 mod tests {
@@ -120,70 +176,67 @@ mod tests {
         }
     }
 
-    fn node(src: &str) -> Node<'_> {
-        Node::new(parse_pair(Rule::type_alias_decl, src), FileId::new(0))
+    fn type_decl(src: &str) -> Result<TypeDecl, ParseError> {
+        Node::new(parse_pair(Rule::type_alias_decl, src), FileId::new(0)).lower()
     }
 
-    /// The scalar (non-tuple) forms carry the name and the parent type name,
-    /// with the operator mapped to its [`RawTypeOp`]: `=` to `Alias`, `<:` to
-    /// `Subtype`.
-    #[test]
-    fn split_type_alias_reads_scalar_alias_and_subtype() {
-        let (name, op, parent, _) = split_type_alias(node(".type Money = number")).unwrap();
-        assert_eq!(
-            (name, op, parent),
-            ("Money".to_string(), RawTypeOp::Alias, "number".to_string())
-        );
-
-        let (name, op, parent, _) = split_type_alias(node(".type UserId <: number")).unwrap();
-        assert_eq!(
-            (name, op, parent),
-            (
-                "UserId".to_string(),
-                RawTypeOp::Subtype,
-                "number".to_string()
-            )
-        );
+    fn fields(pairs: &[(&str, &str)]) -> TypeDeclKind {
+        TypeDeclKind::Tuple(
+            pairs
+                .iter()
+                .map(|&(name, ty)| (name.to_string(), ty.to_string()))
+                .collect(),
+        )
     }
 
-    /// The `=` (alias) form on a tuple RHS is accepted and carries its fields.
-    /// A tuple has no parent type, so `parent` comes back empty.
-    #[test]
-    fn split_type_alias_accepts_tuple_with_alias_op() {
-        let (name, op, parent, _span) =
-            split_type_alias(node(".type Pair = (a: symbol, b: number)")).unwrap();
-        assert_eq!(name, "Pair");
-        assert_eq!(parent, "");
-        assert_eq!(
-            op,
-            RawTypeOp::Tuple(vec![
-                ("a".to_string(), "symbol".to_string()),
-                ("b".to_string(), "number".to_string()),
-            ])
-        );
+    // Cases: source, declared name, kind.
+    #[rstest]
+    #[case::alias(".type Money = number", "Money", TypeDeclKind::Alias("number".to_string()))]
+    #[case::subtype(
+        ".type UserId <: number",
+        "UserId",
+        TypeDeclKind::Subtype("number".to_string())
+    )]
+    #[case::tuple(
+        ".type Pair = (a: symbol, b: number)",
+        "Pair",
+        fields(&[("a", "symbol"), ("b", "number")])
+    )]
+    #[case::question_mark_fields(
+        ".type Pair = (?var: symbol, ?as: number)",
+        "Pair",
+        fields(&[("?var", "symbol"), ("?as", "number")])
+    )]
+    fn type_decl_lowers_each_form(
+        #[case] source: &str,
+        #[case] name: &str,
+        #[case] kind: TypeDeclKind,
+    ) {
+        let decl = type_decl(source).unwrap();
+        assert_eq!((decl.name(), decl.kind()), (name, &kind));
     }
 
     #[test]
-    fn tuple_fields_preserve_question_mark_prefixes() {
-        let (_, op, ..) =
-            split_type_alias(node(".type Pair = (?var: symbol, ?as: number)")).unwrap();
-        assert_eq!(
-            op,
-            RawTypeOp::Tuple(vec![
-                ("?var".to_string(), "symbol".to_string()),
-                ("?as".to_string(), "number".to_string()),
-            ])
-        );
-    }
-
-    /// `split_type_alias` rejects `<:` (subtype) on a tuple RHS: a tuple must
-    /// be defined with `=`. Tested at the producing function, not through a
-    /// whole-program parse.
-    #[test]
-    fn split_type_alias_rejects_subtype_op_on_tuple() {
+    fn a_tuple_declared_with_the_subtype_operator_is_rejected() {
         assert_err!(
-            split_type_alias(node(".type Pair <: (a: symbol, b: symbol)")),
+            type_decl(".type Pair <: (a: symbol, b: symbol)"),
             ParseError::TupleSubtypeDecl { .. }
         );
+    }
+
+    // Cases: source, kind after `!` is appended to each type name.
+    #[rstest]
+    #[case::alias(".type A = T", TypeDeclKind::Alias("T!".to_string()))]
+    #[case::subtype(".type A <: T", TypeDeclKind::Subtype("T!".to_string()))]
+    #[case::tuple(".type A = (x: T, y: U)", fields(&[("x", "T!"), ("y", "U!")]))]
+    fn type_names_mut_reaches_every_referenced_type(
+        #[case] source: &str,
+        #[case] expected: TypeDeclKind,
+    ) {
+        let mut decl = type_decl(source).unwrap();
+        for type_name in decl.type_names_mut() {
+            type_name.push('!');
+        }
+        assert_eq!(decl.kind(), &expected);
     }
 }
