@@ -12,6 +12,8 @@ mod scope;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+use flowlog_common::MAX_INSTANTIATION_DEPTH;
+
 use self::inherit::find_component;
 use self::inherit::flatten;
 use self::inherit::lineage;
@@ -41,9 +43,10 @@ use crate::error::ParseError;
 /// nested in the component joins `components` under its instance's prefix.
 ///
 /// Errors if the instance or one nested in it names an unknown component
-/// or gives it the wrong number of type arguments, if a component
-/// inherits from itself or misuses `.override`, or if a rule or directive
-/// refers to a relation through a name that is no instance.
+/// or gives it the wrong number of type arguments, if instances nest more
+/// than [`MAX_INSTANTIATION_DEPTH`] deep, if a component inherits from
+/// itself or misuses `.override`, or if a rule or directive refers to a
+/// relation through a name that is no instance.
 pub(super) fn expand(
     init: InitDecl,
     components: &mut HashMap<String, CompDecl>,
@@ -61,6 +64,7 @@ pub(super) fn expand(
         nested_inits: &no_names,
         enclosing_instances: instances,
         enclosing_decls: &no_decls,
+        depth: 0,
     };
     let mut items = Vec::new();
     expand_instance(&top_level, init, components, &mut items)?;
@@ -75,6 +79,13 @@ fn expand_instance(
     components: &mut HashMap<String, CompDecl>,
     items: &mut Vec<Item>,
 ) -> Result<(), ParseError> {
+    let depth = parent.depth + 1;
+    if depth > MAX_INSTANTIATION_DEPTH {
+        return Err(ParseError::InstantiationTooDeep {
+            span: init.span,
+            name: init.comp,
+        });
+    }
     let prefix = qualify(parent.prefix, &init.instance);
     let comp = find_component(components, &init.comp, init.args.len(), init.span)?.clone();
     let env: HashMap<String, String> = comp.type_params.iter().cloned().zip(init.args).collect();
@@ -132,6 +143,7 @@ fn expand_instance(
         nested_inits: &nested_inits,
         enclosing_instances: &enclosing_instances,
         enclosing_decls: &enclosing_decls,
+        depth,
     };
     let body = flatten(&comp, &scope, components)?;
 
@@ -225,9 +237,13 @@ fn qualify_members(
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
+    use super::*;
     use crate::DataType;
     use crate::Lattice;
     use crate::Program;
+    use crate::assert_err;
     use crate::declaration::Relation;
     use crate::test_harness::assembled;
 
@@ -256,6 +272,72 @@ mod tests {
         let program = assembled(src).expect("assembles");
         assert_eq!(
             find_relation(&program, "w\u{b7}c\u{b7}r").data_type(),
+            vec![DataType::Int32]
+        );
+    }
+
+    /// A chain of `depth` components, each instantiating the next, and an
+    /// `.init` of the first.
+    fn nested(depth: usize) -> String {
+        let mut src = String::new();
+        for level in 1..depth {
+            src.push_str(&format!(
+                ".comp C{level} {{ .init next = C{} }}\n",
+                level + 1
+            ));
+        }
+        src.push_str(&format!(
+            ".comp C{depth} {{ .decl R(x: number) .output R }}\n"
+        ));
+        src.push_str(".init c = C1\n");
+        src
+    }
+
+    #[test]
+    fn instances_may_nest_up_to_the_limit() {
+        assembled(&nested(100)).expect("assembles");
+    }
+
+    #[test]
+    fn instances_nested_past_the_limit_are_rejected() {
+        assert_err!(
+            assembled(&nested(101)),
+            ParseError::InstantiationTooDeep { .. }
+        );
+    }
+
+    /// A component that instantiates itself would expand without end, so
+    /// it runs into the limit however it comes back to itself.
+    // Cases: the components, the `.init` that starts the expansion.
+    #[rstest]
+    #[case::directly(".comp Loop { .init next = Loop }", ".init l = Loop")]
+    #[case::through_another_component(
+        ".comp A { .init b = B } .comp B { .init a = A }",
+        ".init a = A"
+    )]
+    #[case::with_arguments_that_differ_each_time(
+        ".comp B<T> { .init next = C<T> } .comp C<X> : B<Mine> { .type Mine = X }",
+        ".init c = C<number>"
+    )]
+    fn a_component_that_instantiates_itself_is_rejected(#[case] comps: &str, #[case] init: &str) {
+        assert_err!(
+            assembled(&format!("{comps}\n{init}")),
+            ParseError::InstantiationTooDeep { .. }
+        );
+    }
+
+    /// A component may instantiate itself when that comes to an end: `w`
+    /// is a `W<W, Leaf>`, `w.c` a `W<Leaf, Leaf>`, and `w.c.c` a `Leaf`.
+    #[test]
+    fn a_component_instantiating_itself_to_an_end_is_accepted() {
+        let src = "
+            .comp Leaf<A, B> { .decl R(x: number) .output R }
+            .comp W<C, D> { .init c = C<D, D> }
+            .init w = W<W, Leaf>
+        ";
+        let program = assembled(src).expect("assembles");
+        assert_eq!(
+            find_relation(&program, "w\u{b7}c\u{b7}c\u{b7}r").data_type(),
             vec![DataType::Int32]
         );
     }

@@ -12,3 +12,15 @@
 // more programs. The widest shape `for_each_row!` lists in flowlog-runtime's
 // `row` module must match it; a test there checks that.
 pub const MAX_ROW_WIDTH: usize = 64;
+
+/// How deep component instances may nest: an `.init` in the body of an
+/// instance in the body of another, and so on. A deeper one is refused
+/// with a diagnostic.
+// A component that instantiates itself would expand without end, and its
+// type arguments can differ at every step, so no check for a repeat
+// catches every case; a limit does. 100 is Souffle's limit. Programs nest
+// a few instances deep (DOOP nests two), and flowlog-parser's expansion,
+// in a debug build on a 2 MiB thread, overflows the stack somewhere past
+// 350. Raising the limit toward that turns the diagnostic back into a
+// crash.
+pub const MAX_INSTANTIATION_DEPTH: usize = 100;

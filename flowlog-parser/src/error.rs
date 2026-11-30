@@ -22,6 +22,7 @@ use flowlog_common::BUG_URL;
 use flowlog_common::Diagnostic;
 use flowlog_common::FileId;
 use flowlog_common::InternalError;
+use flowlog_common::MAX_INSTANTIATION_DEPTH;
 use flowlog_common::MAX_ROW_WIDTH;
 use flowlog_common::Span;
 use flowlog_common::labels;
@@ -307,6 +308,12 @@ pub enum ParseError {
     /// `.comp A : B { ... }` where the inheritance chain cycles back to `A`.
     #[error("circular component inheritance involving `{name}`")]
     CircularInheritance { span: Span, name: String },
+
+    /// An `.init` nested more than [`MAX_INSTANTIATION_DEPTH`] instances
+    /// deep. A component that instantiates itself, directly or through
+    /// others, would expand without end and stops here.
+    #[error("component instances are nested more than {MAX_INSTANTIATION_DEPTH} deep")]
+    InstantiationTooDeep { span: Span, name: String },
 
     /// `.init c = Foo<...>` passes a different number of type arguments
     /// than `Foo`'s `.comp` declaration accepts.
@@ -841,6 +848,12 @@ impl Diagnostic for ParseError {
                 .with_labels(primary_only(*span))
                 .with_notes(vec![format!(
                     "declare `{name}` with a `.comp {name} {{ ... }}` block"
+                )]),
+
+            ParseError::InstantiationTooDeep { span, name } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![format!(
+                    "this `.init` of `{name}` is reached through a chain of nested `.init`s; a component that instantiates itself, directly or through others, never stops expanding"
                 )]),
 
             ParseError::CircularInheritance { span, name } => base

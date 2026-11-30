@@ -22,6 +22,7 @@ pub use fmt::SECTION_BAR;
 pub use fmt::SUBSECTION_BAR;
 pub use fmt::pretty_print;
 pub use hash::compute_fp;
+pub use limits::MAX_INSTANTIATION_DEPTH;
 pub use limits::MAX_ROW_WIDTH;
 pub use source::FileId;
 pub use source::SourceMap;
