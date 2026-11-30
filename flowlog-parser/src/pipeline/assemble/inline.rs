@@ -1,5 +1,6 @@
 //! Component expansion, inheritance, and scoped name resolution. Member types
-//! register under instance-qualified names in the shared [`TypeRegistry`].
+//! register under instance-qualified names in the shared
+//! [`TypeRegistry`](crate::TypeRegistry).
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -514,7 +515,7 @@ fn apply_type_env(env: &HashMap<String, String>, s: &str) -> String {
 ///
 /// - **types** (`strict = false`): attribute types, alias / `.type`
 ///   parents. Lenient: an unrecognised name passes through to be
-///   resolved later by the global [`TypeRegistry`].
+///   resolved later by the global [`TypeRegistry`](crate::TypeRegistry).
 /// - **relations** (`strict = true`): rule heads, body atoms, directive
 ///   targets. A dotted ref whose head is not a nested-init is rejected
 ///   with [`ParseError::UnresolvedQualifiedRef`].

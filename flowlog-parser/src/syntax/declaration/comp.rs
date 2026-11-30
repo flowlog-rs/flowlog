@@ -1,7 +1,7 @@
 //! Raw AST for `.comp` / `.init`. Names stay as strings (no
-//! [`TypeRegistry`] lookups) because comp bodies can reference
-//! unbound type parameters; the inliner resolves them. Inlined and
-//! discarded before typechecking; see [`crate::pipeline::inline`].
+//! [`TypeRegistry`](crate::TypeRegistry) lookups) because comp bodies can
+//! reference unbound type parameters; the inliner resolves them. Inlined
+//! and discarded before typechecking; see `pipeline::assemble::inline`.
 
 use flowlog_common::Span;
 
