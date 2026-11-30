@@ -37,6 +37,8 @@ pub(super) struct Scope<'a> {
     /// How many instances this scope is nested in, itself included; 0 at
     /// top level.
     pub(super) depth: usize,
+    /// The top-level `.init` whose expansion this scope is part of.
+    pub(super) root: Span,
 }
 
 /// Returns `name` as a member of `prefix`: `prefix.name`, or `name` itself
@@ -236,6 +238,7 @@ mod tests {
             enclosing_instances: &enclosing_instances,
             enclosing_decls: &enclosing_decls,
             depth: 2,
+            root: Span::DUMMY,
         })
     }
 

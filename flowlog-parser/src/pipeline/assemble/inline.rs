@@ -65,6 +65,7 @@ pub(super) fn expand(
         enclosing_instances: instances,
         enclosing_decls: &no_decls,
         depth: 0,
+        root: init.span,
     };
     let mut items = Vec::new();
     expand_instance(&top_level, init, components, &mut items)?;
@@ -83,6 +84,7 @@ fn expand_instance(
     if depth > MAX_INSTANTIATION_DEPTH {
         return Err(ParseError::InstantiationTooDeep {
             span: init.span,
+            root: parent.root,
             name: init.comp,
         });
     }
@@ -144,6 +146,7 @@ fn expand_instance(
         enclosing_instances: &enclosing_instances,
         enclosing_decls: &enclosing_decls,
         depth,
+        root: parent.root,
     };
     let body = flatten(&comp, &scope, components)?;
 
@@ -304,6 +307,20 @@ mod tests {
             assembled(&nested(101)),
             ParseError::InstantiationTooDeep { .. }
         );
+    }
+
+    /// The `.init` that goes past the limit sits in a component's body,
+    /// which every instance shares, so the error also carries the
+    /// top-level `.init` the expansion started from.
+    #[test]
+    fn an_instance_nested_too_deep_names_the_top_level_init_it_came_from() {
+        let src = ".comp Loop { .init next = Loop }\n.init a = Loop\n.init b = Loop";
+        let Err(ParseError::InstantiationTooDeep { span, root, .. }) = assembled(src) else {
+            panic!("`Loop` instantiates itself");
+        };
+        // Byte offsets at which `.init next = Loop` and `.init a = Loop`
+        // start.
+        assert_eq!((span.start(), root.start()), (13, 33));
     }
 
     /// A component that instantiates itself would expand without end, so

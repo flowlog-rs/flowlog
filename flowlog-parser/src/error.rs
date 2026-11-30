@@ -85,9 +85,10 @@ fn builtin_param_types(op: BuiltinOperator, index: usize, scalars: &[DataType]) 
     types.join(" | ")
 }
 
-/// Build the `[primary, secondary]` label pair for a "duplicate X, first
-/// declared at Y" style diagnostic. Dummy spans (no source position) drop
-/// out instead of pointing at a bogus file.
+/// Build the `[primary, secondary]` label pair for a diagnostic that
+/// points at two sites, such as "duplicate X, first declared at Y". Dummy
+/// spans (no source position) drop out instead of pointing at a bogus
+/// file.
 fn dup_labels(span: Span, prior: Span, here: &str, first: &str) -> Vec<Label<FileId>> {
     [
         primary_label(span).map(|l| l.with_message(here)),
@@ -314,7 +315,11 @@ pub enum ParseError {
     /// directly or through others, with nothing to end the expansion; a
     /// chain that would end past the limit is refused the same way.
     #[error("component instances are nested more than {MAX_INSTANTIATION_DEPTH} deep")]
-    InstantiationTooDeep { span: Span, name: String },
+    InstantiationTooDeep {
+        span: Span,
+        root: Span,
+        name: String,
+    },
 
     /// `.init c = Foo<...>` passes a different number of type arguments
     /// than `Foo`'s `.comp` declaration accepts.
@@ -851,8 +856,13 @@ impl Diagnostic for ParseError {
                     "declare `{name}` with a `.comp {name} {{ ... }}` block"
                 )]),
 
-            ParseError::InstantiationTooDeep { span, name } => base
-                .with_labels(primary_only(*span))
+            ParseError::InstantiationTooDeep { span, root, name } => base
+                .with_labels(dup_labels(
+                    *span,
+                    *root,
+                    "nested too deep here",
+                    "expansion starts at this `.init`",
+                ))
                 .with_notes(vec![format!(
                     "this `.init` of `{name}` is reached through a chain of nested `.init`s; if a component in the chain instantiates itself, directly or through others, with nothing to end it, break the cycle; otherwise nest fewer instances"
                 )]),
@@ -1529,6 +1539,25 @@ mod tests {
         assert!(out.contains("duplicate declaration"), "got: {out}");
         assert!(out.contains("redeclared here"), "got: {out}");
         assert!(out.contains("first declared here"), "got: {out}");
+    }
+
+    #[test]
+    fn instantiation_too_deep_labels_the_init_and_where_expansion_starts() {
+        let (sm, f) = make_sm_with(".comp Loop { .init next = Loop }\n.init a = Loop\n");
+        let out = render(
+            ParseError::InstantiationTooDeep {
+                span: Span::new(f, 13, 30),
+                root: Span::new(f, 33, 47),
+                name: "Loop".into(),
+            },
+            &sm,
+        );
+        assert!(out.contains("nested more than 100 deep"), "got: {out}");
+        assert!(out.contains("nested too deep here"), "got: {out}");
+        assert!(
+            out.contains("expansion starts at this `.init`"),
+            "got: {out}"
+        );
     }
 
     #[test]
