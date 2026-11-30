@@ -166,8 +166,7 @@ fn gen_run_body(
         worker_init,
         dataflow,
         has_loops,
-        step_loop,
-        publish,
+        step_and_publish,
         ..
     } = skeleton;
 
@@ -195,7 +194,6 @@ fn gen_run_body(
         #emitters
 
         ::flowlog_runtime::timely::execute(::flowlog_runtime::timely::Config::process(workers), {
-            let failure = failure.clone();
             #capture_loops
             #emitter_captures
 
@@ -211,16 +209,7 @@ fn gen_run_body(
                 inputs.apply_inline_all();
                 inputs.close_static();
 
-                #step_loop
-
-                // A loop that failed at its recursion limit, on any worker,
-                // has recorded it by now, its time drained: the results are
-                // wrong.
-                if failure.any() {
-                    return;
-                }
-
-                #publish
+                #step_and_publish
             }
         })
         .expect("timely::execute failed");

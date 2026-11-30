@@ -91,8 +91,8 @@ mod tests {
     use super::*;
     use crate::CompileOptions;
 
-    /// The `main` of `source` around a stub skeleton, whose step loop is
-    /// `skeleton_step_loop()`.
+    /// The `main` of `source` around a stub skeleton, whose
+    /// `step_and_publish` is `skeleton_step_and_publish()`.
     fn assemble(source: &str, has_loops: bool) -> String {
         let options = CompileOptions::new(
             "p.dl", None, None, None, None, None, /* check_only */ false,
@@ -105,8 +105,7 @@ mod tests {
             worker_init: TokenStream::new(),
             dataflow: TokenStream::new(),
             has_loops,
-            step_loop: quote! { skeleton_step_loop(); },
-            publish: TokenStream::new(),
+            step_and_publish: quote! { skeleton_step_and_publish(); },
         };
         compiler.assemble(&skeleton, &TokenStream::new())
     }
@@ -124,7 +123,7 @@ mod tests {
         let close = main
             .find("inputs.close_static()")
             .expect("closes the static inputs");
-        let step = main.find("skeleton_step_loop()").expect("steps");
+        let step = main.find("skeleton_step_and_publish()").expect("steps");
         assert!(close < step, "{main}");
     }
 
