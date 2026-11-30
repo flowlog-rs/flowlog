@@ -3,7 +3,7 @@
 //! beside a choice domain, attaches each directive to the relation it
 //! names, and rejects a rule, fact, or directive naming an undeclared
 //! relation. Also resolves each `as()` target type name against the type
-//! registry.
+//! registry, and replaces the `.` in an instance-qualified relation name.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -338,6 +338,47 @@ fn resolve_factor_casts(f: &mut Factor, registry: &TypeRegistry) -> Result<(), P
         Factor::TupleProj { tuple, .. } => resolve_arith_casts(tuple, registry),
     }
 }
+
+/// Replace the `.` in every dotted, inliner-produced relation name with
+/// [`INLINER_SEP`], across relation declarations, rule heads, body atoms, and
+/// facts.
+pub(super) fn normalize_dots(
+    relations: &mut [Relation],
+    rules: &mut [FlowLogRule],
+    raw_facts: &mut [FlowLogRule],
+) {
+    for rel in relations.iter_mut() {
+        if rel.name().contains('.') {
+            let renamed = rel.raw_name().replace('.', INLINER_SEP);
+            rel.set_name(renamed);
+        }
+    }
+    for rule in rules.iter_mut() {
+        normalize_rule_dots(rule);
+    }
+    for fact in raw_facts.iter_mut() {
+        normalize_rule_dots(fact);
+    }
+}
+
+fn normalize_rule_dots(rule: &mut FlowLogRule) {
+    let head = rule.head_mut();
+    if head.name().contains('.') {
+        head.set_name(head.name().replace('.', INLINER_SEP));
+    }
+    for a in rule.body_atoms_mut() {
+        if a.name().contains('.') {
+            a.set_name(a.name().replace('.', INLINER_SEP));
+        }
+    }
+}
+
+/// Separator for inliner-prefixed relation names, replacing the user's `.`
+/// (`c.holds` becomes `c\u{b7}holds`). `\u{b7}` (U+00B7) is in Unicode's
+/// XID_Continue, so the result stays a valid Rust 2021 identifier; the FlowLog
+/// grammar's `identifier` is ASCII-only, so it can never collide with a
+/// user-written name.
+const INLINER_SEP: &str = "\u{b7}";
 
 #[cfg(test)]
 mod tests {

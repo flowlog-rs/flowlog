@@ -9,15 +9,11 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use flowlog_common::FileId;
 use flowlog_common::MAX_ROW_WIDTH;
 use flowlog_common::Span;
-use pest::iterators::Pair;
 
 use super::DataType;
 use super::data_type::PRIM_NAMES;
-use crate::Node;
-use crate::Rule;
 use crate::declaration::TypeDecl;
 use crate::declaration::TypeDeclKind;
 use crate::error::ParseError;
@@ -115,29 +111,9 @@ impl TypeRegistry {
         PRIM_NAMES.iter().position(|(p, _)| p == &dt).map(TypeId)
     }
 
-    /// Build the registry for a program: register every top-level `.type`
-    /// declaration in `parsed_rule`. Define-before-use: a `.type` may reference
-    /// only primitives or types declared earlier in source, so a cycle
-    /// (including `.type X = X`) surfaces as `UnknownTypeParent`.
-    ///
-    /// `.type` declarations inside `.comp` bodies are skipped: the inliner
-    /// registers per-instance prefixed types during expansion.
-    pub(crate) fn from_type_declarations(
-        parsed_rule: Pair<Rule>,
-        file: FileId,
-    ) -> Result<Self, ParseError> {
-        let mut registry = Self::new();
-        for node in parsed_rule.into_inner() {
-            if node.as_rule() != Rule::type_alias_decl {
-                continue;
-            }
-            let decl: TypeDecl = Node::new(node, file).lower()?;
-            registry.register(&decl)?;
-        }
-        Ok(registry)
-    }
-
-    /// Registers one `.type` declaration.
+    /// Registers one `.type` declaration. It may refer only to a built-in
+    /// type or one registered before it, so a cycle (including
+    /// `.type X = X`) is an unknown parent.
     pub(crate) fn register(&mut self, decl: &TypeDecl) -> Result<(), ParseError> {
         let (name, span) = (decl.name(), decl.span());
         match decl.kind() {
