@@ -11,6 +11,7 @@ mod recursive;
 
 use std::mem;
 
+use flowlog_planner::planner::Collection;
 use flowlog_planner::planner::StratumPlanner;
 use flowlog_planner::planner::Transformation;
 use flowlog_profiler::PlanGraph;
@@ -21,8 +22,45 @@ use tracing::trace;
 
 use crate::Codegen;
 use crate::CodegenError;
+use crate::io::relation::loaded_types;
 
 impl Codegen {
+    /// Registers `collapse`'s physical row type from its relation's declared
+    /// column types before its binding or a feedback reader is generated.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error if `relation` has no declaration, or the
+    /// collapse does not hold each declared column exactly once as a row.
+    fn record_collapse_type(
+        &mut self,
+        relation: u64,
+        collapse: &Collection,
+    ) -> Result<(), CodegenError> {
+        let declaration = self
+            .program
+            .relation_by_fingerprint(relation)
+            .ok_or_else(|| {
+                CodegenError::internal(format!(
+                    "collapse 0x{:016x} has no declaration for relation 0x{relation:016x}",
+                    collapse.fingerprint(),
+                ))
+            })?;
+        let layout = collapse
+            .relation_layout(declaration.arity())
+            .ok_or_else(|| {
+                CodegenError::internal(format!(
+                    "collapse 0x{:016x} does not hold each column of relation `{}` exactly once",
+                    collapse.fingerprint(),
+                    declaration.raw_name(),
+                ))
+            })?;
+        let types = loaded_types(declaration, Some(&layout))?;
+        self.global_fp_to_type
+            .insert(collapse.fingerprint(), (Vec::new(), types));
+        Ok(())
+    }
+
     /// Returns the static part of every stratum of the plan, one fragment
     /// each, in evaluation order. A static step reads only static
     /// collections, so the fragments read nothing non-static.

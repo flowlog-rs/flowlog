@@ -162,6 +162,11 @@ impl Codegen {
 
         // Phase 2: feedback variables, after the entered bindings so that a
         // variable shadows the entered binding of its own relation.
+        // Their physical types must be known before the bodies can record
+        // the types of the contributors that will fill them.
+        for (&relation, binding) in stratum.relation_bindings() {
+            self.record_collapse_type(relation, binding.collapse())?;
+        }
         let variable_stmts = self.gen_variables(stratum, &mut recursion, &step, plan_graph)?;
 
         // Phase 3: the bodies, over the entered bindings and the variables.
@@ -509,6 +514,7 @@ impl Codegen {
 #[cfg(test)]
 mod tests {
     use flowlog_common::compute_fp;
+    use flowlog_parser::DataType;
     use flowlog_planner::planner::ProgramPlanner;
     use proc_macro2::Span;
 
@@ -628,5 +634,49 @@ mod tests {
         };
         assert_eq!(statements.len(), 1);
         assert_eq!(statements[0].to_string(), expected.to_string());
+    }
+
+    /// Plan mutation is private to the planner, so a materialized projection
+    /// supplies the reordered collapse directly at the type boundary.
+    #[test]
+    fn a_reordered_collapse_is_typed_before_its_contributors() {
+        let mut codegen = codegen(
+            ".decl R(a:int32,b:symbol,c:int64)\n.input R\n\
+             .decl S(c:int64,b:symbol,a:int32)\n.output S\n\
+             S(c,b,a) :- R(a,b,c).\n",
+        );
+        let plan = ProgramPlanner::from_program(&codegen.program, &mut None).unwrap();
+        let collapse = plan
+            .strata()
+            .iter()
+            .find_map(|stratum| stratum.relation_bindings().get(&compute_fp("s")))
+            .unwrap()
+            .input_contributors()
+            .first()
+            .unwrap();
+        let relation = compute_fp("r");
+
+        assert!(
+            !codegen
+                .global_fp_to_type
+                .contains_key(&collapse.fingerprint()),
+            "the projection has not been generated"
+        );
+        codegen.record_collapse_type(relation, collapse).unwrap();
+
+        assert_eq!(
+            codegen.find_global_type(collapse.fingerprint()).unwrap(),
+            &(
+                Vec::new(),
+                vec![DataType::Int64, DataType::String, DataType::Int32],
+            ),
+        );
+        assert_eq!(
+            codegen.find_global_type(relation).unwrap(),
+            &(
+                Vec::new(),
+                vec![DataType::Int32, DataType::String, DataType::Int64],
+            ),
+        );
     }
 }

@@ -131,7 +131,12 @@ fn infer_input_layouts(
             let loaded = Collection::from_relation(relation, relation.input_mutability());
             Ok((
                 relation.fingerprint(),
-                loaded.relation_layout(relation.arity())?,
+                loaded.relation_layout(relation.arity()).ok_or_else(|| {
+                    PlanError::internal(format!(
+                        "loaded input {loaded} does not hold each of its {} declared columns once",
+                        relation.arity(),
+                    ))
+                })?,
             ))
         })
         .collect()
@@ -176,7 +181,16 @@ fn infer_output_layouts(
         if declaration.has_output() {
             layouts.insert(
                 relation,
-                binding.output().relation_layout(declaration.arity())?,
+                binding
+                    .output()
+                    .relation_layout(declaration.arity())
+                    .ok_or_else(|| {
+                        PlanError::internal(format!(
+                            "bound output {} does not hold each of its {} declared columns once",
+                            binding.output(),
+                            declaration.arity(),
+                        ))
+                    })?,
             );
         }
     }
