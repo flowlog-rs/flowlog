@@ -833,6 +833,35 @@ mod tests {
         );
     }
 
+    /// A body's items are checked in the order written, so the first
+    /// one at fault is the one reported.
+    #[test]
+    fn the_first_failing_body_item_is_reported() {
+        let holder = |body: &str| {
+            let source = format!(".comp Holder {{ .decl R(x: symbol) {body} }}");
+            let comp = CompDecl::from_parsed_rule(Node::new(
+                parse_pair(Rule::comp_decl, &source),
+                FileId::new(0),
+            ))
+            .expect("comp parses");
+            HashMap::from([("Holder".to_string(), comp)])
+        };
+        assert_err!(
+            inline(
+                init("h", "Holder", &[]),
+                holder("R(x) :- cfg.X(x). .decl S(x: Missing)")
+            ),
+            ParseError::UnresolvedQualifiedRef { .. }
+        );
+        assert_err!(
+            inline(
+                init("h", "Holder", &[]),
+                holder(".decl S(x: Missing) R(x) :- cfg.X(x).")
+            ),
+            ParseError::UnknownAttributeType { .. }
+        );
+    }
+
     // --- `.override` validation (`validate_overrides`) ---
 
     fn raw_decl(name: &str, overridable: bool) -> RawItem {

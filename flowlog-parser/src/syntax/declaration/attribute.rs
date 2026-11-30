@@ -86,8 +86,8 @@ impl Lexeme for Lattice {
 /// One `name: type` column of a relation's schema.
 ///
 /// A column read from a `.decl` starts with its type as a name only, and
-/// is resolved once that name is looked up. Every column of a
-/// [`Relation`](super::Relation) is resolved.
+/// is resolved once that name is looked up. Every column of a relation
+/// in a [`Program`](crate::Program) is resolved.
 #[derive(Debug, Clone, Educe)]
 #[educe(PartialEq, Eq, Hash)]
 pub struct Attribute {
@@ -200,7 +200,7 @@ impl Attribute {
     pub fn data_type(&self) -> &DataType {
         self.primitive_type
             .as_ref()
-            .expect("a relation's columns are resolved when it is built")
+            .expect("a program's relations have their columns resolved")
     }
 
     /// # Panics
@@ -210,7 +210,7 @@ impl Attribute {
     #[inline]
     pub(crate) fn type_id(&self) -> TypeId {
         self.type_id
-            .expect("a relation's columns are resolved when it is built")
+            .expect("a program's relations have their columns resolved")
     }
 
     /// The merge of a lattice column; `None` for a plain one.
