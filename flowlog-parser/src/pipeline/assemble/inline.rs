@@ -13,9 +13,6 @@ use crate::ast::FlowLogRule;
 use crate::declaration::Attribute;
 use crate::declaration::CompDecl;
 use crate::declaration::InitDecl;
-use crate::declaration::InputDirective;
-use crate::declaration::OutputDirective;
-use crate::declaration::PrintSizeDirective;
 use crate::declaration::RawAttribute;
 use crate::declaration::RawItem;
 use crate::declaration::RawRelation;
@@ -68,24 +65,19 @@ impl Assembler {
                     .extend(FlowLogRule::expand_from_parsed_rule(pair, file)?);
             } else if node.rule() == Rule::init_decl {
                 let init = InitDecl::from_parsed_rule(node)?;
-                // Local directives see only this instance's subtree. References
-                // to other instances are deferred until all declarations exist.
-                let first_relation = self.relations.len();
-                self.inline_instance("", &global_instances, &HashMap::new(), init, first_relation)?;
+                self.inline_instance("", &global_instances, &HashMap::new(), init)?;
             }
         }
         Ok(())
     }
 
-    /// Expands an instance under its enclosing scope. `first_relation` marks
-    /// the top-level instance's relations and stays fixed in recursion.
+    /// Expands an instance under its enclosing scope.
     fn inline_instance(
         &mut self,
         parent_prefix: &str,
         enclosing: &HashMap<String, String>,
         enclosing_decls: &HashMap<String, String>,
         init: InitDecl,
-        first_relation: usize,
     ) -> Result<(), ParseError> {
         let prefix = qualify(parent_prefix, &init.instance);
         let instance = init.instance;
@@ -139,9 +131,9 @@ impl Assembler {
                 }
                 RawItem::Rule(_)
                 | RawItem::Fact(_)
-                | RawItem::Input { .. }
-                | RawItem::Output { .. }
-                | RawItem::Printsize { .. }
+                | RawItem::Input(_)
+                | RawItem::Output(_)
+                | RawItem::Printsize(_)
                 | RawItem::Override { .. } => {}
             }
         }
@@ -170,14 +162,8 @@ impl Assembler {
 
         // Register nested instances and member types before resolving attribute
         // types. Alias parents still follow declaration order.
-        self.collect_instance(
-            &body,
-            &scope,
-            &child_enclosing,
-            &child_enclosing_decls,
-            first_relation,
-        )?;
-        self.resolve_instance(body, &scope, first_relation)?;
+        self.collect_instance(&body, &scope, &child_enclosing, &child_enclosing_decls)?;
+        self.resolve_instance(body, &scope)?;
 
         Ok(())
     }
@@ -189,7 +175,6 @@ impl Assembler {
         scope: &Scope<'_>,
         child_enclosing: &HashMap<String, String>,
         child_enclosing_decls: &HashMap<String, String>,
-        first_relation: usize,
     ) -> Result<(), ParseError> {
         for item in body {
             if let RawItem::Init(nested) = item {
@@ -198,7 +183,6 @@ impl Assembler {
                     child_enclosing,
                     child_enclosing_decls,
                     resolve_init(nested.clone(), scope.env),
-                    first_relation,
                 )?;
             }
         }
@@ -242,12 +226,11 @@ impl Assembler {
     }
 
     /// Resolves relations and references against the registered member types.
-    /// Directives outside the top-level instance's subtree remain deferred.
+    /// Directives are retargeted and queued, not applied.
     fn resolve_instance(
         &mut self,
         body: Vec<RawItem>,
         scope: &Scope<'_>,
-        first_relation: usize,
     ) -> Result<(), ParseError> {
         for item in &body {
             if let RawItem::Decl(raw) = item {
@@ -273,43 +256,25 @@ impl Assembler {
                     rewrite_rule(&mut fact, scope)?;
                     self.raw_facts.push(fact);
                 }
-                // Defer directives outside this subtree until every top-level
-                // and component relation has been declared.
-                RawItem::Input { name, params, span } => {
-                    let lc = resolve_qualified(&name, span, scope, true)?.to_lowercase();
-                    match self.relations[first_relation..]
-                        .iter_mut()
-                        .find(|r| r.name() == lc)
-                    {
-                        Some(rel) => rel.set_input(&params, span)?,
-                        None => self
-                            .input_directives
-                            .push(InputDirective::new(lc, params, span)),
-                    }
+                // A directive may name a relation of an instance expanded
+                // later, so each waits until every relation is declared.
+                RawItem::Input(mut directive) => {
+                    let target =
+                        resolve_qualified(directive.raw_name(), directive.span(), scope, true)?;
+                    directive.set_relation_name(target);
+                    self.input_directives.push(directive);
                 }
-                RawItem::Output { name, params, span } => {
-                    let lc = resolve_qualified(&name, span, scope, true)?.to_lowercase();
-                    match self.relations[first_relation..]
-                        .iter_mut()
-                        .find(|r| r.name() == lc)
-                    {
-                        Some(rel) => rel.set_output(&params, span)?,
-                        None => self
-                            .output_directives
-                            .push(OutputDirective::new(lc, params, span)),
-                    }
+                RawItem::Output(mut directive) => {
+                    let target =
+                        resolve_qualified(directive.raw_name(), directive.span(), scope, true)?;
+                    directive.set_relation_name(target);
+                    self.output_directives.push(directive);
                 }
-                RawItem::Printsize { name, span } => {
-                    let lc = resolve_qualified(&name, span, scope, true)?.to_lowercase();
-                    match self.relations[first_relation..]
-                        .iter_mut()
-                        .find(|r| r.name() == lc)
-                    {
-                        Some(rel) => rel.set_printsize(true),
-                        None => self
-                            .printsize_directives
-                            .push(PrintSizeDirective::new(lc, span)),
-                    }
+                RawItem::Printsize(mut directive) => {
+                    let target =
+                        resolve_qualified(directive.raw_name(), directive.span(), scope, true)?;
+                    directive.set_relation_name(target);
+                    self.printsize_directives.push(directive);
                 }
                 RawItem::Decl(_)
                 | RawItem::TypeAlias { .. }
@@ -503,9 +468,9 @@ fn decl_map(items: &[RawItem]) -> HashMap<String, &RawRelation> {
             RawItem::TypeAlias { .. }
             | RawItem::Rule(_)
             | RawItem::Fact(_)
-            | RawItem::Input { .. }
-            | RawItem::Output { .. }
-            | RawItem::Printsize { .. }
+            | RawItem::Input(_)
+            | RawItem::Output(_)
+            | RawItem::Printsize(_)
             | RawItem::Init(_)
             | RawItem::Comp(_)
             | RawItem::Override { .. } => None,
@@ -522,9 +487,9 @@ fn is_overridden_rule_or_fact(item: &RawItem, overrides: &HashMap<String, (Span,
         RawItem::Rule(r) | RawItem::Fact(r) => r.head().name(),
         RawItem::Decl(_)
         | RawItem::TypeAlias { .. }
-        | RawItem::Input { .. }
-        | RawItem::Output { .. }
-        | RawItem::Printsize { .. }
+        | RawItem::Input(_)
+        | RawItem::Output(_)
+        | RawItem::Printsize(_)
         | RawItem::Init(_)
         | RawItem::Comp(_)
         | RawItem::Override { .. } => return false,
@@ -557,9 +522,9 @@ fn apply_type_env_to_item(item: RawItem, env: &HashMap<String, String>) -> RawIt
         RawItem::Init(init) => RawItem::Init(resolve_init(init, env)),
         other @ (RawItem::Rule(_)
         | RawItem::Fact(_)
-        | RawItem::Input { .. }
-        | RawItem::Output { .. }
-        | RawItem::Printsize { .. }
+        | RawItem::Input(_)
+        | RawItem::Output(_)
+        | RawItem::Printsize(_)
         | RawItem::Comp(_)
         | RawItem::Override { .. }) => other,
     }
@@ -767,7 +732,7 @@ mod tests {
     fn inline(init: InitDecl, comps: HashMap<String, CompDecl>) -> Result<(), ParseError> {
         let mut assembler = Assembler::new(TypeRegistry::new());
         assembler.components = comps;
-        assembler.inline_instance("", &HashMap::new(), &HashMap::new(), init, 0)
+        assembler.inline_instance("", &HashMap::new(), &HashMap::new(), init)
     }
 
     #[test]
@@ -1131,9 +1096,9 @@ mod tests {
         );
     }
 
-    /// An `.output`/`.input` directive *inside* a component may target a
-    /// relation declared in the enclosing (global) scope: the directive
-    /// resolver falls through to the global relation set.
+    /// A directive inside a component may target a relation declared at
+    /// top level: a bare name no enclosing instance declares stays as
+    /// written.
     #[test]
     fn comp_directive_targets_global_relation() {
         let src = "

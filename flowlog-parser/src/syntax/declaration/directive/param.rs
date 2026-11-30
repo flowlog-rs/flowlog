@@ -17,9 +17,8 @@ const DEFAULT_DELIMITER: u8 = b'\t';
 
 /// Parse the common form of an `.input` / `.output` directive: the
 /// relation-name token as written, that token's span, and an optional
-/// `io_params` child. Canonicalizing the name is the caller's, because a
-/// component body can only lowercase after resolving it against its scope.
-pub(in crate::syntax::declaration) fn parse_io_directive(
+/// `io_params` child.
+pub(super) fn parse_io_directive(
     node: Node,
 ) -> Result<(String, HashMap<String, String>, Span), ParseError> {
     let mut children = node.children();
