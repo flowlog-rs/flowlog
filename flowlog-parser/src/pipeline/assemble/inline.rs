@@ -10,17 +10,13 @@ use super::Assembler;
 use crate::Node;
 use crate::Rule;
 use crate::ast::FlowLogRule;
-use crate::declaration::Attribute;
 use crate::declaration::CompDecl;
 use crate::declaration::InitDecl;
-use crate::declaration::RawAttribute;
 use crate::declaration::RawItem;
-use crate::declaration::RawRelation;
 use crate::declaration::RawTypeOp;
 use crate::declaration::Relation;
 use crate::declaration::SuperRef;
 use crate::error::ParseError;
-use crate::types::TypeRegistry;
 
 /// Names and type parameters visible while resolving one component body.
 #[derive(Debug)]
@@ -110,8 +106,8 @@ impl Assembler {
         let mut nested_inits = HashSet::new();
         for item in &body {
             match item {
-                RawItem::Decl(r) => {
-                    local_decls.insert(r.name.to_lowercase());
+                RawItem::Decl(relation) => {
+                    local_decls.insert(relation.name().to_string());
                 }
                 RawItem::TypeAlias { name, .. } => {
                     local_types.insert(name.to_lowercase());
@@ -232,22 +228,22 @@ impl Assembler {
         body: Vec<RawItem>,
         scope: &Scope<'_>,
     ) -> Result<(), ParseError> {
-        for item in &body {
-            if let RawItem::Decl(raw) = item {
-                let prefixed = qualify(scope.prefix, &raw.name);
-                let attrs = resolve_attributes(&raw.attrs, raw.span, scope, &self.type_registry)?;
-                self.relations.push(Relation::from_components(
-                    &prefixed,
-                    attrs,
-                    raw.mutability,
-                    raw.choice_domain.clone(),
-                    raw.span,
-                ));
-            }
-        }
-
         for item in body {
             match item {
+                RawItem::Decl(mut relation) => {
+                    relation.set_raw_name(qualify(scope.prefix, relation.raw_name()));
+                    for attribute in relation.attributes_mut() {
+                        let type_name = resolve_qualified(
+                            attribute.type_name(),
+                            attribute.type_span(),
+                            scope,
+                            /* strict */ false,
+                        )?;
+                        attribute.set_type_name(type_name);
+                    }
+                    relation.resolve(&self.type_registry)?;
+                    self.relations.push(relation);
+                }
                 RawItem::Rule(mut rule) => {
                     rewrite_rule(&mut rule, scope)?;
                     self.rules.push(rule);
@@ -276,8 +272,7 @@ impl Assembler {
                     directive.set_relation_name(target);
                     self.printsize_directives.push(directive);
                 }
-                RawItem::Decl(_)
-                | RawItem::TypeAlias { .. }
+                RawItem::TypeAlias { .. }
                 | RawItem::Init(_)
                 | RawItem::Comp(_)
                 | RawItem::Override { .. } => {}
@@ -285,38 +280,6 @@ impl Assembler {
         }
         Ok(())
     }
-}
-
-/// Resolve a `.decl`'s attribute list against the current scope: each
-/// attribute's type string is substituted through `env`/prefix/locals
-/// and looked up in the registry to obtain a `TypeId` + primitive.
-fn resolve_attributes(
-    attrs: &[RawAttribute],
-    span: Span,
-    scope: &Scope<'_>,
-    registry: &TypeRegistry,
-) -> Result<Vec<Attribute>, ParseError> {
-    attrs
-        .iter()
-        .map(|attr| {
-            let resolved = resolve_qualified(&attr.type_name, span, scope, false)?;
-            let tid =
-                registry
-                    .lookup(&resolved)
-                    .ok_or_else(|| ParseError::UnknownAttributeType {
-                        span,
-                        name: resolved.clone(),
-                    })?;
-            // Recursive tuples were rejected at registration, so this erases to
-            // a finite fixed tuple.
-            Ok(Attribute::new(
-                attr.name.clone(),
-                registry.root_primitive(tid),
-                tid,
-                attr.lattice,
-            ))
-        })
-        .collect()
 }
 
 /// Substitute `env` into a nested `.init`'s comp name and type args so
@@ -435,7 +398,7 @@ fn validate_overrides(
         if let Some(prior) = own_decls.get(name_lc.as_str()) {
             return Err(ParseError::OverrideRedeclaresRelation {
                 span: *span,
-                prior: prior.span,
+                prior: prior.span(),
                 name: raw_name.clone(),
             });
         }
@@ -446,10 +409,10 @@ fn validate_overrides(
                 name: raw_name.clone(),
             });
         };
-        if !decl.overridable {
+        if decl.overridable().is_none() {
             return Err(ParseError::OverrideOfNonOverridable {
                 span: *span,
-                prior: decl.span,
+                prior: decl.span(),
                 name: raw_name.clone(),
             });
         }
@@ -457,14 +420,12 @@ fn validate_overrides(
     Ok(())
 }
 
-/// Index a body's `.decl` items by their canonical (lowercased) name, for
-/// O(1) override lookups instead of repeated linear scans with per-comparison
-/// `to_lowercase()` allocations.
-fn decl_map(items: &[RawItem]) -> HashMap<String, &RawRelation> {
+/// Returns a body's `.decl` items by canonical (lowercased) name.
+fn decl_map(items: &[RawItem]) -> HashMap<&str, &Relation> {
     items
         .iter()
         .filter_map(|item| match item {
-            RawItem::Decl(r) => Some((r.name.to_lowercase(), r)),
+            RawItem::Decl(relation) => Some((relation.name(), relation)),
             RawItem::TypeAlias { .. }
             | RawItem::Rule(_)
             | RawItem::Fact(_)
@@ -502,11 +463,11 @@ fn is_overridden_rule_or_fact(item: &RawItem, overrides: &HashMap<String, (Span,
 /// nested comps re-enter the inliner later and bind then.
 fn apply_type_env_to_item(item: RawItem, env: &HashMap<String, String>) -> RawItem {
     match item {
-        RawItem::Decl(mut r) => {
-            for attr in &mut r.attrs {
-                attr.type_name = apply_type_env(env, &attr.type_name);
+        RawItem::Decl(mut relation) => {
+            for attribute in relation.attributes_mut() {
+                attribute.set_type_name(apply_type_env(env, attribute.type_name()));
             }
-            RawItem::Decl(r)
+            RawItem::Decl(relation)
         }
         RawItem::TypeAlias {
             name,
@@ -698,8 +659,10 @@ mod tests {
     use crate::Predicate;
     use crate::Program;
     use crate::Rule;
+    use crate::TypeRegistry;
     use crate::assert_err;
     use crate::test_harness::assembled;
+    use crate::test_harness::parse_node;
     use crate::test_harness::parse_pair;
 
     fn init(instance: &str, comp: &str, args: &[&str]) -> InitDecl {
@@ -870,17 +833,43 @@ mod tests {
         );
     }
 
+    /// A body's items are checked in the order written, so the first
+    /// one at fault is the one reported.
+    #[test]
+    fn the_first_failing_body_item_is_reported() {
+        let holder = |body: &str| {
+            let source = format!(".comp Holder {{ .decl R(x: symbol) {body} }}");
+            let comp = CompDecl::from_parsed_rule(Node::new(
+                parse_pair(Rule::comp_decl, &source),
+                FileId::new(0),
+            ))
+            .expect("comp parses");
+            HashMap::from([("Holder".to_string(), comp)])
+        };
+        assert_err!(
+            inline(
+                init("h", "Holder", &[]),
+                holder("R(x) :- cfg.X(x). .decl S(x: Missing)")
+            ),
+            ParseError::UnresolvedQualifiedRef { .. }
+        );
+        assert_err!(
+            inline(
+                init("h", "Holder", &[]),
+                holder(".decl S(x: Missing) R(x) :- cfg.X(x).")
+            ),
+            ParseError::UnknownAttributeType { .. }
+        );
+    }
+
     // --- `.override` validation (`validate_overrides`) ---
 
     fn raw_decl(name: &str, overridable: bool) -> RawItem {
-        RawItem::Decl(RawRelation {
-            name: name.to_string(),
-            attrs: vec![],
-            overridable,
-            mutability: None,
-            choice_domain: None,
-            span: Span::DUMMY,
-        })
+        let keyword = if overridable { " overridable" } else { "" };
+        RawItem::Decl(parse_node(
+            Rule::declaration,
+            &format!(".decl {name}(){keyword}"),
+        ))
     }
 
     /// The `.override <name>` map `validate_overrides` consumes, built through
