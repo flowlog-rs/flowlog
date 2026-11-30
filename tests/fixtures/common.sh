@@ -248,6 +248,14 @@ print_summary() {
 compare_expected_outputs() {
     local test_dir="$1" output_dir="$2" use_sort="${3:-0}" skip_names="${4:-}"
 
+    # Physical layouts can change unordered output arrival order. Automatically
+    # sort compiler outputs unless the program declares order_by. Library mode
+    # retains its explicit use_sort setting; printsize transcripts stay strict.
+    local unordered_outputs=0
+    if ! grep -Eq 'order_by[[:space:]]*=' "$test_dir/program.dl"; then
+        unordered_outputs=1
+    fi
+
     local all_match=1 diff_detail=""
     local expected_file rel_name actual_file diff_out
     for expected_file in "$test_dir"/expected/*; do
@@ -261,7 +269,7 @@ compare_expected_outputs() {
             continue
         fi
 
-        if (( use_sort )); then
+        if (( use_sort || unordered_outputs )) && [[ "$rel_name" != printsize ]]; then
             diff_out=$(diff \
                 --label "expected/${rel_name}" <(sort "$expected_file") \
                 --label "actual/${rel_name}"   <(sort "$actual_file") 2>&1) || true

@@ -43,14 +43,13 @@ pub(crate) fn recursive_rule_planner(source: &str, recursive: &[&str]) -> (RuleP
     (RulePlanner::new(rule, &recursive_fps), catalog)
 }
 
-/// Plans `source` end to end. Parsing is the smallest entry that yields
-/// planned strata, so tests of the stratum-level passes drive them from
-/// source too.
+/// Plans `source` through sharing, retaining the original physical field
+/// orders and join directions.
 ///
 /// # Panics
 ///
 /// Panics when the program is rejected or fails to plan.
 pub(crate) fn program_planner(source: &str) -> ProgramPlanner {
-    ProgramPlanner::from_program(&program(source), &mut None)
+    ProgramPlanner::from_program_with_original_layouts(&program(source), &mut None)
         .unwrap_or_else(|e| panic!("plan of {source:?}: {e:?}"))
 }

@@ -16,6 +16,7 @@ use crate::planner::PlanError;
 use crate::planner::StratumPlanner;
 use crate::planner::Transformation;
 use crate::planner::TransformationArgument;
+use crate::planner::arity_order;
 use crate::stratifier::Stratifier;
 
 /// Whole-program planning.
@@ -31,17 +32,38 @@ pub struct ProgramPlanner {
 }
 
 impl ProgramPlanner {
-    /// Runs the full planner pipeline against `program`: stratify, then
-    /// build a [`StratumPlanner`] per stratum in order, each sharing the
-    /// collections the preludes before it compute. Earlier relation
-    /// bindings are retained as fully resolved relation seeds.
+    /// Builds a [`StratumPlanner`] per stratum in evaluation order with
+    /// sharing, then optimizes physical field orders and join directions
+    /// across the plan. Earlier bindings remain fully resolved relation seeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns errors from stratification, rule planning, sharing, or physical
+    /// layout optimization.
+    pub fn from_program(
+        program: &Program,
+        plan_graph: &mut Option<PlanGraph>,
+    ) -> Result<Self, BoxError> {
+        Self::build(program, plan_graph, /* optimize_layouts */ true)
+    }
+
+    /// Runs the same planning and sharing pipeline while retaining its original
+    /// physical field orders and join directions.
     ///
     /// # Errors
     ///
     /// Returns errors from stratification, rule planning or sharing.
-    pub fn from_program(
+    pub fn from_program_with_original_layouts(
         program: &Program,
         plan_graph: &mut Option<PlanGraph>,
+    ) -> Result<Self, BoxError> {
+        Self::build(program, plan_graph, /* optimize_layouts */ false)
+    }
+
+    fn build(
+        program: &Program,
+        plan_graph: &mut Option<PlanGraph>,
+        optimize_layouts: bool,
     ) -> Result<Self, BoxError> {
         // Index once because a relation can contribute to several strata.
         let declarations: HashMap<u64, &Relation> = program
@@ -81,7 +103,11 @@ impl ProgramPlanner {
             strata.push(planned);
         }
 
-        let input_layouts = infer_input_layouts(program).map_err(BoxError::from)?;
+        let mut input_layouts = infer_input_layouts(program).map_err(BoxError::from)?;
+        if optimize_layouts {
+            arity_order::optimize(&mut strata, program, &mut input_layouts, plan_graph)
+                .map_err(BoxError::from)?;
+        }
         let output_layouts = infer_output_layouts(program, &declarations, &input_layouts, &strata)
             .map_err(BoxError::from)?;
         Ok(Self {

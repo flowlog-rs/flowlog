@@ -1048,7 +1048,8 @@ mod tests {
             .output Again\n\
             Out(x, z) :- R(x, y), S(y, z).\n\
             Again(x, z) :- S(y, z), R(x, y).\n";
-        ProgramPlanner::from_program(&program(source), &mut plan_graph).expect("plans");
+        ProgramPlanner::from_program_with_original_layouts(&program(source), &mut plan_graph)
+            .expect("plans");
         let plan_graph = plan_graph.expect("set above");
         let [out, again] = plan_graph.rules() else {
             panic!("two rules recorded");
@@ -1071,8 +1072,11 @@ mod tests {
     #[test]
     fn a_covered_rules_tree_contains_the_serving_join_and_projection() {
         let mut plan_graph = Some(PlanGraph::new(false));
-        let pp =
-            ProgramPlanner::from_program(&program(WIDE_NARROW), &mut plan_graph).expect("plans");
+        let pp = ProgramPlanner::from_program_with_original_layouts(
+            &program(WIDE_NARROW),
+            &mut plan_graph,
+        )
+        .expect("plans");
         let bindings = pp.strata()[0].relation_bindings();
         let wide_head = format!(
             "0x{:016x}",
@@ -1119,7 +1123,9 @@ mod tests {
             P(x, y, z) :- R(x, y), S(y, z).\n\
             Q(x) :- R(x, y), S(y, z), P(x, _, z).\n";
         let mut plan_graph = Some(PlanGraph::new(false));
-        let pp = ProgramPlanner::from_program(&program(source), &mut plan_graph).expect("plans");
+        let pp =
+            ProgramPlanner::from_program_with_original_layouts(&program(source), &mut plan_graph)
+                .expect("plans");
         let [first, second] = pp.strata() else {
             panic!("Q reads P in a later stratum");
         };
@@ -1586,7 +1592,7 @@ mod tests {
     #[test]
     fn a_rules_tree_ends_at_the_identity_map_its_relation_unions() {
         let mut plan_graph = Some(PlanGraph::new(false));
-        let pp = ProgramPlanner::from_program(
+        let pp = ProgramPlanner::from_program_with_original_layouts(
             &program(
                 "\
                 .decl A(x: int32)\n\
