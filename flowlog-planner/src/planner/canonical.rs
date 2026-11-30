@@ -264,6 +264,12 @@ impl fmt::Display for AggregateForm {
 // Construction
 // =============================================================================
 impl CanonicalForm {
+    /// The key columns' expressions, in column order.
+    #[must_use]
+    pub(super) fn key(&self) -> &[ArithmeticPos] {
+        &self.key
+    }
+
     /// The value columns' expressions, in column order.
     #[must_use]
     pub(super) fn value(&self) -> &[ArithmeticPos] {
@@ -827,6 +833,20 @@ impl CanonicalForm {
         Self {
             key: Vec::new(),
             value: self.key.iter().chain(&self.value).cloned().collect(),
+            ..self.clone()
+        }
+    }
+
+    /// Keeps the query body and replaces its selected output columns.
+    #[must_use]
+    pub(super) fn with_output_columns(
+        &self,
+        key: Vec<ArithmeticPos>,
+        value: Vec<ArithmeticPos>,
+    ) -> Self {
+        Self {
+            key,
+            value,
             ..self.clone()
         }
     }
