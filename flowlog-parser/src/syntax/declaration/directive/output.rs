@@ -353,8 +353,8 @@ mod tests {
     fn attrs() -> Vec<Attribute> {
         let reg = TypeRegistry::new();
         vec![
-            Attribute::new("id".into(), Int32, reg.primitive_id(Int32).unwrap(), None),
-            Attribute::new("name".into(), Str, reg.primitive_id(Str).unwrap(), None),
+            Attribute::resolved("id", Int32, reg.primitive_id(Int32).unwrap(), None),
+            Attribute::resolved("name", Str, reg.primitive_id(Str).unwrap(), None),
         ]
     }
 

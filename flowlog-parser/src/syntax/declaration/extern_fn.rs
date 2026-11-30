@@ -118,21 +118,23 @@ impl fmt::Display for ExternFn {
     }
 }
 
-/// Parse a single `extern_fn_param` node (`name: type`) into an [`Attribute`].
+/// Reads the resolved column an `extern_fn_param` node (`name: type`)
+/// declares.
 fn parse_param(node: Node, registry: &TypeRegistry) -> Result<Attribute, ParseError> {
     let mut parts = node.children();
-    let name = parts.next_any("name")?.text().to_string();
-    let data_type = parts
-        .next_any("type")?
-        .text()
-        .parse::<DataType>()
-        .map_err(|e| grammar_bug(format!("invalid type in extern fn param: {e}")))?;
-    let declared_id = registry.primitive_id(data_type.clone()).ok_or_else(|| {
+    let name = parts.next_any("name")?;
+    let ty = parts.next_any("type")?;
+    let type_name = ty.text().trim().to_string();
+    let mut param = Attribute::new(name.text(), type_name, ty.span(), None);
+    // The grammar admits only a built-in type here and `registry` is seeded
+    // with every one, so a name it cannot resolve is not the user's mistake.
+    param.resolve(registry).map_err(|_| {
         grammar_bug(format!(
-            "extern fn param type `{data_type}` is not a seeded primitive"
+            "extern fn param type `{}` is not a seeded primitive",
+            param.type_name()
         ))
     })?;
-    Ok(Attribute::new(name, data_type, declared_id, None))
+    Ok(param)
 }
 
 #[cfg(test)]

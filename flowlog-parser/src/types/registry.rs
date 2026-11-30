@@ -108,6 +108,8 @@ impl TypeRegistry {
 
     /// Canonical `TypeId` for a built-in primitive, or `None` for types
     /// with no registry row (tuples and the lit families are not seeded).
+    /// Tests only; production code looks a type up by its name.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn primitive_id(&self, dt: DataType) -> Option<TypeId> {
         PRIM_NAMES.iter().position(|(p, _)| p == &dt).map(TypeId)

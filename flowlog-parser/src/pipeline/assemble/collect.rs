@@ -64,12 +64,25 @@ impl Assembler {
 
     /// Resolves top-level attributes against the completed type registry.
     /// Keeps top-level declarations before component declarations.
+    ///
+    /// Errors if a top-level `.decl` says `overridable`, which only a
+    /// component body admits, or names an undeclared attribute type.
     pub(super) fn resolve_declarations(&mut self, root: Node<'_>) -> Result<(), ParseError> {
-        let declarations = root
-            .children()
-            .filter(|node| node.rule() == Rule::declaration)
-            .map(|node| Relation::from_parsed_rule_with_registry(node, &self.type_registry))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut declarations: Vec<Relation> = Vec::new();
+        for node in root.children() {
+            if node.rule() != Rule::declaration {
+                continue;
+            }
+            let mut relation: Relation = node.lower()?;
+            if let Some(span) = relation.overridable() {
+                return Err(ParseError::OverridableOutsideComp {
+                    span,
+                    name: relation.raw_name().to_string(),
+                });
+            }
+            relation.resolve(&self.type_registry)?;
+            declarations.push(relation);
+        }
         self.relations.splice(0..0, declarations);
         Ok(())
     }

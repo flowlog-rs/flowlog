@@ -156,6 +156,27 @@ mod tests {
     }
 
     #[test]
+    fn a_top_level_overridable_decl_is_rejected() {
+        assert_err!(
+            collect_program(".decl Foo(x: number) overridable\n.output Foo", FileId::new(0)),
+            ParseError::OverridableOutsideComp { name, .. } if name == "Foo"
+        );
+    }
+
+    #[test]
+    fn a_component_decl_with_an_unknown_type_is_reported_at_the_type() {
+        let source = ".comp C { .decl R(x: Missing) }\n.init c = C";
+        let Err(ParseError::UnknownAttributeType { span, name }) =
+            collect_program(source, FileId::new(0))
+        else {
+            panic!("no type is declared as `Missing`");
+        };
+        assert_eq!(name, "Missing");
+        // Byte offsets of `Missing` in the body.
+        assert_eq!((span.start(), span.end()), (21, 28));
+    }
+
+    #[test]
     fn collect_program_rejects_duplicate_extern_fn() {
         assert_err!(
             collect_program(
@@ -179,11 +200,11 @@ mod tests {
         let attribute = &program.relations()[0].attributes()[0];
         assert_eq!(attribute.data_type(), &crate::DataType::String);
         assert_eq!(
-            Some(attribute.declared_id()),
+            Some(attribute.type_id()),
             program.type_registry.lookup("c.Context")
         );
         assert_ne!(
-            Some(attribute.declared_id()),
+            Some(attribute.type_id()),
             program.type_registry.lookup("symbol")
         );
     }
