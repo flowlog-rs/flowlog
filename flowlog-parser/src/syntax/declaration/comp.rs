@@ -13,8 +13,7 @@ use crate::declaration::InputDirective;
 use crate::declaration::OutputDirective;
 use crate::declaration::PrintSizeDirective;
 use crate::declaration::Relation;
-use crate::declaration::type_decl::RawTypeOp;
-use crate::declaration::type_decl::split_type_alias;
+use crate::declaration::TypeDecl;
 use crate::error::ParseError;
 use crate::error::grammar_bug;
 
@@ -161,12 +160,8 @@ fn parse_comp_type_args(node: Option<Node>) -> Result<Vec<String>, ParseError> {
 pub(crate) enum RawItem {
     /// A `.decl`, its attributes unresolved and its name unqualified.
     Decl(Relation),
-    TypeAlias {
-        name: String,
-        op: RawTypeOp,
-        parent: String,
-        span: Span,
-    },
+    /// A `.type`, its name unqualified.
+    Type(TypeDecl),
     /// A rule. Reused verbatim from the standard parser: atom/head
     /// names get rewritten at inline time, body predicates contain no
     /// type-name references that need substitution.
@@ -203,15 +198,7 @@ impl RawItem {
     pub(crate) fn from_parsed_rule(node: Node) -> Result<Vec<Self>, ParseError> {
         let item = match node.rule() {
             Rule::declaration => RawItem::Decl(node.lower()?),
-            Rule::type_alias_decl => {
-                let (name, op, parent, span) = split_type_alias(node)?;
-                RawItem::TypeAlias {
-                    name,
-                    op,
-                    parent,
-                    span,
-                }
-            }
+            Rule::type_alias_decl => RawItem::Type(node.lower()?),
             Rule::rule => return parse_raw_rule(node),
             Rule::fact => parse_raw_fact(node)?,
             Rule::input_directive => RawItem::Input(node.lower()?),

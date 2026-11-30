@@ -18,8 +18,8 @@ use super::DataType;
 use super::data_type::PRIM_NAMES;
 use crate::Node;
 use crate::Rule;
-use crate::declaration::RawTypeOp;
-use crate::declaration::split_type_alias;
+use crate::declaration::TypeDecl;
+use crate::declaration::TypeDeclKind;
 use crate::error::ParseError;
 
 // =============================================================================
@@ -131,20 +131,27 @@ impl TypeRegistry {
             if node.as_rule() != Rule::type_alias_decl {
                 continue;
             }
-            let (name, op, parent, span) = split_type_alias(Node::new(node, file))?;
-            match op {
-                RawTypeOp::Alias => registry.register_alias(&name, &parent, span)?,
-                RawTypeOp::Subtype => registry.register_subtype(&name, &parent, span)?,
-                RawTypeOp::Tuple(fields) => registry.register_tuple(&name, &fields, span)?,
-            };
+            let decl: TypeDecl = Node::new(node, file).lower()?;
+            registry.register(&decl)?;
         }
         Ok(registry)
+    }
+
+    /// Registers one `.type` declaration.
+    pub(crate) fn register(&mut self, decl: &TypeDecl) -> Result<(), ParseError> {
+        let (name, span) = (decl.name(), decl.span());
+        match decl.kind() {
+            TypeDeclKind::Alias(parent) => self.register_alias(name, parent, span)?,
+            TypeDeclKind::Subtype(parent) => self.register_subtype(name, parent, span)?,
+            TypeDeclKind::Tuple(fields) => self.register_tuple(name, fields, span)?,
+        };
+        Ok(())
     }
 
     /// Registers `.type X = Y`: `X` becomes a synonym for `Y`'s existing
     /// `TypeId`. No new entry is created; the alias is invisible after
     /// registration.
-    pub(crate) fn register_alias(
+    fn register_alias(
         &mut self,
         name: &str,
         parent_name: &str,
@@ -158,7 +165,7 @@ impl TypeRegistry {
 
     /// Registers `.type X <: Y`: `X` gets a fresh `TypeId` that the
     /// typechecker treats as distinct from siblings.
-    pub(crate) fn register_subtype(
+    fn register_subtype(
         &mut self,
         name: &str,
         parent_name: &str,
@@ -192,7 +199,7 @@ impl TypeRegistry {
     /// Recursion is rejected as `RecursiveTuple`: a field naming this
     /// very tuple resolves (it is not an unknown type), as does any
     /// field reaching this tuple transitively.
-    pub(crate) fn register_tuple(
+    fn register_tuple(
         &mut self,
         name: &str,
         fields: &[(String, String)],
