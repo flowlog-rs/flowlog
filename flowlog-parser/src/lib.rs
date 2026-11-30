@@ -72,6 +72,7 @@ pub(crate) use syntax::grammar::FlowLogParser;
 pub(crate) use syntax::grammar::Rule;
 pub(crate) use syntax::grammar::decode_string;
 pub(crate) use syntax::grammar::span_of;
+pub(crate) use syntax::item::Item;
 pub(crate) use syntax::lexeme::Lexeme;
 pub(crate) use syntax::node::Node;
 pub use types::DataType;

@@ -1,19 +1,13 @@
-//! Raw AST for `.comp` / `.init`. Names stay as strings (no
-//! [`TypeRegistry`](crate::TypeRegistry) lookups) because comp bodies can
-//! reference unbound type parameters; the inliner resolves them. Inlined
-//! and discarded before typechecking; see `pipeline::assemble::inline`.
+//! `.comp`, `.init`, and `.override` as written. A component's body is a
+//! list of [`Item`]s whose names are not yet qualified and whose types
+//! are not looked up, because either may depend on the instance it is
+//! expanded into.
 
 use flowlog_common::Span;
 
+use crate::Item;
 use crate::Node;
 use crate::Rule;
-use crate::ast::FlowLogRule;
-use crate::ast::Head;
-use crate::declaration::InputDirective;
-use crate::declaration::OutputDirective;
-use crate::declaration::PrintSizeDirective;
-use crate::declaration::Relation;
-use crate::declaration::TypeDecl;
 use crate::error::ParseError;
 use crate::error::grammar_bug;
 
@@ -29,7 +23,7 @@ pub(crate) struct CompDecl {
     /// Inherited components in the order written; each body is spliced
     /// before this component's own.
     pub(crate) supertypes: Vec<SuperRef>,
-    pub(crate) body: Vec<RawItem>,
+    pub(crate) body: Vec<Item>,
     pub(crate) span: Span,
 }
 
@@ -44,7 +38,7 @@ impl CompDecl {
 
         let mut type_params = Vec::new();
         let mut supertypes = Vec::new();
-        let mut body: Vec<RawItem> = Vec::new();
+        let mut body: Vec<Item> = Vec::new();
 
         for child in children {
             match child.rule() {
@@ -57,10 +51,10 @@ impl CompDecl {
                     }
                 }
                 // A body rule carries its own trailing `.plan`, applied when
-                // `RawItem::from_parsed_rule` expands the rule.
+                // `Item::from_parsed_rule` expands the rule.
                 Rule::comp_body_item => {
                     let inner = child.children().next_any("body item")?;
-                    body.extend(RawItem::from_parsed_rule(inner)?);
+                    body.extend(Item::from_parsed_rule(inner)?);
                 }
                 other => {
                     return Err(grammar_bug(format!(
@@ -152,96 +146,29 @@ fn parse_comp_type_args(node: Option<Node>) -> Result<Vec<String>, ParseError> {
 }
 
 // =============================================================================
-// RawItem
+// OverrideDecl
 // =============================================================================
 
-/// One body item inside a `.comp { ... }` block.
+/// `.override R`: the component's own rules and facts for `R` replace the
+/// ones it inherits.
 #[derive(Debug, Clone)]
-pub(crate) enum RawItem {
-    /// A `.decl`, its attributes unresolved and its name unqualified.
-    Decl(Relation),
-    /// A `.type`, its name unqualified.
-    Type(TypeDecl),
-    /// A rule. Reused verbatim from the standard parser: atom/head
-    /// names get rewritten at inline time, body predicates contain no
-    /// type-name references that need substitution.
-    Rule(FlowLogRule),
-    /// A ground fact (`rel(c1, c2).`). Same rationale as `Rule`.
-    Fact(FlowLogRule),
-    /// A directive whose target is still the name as written, which each
-    /// instance resolves to a relation of its own.
-    Input(InputDirective),
-    Output(OutputDirective),
-    Printsize(PrintSizeDirective),
-    /// Nested `.init` inside a component body.
-    Init(InitDecl),
-    /// Nested `.comp` inside a component body. Rare; hoisted to the
-    /// global component map with a mangled name at inline time.
-    Comp(CompDecl),
-    /// `.override Name`: replace the parent's rules/facts for `Name`
-    /// with this component's own derivations. Removed when inheritance
-    /// is resolved, before instance expansion.
-    Override {
-        name: String,
-        span: Span,
-    },
+pub(crate) struct OverrideDecl {
+    /// The relation as written.
+    pub(crate) name: String,
+    pub(crate) span: Span,
 }
 
-impl RawItem {
-    /// Parse a `comp_body_item`'s inner item node into one or more raw
-    /// items.
-    ///
-    /// Returns a `Vec` because a single rule clause can expand to several
-    /// rules: multi-head (`A, B :- C.`) and multi-body (`A :- B ; C.`)
-    /// distribute the same way they do at top level. Every other body
-    /// item yields exactly one element.
-    pub(crate) fn from_parsed_rule(node: Node) -> Result<Vec<Self>, ParseError> {
-        let item = match node.rule() {
-            Rule::declaration => RawItem::Decl(node.lower()?),
-            Rule::type_alias_decl => RawItem::Type(node.lower()?),
-            Rule::rule => return parse_raw_rule(node),
-            Rule::fact => parse_raw_fact(node)?,
-            Rule::input_directive => RawItem::Input(node.lower()?),
-            Rule::output_directive => RawItem::Output(node.lower()?),
-            Rule::printsize_directive => RawItem::Printsize(node.lower()?),
-            Rule::comp_decl => RawItem::Comp(CompDecl::from_parsed_rule(node)?),
-            Rule::init_decl => RawItem::Init(InitDecl::from_parsed_rule(node)?),
-            Rule::override_directive => parse_raw_override(node)?,
-            other => {
-                return Err(grammar_bug(format!(
-                    "unexpected rule inside comp_body_item: {other:?}"
-                )));
-            }
-        };
-        Ok(vec![item])
+impl OverrideDecl {
+    /// Parse an `.override` pest node.
+    pub(crate) fn from_parsed_rule(node: Node) -> Result<Self, ParseError> {
+        debug_assert_eq!(node.rule(), Rule::override_directive);
+        let span = node.span();
+        let name = node.children().next_any("relation name")?;
+        Ok(Self {
+            name: name.text().to_string(),
+            span,
+        })
     }
-}
-
-/// Reuse the standard rule parser, expanding multi-head / multi-body
-/// rules into one `RawItem::Rule` per (head, body) pair. The inliner
-/// then prefixes and rewrites each expanded rule independently, exactly
-/// as it would a hand-written single-clause rule.
-fn parse_raw_rule(node: Node) -> Result<Vec<RawItem>, ParseError> {
-    let (pair, file) = node.into_parts();
-    Ok(FlowLogRule::expand_from_parsed_rule(pair, file)?
-        .into_iter()
-        .map(RawItem::Rule)
-        .collect())
-}
-
-fn parse_raw_fact(node: Node) -> Result<RawItem, ParseError> {
-    let head = node.children().lower_next::<Head>("head")?;
-    Ok(RawItem::Fact(FlowLogRule::new(head, vec![])))
-}
-
-fn parse_raw_override(node: Node) -> Result<RawItem, ParseError> {
-    let span = node.span();
-    let name = node
-        .children()
-        .next_any("relation name")?
-        .text()
-        .to_string();
-    Ok(RawItem::Override { name, span })
 }
 
 #[cfg(test)]

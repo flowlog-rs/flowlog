@@ -11,10 +11,14 @@
 // the productions whose recursive prefixes overlap.
 
 // Main grammar entry point
-main_grammar = {
-    SOI ~
-    (declaration | type_alias_decl | extern_fn | include_directive | input_directive | output_directive | printsize_directive | comp_decl | init_decl | fact | rule)* ~
-    EOI
+main_grammar = { SOI ~ (item | include_directive)* ~ EOI }
+
+// One item of a program. A `.comp` body admits a subset of these; see
+// `comp_body_item`.
+item = _{
+    declaration | type_alias_decl | extern_fn | input_directive
+    | output_directive | printsize_directive | comp_decl | init_decl | fact
+    | rule
 }
 
 // =============================================================================
@@ -592,9 +596,8 @@ comp_type_args = { "<" ~ type_ref ~ ("," ~ type_ref)* ~ ">" }
 // `.init c = Container<symbol>`
 init_decl = { ".init" ~ identifier ~ "=" ~ identifier ~ comp_type_args? }
 
-// Items allowed inside a component body. Mirrors the top-level grammar
-// minus include directives (which are resolved at file-load time), plus
-// `override_directive` which is comp-body-only.
+// One item of a component body: every `item` but an `.extern fn`, plus
+// `override_directive`, which only a component body admits.
 // `.plan` is applied at parse time by permuting the preceding rule's
 // positive atoms; component inlining (relation-name rewriting) then
 // runs on the already-permuted body, so each instantiated rule

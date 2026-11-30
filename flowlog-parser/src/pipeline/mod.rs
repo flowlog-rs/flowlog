@@ -128,5 +128,5 @@ fn collect(path: PathBuf, combined: String, sm: &mut SourceMap) -> Result<Progra
     // Register the combined text as the authoritative "file": Pest spans point
     // into it, while the individual include files stay in `sm` for I/O errors.
     let combined_file = sm.add(path, combined);
-    assemble::collect_program(sm.text(combined_file), combined_file)
+    assemble::assemble(sm.text(combined_file), combined_file)
 }

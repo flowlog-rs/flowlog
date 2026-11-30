@@ -1,19 +1,16 @@
-//! Component expansion, inheritance, and scoped name resolution. Member types
-//! register under instance-qualified names in the shared
-//! [`TypeRegistry`](crate::TypeRegistry).
+//! Component expansion: [`expand`] turns one `.init` into the plain items
+//! it stands for, with inheritance spliced and every name qualified by its
+//! instance.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
 
 use flowlog_common::Span;
 
-use super::Assembler;
-use crate::Node;
-use crate::Rule;
+use crate::Item;
 use crate::ast::FlowLogRule;
 use crate::declaration::CompDecl;
 use crate::declaration::InitDecl;
-use crate::declaration::RawItem;
 use crate::declaration::Relation;
 use crate::declaration::SuperRef;
 use crate::error::ParseError;
@@ -37,225 +34,228 @@ struct Scope<'a> {
     enclosing_decls: &'a HashMap<String, String>,
 }
 
-impl Assembler {
-    /// Expands rules and component instances in source order.
-    /// Requires all top-level component definitions to have been collected.
-    pub(super) fn expand(&mut self, root: Node<'_>) -> Result<(), ParseError> {
-        // Sibling instances are visible regardless of their declaration order.
-        let mut global_instances = HashMap::new();
-        for node in root.clone().children() {
-            if node.rule() == Rule::init_decl {
-                let name = node
-                    .children()
-                    .require(Rule::identifier)?
-                    .text()
-                    .to_string();
-                global_instances.insert(name.to_lowercase(), name);
-            }
-        }
+// =============================================================================
+// Instance expansion
+// =============================================================================
 
-        for node in root.children() {
-            if node.rule() == Rule::rule {
-                let (pair, file) = node.into_parts();
-                self.rules
-                    .extend(FlowLogRule::expand_from_parsed_rule(pair, file)?);
-            } else if node.rule() == Rule::init_decl {
-                let init = InitDecl::from_parsed_rule(node)?;
-                self.inline_instance("", &global_instances, &HashMap::new(), init)?;
-            }
-        }
-        Ok(())
-    }
+/// Expands a top-level `.init` into the items of its instance and of every
+/// instance nested in it: `.type`s, `.decl`s, rules, facts, and directives,
+/// each named as a top-level item would name it. No `.init`, `.comp`, or
+/// `.override` is left.
+///
+/// A `.type` precedes every item of its instance that may refer to it, and
+/// attribute types are named but not looked up.
+///
+/// `instances` maps each top-level instance's lowercased name to the name
+/// written, so siblings see each other whatever their order. A `.comp`
+/// nested in the component joins `components` under its instance's prefix.
+pub(super) fn expand(
+    init: InitDecl,
+    components: &mut HashMap<String, CompDecl>,
+    instances: &HashMap<String, String>,
+) -> Result<Vec<Item>, ParseError> {
+    let mut items = Vec::new();
+    expand_instance("", instances, &HashMap::new(), init, components, &mut items)?;
+    Ok(items)
+}
 
-    /// Expands an instance under its enclosing scope.
-    fn inline_instance(
-        &mut self,
-        parent_prefix: &str,
-        enclosing: &HashMap<String, String>,
-        enclosing_decls: &HashMap<String, String>,
-        init: InitDecl,
-    ) -> Result<(), ParseError> {
-        let prefix = qualify(parent_prefix, &init.instance);
-        let instance = init.instance;
+/// Expands an instance under its enclosing scope, appending to `items`.
+fn expand_instance(
+    parent_prefix: &str,
+    enclosing: &HashMap<String, String>,
+    enclosing_decls: &HashMap<String, String>,
+    init: InitDecl,
+    components: &mut HashMap<String, CompDecl>,
+    items: &mut Vec<Item>,
+) -> Result<(), ParseError> {
+    let prefix = qualify(parent_prefix, &init.instance);
+    let instance = init.instance;
 
-        let comp = self.components.get(&init.comp).cloned().ok_or_else(|| {
-            ParseError::UnknownComponent {
-                span: init.span,
-                name: init.comp.clone(),
-            }
+    let comp = components
+        .get(&init.comp)
+        .cloned()
+        .ok_or_else(|| ParseError::UnknownComponent {
+            span: init.span,
+            name: init.comp.clone(),
         })?;
 
-        if comp.type_params.len() != init.args.len() {
-            return Err(ParseError::ComponentArityMismatch {
-                span: init.span,
-                name: init.comp,
-                expected: comp.type_params.len(),
-                found: init.args.len(),
-            });
-        }
-
-        let env: HashMap<String, String> =
-            comp.type_params.iter().cloned().zip(init.args).collect();
-
-        let mut inheritance_stack = HashSet::new();
-        let body = resolve_inheritance(&comp, &env, &self.components, &mut inheritance_stack)?;
-
-        // Hoist names so references within the body can precede declarations.
-        let mut local_decls = HashSet::new();
-        let mut local_types = HashSet::new();
-        let mut nested_inits = HashSet::new();
-        for item in &body {
-            match item {
-                RawItem::Decl(relation) => {
-                    local_decls.insert(relation.name().to_string());
-                }
-                RawItem::Type(decl) => {
-                    local_types.insert(decl.name().to_lowercase());
-                }
-                RawItem::Init(j) => {
-                    nested_inits.insert(j.instance.to_lowercase());
-                }
-                RawItem::Comp(nested) => {
-                    let mangled = qualify(&prefix, &nested.name);
-                    self.components.insert(
-                        mangled.clone(),
-                        CompDecl {
-                            name: mangled,
-                            ..nested.clone()
-                        },
-                    );
-                }
-                RawItem::Rule(_)
-                | RawItem::Fact(_)
-                | RawItem::Input(_)
-                | RawItem::Output(_)
-                | RawItem::Printsize(_)
-                | RawItem::Override { .. } => {}
-            }
-        }
-
-        let scope = Scope {
-            env: &env,
-            prefix: &prefix,
-            instance: &instance,
-            local_decls: &local_decls,
-            local_types: &local_types,
-            nested_inits: &nested_inits,
-            enclosing_instances: enclosing,
-            enclosing_decls,
-        };
-
-        // This body's names shadow the enclosing names inherited by children.
-        let mut child_enclosing = enclosing.clone();
-        for name in &nested_inits {
-            child_enclosing.insert(name.clone(), qualify(&prefix, name));
-        }
-
-        let mut child_enclosing_decls = enclosing_decls.clone();
-        for name in &local_decls {
-            child_enclosing_decls.insert(name.clone(), qualify(&prefix, name));
-        }
-
-        // Register nested instances and member types before resolving attribute
-        // types. Alias parents still follow declaration order.
-        self.collect_instance(&body, &scope, &child_enclosing, &child_enclosing_decls)?;
-        self.resolve_instance(body, &scope)?;
-
-        Ok(())
+    if comp.type_params.len() != init.args.len() {
+        return Err(ParseError::ComponentArityMismatch {
+            span: init.span,
+            name: init.comp,
+            expected: comp.type_params.len(),
+            found: init.args.len(),
+        });
     }
 
-    /// Registers nested instances and local types before attribute resolution.
-    fn collect_instance(
-        &mut self,
-        body: &[RawItem],
-        scope: &Scope<'_>,
-        child_enclosing: &HashMap<String, String>,
-        child_enclosing_decls: &HashMap<String, String>,
-    ) -> Result<(), ParseError> {
-        for item in body {
-            if let RawItem::Init(nested) = item {
-                self.inline_instance(
-                    scope.prefix,
-                    child_enclosing,
-                    child_enclosing_decls,
-                    resolve_init(nested.clone(), scope.env),
+    let env: HashMap<String, String> = comp.type_params.iter().cloned().zip(init.args).collect();
+
+    let mut inheritance_stack = HashSet::new();
+    let body = resolve_inheritance(&comp, &env, components, &mut inheritance_stack)?;
+
+    // Hoist names so references within the body can precede declarations.
+    let mut local_decls = HashSet::new();
+    let mut local_types = HashSet::new();
+    let mut nested_inits = HashSet::new();
+    for item in &body {
+        match item {
+            Item::Decl(relation) => {
+                local_decls.insert(relation.name().to_string());
+            }
+            Item::Type(decl) => {
+                local_types.insert(decl.name().to_lowercase());
+            }
+            Item::Init(nested) => {
+                nested_inits.insert(nested.instance.to_lowercase());
+            }
+            Item::Comp(nested) => {
+                let mangled = qualify(&prefix, &nested.name);
+                components.insert(
+                    mangled.clone(),
+                    CompDecl {
+                        name: mangled,
+                        ..nested.clone()
+                    },
+                );
+            }
+            Item::Rule(_)
+            | Item::Fact(_)
+            | Item::Input(_)
+            | Item::Output(_)
+            | Item::Printsize(_)
+            | Item::ExternFn(_)
+            | Item::Override(_) => {}
+        }
+    }
+
+    let scope = Scope {
+        env: &env,
+        prefix: &prefix,
+        instance: &instance,
+        local_decls: &local_decls,
+        local_types: &local_types,
+        nested_inits: &nested_inits,
+        enclosing_instances: enclosing,
+        enclosing_decls,
+    };
+
+    // This body's names shadow the enclosing names inherited by children.
+    let mut child_enclosing = enclosing.clone();
+    for name in &nested_inits {
+        child_enclosing.insert(name.clone(), qualify(&prefix, name));
+    }
+
+    let mut child_enclosing_decls = enclosing_decls.clone();
+    for name in &local_decls {
+        child_enclosing_decls.insert(name.clone(), qualify(&prefix, name));
+    }
+
+    // Nested instances and member types come before the items that may
+    // name their types. Alias parents still follow declaration order.
+    for item in &body {
+        if let Item::Init(nested) = item {
+            expand_instance(
+                &prefix,
+                &child_enclosing,
+                &child_enclosing_decls,
+                resolve_init(nested.clone(), &env),
+                components,
+                items,
+            )?;
+        }
+    }
+    qualify_member_types(&body, &scope, items)?;
+    qualify_members(body, &scope, items)
+}
+
+/// Appends a body's `.type`s, each named under the instance's prefix.
+fn qualify_member_types(
+    body: &[Item],
+    scope: &Scope<'_>,
+    items: &mut Vec<Item>,
+) -> Result<(), ParseError> {
+    for item in body {
+        if let Item::Type(decl) = item {
+            let mut decl = decl.clone();
+            decl.set_name(qualify(scope.prefix, decl.name()));
+            let span = decl.span();
+            for type_name in decl.type_names_mut() {
+                *type_name = resolve_qualified(type_name, span, scope, /* strict */ false)?;
+            }
+            items.push(Item::Type(decl));
+        }
+    }
+    Ok(())
+}
+
+/// Appends a body's relations, rules, facts, and directives, each name
+/// in them qualified.
+fn qualify_members(
+    body: Vec<Item>,
+    scope: &Scope<'_>,
+    items: &mut Vec<Item>,
+) -> Result<(), ParseError> {
+    for item in body {
+        match item {
+            Item::Decl(mut relation) => {
+                relation.set_raw_name(qualify(scope.prefix, relation.raw_name()));
+                for attribute in relation.attributes_mut() {
+                    let type_name = resolve_qualified(
+                        attribute.type_name(),
+                        attribute.type_span(),
+                        scope,
+                        /* strict */ false,
+                    )?;
+                    attribute.set_type_name(type_name);
+                }
+                items.push(Item::Decl(relation));
+            }
+            Item::Rule(mut rule) => {
+                rewrite_rule(&mut rule, scope)?;
+                items.push(Item::Rule(rule));
+            }
+            Item::Fact(mut fact) => {
+                rewrite_rule(&mut fact, scope)?;
+                items.push(Item::Fact(fact));
+            }
+            Item::Input(mut directive) => {
+                let target = resolve_qualified(
+                    directive.raw_name(),
+                    directive.span(),
+                    scope,
+                    /* strict */ true,
                 )?;
+                directive.set_relation_name(target);
+                items.push(Item::Input(directive));
             }
-        }
-        for item in body {
-            if let RawItem::Type(decl) = item {
-                let mut decl = decl.clone();
-                decl.set_name(qualify(scope.prefix, decl.name()));
-                let span = decl.span();
-                for type_name in decl.type_names_mut() {
-                    *type_name =
-                        resolve_qualified(type_name, span, scope, /* strict */ false)?;
-                }
-                self.type_registry.register(&decl)?;
+            Item::Output(mut directive) => {
+                let target = resolve_qualified(
+                    directive.raw_name(),
+                    directive.span(),
+                    scope,
+                    /* strict */ true,
+                )?;
+                directive.set_relation_name(target);
+                items.push(Item::Output(directive));
             }
+            Item::Printsize(mut directive) => {
+                let target = resolve_qualified(
+                    directive.raw_name(),
+                    directive.span(),
+                    scope,
+                    /* strict */ true,
+                )?;
+                directive.set_relation_name(target);
+                items.push(Item::Printsize(directive));
+            }
+            Item::Type(_)
+            | Item::ExternFn(_)
+            | Item::Init(_)
+            | Item::Comp(_)
+            | Item::Override(_) => {}
         }
-        Ok(())
     }
-
-    /// Resolves relations and references against the registered member types.
-    /// Directives are retargeted and queued, not applied.
-    fn resolve_instance(
-        &mut self,
-        body: Vec<RawItem>,
-        scope: &Scope<'_>,
-    ) -> Result<(), ParseError> {
-        for item in body {
-            match item {
-                RawItem::Decl(mut relation) => {
-                    relation.set_raw_name(qualify(scope.prefix, relation.raw_name()));
-                    for attribute in relation.attributes_mut() {
-                        let type_name = resolve_qualified(
-                            attribute.type_name(),
-                            attribute.type_span(),
-                            scope,
-                            /* strict */ false,
-                        )?;
-                        attribute.set_type_name(type_name);
-                    }
-                    relation.resolve(&self.type_registry)?;
-                    self.relations.push(relation);
-                }
-                RawItem::Rule(mut rule) => {
-                    rewrite_rule(&mut rule, scope)?;
-                    self.rules.push(rule);
-                }
-                RawItem::Fact(mut fact) => {
-                    rewrite_rule(&mut fact, scope)?;
-                    self.raw_facts.push(fact);
-                }
-                // A directive may name a relation of an instance expanded
-                // later, so each waits until every relation is declared.
-                RawItem::Input(mut directive) => {
-                    let target =
-                        resolve_qualified(directive.raw_name(), directive.span(), scope, true)?;
-                    directive.set_relation_name(target);
-                    self.input_directives.push(directive);
-                }
-                RawItem::Output(mut directive) => {
-                    let target =
-                        resolve_qualified(directive.raw_name(), directive.span(), scope, true)?;
-                    directive.set_relation_name(target);
-                    self.output_directives.push(directive);
-                }
-                RawItem::Printsize(mut directive) => {
-                    let target =
-                        resolve_qualified(directive.raw_name(), directive.span(), scope, true)?;
-                    directive.set_relation_name(target);
-                    self.printsize_directives.push(directive);
-                }
-                RawItem::Type(_)
-                | RawItem::Init(_)
-                | RawItem::Comp(_)
-                | RawItem::Override { .. } => {}
-            }
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
 /// Substitute `env` into a nested `.init`'s comp name and type args so
@@ -278,7 +278,7 @@ fn resolve_inheritance(
     env: &HashMap<String, String>,
     comps: &HashMap<String, CompDecl>,
     stack: &mut HashSet<String>,
-) -> Result<Vec<RawItem>, ParseError> {
+) -> Result<Vec<Item>, ParseError> {
     if !stack.insert(comp.name.clone()) {
         return Err(ParseError::CircularInheritance {
             span: comp.span,
@@ -335,7 +335,7 @@ fn resolve_inheritance(
     // Overrides have served their purpose and must not reach an instance or
     // a component that later inherits this body.
     for item in &comp.body {
-        if matches!(item, RawItem::Override { .. }) {
+        if matches!(item, Item::Override(_)) {
             continue;
         }
         result.push(item.clone());
@@ -349,12 +349,12 @@ fn resolve_inheritance(
 /// keyed by the canonical (lowercased) name. Two `.override Foo`
 /// directives in the same comp collapse to one entry
 /// (Souffle-compatible). The raw spelling is kept for diagnostics.
-fn collect_overrides(body: &[RawItem]) -> HashMap<String, (Span, String)> {
+fn collect_overrides(body: &[Item]) -> HashMap<String, (Span, String)> {
     let mut out: HashMap<String, (Span, String)> = HashMap::new();
     for item in body {
-        if let RawItem::Override { name, span } = item {
-            out.entry(name.to_lowercase())
-                .or_insert_with(|| (*span, name.clone()));
+        if let Item::Override(decl) = item {
+            out.entry(decl.name.to_lowercase())
+                .or_insert_with(|| (decl.span, decl.name.clone()));
         }
     }
     out
@@ -362,8 +362,8 @@ fn collect_overrides(body: &[RawItem]) -> HashMap<String, (Span, String)> {
 
 fn validate_overrides(
     overrides: &HashMap<String, (Span, String)>,
-    inherited: &[RawItem],
-    own_body: &[RawItem],
+    inherited: &[Item],
+    own_body: &[Item],
 ) -> Result<(), ParseError> {
     let inherited_decls = decl_map(inherited);
     let own_decls = decl_map(own_body);
@@ -397,68 +397,71 @@ fn validate_overrides(
 }
 
 /// Returns a body's `.decl` items by canonical (lowercased) name.
-fn decl_map(items: &[RawItem]) -> HashMap<&str, &Relation> {
+fn decl_map(items: &[Item]) -> HashMap<&str, &Relation> {
     items
         .iter()
         .filter_map(|item| match item {
-            RawItem::Decl(relation) => Some((relation.name(), relation)),
-            RawItem::Type(_)
-            | RawItem::Rule(_)
-            | RawItem::Fact(_)
-            | RawItem::Input(_)
-            | RawItem::Output(_)
-            | RawItem::Printsize(_)
-            | RawItem::Init(_)
-            | RawItem::Comp(_)
-            | RawItem::Override { .. } => None,
+            Item::Decl(relation) => Some((relation.name(), relation)),
+            Item::Type(_)
+            | Item::Rule(_)
+            | Item::Fact(_)
+            | Item::Input(_)
+            | Item::Output(_)
+            | Item::Printsize(_)
+            | Item::ExternFn(_)
+            | Item::Init(_)
+            | Item::Comp(_)
+            | Item::Override(_) => None,
         })
         .collect()
 }
 
 /// Returns `true` for an inherited rule or fact replaced by an override.
-fn is_overridden_rule_or_fact(item: &RawItem, overrides: &HashMap<String, (Span, String)>) -> bool {
+fn is_overridden_rule_or_fact(item: &Item, overrides: &HashMap<String, (Span, String)>) -> bool {
     if overrides.is_empty() {
         return false;
     }
     let head_name = match item {
-        RawItem::Rule(r) | RawItem::Fact(r) => r.head().name(),
-        RawItem::Decl(_)
-        | RawItem::Type(_)
-        | RawItem::Input(_)
-        | RawItem::Output(_)
-        | RawItem::Printsize(_)
-        | RawItem::Init(_)
-        | RawItem::Comp(_)
-        | RawItem::Override { .. } => return false,
+        Item::Rule(r) | Item::Fact(r) => r.head().name(),
+        Item::Decl(_)
+        | Item::Type(_)
+        | Item::Input(_)
+        | Item::Output(_)
+        | Item::Printsize(_)
+        | Item::ExternFn(_)
+        | Item::Init(_)
+        | Item::Comp(_)
+        | Item::Override(_) => return false,
     };
     overrides.contains_key(head_name)
 }
 
-/// Apply the type-parameter env to a raw body item at the supertype splice
+/// Apply the type-parameter env to a body item at the supertype splice
 /// site. Rules, facts, and directives carry no type-name references here;
 /// nested comps re-enter the inliner later and bind then.
-fn apply_type_env_to_item(item: RawItem, env: &HashMap<String, String>) -> RawItem {
+fn apply_type_env_to_item(item: Item, env: &HashMap<String, String>) -> Item {
     match item {
-        RawItem::Decl(mut relation) => {
+        Item::Decl(mut relation) => {
             for attribute in relation.attributes_mut() {
                 attribute.set_type_name(apply_type_env(env, attribute.type_name()));
             }
-            RawItem::Decl(relation)
+            Item::Decl(relation)
         }
-        RawItem::Type(mut decl) => {
+        Item::Type(mut decl) => {
             for type_name in decl.type_names_mut() {
                 *type_name = apply_type_env(env, type_name);
             }
-            RawItem::Type(decl)
+            Item::Type(decl)
         }
-        RawItem::Init(init) => RawItem::Init(resolve_init(init, env)),
-        other @ (RawItem::Rule(_)
-        | RawItem::Fact(_)
-        | RawItem::Input(_)
-        | RawItem::Output(_)
-        | RawItem::Printsize(_)
-        | RawItem::Comp(_)
-        | RawItem::Override { .. }) => other,
+        Item::Init(init) => Item::Init(resolve_init(init, env)),
+        other @ (Item::Rule(_)
+        | Item::Fact(_)
+        | Item::Input(_)
+        | Item::Output(_)
+        | Item::Printsize(_)
+        | Item::ExternFn(_)
+        | Item::Comp(_)
+        | Item::Override(_)) => other,
     }
 }
 
@@ -485,7 +488,7 @@ fn apply_type_env(env: &HashMap<String, String>, s: &str) -> String {
 ///
 /// - **types** (`strict = false`): attribute types, alias / `.type`
 ///   parents. Lenient: an unrecognised name passes through to be
-///   resolved later by the global [`TypeRegistry`](crate::TypeRegistry).
+///   resolved later by the global `TypeRegistry`.
 /// - **relations** (`strict = true`): rule heads, body atoms, directive
 ///   targets. A dotted ref whose head is not a nested-init is rejected
 ///   with [`ParseError::UnresolvedQualifiedRef`].
@@ -564,60 +567,21 @@ fn rewrite_rule(rule: &mut FlowLogRule, scope: &Scope<'_>) -> Result<(), ParseEr
     // canonicalized here: as the directive callers also do: so the
     // `!= name()` check compares like with like.
     let head = rule.head_mut();
-    let rewritten = resolve_qualified(head.raw_name(), head.span(), scope, true)?.to_lowercase();
+    let rewritten =
+        resolve_qualified(head.raw_name(), head.span(), scope, /* strict */ true)?.to_lowercase();
     if rewritten != head.name() {
         head.set_name(rewritten);
     }
     for atom in rule.body_atoms_mut() {
         let rewritten =
-            resolve_qualified(atom.raw_name(), atom.span(), scope, true)?.to_lowercase();
+            resolve_qualified(atom.raw_name(), atom.span(), scope, /* strict */ true)?
+                .to_lowercase();
         if rewritten != atom.name() {
             atom.set_name(rewritten);
         }
     }
     Ok(())
 }
-
-/// Replace the `.` in every dotted, inliner-produced relation name with
-/// [`INLINER_SEP`], across relation declarations, rule heads, body atoms, and
-/// facts.
-pub(super) fn normalize_dots(
-    relations: &mut [Relation],
-    rules: &mut [FlowLogRule],
-    raw_facts: &mut [FlowLogRule],
-) {
-    for rel in relations.iter_mut() {
-        if rel.name().contains('.') {
-            let renamed = rel.raw_name().replace('.', INLINER_SEP);
-            rel.set_name(renamed);
-        }
-    }
-    for rule in rules.iter_mut() {
-        normalize_rule_dots(rule);
-    }
-    for fact in raw_facts.iter_mut() {
-        normalize_rule_dots(fact);
-    }
-}
-
-fn normalize_rule_dots(rule: &mut FlowLogRule) {
-    let head = rule.head_mut();
-    if head.name().contains('.') {
-        head.set_name(head.name().replace('.', INLINER_SEP));
-    }
-    for a in rule.body_atoms_mut() {
-        if a.name().contains('.') {
-            a.set_name(a.name().replace('.', INLINER_SEP));
-        }
-    }
-}
-
-/// Separator for inliner-prefixed relation names, replacing the user's `.`
-/// (`c.holds` becomes `c\u{b7}holds`). `\u{b7}` (U+00B7) is in Unicode's
-/// XID_Continue, so the result stays a valid Rust 2021 identifier; the FlowLog
-/// grammar's `identifier` is ASCII-only, so it can never collide with a
-/// user-written name.
-const INLINER_SEP: &str = "\u{b7}";
 
 #[cfg(test)]
 mod tests {
@@ -631,8 +595,8 @@ mod tests {
     use crate::Predicate;
     use crate::Program;
     use crate::Rule;
-    use crate::TypeRegistry;
     use crate::assert_err;
+    use crate::declaration::OverrideDecl;
     use crate::test_harness::assembled;
     use crate::test_harness::parse_node;
     use crate::test_harness::parse_pair;
@@ -664,10 +628,11 @@ mod tests {
         }
     }
 
-    fn inline(init: InitDecl, comps: HashMap<String, CompDecl>) -> Result<(), ParseError> {
-        let mut assembler = Assembler::new(TypeRegistry::new());
-        assembler.components = comps;
-        assembler.inline_instance("", &HashMap::new(), &HashMap::new(), init)
+    fn inline(
+        init: InitDecl,
+        mut comps: HashMap<String, CompDecl>,
+    ) -> Result<Vec<Item>, ParseError> {
+        expand(init, &mut comps, &HashMap::new())
     }
 
     #[test]
@@ -769,6 +734,23 @@ mod tests {
         );
     }
 
+    /// A `.comp` nested in a component is a component of each instance,
+    /// which a type argument can name.
+    #[test]
+    fn a_nested_component_is_named_through_its_instance() {
+        let src = "
+            .comp Outer { .comp Inner { .decl R(x: number) .output R } }
+            .comp Wrapper<C> { .init c = C }
+            .init o = Outer
+            .init w = Wrapper<o.Inner>
+        ";
+        let program = assembled(src).expect("assembles");
+        assert_eq!(
+            find_relation(&program, "w\u{b7}c\u{b7}r").data_type(),
+            vec![DataType::Int32]
+        );
+    }
+
     /// A relation declared by two parents is a redefinition, as in
     /// Souffle, not a silent merge.
     #[test]
@@ -831,40 +813,22 @@ mod tests {
         );
     }
 
-    /// A body's items are checked in the order written, so the first
-    /// one at fault is the one reported.
-    #[test]
-    fn the_first_failing_body_item_is_reported() {
-        let holder = |body: &str| {
-            let source = format!(".comp Holder {{ .decl R(x: symbol) {body} }}");
-            let comp = CompDecl::from_parsed_rule(Node::new(
-                parse_pair(Rule::comp_decl, &source),
-                FileId::new(0),
-            ))
-            .expect("comp parses");
-            HashMap::from([("Holder".to_string(), comp)])
-        };
-        assert_err!(
-            inline(
-                init("h", "Holder", &[]),
-                holder("R(x) :- cfg.X(x). .decl S(x: Missing)")
-            ),
-            ParseError::UnresolvedQualifiedRef { .. }
-        );
-        assert_err!(
-            inline(
-                init("h", "Holder", &[]),
-                holder(".decl S(x: Missing) R(x) :- cfg.X(x).")
-            ),
-            ParseError::UnknownAttributeType { .. }
-        );
+    /// An instance's names are qualified before any of its types is looked
+    /// up, so a reference that does not resolve is reported ahead of an
+    /// unknown attribute type, whichever is written first.
+    #[rstest]
+    #[case::reference_first("R(x) :- cfg.X(x). .decl S(x: Missing)")]
+    #[case::type_first(".decl S(x: Missing) R(x) :- cfg.X(x).")]
+    fn an_unresolved_reference_is_reported_before_an_unknown_type(#[case] body: &str) {
+        let src = format!(".comp Holder {{ .decl R(x: symbol) {body} }}\n.init h = Holder");
+        assert_err!(assembled(&src), ParseError::UnresolvedQualifiedRef { .. });
     }
 
     // --- `.override` validation (`validate_overrides`) ---
 
-    fn raw_decl(name: &str, overridable: bool) -> RawItem {
+    fn raw_decl(name: &str, overridable: bool) -> Item {
         let keyword = if overridable { " overridable" } else { "" };
-        RawItem::Decl(parse_node(
+        Item::Decl(parse_node(
             Rule::declaration,
             &format!(".decl {name}(){keyword}"),
         ))
@@ -873,10 +837,10 @@ mod tests {
     /// The `.override <name>` map `validate_overrides` consumes, built through
     /// the real `collect_overrides` collapse.
     fn override_of(name: &str) -> HashMap<String, (Span, String)> {
-        collect_overrides(&[RawItem::Override {
+        collect_overrides(&[Item::Override(OverrideDecl {
             name: name.to_string(),
             span: Span::DUMMY,
-        }])
+        })])
     }
 
     /// `.override Foo` alongside a *local* `.decl Foo`: the local decl would
