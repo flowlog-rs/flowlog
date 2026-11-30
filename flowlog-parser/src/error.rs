@@ -310,10 +310,19 @@ pub enum ParseError {
     #[error("circular component inheritance involving `{name}`")]
     CircularInheritance { span: Span, name: String },
 
+    /// An `.init` in an instance of the component it names, directly or
+    /// through others, with the same type arguments: expanding it would
+    /// never end. `root` is the top-level `.init` the expansion started
+    /// from.
+    #[error("circular component instantiation involving `{name}`")]
+    CircularInstantiation {
+        span: Span,
+        root: Span,
+        name: String,
+    },
+
     /// An `.init` nested more than [`MAX_INSTANTIATION_DEPTH`] instances
-    /// deep. The usual cause is a component that instantiates itself,
-    /// directly or through others, with nothing to end the expansion; a
-    /// chain that would end past the limit is refused the same way.
+    /// deep. `root` is the top-level `.init` the expansion started from.
     #[error("component instances are nested more than {MAX_INSTANTIATION_DEPTH} deep")]
     InstantiationTooDeep {
         span: Span,
@@ -856,6 +865,23 @@ impl Diagnostic for ParseError {
                     "declare `{name}` with a `.comp {name} {{ ... }}` block"
                 )]),
 
+            ParseError::CircularInheritance { span, name } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![format!(
+                    "`.comp {name}` inherits transitively from itself; break the cycle"
+                )]),
+
+            ParseError::CircularInstantiation { span, root, name } => base
+                .with_labels(dup_labels(
+                    *span,
+                    *root,
+                    "instantiated again here",
+                    "expansion starts at this `.init`",
+                ))
+                .with_notes(vec![format!(
+                    "this `.init` is in an instance of `{name}` with the same type arguments, so expanding it never ends; break the cycle"
+                )]),
+
             ParseError::InstantiationTooDeep { span, root, name } => base
                 .with_labels(dup_labels(
                     *span,
@@ -864,13 +890,7 @@ impl Diagnostic for ParseError {
                     "expansion starts at this `.init`",
                 ))
                 .with_notes(vec![format!(
-                    "this `.init` of `{name}` is reached through a chain of nested `.init`s; if a component in the chain instantiates itself, directly or through others, with nothing to end it, break the cycle; otherwise nest fewer instances"
-                )]),
-
-            ParseError::CircularInheritance { span, name } => base
-                .with_labels(primary_only(*span))
-                .with_notes(vec![format!(
-                    "`.comp {name}` inherits transitively from itself; break the cycle"
+                    "this `.init` of `{name}` is reached through a chain of nested `.init`s; nest fewer instances"
                 )]),
 
             ParseError::ComponentArityMismatch { span, .. } => {
@@ -1542,13 +1562,31 @@ mod tests {
     }
 
     #[test]
-    fn instantiation_too_deep_labels_the_init_and_where_expansion_starts() {
+    fn circular_instantiation_labels_the_init_and_where_expansion_starts() {
         let (sm, f) = make_sm_with(".comp Loop { .init next = Loop }\n.init a = Loop\n");
         let out = render(
-            ParseError::InstantiationTooDeep {
+            ParseError::CircularInstantiation {
                 span: Span::new(f, 13, 30),
                 root: Span::new(f, 33, 47),
                 name: "Loop".into(),
+            },
+            &sm,
+        );
+        assert!(out.contains("instantiated again here"), "got: {out}");
+        assert!(
+            out.contains("expansion starts at this `.init`"),
+            "got: {out}"
+        );
+    }
+
+    #[test]
+    fn instantiation_too_deep_labels_the_init_and_where_expansion_starts() {
+        let (sm, f) = make_sm_with(".comp C1 { .init next = C2 }\n.init a = C1\n");
+        let out = render(
+            ParseError::InstantiationTooDeep {
+                span: Span::new(f, 11, 26),
+                root: Span::new(f, 29, 41),
+                name: "C2".into(),
             },
             &sm,
         );

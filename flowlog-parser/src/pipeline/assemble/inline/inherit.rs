@@ -334,8 +334,6 @@ mod tests {
             nested_inits: &no_names,
             enclosing_instances: &instances,
             enclosing_decls: &no_decls,
-            depth: 1,
-            root: Span::DUMMY,
         };
         flatten(&components[name], &scope, &components)
     }

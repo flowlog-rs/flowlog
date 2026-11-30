@@ -34,11 +34,6 @@ pub(super) struct Scope<'a> {
     /// Lowercase relation names mapped to qualified names in enclosing scopes.
     /// Bare references fall back here when no local declaration exists.
     pub(super) enclosing_decls: &'a HashMap<String, String>,
-    /// How many instances this scope is nested in, itself included; 0 at
-    /// top level.
-    pub(super) depth: usize,
-    /// The top-level `.init` whose expansion this scope is part of.
-    pub(super) root: Span,
 }
 
 /// Returns `name` as a member of `prefix`: `prefix.name`, or `name` itself
@@ -237,8 +232,6 @@ mod tests {
             nested_inits: &nested_inits,
             enclosing_instances: &enclosing_instances,
             enclosing_decls: &enclosing_decls,
-            depth: 2,
-            root: Span::DUMMY,
         })
     }
 

@@ -43,10 +43,11 @@ use crate::error::ParseError;
 /// nested in the component joins `components` under its instance's prefix.
 ///
 /// Errors if the instance or one nested in it names an unknown component
-/// or gives it the wrong number of type arguments, if instances nest more
-/// than [`MAX_INSTANTIATION_DEPTH`] deep, if a component inherits from
-/// itself or misuses `.override`, or if a rule or directive refers to a
-/// relation through a name that is no instance.
+/// or gives it the wrong number of type arguments, if a component
+/// instantiates itself without end, if instances nest more than
+/// [`MAX_INSTANTIATION_DEPTH`] deep, if a component inherits from itself
+/// or misuses `.override`, or if a rule or directive refers to a relation
+/// through a name that is no instance.
 pub(super) fn expand(
     init: InitDecl,
     components: &mut HashMap<String, CompDecl>,
@@ -64,30 +65,42 @@ pub(super) fn expand(
         nested_inits: &no_names,
         enclosing_instances: instances,
         enclosing_decls: &no_decls,
-        depth: 0,
-        root: init.span,
     };
     let mut items = Vec::new();
-    expand_instance(&top_level, init, components, &mut items)?;
+    expand_instance(&top_level, init, components, &mut Vec::new(), &mut items)?;
     Ok(items)
 }
 
 /// Expands an instance written in the scope `parent`, appending its items
-/// to `items`.
+/// to `items`. `path` holds the `.init`s this one is nested in, the
+/// top-level one first.
 fn expand_instance(
     parent: &Scope<'_>,
     init: InitDecl,
     components: &mut HashMap<String, CompDecl>,
+    path: &mut Vec<InitDecl>,
     items: &mut Vec<Item>,
 ) -> Result<(), ParseError> {
-    let depth = parent.depth + 1;
-    if depth > MAX_INSTANTIATION_DEPTH {
-        return Err(ParseError::InstantiationTooDeep {
+    let root = path.first().map_or(init.span, |top| top.span);
+    // What an instance nests follows from its component and its type
+    // arguments as written. One that repeats an instance it is nested in
+    // therefore nests itself again, without end.
+    let repeats = |outer: &InitDecl| outer.comp == init.comp && outer.args == init.args;
+    if path.iter().any(repeats) {
+        return Err(ParseError::CircularInstantiation {
             span: init.span,
-            root: parent.root,
+            root,
             name: init.comp,
         });
     }
+    if path.len() >= MAX_INSTANTIATION_DEPTH {
+        return Err(ParseError::InstantiationTooDeep {
+            span: init.span,
+            root,
+            name: init.comp,
+        });
+    }
+    path.push(init.clone());
     let prefix = qualify(parent.prefix, &init.instance);
     let comp = find_component(components, &init.comp, init.args.len(), init.span)?.clone();
     let env: HashMap<String, String> = comp.type_params.iter().cloned().zip(init.args).collect();
@@ -145,8 +158,6 @@ fn expand_instance(
         nested_inits: &nested_inits,
         enclosing_instances: &enclosing_instances,
         enclosing_decls: &enclosing_decls,
-        depth,
-        root: parent.root,
     };
     let body = flatten(&comp, &scope, components)?;
 
@@ -160,9 +171,10 @@ fn expand_instance(
     // name their types. Alias parents still follow declaration order.
     for item in &body {
         if let Item::Init(nested) = item {
-            expand_instance(&scope, nested.clone(), components, items)?;
+            expand_instance(&scope, nested.clone(), components, path, items)?;
         }
     }
+    path.pop();
     for item in &body {
         if let Item::Type(decl) = item {
             let mut decl = decl.clone();
@@ -309,13 +321,13 @@ mod tests {
         );
     }
 
-    /// The `.init` that goes past the limit sits in a component's body,
-    /// which every instance shares, so the error also carries the
-    /// top-level `.init` the expansion started from.
+    /// The `.init` that closes the cycle sits in a component's body, which
+    /// every instance shares, so the error also carries the top-level
+    /// `.init` the expansion started from.
     #[test]
-    fn an_instance_nested_too_deep_names_the_top_level_init_it_came_from() {
+    fn a_circular_instantiation_names_the_top_level_init_it_came_from() {
         let src = ".comp Loop { .init next = Loop }\n.init a = Loop\n.init b = Loop";
-        let Err(ParseError::InstantiationTooDeep { span, root, .. }) = assembled(src) else {
+        let Err(ParseError::CircularInstantiation { span, root, .. }) = assembled(src) else {
             panic!("`Loop` instantiates itself");
         };
         // Byte offsets at which `.init next = Loop` and `.init a = Loop`
@@ -323,8 +335,8 @@ mod tests {
         assert_eq!((span.start(), root.start()), (13, 33));
     }
 
-    /// A component that instantiates itself would expand without end, so
-    /// it runs into the limit however it comes back to itself.
+    /// A component that instantiates itself with the arguments it was
+    /// given would expand without end, however it comes back to itself.
     // Cases: the components, the `.init` that starts the expansion.
     #[rstest]
     #[case::directly(".comp Loop { .init next = Loop }", ".init l = Loop")]
@@ -332,14 +344,14 @@ mod tests {
         ".comp A { .init b = B } .comp B { .init a = A }",
         ".init a = A"
     )]
-    #[case::with_arguments_that_differ_each_time(
+    #[case::through_an_inherited_init(
         ".comp B<T> { .init next = C<T> } .comp C<X> : B<Mine> { .type Mine = X }",
         ".init c = C<number>"
     )]
     fn a_component_that_instantiates_itself_is_rejected(#[case] comps: &str, #[case] init: &str) {
         assert_err!(
             assembled(&format!("{comps}\n{init}")),
-            ParseError::InstantiationTooDeep { .. }
+            ParseError::CircularInstantiation { .. }
         );
     }
 
