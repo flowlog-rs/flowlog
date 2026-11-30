@@ -323,16 +323,18 @@ mod tests {
 
     /// The `.init` that closes the cycle sits in a component's body, which
     /// every instance shares, so the error also carries the top-level
-    /// `.init` the expansion started from.
+    /// `.init` the expansion started from. The `.init` the cycle repeats,
+    /// `.init l = Loop` at byte 47, is a different one here.
     #[test]
     fn a_circular_instantiation_names_the_top_level_init_it_came_from() {
-        let src = ".comp Loop { .init next = Loop }\n.init a = Loop\n.init b = Loop";
+        let src = ".comp Loop { .init next = Loop }\n.comp Outer { .init l = Loop }\n\
+                   .init a = Outer\n.init b = Outer";
         let Err(ParseError::CircularInstantiation { span, root, .. }) = assembled(src) else {
             panic!("`Loop` instantiates itself");
         };
-        // Byte offsets at which `.init next = Loop` and `.init a = Loop`
+        // Byte offsets at which `.init next = Loop` and `.init a = Outer`
         // start.
-        assert_eq!((span.start(), root.start()), (13, 33));
+        assert_eq!((span.start(), root.start()), (13, 64));
     }
 
     /// A component that instantiates itself with the arguments it was
