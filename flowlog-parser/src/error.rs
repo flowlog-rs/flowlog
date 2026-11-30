@@ -22,6 +22,7 @@ use flowlog_common::BUG_URL;
 use flowlog_common::Diagnostic;
 use flowlog_common::FileId;
 use flowlog_common::InternalError;
+use flowlog_common::MAX_INSTANTIATION_DEPTH;
 use flowlog_common::MAX_ROW_WIDTH;
 use flowlog_common::Span;
 use flowlog_common::labels;
@@ -84,9 +85,10 @@ fn builtin_param_types(op: BuiltinOperator, index: usize, scalars: &[DataType]) 
     types.join(" | ")
 }
 
-/// Build the `[primary, secondary]` label pair for a "duplicate X, first
-/// declared at Y" style diagnostic. Dummy spans (no source position) drop
-/// out instead of pointing at a bogus file.
+/// Build the `[primary, secondary]` label pair for a diagnostic that
+/// points at two sites, such as "duplicate X, first declared at Y". Dummy
+/// spans (no source position) drop out instead of pointing at a bogus
+/// file.
 fn dup_labels(span: Span, prior: Span, here: &str, first: &str) -> Vec<Label<FileId>> {
     [
         primary_label(span).map(|l| l.with_message(here)),
@@ -307,6 +309,26 @@ pub enum ParseError {
     /// `.comp A : B { ... }` where the inheritance chain cycles back to `A`.
     #[error("circular component inheritance involving `{name}`")]
     CircularInheritance { span: Span, name: String },
+
+    /// An `.init` in an instance of the component it names, directly or
+    /// through others, with the same type arguments: expanding it would
+    /// never end. `root` is the top-level `.init` the expansion started
+    /// from.
+    #[error("circular component instantiation involving `{name}`")]
+    CircularInstantiation {
+        span: Span,
+        root: Span,
+        name: String,
+    },
+
+    /// An `.init` nested more than [`MAX_INSTANTIATION_DEPTH`] instances
+    /// deep. `root` is the top-level `.init` the expansion started from.
+    #[error("component instances are nested more than {MAX_INSTANTIATION_DEPTH} deep")]
+    InstantiationTooDeep {
+        span: Span,
+        root: Span,
+        name: String,
+    },
 
     /// `.init c = Foo<...>` passes a different number of type arguments
     /// than `Foo`'s `.comp` declaration accepts.
@@ -847,6 +869,28 @@ impl Diagnostic for ParseError {
                 .with_labels(primary_only(*span))
                 .with_notes(vec![format!(
                     "`.comp {name}` inherits transitively from itself; break the cycle"
+                )]),
+
+            ParseError::CircularInstantiation { span, root, name } => base
+                .with_labels(dup_labels(
+                    *span,
+                    *root,
+                    "instantiated again here",
+                    "expansion starts at this `.init`",
+                ))
+                .with_notes(vec![format!(
+                    "this `.init` is in an instance of `{name}` with the same type arguments, so expanding it never ends; break the cycle"
+                )]),
+
+            ParseError::InstantiationTooDeep { span, root, name } => base
+                .with_labels(dup_labels(
+                    *span,
+                    *root,
+                    "nested too deep here",
+                    "expansion starts at this `.init`",
+                ))
+                .with_notes(vec![format!(
+                    "this `.init` of `{name}` is reached through a chain of nested `.init`s; nest fewer instances"
                 )]),
 
             ParseError::ComponentArityMismatch { span, .. } => {
@@ -1515,6 +1559,43 @@ mod tests {
         assert!(out.contains("duplicate declaration"), "got: {out}");
         assert!(out.contains("redeclared here"), "got: {out}");
         assert!(out.contains("first declared here"), "got: {out}");
+    }
+
+    #[test]
+    fn circular_instantiation_labels_the_init_and_where_expansion_starts() {
+        let (sm, f) = make_sm_with(".comp Loop { .init next = Loop }\n.init a = Loop\n");
+        let out = render(
+            ParseError::CircularInstantiation {
+                span: Span::new(f, 13, 30),
+                root: Span::new(f, 33, 47),
+                name: "Loop".into(),
+            },
+            &sm,
+        );
+        assert!(out.contains("instantiated again here"), "got: {out}");
+        assert!(
+            out.contains("expansion starts at this `.init`"),
+            "got: {out}"
+        );
+    }
+
+    #[test]
+    fn instantiation_too_deep_labels_the_init_and_where_expansion_starts() {
+        let (sm, f) = make_sm_with(".comp C1 { .init next = C2 }\n.init a = C1\n");
+        let out = render(
+            ParseError::InstantiationTooDeep {
+                span: Span::new(f, 11, 26),
+                root: Span::new(f, 29, 41),
+                name: "C2".into(),
+            },
+            &sm,
+        );
+        assert!(out.contains("nested more than 100 deep"), "got: {out}");
+        assert!(out.contains("nested too deep here"), "got: {out}");
+        assert!(
+            out.contains("expansion starts at this `.init`"),
+            "got: {out}"
+        );
     }
 
     #[test]
