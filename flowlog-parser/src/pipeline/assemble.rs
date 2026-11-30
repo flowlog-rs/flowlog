@@ -37,8 +37,8 @@ use crate::types::TypeRegistry;
 ///
 /// A type, a component, or an instance may be named by an item written
 /// before it. A top-level `.decl` may name a type of any instance. Rules
-/// keep their source order, with an instance's rules at its `.init`, and
-/// top-level relations precede those of instances.
+/// keep their source order, with an instance's rules at its `.init`.
+/// Top-level relations and facts precede those of instances.
 pub(super) fn assemble(source: &str, file: FileId) -> Result<Program, ParseError> {
     // Step 1: parse, then lower the whole tree to items in one walk.
     let mut pairs = FlowLogParser::parse(Rule::main_grammar, source)
@@ -57,19 +57,26 @@ pub(super) fn assemble(source: &str, file: FileId) -> Result<Program, ParseError
     let mut instances: HashMap<String, String> = HashMap::new();
     // The top-level relations, held back for step 4.
     let mut declarations: Vec<Relation> = Vec::new();
-    // Every item that is not a definition, held back for step 3: rules,
-    // facts, directives, `.extern fn`s, and `.init`s, in source order.
+    // The rules and `.init`s, held back for step 3 in source order.
     let mut ordered: Vec<Item> = Vec::new();
 
-    // Step 2: take in the definitions. A type, a component, or an instance
-    // may be named by an item written before it, so all three are recorded
-    // before step 3 lets anything refer to them. A type is registered at
-    // once; a component and an instance's name go into the tables that
-    // expansion reads. A top-level `.decl` waits for step 4 and every other
-    // item for step 3.
+    // Step 2: take in every item that step 3 does not have to place. A
+    // type, a component, or an instance may be named by an item written
+    // before it, so all three are recorded before step 3 lets anything
+    // refer to them: a type is registered, and a component and an
+    // instance's name go into the tables that expansion reads. A fact, a
+    // directive, or an `.extern fn` depends on none of them and is added
+    // here, which keeps the top-level facts ahead of every instance's: the
+    // order facts load in is the order their strings are interned in. A
+    // top-level `.decl` waits for step 4.
     for item in items {
         match item {
-            Item::Type(_) => assembler.add(item)?,
+            Item::Type(_)
+            | Item::Fact(_)
+            | Item::Input(_)
+            | Item::Output(_)
+            | Item::Printsize(_)
+            | Item::ExternFn(_) => assembler.add(item)?,
             Item::Comp(comp) => {
                 components.insert(comp.name.clone(), comp);
             }
@@ -78,12 +85,7 @@ pub(super) fn assemble(source: &str, file: FileId) -> Result<Program, ParseError
                 ordered.push(Item::Init(init));
             }
             Item::Decl(relation) => declarations.push(relation),
-            Item::Rule(_)
-            | Item::Fact(_)
-            | Item::Input(_)
-            | Item::Output(_)
-            | Item::Printsize(_)
-            | Item::ExternFn(_) => ordered.push(item),
+            Item::Rule(_) => ordered.push(item),
             Item::Override(_) => {
                 return Err(grammar_bug(
                     "the grammar admits `.override` in a `.comp` body only",
@@ -92,9 +94,9 @@ pub(super) fn assemble(source: &str, file: FileId) -> Result<Program, ParseError
         }
     }
 
-    // Step 3: add the remaining items in source order, replacing each
-    // `.init` with the items its instance expands to. Keeping one order
-    // for both puts an instance's rules where its `.init` is written.
+    // Step 3: add the rules in source order, replacing each `.init` with
+    // the items its instance expands to. Keeping one order for both puts
+    // an instance's rules where its `.init` is written.
     for item in ordered {
         if let Item::Init(init) = item {
             for item in inline::expand(init, &mut components, &instances)? {
@@ -373,6 +375,24 @@ mod tests {
             Some(attribute.type_id()),
             program.type_registry.lookup("symbol")
         );
+    }
+
+    /// Facts load in this order, and with it their strings are interned,
+    /// so a top-level fact written after an `.init` still comes first.
+    #[test]
+    fn top_level_facts_precede_the_facts_of_an_instance() {
+        let program = assemble(
+            ".decl R(x: number)\n.output R\n\
+             .comp C { R(1). }\n.init c = C\n\
+             R(2).",
+            FileId::new(0),
+        )
+        .unwrap();
+        let values: Vec<&str> = program.facts()["r"]
+            .iter()
+            .map(|fact| fact.columns[0].text())
+            .collect();
+        assert_eq!(values, ["2", "1"]);
     }
 
     #[test]
