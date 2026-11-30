@@ -769,6 +769,15 @@ mod tests {
     /// I/O sinks. A regression that re-introduces `self.raw_name = name`
     /// would silently rename Souffle output files from `c.R.csv` to
     /// `c\u{b7}R.csv`.
+    #[test]
+    fn set_name_preserves_raw_name() {
+        let mut rel = Relation::new("c.R", attrs());
+        assert_eq!(rel.raw_name(), "c.R");
+        rel.set_name("c\u{00B7}R".to_string());
+        assert_eq!(rel.name(), "c\u{00B7}r");
+        assert_eq!(rel.raw_name(), "c.R");
+    }
+
     /// Renaming as written moves the canonical name and the fingerprint
     /// with the written one, which is what qualifying a component's
     /// relation by its instance needs.
@@ -782,15 +791,6 @@ mod tests {
             rel.fingerprint(),
             Relation::new("c.R", attrs()).fingerprint()
         );
-    }
-
-    #[test]
-    fn set_name_preserves_raw_name() {
-        let mut rel = Relation::new("c.R", attrs());
-        assert_eq!(rel.raw_name(), "c.R");
-        rel.set_name("c\u{00B7}R".to_string());
-        assert_eq!(rel.name(), "c\u{00B7}r");
-        assert_eq!(rel.raw_name(), "c.R");
     }
 
     /// A rendered relation spells out both directives resolved, so it shows
