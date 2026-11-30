@@ -89,13 +89,18 @@ fn check_choice(relation: &Relation) -> Result<(), ParseError> {
 /// Applies `.input`, `.output`, and `.printsize` directives to `relations`.
 ///
 /// Errors if a directive names a relation with no corresponding `.decl`, or if
-/// two directives of the same kind name the same relation.
+/// two directives of the same kind name the same relation: the later one in
+/// the source is reported against the earlier.
 pub(super) fn apply_directives(
     relations: &mut [Relation],
-    input_directives: Vec<InputDirective>,
-    output_directives: Vec<OutputDirective>,
-    printsize_directives: Vec<PrintSizeDirective>,
+    mut input_directives: Vec<InputDirective>,
+    mut output_directives: Vec<OutputDirective>,
+    mut printsize_directives: Vec<PrintSizeDirective>,
 ) -> Result<(), ParseError> {
+    input_directives.sort_by_key(|d| d.span().start());
+    output_directives.sort_by_key(|d| d.span().start());
+    printsize_directives.sort_by_key(|d| d.span().start());
+
     check_duplicate_directives(
         &input_directives,
         DirectiveKind::Input,
@@ -341,11 +346,13 @@ mod tests {
     use super::*;
     use crate::DataType;
     use crate::Lattice;
+    use crate::Rule;
     use crate::assert_err;
     use crate::ast::Atom;
     use crate::ast::Head;
     use crate::ast::Predicate;
     use crate::test_harness::assembled;
+    use crate::test_harness::parse_node;
 
     // --- Declarations ---
 
@@ -424,8 +431,7 @@ mod tests {
 
     #[test]
     fn a_directive_on_an_undeclared_relation_is_rejected() {
-        // `.output missing_rel` with no matching `.decl`.
-        let output = OutputDirective::new("missing_rel".to_string(), HashMap::new(), Span::DUMMY);
+        let output: OutputDirective = parse_node(Rule::output_directive, ".output missing_rel");
         assert_err!(
             apply_directives(&mut [], vec![], vec![output], vec![]),
             ParseError::UndeclaredInDirective { .. }

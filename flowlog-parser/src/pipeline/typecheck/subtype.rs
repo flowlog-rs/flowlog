@@ -43,7 +43,7 @@ pub(crate) fn check_and_lower(program: &mut Program) -> Result<(), ParseError> {
     let decls: DeclIds = program
         .relations()
         .iter()
-        .map(|r| (r.name().to_string(), r.attribute_declared_ids()))
+        .map(|r| (r.name().to_string(), r.attribute_type_ids()))
         .collect();
 
     let (registry, rules) = program.registry_and_rules_mut();

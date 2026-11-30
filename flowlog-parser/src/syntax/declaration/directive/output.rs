@@ -29,30 +29,29 @@ use crate::types::DataType;
 #[educe(PartialEq, Eq)]
 pub(crate) struct OutputDirective {
     relation_name: String,
+    raw_name: String,
     parameters: HashMap<String, String>,
     #[educe(PartialEq(ignore))]
     span: Span,
 }
 
 impl OutputDirective {
-    /// Creates a directive from already-parsed parts. See
-    /// [`InputDirective::new`](super::InputDirective::new).
-    pub(crate) fn new(
-        relation_name: String,
-        parameters: HashMap<String, String>,
-        span: Span,
-    ) -> Self {
-        Self {
-            relation_name,
-            parameters,
-            span,
-        }
-    }
-
     /// Canonical (lowercased) target relation name.
     #[must_use]
     pub(crate) fn relation_name(&self) -> &str {
         &self.relation_name
+    }
+
+    /// The target relation's name as the directive spells it.
+    #[must_use]
+    pub(crate) fn raw_name(&self) -> &str {
+        &self.raw_name
+    }
+
+    /// Sets the target relation to `name`, lowercased. Leaves
+    /// [`Self::raw_name`] untouched.
+    pub(crate) fn set_relation_name(&mut self, name: String) {
+        self.relation_name = name.to_lowercase();
     }
 
     /// Parsed output parameters, keyed by name.
@@ -76,6 +75,7 @@ impl Lexeme for OutputDirective {
         let (raw_name, parameters, span) = parse_io_directive(node)?;
         Ok(Self {
             relation_name: raw_name.to_lowercase(),
+            raw_name,
             parameters,
             span,
         })
@@ -328,17 +328,33 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::Rule;
     use crate::assert_err;
+    use crate::test_harness::parse_node;
     use crate::types::DataType::Int32;
     use crate::types::DataType::String as Str;
     use crate::types::TypeRegistry;
+
+    // --- OutputDirective ---
+
+    /// Retargeting changes which relation the directive applies to, not
+    /// the spelling a diagnostic echoes.
+    #[test]
+    fn retargeting_an_output_keeps_the_name_as_written() {
+        let mut d: OutputDirective = parse_node(Rule::output_directive, ".output Edge");
+        d.set_relation_name("c.Edge".to_string());
+        assert_eq!(d.relation_name(), "c.edge");
+        assert_eq!(d.raw_name(), "Edge");
+    }
+
+    // --- OutputSink ---
 
     /// A two-column relation to resolve `order_by` against.
     fn attrs() -> Vec<Attribute> {
         let reg = TypeRegistry::new();
         vec![
-            Attribute::new("id".into(), Int32, reg.primitive_id(Int32).unwrap(), None),
-            Attribute::new("name".into(), Str, reg.primitive_id(Str).unwrap(), None),
+            Attribute::resolved("id", Int32, reg.primitive_id(Int32).unwrap(), None),
+            Attribute::resolved("name", Str, reg.primitive_id(Str).unwrap(), None),
         ]
     }
 

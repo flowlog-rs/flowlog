@@ -3,20 +3,16 @@
 //! reference unbound type parameters; the inliner resolves them. Inlined
 //! and discarded before typechecking; see `pipeline::assemble::inline`.
 
-use std::collections::HashMap;
-
 use flowlog_common::Span;
 
 use crate::Node;
 use crate::Rule;
 use crate::ast::FlowLogRule;
 use crate::ast::Head;
-use crate::declaration::Lattice;
-use crate::declaration::Mutability;
-use crate::declaration::attribute::split_attribute_decl;
-use crate::declaration::directive::parse_io_directive;
-use crate::declaration::relation::reject_wide_relation;
-use crate::declaration::relation::resolve_choice_domain;
+use crate::declaration::InputDirective;
+use crate::declaration::OutputDirective;
+use crate::declaration::PrintSizeDirective;
+use crate::declaration::Relation;
 use crate::declaration::type_decl::RawTypeOp;
 use crate::declaration::type_decl::split_type_alias;
 use crate::error::ParseError;
@@ -157,95 +153,14 @@ fn parse_comp_type_args(node: Option<Node>) -> Result<Vec<String>, ParseError> {
 }
 
 // =============================================================================
-// RawRelation
-// =============================================================================
-
-/// One attribute of a [`RawRelation`], its type still a source string.
-#[derive(Debug, Clone)]
-pub(crate) struct RawAttribute {
-    pub(crate) name: String,
-    pub(crate) type_name: String,
-    pub(crate) lattice: Option<Lattice>,
-}
-
-/// `.decl name(attr: TypeName, ...)` with **un-resolved** type names.
-#[derive(Debug, Clone)]
-pub(crate) struct RawRelation {
-    pub(crate) name: String,
-    /// Attributes in declaration order.
-    pub(crate) attrs: Vec<RawAttribute>,
-    /// `overridable` keyword on the `.decl`. Only meaningful inside a
-    /// `.comp` body; the inliner uses it to validate `.override`
-    /// targets in subcomponents.
-    pub(crate) overridable: bool,
-    pub(crate) mutability: Option<Mutability>,
-    /// The positions of the choice domain's columns, ascending, resolved
-    /// against the attribute names at parse time.
-    pub(crate) choice_domain: Option<Vec<usize>>,
-    pub(crate) span: Span,
-}
-
-impl RawRelation {
-    /// Parse a `.decl` pest node into raw form (attribute types stay
-    /// as source strings, no [`TypeRegistry`](crate::TypeRegistry) lookup).
-    pub(crate) fn from_parsed_rule(node: Node) -> Result<Self, ParseError> {
-        debug_assert_eq!(node.rule(), Rule::declaration);
-        let span = node.span();
-        let mut children = node.children();
-        let name_node = children.next_any("name")?;
-        let name = name_node.text().to_string();
-        let name_span = name_node.span();
-
-        let mut attrs = Vec::new();
-        let mut overridable = false;
-        let mut mutability = None;
-        let mut choice_domain = None;
-        for child in children {
-            match child.rule() {
-                Rule::attributes_decl => {
-                    for attr in child.children() {
-                        let (aname, type_ref, lattice) = split_attribute_decl(attr)?;
-                        attrs.push(RawAttribute {
-                            name: aname.text().to_string(),
-                            type_name: type_ref.text().trim().to_string(),
-                            lattice,
-                        });
-                    }
-                }
-                Rule::overridable_kw => {
-                    overridable = true;
-                }
-                Rule::mutability => mutability = Some(Mutability::from_node(child)?),
-                Rule::choice_domain => {
-                    let columns: Vec<&str> = attrs.iter().map(|a| a.name.as_str()).collect();
-                    choice_domain = Some(resolve_choice_domain(child, &name, &columns)?);
-                }
-                _ => {}
-            }
-        }
-        // A type argument changes a column's type, never the column count,
-        // so the width checked here holds for every instance.
-        reject_wide_relation(&name, name_span, attrs.len())?;
-
-        Ok(Self {
-            name,
-            attrs,
-            overridable,
-            mutability,
-            choice_domain,
-            span,
-        })
-    }
-}
-
-// =============================================================================
 // RawItem
 // =============================================================================
 
 /// One body item inside a `.comp { ... }` block.
 #[derive(Debug, Clone)]
 pub(crate) enum RawItem {
-    Decl(RawRelation),
+    /// A `.decl`, its attributes unresolved and its name unqualified.
+    Decl(Relation),
     TypeAlias {
         name: String,
         op: RawTypeOp,
@@ -258,20 +173,11 @@ pub(crate) enum RawItem {
     Rule(FlowLogRule),
     /// A ground fact (`rel(c1, c2).`). Same rationale as `Rule`.
     Fact(FlowLogRule),
-    Input {
-        name: String,
-        params: HashMap<String, String>,
-        span: Span,
-    },
-    Output {
-        name: String,
-        params: HashMap<String, String>,
-        span: Span,
-    },
-    Printsize {
-        name: String,
-        span: Span,
-    },
+    /// A directive whose target is still the name as written, which each
+    /// instance resolves to a relation of its own.
+    Input(InputDirective),
+    Output(OutputDirective),
+    Printsize(PrintSizeDirective),
     /// Nested `.init` inside a component body.
     Init(InitDecl),
     /// Nested `.comp` inside a component body. Rare; hoisted to the
@@ -296,7 +202,7 @@ impl RawItem {
     /// item yields exactly one element.
     pub(crate) fn from_parsed_rule(node: Node) -> Result<Vec<Self>, ParseError> {
         let item = match node.rule() {
-            Rule::declaration => RawItem::Decl(RawRelation::from_parsed_rule(node)?),
+            Rule::declaration => RawItem::Decl(node.lower()?),
             Rule::type_alias_decl => {
                 let (name, op, parent, span) = split_type_alias(node)?;
                 RawItem::TypeAlias {
@@ -308,15 +214,9 @@ impl RawItem {
             }
             Rule::rule => return parse_raw_rule(node),
             Rule::fact => parse_raw_fact(node)?,
-            Rule::input_directive => {
-                let (name, params, span) = parse_io_directive(node)?;
-                RawItem::Input { name, params, span }
-            }
-            Rule::output_directive => {
-                let (name, params, span) = parse_io_directive(node)?;
-                RawItem::Output { name, params, span }
-            }
-            Rule::printsize_directive => parse_raw_printsize(node)?,
+            Rule::input_directive => RawItem::Input(node.lower()?),
+            Rule::output_directive => RawItem::Output(node.lower()?),
+            Rule::printsize_directive => RawItem::Printsize(node.lower()?),
             Rule::comp_decl => RawItem::Comp(CompDecl::from_parsed_rule(node)?),
             Rule::init_decl => RawItem::Init(InitDecl::from_parsed_rule(node)?),
             Rule::override_directive => parse_raw_override(node)?,
@@ -347,16 +247,6 @@ fn parse_raw_fact(node: Node) -> Result<RawItem, ParseError> {
     Ok(RawItem::Fact(FlowLogRule::new(head, vec![])))
 }
 
-fn parse_raw_printsize(node: Node) -> Result<RawItem, ParseError> {
-    let span = node.span();
-    let name = node
-        .children()
-        .next_any("relation name")?
-        .text()
-        .to_string();
-    Ok(RawItem::Printsize { name, span })
-}
-
 fn parse_raw_override(node: Node) -> Result<RawItem, ParseError> {
     let span = node.span();
     let name = node
@@ -376,31 +266,21 @@ mod tests {
 
     use super::*;
     use crate::FlowLogParser;
-    use crate::Rule;
     use crate::assert_err;
     use crate::test_harness::parse_pair;
 
-    /// Parses `.decl R(...)` of `width` `number` columns as a component
-    /// body declares it.
-    fn raw_decl_of_width(width: usize) -> Result<RawRelation, ParseError> {
-        let columns: Vec<String> = (0..width).map(|i| format!("c{i}: number")).collect();
-        let source = format!(".decl R({})", columns.join(", "));
-        RawRelation::from_parsed_rule(Node::new(
-            parse_pair(Rule::declaration, &source),
+    /// A body's `.decl` is checked when the body is read, so a component
+    /// no `.init` instantiates is refused as well.
+    #[test]
+    fn a_component_decl_with_a_duplicate_attribute_is_rejected() {
+        let node = Node::new(
+            parse_pair(Rule::comp_decl, ".comp C { .decl R(x: number, X: number) }"),
             FileId::new(0),
-        ))
-    }
-
-    #[test]
-    fn a_component_decl_as_wide_as_a_row_parses() {
-        assert_eq!(raw_decl_of_width(64).unwrap().attrs.len(), 64);
-    }
-
-    #[test]
-    fn a_component_decl_wider_than_a_row_is_rejected() {
+        );
         assert_err!(
-            raw_decl_of_width(65),
-            ParseError::RelationTooWide { name, width: 65, .. } if name == "R"
+            CompDecl::from_parsed_rule(node),
+            ParseError::DuplicateAttribute { relation, name, .. }
+                if relation == "R" && name == "X"
         );
     }
 
