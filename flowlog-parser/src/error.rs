@@ -310,8 +310,9 @@ pub enum ParseError {
     CircularInheritance { span: Span, name: String },
 
     /// An `.init` nested more than [`MAX_INSTANTIATION_DEPTH`] instances
-    /// deep. A component that instantiates itself, directly or through
-    /// others, would expand without end and stops here.
+    /// deep. The usual cause is a component that instantiates itself,
+    /// directly or through others, with nothing to end the expansion; a
+    /// chain that would end past the limit is refused the same way.
     #[error("component instances are nested more than {MAX_INSTANTIATION_DEPTH} deep")]
     InstantiationTooDeep { span: Span, name: String },
 
@@ -853,7 +854,7 @@ impl Diagnostic for ParseError {
             ParseError::InstantiationTooDeep { span, name } => base
                 .with_labels(primary_only(*span))
                 .with_notes(vec![format!(
-                    "this `.init` of `{name}` is reached through a chain of nested `.init`s; a component that instantiates itself, directly or through others, never stops expanding"
+                    "this `.init` of `{name}` is reached through a chain of nested `.init`s; if a component in the chain instantiates itself, directly or through others, with nothing to end it, break the cycle; otherwise nest fewer instances"
                 )]),
 
             ParseError::CircularInheritance { span, name } => base
