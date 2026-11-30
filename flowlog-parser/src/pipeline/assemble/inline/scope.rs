@@ -43,10 +43,20 @@ pub(super) fn qualify(prefix: &str, name: &str) -> String {
     }
 }
 
-/// Returns what `env` binds the type parameter `name` to, or `name` itself
-/// when it is no parameter.
+/// Returns `name` with the type parameter it is, or begins with, replaced
+/// by what `env` binds it to, and `name` itself when it involves no
+/// parameter. The result is a name as written, yet to be resolved in the
+/// scope that uses it.
 pub(super) fn apply_type_env(env: &HashMap<String, String>, name: &str) -> String {
-    env.get(name).cloned().unwrap_or_else(|| name.to_string())
+    if let Some(bound) = env.get(name) {
+        return bound.clone();
+    }
+    if let Some((head, rest)) = name.split_once('.')
+        && let Some(bound) = env.get(head)
+    {
+        return format!("{bound}.{rest}");
+    }
+    name.to_string()
 }
 
 /// Returns the name that `name`, written at `span` in `scope`, refers to.
@@ -60,7 +70,8 @@ pub(super) fn apply_type_env(env: &HashMap<String, String>, name: &str) -> Strin
 ///   with [`ParseError::UnresolvedQualifiedRef`].
 ///
 /// Resolution cases, in precedence order:
-/// 1. *(types only)* exact match against a type-param -> bound value
+/// 1. *(types only)* exact match against a type-param -> what the
+///    parameter is bound to, resolved by cases 2 to 9
 /// 2. dotted, head matches a nested-init -> `prefix.head.rest`
 /// 3. dotted, head matches a sibling/enclosing-scope instance ->
 ///    `that-instance-prefix.rest` (e.g. `basic.SubtypeOf` inside a
@@ -69,7 +80,8 @@ pub(super) fn apply_type_env(env: &HashMap<String, String>, name: &str) -> Strin
 ///    `prefix.rest` (self-reference: the member type is supplied by this
 ///    instance's own/inherited `.type`s, e.g. `configuration.Context`
 ///    written inside the component instantiated as `configuration`)
-/// 5. *(types only)* dotted, head matches a type-param -> `bound.rest`
+/// 5. *(types only)* dotted, head matches a type-param -> `bound.rest`,
+///    resolved by cases 2 to 9
 /// 6. dotted, none of the above -> pass through (types) / error (relations)
 /// 7. single segment matching a local `.decl`, or *(types only)* a local
 ///    `.type` alias declared in this comp -> `prefix.name`
@@ -83,6 +95,11 @@ pub(super) fn apply_type_env(env: &HashMap<String, String>, name: &str) -> Strin
 /// enclosing check (3) so an inner instance shadows an outer one of the
 /// same name.
 ///
+/// A parameter is bound to a name as written where the component is
+/// instantiated or inherited. That name is resolved here, in the scope
+/// that uses it, and is not looked up as a parameter again: it was never
+/// written where these parameters are in scope.
+///
 /// Errors only for a relation, when it is dotted and begins with no
 /// instance (6).
 pub(super) fn resolve_qualified(
@@ -92,7 +109,7 @@ pub(super) fn resolve_qualified(
     strict: bool,
 ) -> Result<String, ParseError> {
     if !strict && let Some(bound) = scope.env.get(name) {
-        return Ok(bound.clone());
+        return resolve_bound(bound, span, scope);
     }
     if let Some((head, rest)) = name.split_once('.') {
         let head_lc = head.to_lowercase();
@@ -107,7 +124,7 @@ pub(super) fn resolve_qualified(
                 return Ok(format!("{}.{}", scope.prefix, rest));
             }
             if let Some(bound) = scope.env.get(head) {
-                return Ok(format!("{bound}.{rest}"));
+                return resolve_bound(&format!("{bound}.{rest}"), span, scope);
             }
             return Ok(name.to_string());
         }
@@ -127,6 +144,17 @@ pub(super) fn resolve_qualified(
         return Ok(qualified.clone());
     }
     Ok(name.to_string())
+}
+
+/// Returns the type that `name`, which a type parameter is bound to,
+/// refers to in `scope`.
+fn resolve_bound(name: &str, span: Span, scope: &Scope<'_>) -> Result<String, ParseError> {
+    let no_parameters = HashMap::new();
+    let scope = Scope {
+        env: &no_parameters,
+        ..*scope
+    };
+    resolve_qualified(name, span, &scope, /* strict */ false)
 }
 
 /// Resolves the relation named by the head of `rule` and by each atom of
@@ -169,8 +197,9 @@ mod tests {
     use crate::test_harness::parse_rule;
 
     /// Runs `check` on the scope of the instance `me`, nested in `outer`,
-    /// of a component with the parameters `T` (bound to `number`) and `C`
-    /// (bound to `cfg`). It declares the relation `Edge` and the type
+    /// of a component with the parameters `T` (bound to `number`), `C`
+    /// (to `cfg`), `L` (to `Node`), `A` (to `T`), and `S` (to `sib`). It
+    /// declares the relation `Edge` and the type
     /// `Node`, and nests the instances `sub` and `shadow`. Around it are
     /// the instances `basic` (top level), `sib` and `shadow` (in `outer`),
     /// and the relation `Up` of `outer`.
@@ -184,7 +213,13 @@ mod tests {
                 .map(|&(key, value)| (key.to_string(), value.to_string()))
                 .collect()
         };
-        let env = table(&[("T", "number"), ("C", "cfg")]);
+        let env = table(&[
+            ("T", "number"),
+            ("C", "cfg"),
+            ("L", "Node"),
+            ("A", "T"),
+            ("S", "sib"),
+        ]);
         let local_decls = owned(&["edge"]);
         let local_types = owned(&["node"]);
         let nested_inits = owned(&["sub", "shadow"]);
@@ -232,6 +267,9 @@ mod tests {
     #[case::nested_instance_shadows_an_enclosing_one("shadow.X", "outer.me.shadow.X")]
     #[case::member_of_this_instance_by_its_name("me.X", "outer.me.X")]
     #[case::member_of_a_type_parameter("C.Item", "cfg.Item")]
+    #[case::type_parameter_bound_to_a_local_type("L", "outer.me.Node")]
+    #[case::type_parameter_bound_to_a_parameters_name("A", "T")]
+    #[case::member_of_a_type_parameter_bound_to_an_instance("S.X", "outer.sib.X")]
     #[case::member_of_nothing_known("other.X", "other.X")]
     #[case::local_type("Node", "outer.me.Node")]
     #[case::local_type_in_another_case("NODE", "outer.me.NODE")]

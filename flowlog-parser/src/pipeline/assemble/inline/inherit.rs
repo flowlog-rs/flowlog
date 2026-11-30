@@ -98,9 +98,12 @@ fn collect_lineage<'a>(
 ///
 /// Every type name is resolved here, once, in the scope of the component
 /// that wrote it, so a later step must not resolve it again. `scope` is
-/// `comp`'s: its `env` binds `comp`'s type parameters. A parent's
-/// parameters are bound to the supertype arguments, each resolved in
-/// `scope`, where it is written.
+/// `comp`'s: its `env` binds `comp`'s type parameters.
+///
+/// A parent gets an `env` of its own, holding its parameters and nothing
+/// of `comp`'s, as in Souffle. Each is bound to the supertype argument as
+/// written, with a parameter of `comp` in it replaced: what the argument
+/// names is settled where the parent uses it.
 ///
 /// The `.override`s of `comp` are checked and applied, and none is left
 /// in the body.
@@ -122,11 +125,12 @@ pub(super) fn flatten(
             super_ref.args.len(),
             super_ref.span,
         )?;
-        let mut parent_env = HashMap::new();
-        for (param, arg) in parent.type_params.iter().zip(&super_ref.args) {
-            let bound = resolve_qualified(arg, super_ref.span, scope, /* strict */ false)?;
-            parent_env.insert(param.clone(), bound);
-        }
+        let args = super_ref
+            .args
+            .iter()
+            .map(|arg| apply_type_env(scope.env, arg));
+        let parent_env: HashMap<String, String> =
+            parent.type_params.iter().cloned().zip(args).collect();
         let parent_scope = Scope {
             env: &parent_env,
             ..*scope
@@ -171,7 +175,9 @@ fn resolve_type_names(item: Item, scope: &Scope<'_>) -> Result<Item, ParseError>
             Ok(Item::Type(decl))
         }
         // A nested `.init` hands its enclosing component's type parameters
-        // on to the component it names.
+        // on to the component it names, as written: the name of a component
+        // must stay one, and a type is resolved by the instance that uses
+        // it.
         Item::Init(init) => Ok(Item::Init(InitDecl {
             instance: init.instance,
             comp: apply_type_env(scope.env, &init.comp),
@@ -303,7 +309,7 @@ mod tests {
 
     /// Flattens the component `name` of `source` as the instance `d`, which
     /// binds its type parameters by `env`, declares the member types
-    /// `local_types`, and sees the top-level instance `cfg`.
+    /// `local_types`, and sees the enclosing instance `cfg` of `o`.
     fn flattened(
         source: &str,
         name: &str,
@@ -316,7 +322,7 @@ mod tests {
             .map(|&(param, bound)| (param.to_string(), bound.to_string()))
             .collect();
         let local_types: HashSet<String> = local_types.iter().map(|ty| ty.to_string()).collect();
-        let instances = HashMap::from([("cfg".to_string(), "cfg".to_string())]);
+        let instances = HashMap::from([("cfg".to_string(), "o.cfg".to_string())]);
         let (no_names, no_decls) = (HashSet::new(), HashMap::new());
         let scope = Scope {
             env: &env,
@@ -517,17 +523,17 @@ mod tests {
     /// one bound to the instance `cfg`.
     // Cases: the member of `Base<C>`, the same member in `Derived`.
     #[rstest]
-    #[case::decl(".decl R(x: C.Item)", ".decl R(cfg.Item)")]
-    #[case::alias(".type M = C.Item", ".type M(cfg.Item)")]
-    #[case::tuple(".type M = (x: C.Item)", ".type M(cfg.Item)")]
+    #[case::decl(".decl R(x: C.Item)", ".decl R(o.cfg.Item)")]
+    #[case::alias(".type M = C.Item", ".type M(o.cfg.Item)")]
+    #[case::tuple(".type M = (x: C.Item)", ".type M(o.cfg.Item)")]
     fn flatten_binds_a_member_of_a_type_parameter(#[case] member: &str, #[case] expected: &str) {
         let source = format!(".comp Base<C> {{ {member} }} .comp Derived : Base<cfg> {{ }}");
         let items = flattened(&source, "Derived", &[], &[]).unwrap();
         assert_eq!(rendered(&items), [expected]);
     }
 
-    /// A supertype argument is resolved where it is written, so it may
-    /// name a member type of the deriving component.
+    /// A supertype argument may name a member type of the deriving
+    /// component: the parent's body is resolved in the same instance.
     #[test]
     fn flatten_resolves_a_supertype_argument_in_the_deriving_component() {
         let source = "
@@ -539,6 +545,64 @@ mod tests {
             rendered(&items),
             [".decl R(d.Local)", ".type Local(symbol)"]
         );
+    }
+
+    /// A type argument is handed on as written and resolved where it is
+    /// used: `cfg.Item` names a member of the enclosing instance `o.cfg`
+    /// whether the component uses its parameter itself or a component it
+    /// inherits from does.
+    // Cases: the components, the one flattened with `U` bound to `cfg.Item`.
+    #[rstest]
+    #[case::used_by_the_component(".comp Direct<U> { .decl R(x: U) }", "Direct")]
+    #[case::used_by_a_parent(
+        ".comp Base<T> { .decl R(x: T) } .comp Derived<U> : Base<U> { }",
+        "Derived"
+    )]
+    fn flatten_resolves_a_type_argument_where_it_is_used(#[case] source: &str, #[case] name: &str) {
+        let items = flattened(source, name, &[("U", "cfg.Item")], &[]).unwrap();
+        assert_eq!(rendered(&items), [".decl R(o.cfg.Item)"]);
+    }
+
+    /// A parameter that names a component stays the component's name, even
+    /// when the deriving component has a member type of that name.
+    #[test]
+    fn flatten_hands_a_component_argument_on_as_written() {
+        let source = "
+            .comp Config { }
+            .comp Base<C> { .init child = C }
+            .comp Derived : Base<Config> { .type Config = symbol }
+        ";
+        let items = flattened(source, "Derived", &[], &["config"]).unwrap();
+        assert_eq!(
+            rendered(&items),
+            [".init child = Config<>", ".type Config(symbol)"]
+        );
+    }
+
+    /// A nested instance takes a supertype argument as written, not as the
+    /// deriving component's member, so it resolves the name for itself.
+    #[test]
+    fn flatten_hands_a_supertype_argument_on_to_a_nested_instance_as_written() {
+        let source = "
+            .comp Leaf<X> { }
+            .comp Base<T> { .init child = Leaf<T> }
+            .comp Derived : Base<Local> { .type Local = symbol }
+        ";
+        let items = flattened(source, "Derived", &[], &["local"]).unwrap();
+        assert_eq!(
+            rendered(&items),
+            [".init child = Leaf<Local>", ".type Local(symbol)"]
+        );
+    }
+
+    /// A parent's body sees its own type parameters only, as in Souffle:
+    /// a name that is a parameter of the deriving component is, in the
+    /// parent, whatever else has that name.
+    #[test]
+    fn flatten_does_not_bind_a_deriving_components_parameter_in_a_parent() {
+        let source = ".comp Base { .decl R(x: T) } .comp Derived<T> : Base { }";
+        let items = flattened(source, "Derived", &[("T", "number")], &[]).unwrap();
+        assert_eq!(rendered(&items), [".decl R(T)"]);
     }
 
     // --- `flatten`: `.override` ---
