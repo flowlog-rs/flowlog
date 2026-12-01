@@ -193,6 +193,9 @@ mod tests {
 
     use flowlog_common::compute_fp;
     use flowlog_parser::AggregationOperator;
+    use flowlog_parser::ArithmeticOperator;
+    use flowlog_parser::ComparisonOperator;
+    use flowlog_parser::Constant;
     use flowlog_parser::DataType;
     use flowlog_parser::Mutability;
 
@@ -200,6 +203,8 @@ mod tests {
     use crate::catalog::ArithmeticPos;
     use crate::catalog::AtomArgumentSignature;
     use crate::catalog::AtomSignature;
+    use crate::catalog::ComparisonExprPos;
+    use crate::catalog::FactorPos;
     use crate::catalog::JoinPredicates;
     use crate::catalog::KvPredicates;
     use crate::planner::KeyValueLayout;
@@ -286,6 +291,88 @@ mod tests {
             rewritten.output().fingerprint(),
             original.output().fingerprint()
         );
+    }
+
+    #[test]
+    fn filters_follow_input_slots_when_the_output_projects_columns_away() {
+        let signatures = [0, 1, 2].map(|index| {
+            AtomArgumentSignature::new(AtomSignature::new(/* is_positive */ true, 0), index)
+        });
+        let columns = signatures.map(ArithmeticPos::from_var_signature);
+        let predicates = KvPredicates {
+            const_eq: vec![(signatures[1], Constant::new(DataType::Int32, "7"))],
+            var_eq: vec![(signatures[1], signatures[2])],
+            compare_exprs: vec![ComparisonExprPos::from_parts(
+                ArithmeticPos::new(
+                    FactorPos::Group(Box::new(ArithmeticPos::new(
+                        FactorPos::Var(signatures[0]),
+                        vec![(ArithmeticOperator::Plus, FactorPos::Var(signatures[1]))],
+                    ))),
+                    vec![(ArithmeticOperator::Multiply, FactorPos::Var(signatures[2]))],
+                ),
+                ComparisonOperator::GreaterThan,
+                columns[1].clone(),
+            )],
+        };
+        let info = TransformationInfo::kv_to_kv(
+            compute_fp("R"),
+            "R".to_string(),
+            "filtered projection of R".to_string(),
+            /* is_row_input */ true,
+            KeyValueLayout::new(Vec::new(), columns.to_vec()),
+            KeyValueLayout::new(Vec::new(), vec![columns[0].clone()]),
+            predicates,
+        );
+        let original =
+            Transformation::from_info(&info, &mut HashMap::new(), &|_| Some(Mutability::Static))
+                .unwrap();
+        let input = InputRewrite::try_new(
+            Arc::new(original.unary_input().permuted(&[], &[2, 0, 1]).unwrap()),
+            LayoutPermutation::try_new(vec![], vec![2, 0, 1]).unwrap(),
+        )
+        .unwrap();
+        let rewritten = rewrite(
+            &original,
+            &input,
+            None,
+            &LayoutPermutation::identity((0, 1)),
+            JoinOrientation::Original,
+        )
+        .unwrap();
+        let TransformationFlow::KVToKV {
+            value,
+            constraints,
+            compares,
+            ..
+        } = rewritten.flow()
+        else {
+            panic!("a filtered projection must retain its KVToKV flow");
+        };
+
+        assert_eq!(
+            constraints.constant_eq_constraints().as_slice(),
+            [(
+                TransformationArgument::KV((false, 2)),
+                Constant::new(DataType::Int32, "7")
+            )],
+        );
+        assert_eq!(
+            constraints.variable_eq_constraints().as_slice(),
+            [(
+                TransformationArgument::KV((false, 2)),
+                TransformationArgument::KV((false, 0))
+            )],
+        );
+        assert_eq!(
+            compares.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["(V1 + V2) * V0 > V2"],
+        );
+        assert_eq!(
+            value.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["V1"],
+        );
+        assert_eq!(rewritten.output().arity(), (0, 1));
+        assert_eq!(rewritten.output().kv_layout().value(), [columns[0].clone()]);
     }
 
     #[test]
