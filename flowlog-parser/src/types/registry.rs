@@ -136,15 +136,19 @@ impl TypeRegistry {
 
         // The declarations each one refers to, and those that refer to it.
         // A tuple that names itself is left out: `register_tuple` reports
-        // it as recursive.
+        // it as recursive. A later declaration of a name refers to the
+        // first of it, so that the first registers first and the later one
+        // is the one reported as the duplicate.
         let mut refers_to: Vec<Vec<usize>> = Vec::with_capacity(decls.len());
         let mut referred_by: Vec<Vec<usize>> = vec![Vec::new(); decls.len()];
         for (index, decl) in indexed {
             let is_tuple = matches!(decl.kind(), TypeDeclKind::Tuple(_));
+            let first_of_name = declared.get(&decl.name().to_lowercase()).copied();
             let referred = decl
                 .type_names()
                 .filter_map(|name| declared.get(&name.to_lowercase()).copied())
-                .filter(|&other| !(is_tuple && other == index));
+                .filter(|&other| !(is_tuple && other == index))
+                .chain(first_of_name.filter(|&first| first != index));
             let referred: Vec<usize> = referred.collect();
             for &other in &referred {
                 referred_by[other].push(index);
@@ -432,7 +436,7 @@ fn circular_type_decl(
     let head = &decls[current];
     let others = walk[cycle_start + 1..]
         .iter()
-        .map(|&index| decls[index].span());
+        .map(|&index| (decls[index].span(), decls[index].name().to_string()));
     ParseError::CircularTypeDecl {
         span: head.span(),
         name: head.name().to_string(),
@@ -889,7 +893,10 @@ mod tests {
     ) {
         let decls = decls(sources);
         let reported = &decls[reported];
-        let expected: Vec<Span> = others.iter().map(|&index| decls[index].span()).collect();
+        let expected: Vec<(Span, String)> = others
+            .iter()
+            .map(|&index| (decls[index].span(), decls[index].name().to_string()))
+            .collect();
         let mut r = TypeRegistry::new();
         assert_err!(
             r.register_all(&decls),
@@ -930,6 +937,20 @@ mod tests {
         assert_err!(
             register(&[".type A <: number", ".type a <: symbol"]),
             ParseError::DuplicateTypeDecl { name, .. } if name == "a"
+        );
+    }
+
+    /// A name declared twice is reported at the later declaration, with
+    /// the first as the one it repeats, even when the first has to wait
+    /// for a type written after both.
+    #[test]
+    fn register_all_reports_the_later_declaration_of_a_name_as_the_duplicate() {
+        let decls = decls(&[".type A <: B", ".type A <: symbol", ".type B <: number"]);
+        let mut r = TypeRegistry::new();
+        assert_err!(
+            r.register_all(&decls),
+            ParseError::DuplicateTypeDecl { span, prior, .. }
+                if *span == decls[1].span() && *prior == decls[0].span()
         );
     }
 

@@ -209,13 +209,15 @@ pub enum ParseError {
 
     /// `.type` declarations that refer to one another in a cycle, as
     /// `.type A <: B` with `.type B = A`, or one that refers to itself.
-    /// `others` holds where the rest of the cycle is declared, in the
-    /// order each refers to the next.
+    /// `others` holds where the rest of the cycle is declared and the name
+    /// each declares, in the order each refers to the next. The name tells
+    /// apart the types of two instances of one component, which share a
+    /// span.
     #[error("circular `.type` declaration involving `{name}`")]
     CircularTypeDecl {
         span: Span,
         name: String,
-        others: Vec<Span>,
+        others: Vec<(Span, String)>,
     },
 
     /// `.decl R(x: T)` where `T` is undeclared.
@@ -866,9 +868,9 @@ impl Diagnostic for ParseError {
 
             ParseError::CircularTypeDecl { span, name, others } => {
                 let mut label_vec = primary_only(*span);
-                for other in others {
+                for (other, other_name) in others {
                     let label = secondary_label(*other);
-                    let message = "the cycle passes through this declaration";
+                    let message = format!("the cycle passes through `{other_name}`, declared here");
                     label_vec.extend(label.map(|l| l.with_message(message)));
                 }
                 base.with_labels(label_vec).with_notes(vec![format!(
@@ -1591,7 +1593,7 @@ mod tests {
             ParseError::CircularTypeDecl {
                 span: Span::new(f, 0, 12),
                 name: "A".into(),
-                others: vec![Span::new(f, 13, 24)],
+                others: vec![(Span::new(f, 13, 24), "B".into())],
             },
             &sm,
         );
@@ -1600,7 +1602,7 @@ mod tests {
             "got: {out}"
         );
         assert!(
-            out.contains("the cycle passes through this declaration"),
+            out.contains("the cycle passes through `B`, declared here"),
             "got: {out}"
         );
     }

@@ -601,7 +601,25 @@ mod tests {
         assert_err!(
             assemble(source, FileId::new(0)),
             ParseError::CircularTypeDecl { name, others, .. }
-                if name == "Top" && *others == [in_component]
+                if name == "Top" && *others == [(in_component, "c.T".to_string())]
+        );
+    }
+
+    /// Two instances of one component declare their types at one span, so
+    /// a cycle between them names each by its instance.
+    #[test]
+    fn types_in_a_cycle_between_two_instances_are_named_by_instance() {
+        let source = ".comp C<T> { .type X = T }
+.init a = C<b.X>
+.init b = C<a.X>";
+        // `.type X = T`, declared once and instantiated as `a.X` and `b.X`.
+        let in_component = Span::new(FileId::new(0), 13, 24);
+        assert_err!(
+            assemble(source, FileId::new(0)),
+            ParseError::CircularTypeDecl { span, name, others }
+                if *span == in_component
+                    && name == "a.X"
+                    && *others == [(in_component, "b.X".to_string())]
         );
     }
 }
