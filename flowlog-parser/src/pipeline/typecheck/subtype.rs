@@ -839,8 +839,7 @@ mod tests {
     }
 
     /// Two operands compare when some type both may be exists, as for one
-    /// of `U` and one of `V`, and not when none does; the error names what
-    /// each may be.
+    /// of `U` and one of `V`.
     #[test]
     fn operands_at_unions_compare_through_a_type_both_may_be() {
         checked(&unions_sharing_two_with(
@@ -848,14 +847,60 @@ mod tests {
             "LeftU(x), RightV(y), x = y",
         ))
         .expect("`x` and `y` may both be an `A` or a `D`");
+    }
+
+    /// Operands that share no type do not compare, and the error names
+    /// what each may be: the union it is bound at, or the types two unions
+    /// leave it.
+    // Cases: body, the left operand's types, the right operand's.
+    #[rstest]
+    #[case("LeftU(x), ExactC(y), x = y", "u", "c")]
+    #[case("LeftU(x), RightV(x), ExactC(y), x = y", "a | d", "c")]
+    fn operands_at_unions_that_share_no_type_do_not_compare(
+        #[case] body: &str,
+        #[case] left: &str,
+        #[case] right: &str,
+    ) {
         assert_err!(
-            checked(&unions_sharing_two_with(
-                "OutU(x)",
-                "LeftU(x), RightV(x), ExactC(y), x = y"
-            )),
+            checked(&unions_sharing_two_with("OutU(x)", body)),
             ParseError::ComparisonSubtypeMismatch { left_ty, right_ty, .. }
-                if left_ty == "a | d" && right_ty == "c"
+                if left_ty == left && right_ty == right
         );
+    }
+
+    /// `rule` over `Visits`, of tuples whose first field is of the union
+    /// `Place = City | Town`.
+    fn visits_with(rule: &str) -> String {
+        format!(
+            ".type City <: symbol\n\
+             .type Town <: symbol\n\
+             .type Place = City | Town\n\
+             .type Visit = (place: Place, n: number)\n\
+             .decl In(c: City)\n.input In\n\
+             .decl Visits(v: Visit)\n\
+             .decl OutPlace(p: Place)\n.output OutPlace\n\
+             .decl OutCity(c: City)\n.output OutCity\n\
+             Visits((c, 1)) :- In(c).\n\
+             {rule}\n"
+        )
+    }
+
+    /// A field of a union type, taken out of its tuple, may be any type the
+    /// union holds: it fills a column of the union, and one of a member
+    /// only under an `as()`.
+    #[test]
+    fn a_tuple_field_of_a_union_type_may_be_any_member() {
+        checked(&visits_with("OutPlace(p) :- Visits(v), v = (p, _)."))
+            .expect("a `Place` fills a `Place` column");
+        assert_err!(
+            checked(&visits_with("OutCity(p) :- Visits(v), v = (p, _).")),
+            ParseError::HeadSubtypeMismatch { expected, found, .. }
+                if expected == "city" && found == "place"
+        );
+        checked(&visits_with(
+            "OutCity(as(p, City)) :- Visits(v), v = (p, _).",
+        ))
+        .expect("the cast narrows the field");
     }
 
     /// A union may list a type beside one it refines; the refinement adds
