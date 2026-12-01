@@ -3,6 +3,7 @@
 //! groups the rows by time until they can be answered.
 
 use std::collections::VecDeque;
+use std::ops::Range;
 
 use differential_dataflow::AsCollection;
 use differential_dataflow::Data;
@@ -36,16 +37,17 @@ use crate::diff::Weight;
 // Lookup
 // =============================================================================
 
-/// Soft activation budget, charged per row and per matching value.
+/// Soft activation budget, charged per answer and per row.
 // A worker runs one operator at a time, so answering a large group at
 // once stalls the rest of the dataflow and queues all of its output
 // before anything downstream runs. The million-unit scale follows
-// Differential's join budget per input, but counts rows and matches here,
-// not output records. A row finishes before yielding, with every value it
-// matches, or with the values outer a value does, with every row of its
-// key; Differential's join finishes the whole key. Reading values and
-// running the output iterator can exceed the budget. Tests use eight
-// units to exercise resumption with small, explicit expectations.
+// Differential's join budget per input, but counts answers and rows
+// here, not output records. An activation may stop between any two
+// answers, even within a key, where Differential's join finishes the
+// key; it then keeps the key's values, so that a key is read once however
+// many activations answer it. Reading a key's values and running the
+// output iterator can exceed the budget. Tests use eight units to
+// exercise resumption with small, explicit expectations.
 const FUEL: usize = if cfg!(test) { 8 } else { 1_000_000 };
 
 /// The outer loop of a [`lookup`]'s answer to a key: over the key's rows,
@@ -85,10 +87,10 @@ pub enum Outer {
 // - Each key's values are read once per run of rows with that key, where
 //   `half_join` reads them for each row, and `Outer` may emit the run
 //   value by value, where `half_join` emits row by row.
-// - Yielding uses `FUEL` at row boundaries, or at value boundaries with
-//   the values outer. The upstream driver accepts a time/output-count
-//   yield function at container boundaries, but its default wrapper
-//   disables yielding.
+// - Yielding uses `FUEL` between any two answers, keeping a key stopped
+//   within for the next activation. The upstream driver accepts a
+//   time/output-count yield function at container boundaries, but its
+//   default wrapper disables yielding.
 // - An activation takes one cursor over the trace's batches, where
 //   `half_join` holds batches for each unit of work; the compaction bound
 //   keeps answers fixed in between.
@@ -178,6 +180,7 @@ where
                 waiting: Vec::new(),
                 ready: VecDeque::new(),
             };
+            let mut stopped: Option<Stopped<BatchCursor<Tr>>> = None;
             move |(input, input_frontier), (batches, batch_frontier), output| {
                 input.for_each(|capability, data| pending.insert(&capability, data));
                 // The batches are read through the trace; their stream only
@@ -205,54 +208,94 @@ where
                                 break 'answer;
                             }
                             let ((key, _), _) = &run[0];
-                            seek.clear();
-                            seek.push_own(key);
-                            read_values(
-                                &mut cursor,
-                                &storage,
-                                seek.index(0),
-                                version,
-                                time,
-                                &mut matches,
-                            );
-                            let mut answer = |data, value, weight: &R, sum| {
-                                let weight = weight.multiply(sum);
-                                let items = logic(key, data, value).into_iter();
-                                session
-                                    .give_iterator(items.map(|item| (item, time.clone(), weight)));
+                            let mut answer =
+                                |row: &((K, D), R), value: BatchVal<'_, Tr>, sum: &_| {
+                                    let ((_, data), weight) = row;
+                                    let weight = weight.multiply(sum);
+                                    let items = logic(key, data, value).into_iter();
+                                    session.give_iterator(
+                                        items.map(|item| (item, time.clone(), weight)),
+                                    );
+                                };
+                            let answered = match stopped.as_mut() {
+                                Some(Stopped {
+                                    values,
+                                    sums,
+                                    position,
+                                }) => position.answer(
+                                    outer,
+                                    run.len(),
+                                    sums.len(),
+                                    &mut fuel,
+                                    |outers, inners| match outer {
+                                        Outer::Rows => {
+                                            for row in &run[outers] {
+                                                for value in inners.clone() {
+                                                    answer(row, values.index(value), &sums[value]);
+                                                }
+                                            }
+                                        }
+                                        Outer::Values => {
+                                            let rows = &run[inners];
+                                            for value in outers {
+                                                for row in rows {
+                                                    answer(row, values.index(value), &sums[value]);
+                                                }
+                                            }
+                                        }
+                                    },
+                                ),
+                                None => {
+                                    seek.clear();
+                                    seek.push_own(key);
+                                    read_values(
+                                        &mut cursor,
+                                        &storage,
+                                        seek.index(0),
+                                        version,
+                                        time,
+                                        &mut matches,
+                                    );
+                                    let mut position = Position::default();
+                                    let answered = position.answer(
+                                        outer,
+                                        run.len(),
+                                        matches.len(),
+                                        &mut fuel,
+                                        |outers, inners| match outer {
+                                            Outer::Rows => {
+                                                let (rows, values) =
+                                                    (&run[outers], &matches[inners]);
+                                                for row in rows {
+                                                    for (value, sum) in values {
+                                                        answer(row, *value, sum);
+                                                    }
+                                                }
+                                            }
+                                            Outer::Values => {
+                                                let (values, rows) =
+                                                    (&matches[outers], &run[inners]);
+                                                for (value, sum) in values {
+                                                    for row in rows {
+                                                        answer(row, *value, sum);
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    );
+                                    if !answered {
+                                        stopped = Some(Stopped::keep(&matches, position));
+                                    }
+                                    answered
+                                }
                             };
-                            match outer {
-                                Outer::Rows => {
-                                    for ((_, data), weight) in run {
-                                        if fuel == 0 {
-                                            break 'answer;
-                                        }
-                                        for (value, sum) in &matches {
-                                            answer(data, *value, weight, sum);
-                                        }
-                                        group.answered += 1;
-                                        fuel = fuel.saturating_sub(1 + matches.len());
-                                    }
-                                }
-                                Outer::Values => {
-                                    // A value costs a unit per row it answers, and
-                                    // each row a unit once the run is done, as with
-                                    // the rows outer.
-                                    for (value, sum) in &matches[group.values_answered..] {
-                                        if fuel == 0 {
-                                            break 'answer;
-                                        }
-                                        for ((_, data), weight) in run {
-                                            answer(data, *value, weight, sum);
-                                        }
-                                        group.values_answered += 1;
-                                        fuel = fuel.saturating_sub(run.len());
-                                    }
-                                    group.answered += run.len();
-                                    group.values_answered = 0;
-                                    fuel = fuel.saturating_sub(run.len());
-                                }
+                            if !answered {
+                                break 'answer;
                             }
+                            stopped = None;
+                            group.answered += run.len();
+                            // A row costs a unit too, matched or not.
+                            fuel = fuel.saturating_sub(run.len());
                         }
                         drop(session);
                         pending.ready.pop_front();
@@ -319,6 +362,102 @@ fn visible<C: Cursor, V: Version<C::Time>>(
 }
 
 // =============================================================================
+// Runs stopped within
+// =============================================================================
+
+/// How far a run of rows with one key is answered: next comes the
+/// `inner`th answer of its `outer`th row, or value, as [`Outer`] says.
+#[derive(Debug, Default, Clone, Copy)]
+struct Position {
+    outer: usize,
+    inner: usize,
+}
+
+impl Position {
+    /// Passes the unanswered answers of a run of `rows` rows matching
+    /// `values` values to `answer`, in the order `outer` gives, at a unit
+    /// of `fuel` each. They pass in blocks: a range of outer rows or values,
+    /// each with the same range of inner values or rows. A run answered
+    /// whole is one block. Returns `true` once every answer is passed, or
+    /// `false`, with `self` at the next, if the fuel ran out first.
+    fn answer(
+        &mut self,
+        outer: Outer,
+        rows: usize,
+        values: usize,
+        fuel: &mut usize,
+        mut answer: impl FnMut(Range<usize>, Range<usize>),
+    ) -> bool {
+        let (outers, inners) = match outer {
+            Outer::Rows => (rows, values),
+            Outer::Values => (values, rows),
+        };
+        if inners == 0 {
+            return true;
+        }
+        while self.outer < outers {
+            if *fuel == 0 {
+                return false;
+            }
+            if self.inner == 0 && *fuel >= inners {
+                // As many whole outer rows or values as the fuel affords.
+                let whole = (outers - self.outer).min(*fuel / inners);
+                answer(self.outer..self.outer + whole, 0..inners);
+                *fuel -= whole * inners;
+                self.outer += whole;
+            } else {
+                // The rest of one, or as much of it as the fuel affords.
+                let afforded = (inners - self.inner).min(*fuel);
+                let end = self.inner + afforded;
+                answer(self.outer..self.outer + 1, self.inner..end);
+                *fuel -= afforded;
+                if end == inners {
+                    *self = Self {
+                        outer: self.outer + 1,
+                        inner: 0,
+                    };
+                } else {
+                    self.inner = end;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// A run an activation stopped within: the values its key matches, kept
+/// so that the next activation answers the rest without reading them
+/// again, and how far it is answered.
+// Only the front ready group's first unanswered run can be stopped within:
+// the group stays at the front until it is answered, and its rows do not
+// change once it is ready. Neither do the values, as no update still to
+// come is visible to a ready group. The values are copied only here, so
+// a run answered within one activation reads them in place.
+#[derive(Debug)]
+struct Stopped<C: Cursor> {
+    values: C::ValContainer,
+    sums: Vec<C::Diff>,
+    position: Position,
+}
+
+impl<C: Cursor> Stopped<C> {
+    #[must_use]
+    fn keep(matches: &[(C::Val<'_>, C::Diff)], position: Position) -> Self {
+        let mut values = C::ValContainer::with_capacity(matches.len());
+        let mut sums = Vec::with_capacity(matches.len());
+        for (value, sum) in matches {
+            values.push_ref(*value);
+            sums.push(sum.clone());
+        }
+        Self {
+            values,
+            sums,
+            position,
+        }
+    }
+}
+
+// =============================================================================
 // Pending rows
 // =============================================================================
 
@@ -330,11 +469,6 @@ struct Group<T: Timestamp, K, D, R> {
     rows: Vec<((K, D), R)>,
     /// How many rows, from the front, are answered.
     answered: usize,
-    /// With the values outer, how many values of the first unanswered
-    /// run are answered, for each of its rows. A resumed run reads the
-    /// same values in the same order: no update still to come is visible
-    /// to a ready group, and compaction holds back to its time.
-    values_answered: usize,
 }
 
 /// The rows not yet answered: groups waiting for the arrangement, one per
@@ -370,7 +504,6 @@ impl<T: Timestamp, K: Ord, D: Ord, R: Semigroup> Pending<T, K, D, R> {
                         capability,
                         rows: Vec::new(),
                         answered: 0,
-                        values_answered: 0,
                     });
                     self.waiting.len() - 1
                 }
@@ -416,6 +549,7 @@ mod tests {
     use rstest::rstest;
     use timely::dataflow::operators::probe::Handle;
     use timely::order::Product;
+    use timely::progress::frontier::AntichainRef;
 
     use super::*;
     use crate::diff;
@@ -912,14 +1046,24 @@ mod tests {
         );
     }
 
-    /// A key whose answers outrun the fuel yields among them, between one
-    /// row or value and the next, and resumes in the order `outer` says.
-    // Cases: outer.
+    /// A key whose answers outrun the fuel yields among them, even within
+    /// one row's or one value's, resumes in the order `outer` says, and
+    /// reads the key's values once; the next key then reads its own.
+    // Cases: outer, rows of the key, values of the key.
     #[rstest]
-    #[case(Outer::Rows)]
-    #[case(Outer::Values)]
-    fn a_key_beyond_the_fuel_yields_within_its_answers(#[case] outer: Outer) {
-        let (done, yielded, output) = timely::execute_directly(move |worker| {
+    #[case(Outer::Rows, 4, 4)]
+    #[case(Outer::Values, 4, 4)]
+    #[case(Outer::Rows, 4, 3)]
+    #[case(Outer::Values, 3, 4)]
+    #[case(Outer::Rows, 1, 20)]
+    #[case(Outer::Values, 20, 1)]
+    fn a_key_beyond_the_fuel_yields_within_its_answers(
+        #[case] outer: Outer,
+        #[case] row_count: u64,
+        #[case] value_count: u64,
+    ) {
+        let answers = row_count * value_count;
+        let (done, yielded, asked, output) = timely::execute_directly(move |worker| {
             let seen = Rc::new(RefCell::new(Vec::new()));
             let calls = Rc::new(Cell::new(0));
             let probe = Handle::new();
@@ -932,7 +1076,7 @@ mod tests {
                     rows_stream,
                     arrange(values_stream, "Values"),
                     "Lookup",
-                    New,
+                    Counted,
                     outer,
                     move |_, &data, &value| {
                         calls.set(calls.get() + 1);
@@ -943,40 +1087,77 @@ mod tests {
                 .probe_with(&probe);
                 (rows, values)
             });
-            // Sixteen answers to one key at one time: a row costs five
-            // units and a value four, so the test budget of eight runs out
-            // within the key.
-            for value in 100..104 {
+            // One key at one time, with more answers than the test budget
+            // of eight, each value with one update, and after it a key with
+            // one answer.
+            for value in 100..100 + value_count {
                 values.update((10, value), 1);
             }
-            for data in 0..4 {
+            for data in 0..row_count {
                 rows.update((10, data), 1);
             }
+            values.update((11, 200), 1);
+            rows.update((11, 0), 1);
             rows.close();
             values.close();
+            ASKED.set(0);
             let mut yielded = false;
             let done = (0..1_000).any(|_| {
                 worker.step();
-                yielded |= (1..16).contains(&calls.get());
+                yielded |= (1..answers).contains(&calls.get());
                 probe.done()
             });
-            (done, yielded, seen.take())
+            (done, yielded, ASKED.get(), seen.take())
         });
         assert!(done, "lookup did not finish within 1,000 scheduler steps");
         assert!(
             yielded,
             "the key's answers ran without returning control to the worker"
         );
-        let expected: Vec<(u64, u64)> = match outer {
-            Outer::Rows => (0..4)
-                .flat_map(|data| (100..104).map(move |value| (data, value)))
+        assert_eq!(
+            asked,
+            usize::try_from(value_count + 1).unwrap(),
+            "each key's values were not read exactly once"
+        );
+        let mut expected: Vec<(u64, u64)> = match outer {
+            Outer::Rows => (0..row_count)
+                .flat_map(|data| (100..100 + value_count).map(move |value| (data, value)))
                 .collect(),
-            Outer::Values => (100..104)
-                .flat_map(|value| (0..4).map(move |data| (data, value)))
+            Outer::Values => (100..100 + value_count)
+                .flat_map(|value| (0..row_count).map(move |data| (data, value)))
                 .collect(),
         };
+        expected.push((0, 200));
         // As the operator emits it, across its activations.
         assert_eq!(output, expected);
+    }
+
+    thread_local! {
+        /// How many times [`Counted`] has been asked on this thread whether
+        /// a row sees an update.
+        static ASKED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// [`New`], counting in [`ASKED`] each update it is asked about while
+    /// a key's values are read.
+    #[derive(Debug, Clone, Copy)]
+    struct Counted;
+
+    impl super::super::sealed::Version for Counted {}
+
+    impl<T: Timestamp> Version<T> for Counted {
+        fn sees(self, update: &T, row: &T) -> bool {
+            ASKED.set(ASKED.get() + 1);
+            New.sees(update, row)
+        }
+
+        fn compaction(self, row: &T) -> T {
+            New.compaction(row)
+        }
+
+        fn ready(self, frontier: AntichainRef<'_, T>, row: &T) -> bool {
+            New.ready(frontier, row)
+        }
     }
 
     /// Deterministic pseudo-random edges among `nodes` nodes.
