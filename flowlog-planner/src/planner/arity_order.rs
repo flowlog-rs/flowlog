@@ -3,6 +3,7 @@
 //! `rewrite` keeps expressions and collection metadata consistent when an
 //! operator's inputs, output columns, or join direction change.
 
+mod plan;
 #[expect(
     dead_code,
     unused_imports,

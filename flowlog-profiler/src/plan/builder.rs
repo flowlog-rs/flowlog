@@ -2,6 +2,9 @@
 //! one transformation's node to the plan graph, delegating id and address
 //! allocation to [`crate::plan::manager::NodeManager`].
 
+use std::collections::HashMap;
+use std::ops::Range;
+
 use flowlog_parser::AggregationOperator;
 use flowlog_parser::Mutability;
 
@@ -26,6 +29,47 @@ impl PlanGraph {
         plan_tree_info: Vec<((u64, Option<u64>), u64)>,
     ) {
         self.rules.push(Rule::new(rule_text, plan_tree_info));
+    }
+
+    /// Renames each recorded rule node once using its original fingerprint.
+    /// The range names rules planned in one stratum. Operator nodes have not
+    /// been emitted yet and are recorded with their final fingerprints later.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error if the range exceeds the recorded rules.
+    pub fn rename_rule_fingerprints(
+        &mut self,
+        rules: Range<usize>,
+        renamed: &HashMap<u64, u64>,
+    ) -> Result<(), ProfilerError> {
+        let rendered: HashMap<String, String> = renamed
+            .iter()
+            .map(|(&before, &after)| {
+                (
+                    super::graph::format_fingerprint(before),
+                    super::graph::format_fingerprint(after),
+                )
+            })
+            .collect();
+        let Some(rules) = self.rules.get_mut(rules.clone()) else {
+            return Err(ProfilerError::internal(format!(
+                "cannot rename unrecorded rules {rules:?}"
+            )));
+        };
+        for rule in rules {
+            for node in &mut rule.plan_tree {
+                if let Some(fingerprint) = rendered.get(&node.fingerprint) {
+                    node.fingerprint = fingerprint.clone();
+                }
+                for parent in &mut node.parents {
+                    if let Some(fingerprint) = rendered.get(parent) {
+                        *parent = fingerprint.clone();
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Switch to the input block.

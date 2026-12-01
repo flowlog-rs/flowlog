@@ -125,6 +125,48 @@ mod tests {
         assert_eq!(rules[1].text, "r1");
     }
 
+    #[test]
+    fn rule_renaming_is_scoped_and_does_not_follow_rename_chains() {
+        let mut graph = PlanGraph::new(/* incremental */ false);
+        graph.insert_rule("first".into(), vec![((1, None), 2), ((2, None), 3)]);
+        graph.insert_rule("second".into(), vec![((1, None), 2)]);
+        graph
+            .rename_rule_fingerprints(0..1, &std::collections::HashMap::from([(2, 3), (3, 4)]))
+            .unwrap();
+        assert_eq!(
+            graph.rules()[0].plan_tree[0].fingerprint,
+            "0x0000000000000003"
+        );
+        assert_eq!(
+            graph.rules()[0].plan_tree[1].fingerprint,
+            "0x0000000000000004"
+        );
+        assert_eq!(
+            graph.rules()[0].plan_tree[1].parents,
+            ["0x0000000000000003"]
+        );
+        assert_eq!(
+            graph.rules()[1].plan_tree[0].fingerprint,
+            "0x0000000000000002"
+        );
+    }
+
+    #[test]
+    fn renaming_unrecorded_rules_is_an_internal_error() {
+        let mut graph = PlanGraph::new(/* incremental */ false);
+        graph.insert_rule("first".into(), vec![((1, None), 2)]);
+
+        let result = graph.rename_rule_fingerprints(0..2, &std::collections::HashMap::new());
+
+        let Err(ProfilerError::Internal(error)) = result else {
+            panic!("an unrecorded rule range must be an internal error");
+        };
+        assert_eq!(
+            error.to_string(),
+            "internal compiler error at stage `profiler`: cannot rename unrecorded rules 0..2",
+        );
+    }
+
     /// A recorded graph serializes and deserializes back to the same nodes.
     #[test]
     fn to_json_string_round_trips_through_serde() {

@@ -95,6 +95,13 @@ impl ProgramPlanner {
         &self.strata
     }
 
+    /// Consumes the plan, retaining its strata in execution order.
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn into_strata(self) -> Vec<StratumPlanner> {
+        self.strata
+    }
+
     /// Where each declared column of `relation` sits in the rows it is
     /// loaded as, as `KV((false, index))` at the column's declared
     /// position; `None` for a relation with neither an `.input` nor inline

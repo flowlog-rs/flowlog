@@ -151,6 +151,35 @@ impl RelationBinding {
         }
     }
 
+    /// Replaces the sources without changing the collapse or export layout.
+    /// Every source must already emit the existing collapse layout.
+    pub(in crate::planner) fn set_inputs(
+        &mut self,
+        seed: Option<Arc<Collection>>,
+        contributors: Vec<Arc<Collection>>,
+    ) {
+        match self {
+            Self::Dedup {
+                input_seed,
+                input_contributors,
+                ..
+            }
+            | Self::Lattice {
+                input_seed,
+                input_contributors,
+                ..
+            }
+            | Self::Choice {
+                input_seed,
+                input_contributors,
+                ..
+            } => {
+                *input_seed = seed;
+                *input_contributors = contributors;
+            }
+        }
+    }
+
     /// The fingerprints of
     /// [`input_contributors`](Self::input_contributors), in order.
     #[must_use = "consume the iterator to read the contributors"]
