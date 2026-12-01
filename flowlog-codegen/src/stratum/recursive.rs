@@ -636,47 +636,43 @@ mod tests {
         assert_eq!(statements[0].to_string(), expected.to_string());
     }
 
-    /// Plan mutation is private to the planner, so a materialized projection
-    /// supplies the reordered collapse directly at the type boundary.
     #[test]
-    fn a_reordered_collapse_is_typed_before_its_contributors() {
+    fn feedback_types_are_registered_before_the_recursive_body_is_generated() {
         let mut codegen = codegen(
-            ".decl R(a:int32,b:symbol,c:int64)\n.input R\n\
-             .decl S(c:int64,b:symbol,a:int32)\n.output S\n\
-             S(c,b,a) :- R(a,b,c).\n",
+            ".decl R(a:int32,b:symbol,c:int64)\n.input R\n.output R\n\
+             R(a+1,b,c) :- R(a,b,c), a < 2.\n",
         );
+        codegen.config.str_intern = false;
         let plan = ProgramPlanner::from_program(&codegen.program, &mut None).unwrap();
-        let collapse = plan
+        let stratum = plan
             .strata()
             .iter()
-            .find_map(|stratum| stratum.relation_bindings().get(&compute_fp("s")))
-            .unwrap()
-            .input_contributors()
-            .first()
+            .find(|stratum| stratum.is_recursive())
             .unwrap();
-        let relation = compute_fp("r");
+        let collapse = stratum.relation_bindings()[&compute_fp("r")].collapse();
 
+        // Declarations initially populate the registry. Remove that entry so
+        // only the recursive generator can supply the feedback variable's type.
         assert!(
-            !codegen
+            codegen
                 .global_fp_to_type
-                .contains_key(&collapse.fingerprint()),
-            "the projection has not been generated"
+                .remove(&collapse.fingerprint())
+                .is_some()
         );
-        codegen.record_collapse_type(relation, collapse).unwrap();
+        let generated = codegen.gen_recursion(stratum, &mut None).unwrap();
 
         assert_eq!(
             codegen.find_global_type(collapse.fingerprint()).unwrap(),
             &(
                 Vec::new(),
-                vec![DataType::Int64, DataType::String, DataType::Int32],
-            ),
-        );
-        assert_eq!(
-            codegen.find_global_type(relation).unwrap(),
-            &(
-                Vec::new(),
                 vec![DataType::Int32, DataType::String, DataType::Int64],
             ),
         );
+        let expected = quote! {
+            let (recursive_rel_0_r_var, recursive_rel_0_r) =
+                Variable::<_, Vec<((i32, String, i64), _, ::flowlog_runtime::diff::Static)>>::new
+        };
+        let generated = generated.to_string();
+        assert!(generated.contains(&expected.to_string()), "{generated}");
     }
 }
