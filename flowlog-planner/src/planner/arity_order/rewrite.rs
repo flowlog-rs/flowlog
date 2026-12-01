@@ -1,5 +1,6 @@
 //! Validated column permutations and atomic rewrites of native operators.
 
+mod binding_rewrite;
 mod expression_rewrite;
 mod permutation;
 mod transformation_rewrite;
