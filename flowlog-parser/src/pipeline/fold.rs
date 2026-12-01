@@ -9,7 +9,7 @@
 //! - [`eval`]: the pure value and comparison evaluators (correctness core).
 //! - [`expr`]: value-fold one expression's constant subtrees.
 //! - [`rule`]: fold and classify one rule (keep, eliminate, or make a fact).
-//! - `mod`: the driver that walks the program and applies the fold per rule.
+//! - this file: the driver that walks the program and applies the fold per rule.
 
 mod eval;
 mod expr;
