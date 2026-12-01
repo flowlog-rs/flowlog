@@ -59,11 +59,12 @@ pub struct StratumPlanner {
     /// Deduplicated transformations awaiting recursive partitioning.
     transformations: Vec<Transformation>,
 
-    /// Transformations outside any loop whose output is static; computed
-    /// once.
+    /// Transformations computed before the incremental scope, outside any
+    /// loop. All their inputs and outputs are static.
     non_recursive_static_transformations: Vec<Transformation>,
 
-    /// Transformations outside any loop whose output is not static.
+    /// Transformations outside any loop that run in the incremental scope,
+    /// including private maps of static inputs to non-static bindings.
     non_recursive_non_static_transformations: Vec<Transformation>,
 
     /// Transformations that touch IDB inputs; re-run during recursion.
@@ -221,11 +222,23 @@ impl StratumPlanner {
         };
         stratum_planner.dedup_transformations(preludes, &mut rule_head_outputs)?;
 
-        // Profiling: record each rule as written (not its unit-reading
-        // rewrite) with the transformations that produce its head after
-        // sharing. Recorded before, a rule would name collections sharing
-        // removed, which no plan node carries; recorded later, the
-        // transformations would be partitioned away by phase 7.
+        // Keep a binding's input layout independent of every shared producer.
+        // Insert these boundaries after sharing so equal identity maps stay
+        // distinct; codegen aliases them until their layouts actually differ.
+        let stratum_scope = compute_fp(stratified.rule_ids());
+        for (&relation, contributors) in &mut rule_head_outputs {
+            let consumer = compute_fp((stratum_scope, relation));
+            for contributor in contributors {
+                let adapter = Transformation::binding_input(Arc::clone(contributor), consumer)?;
+                *contributor = Arc::clone(adapter.output());
+                stratum_planner.transformations.push(adapter);
+            }
+        }
+
+        // Profiling: record each rule as written through its private binding
+        // input. Recording before adaptation omits terminal maps; recording
+        // before sharing names removed collections. Phase 7 partitions the
+        // transformations, so record the complete pipeline before it.
         with_plan_graph(plan_graph, |plan_graph| {
             for ((rule, catalog), head) in stratum.iter().zip(&catalogs).zip(&heads) {
                 let head =
@@ -234,18 +247,6 @@ impl StratumPlanner {
                 plan_graph.insert_rule(rule.to_string(), plan);
             }
         });
-
-        // Keep a binding's input layout independent of every shared producer.
-        // Insert these boundaries after sharing so equal identity maps stay
-        // distinct; codegen aliases them until their layouts actually differ.
-        for (&relation, contributors) in &mut rule_head_outputs {
-            let consumer = compute_fp((stratified.rule_ids(), relation));
-            for contributor in contributors {
-                let adapter = Transformation::binding_input(Arc::clone(contributor), consumer)?;
-                *contributor = Arc::clone(adapter.output());
-                stratum_planner.transformations.push(adapter);
-            }
-        }
 
         // Phase 7 classifies each transformation by where it runs and builds
         // the recursion's metadata.
@@ -310,11 +311,9 @@ impl StratumPlanner {
         preludes.iter().chain(&self.transformations)
     }
 
-    /// The fingerprint of the collection standing for `head`'s output
-    /// after sharing, among `relation`'s rule head outputs: its own when
-    /// it was kept, else the one `merge_equal` made it. Those outputs are
-    /// all rows, and `merge_equal` leaves one collection of each form and
-    /// shape, so the output with `head`'s form is unique.
+    /// The fingerprint of the private binding input for `head`'s result
+    /// after sharing. Each binding has one adapter per shared result, so
+    /// the output with `head`'s form is unique among `relation`'s inputs.
     fn standing_for(
         rule_head_outputs: &RuleHeadOutputs,
         relation: u64,
@@ -388,17 +387,16 @@ impl StratumPlanner {
             .chain(&self.non_recursive_non_static_transformations)
     }
 
-    /// Returns the transformations outside any loop whose output is
-    /// static, in planned order. A static transformation reads only static
-    /// collections, so the static transformations of every stratum, taken
-    /// in stratum order, read nothing non-static.
+    /// Returns the transformations computed before the incremental scope,
+    /// outside any loop, in planned order. Every input and output is static.
     #[must_use]
     pub fn non_recursive_static_transformations(&self) -> &[Transformation] {
         &self.non_recursive_static_transformations
     }
 
-    /// Returns the transformations outside any loop whose output is not
-    /// static, in planned order.
+    /// Returns the transformations outside any loop that run in the
+    /// incremental scope, in planned order. Private maps for static inputs
+    /// of non-static bindings run here after their shared producer enters.
     #[must_use]
     pub fn non_recursive_non_static_transformations(&self) -> &[Transformation] {
         &self.non_recursive_non_static_transformations
@@ -583,12 +581,18 @@ impl fmt::Display for StratumPlanner {
 // =========================================================================
 impl StratumPlanner {
     /// Classifies each transformation by where it runs: inside the
-    /// stratum's loop, or outside any loop, and there by whether its output
-    /// is static.
+    /// stratum's loop, or outside it in the static or incremental scope.
+    /// Private maps of static inputs to non-static bindings run in the
+    /// incremental scope so shared producers enter only once.
     ///
     /// In recursive strata, a transformation is recursive when it consumes a
     /// relation in `produced` or another recursive transformation.
     fn classify_transformations(&mut self, is_recursive: bool, produced: &RuleHeadOutputs) {
+        let epoch_binding_inputs: HashSet<u64> = produced
+            .iter()
+            .filter(|(relation, _)| !self.mutabilities[relation].is_static())
+            .flat_map(|(_, inputs)| inputs.iter().map(|input| input.fingerprint()))
+            .collect();
         let mut dynamic_indices: HashSet<usize> = HashSet::new();
         if is_recursive {
             let mut dynamic_fingerprints: HashSet<u64> = produced.keys().copied().collect();
@@ -612,7 +616,9 @@ impl StratumPlanner {
         for (i, transformation) in mem::take(&mut self.transformations).into_iter().enumerate() {
             if dynamic_indices.contains(&i) {
                 self.recursive_transformations.push(transformation);
-            } else if transformation.output().mutability().is_static() {
+            } else if transformation.output().mutability().is_static()
+                && !epoch_binding_inputs.contains(&transformation.output().fingerprint())
+            {
                 let (first, second) = transformation.inputs();
                 debug_assert!(
                     first.mutability().is_static()
@@ -645,6 +651,11 @@ impl StratumPlanner {
     /// the classified transformations, the relation bindings and the
     /// recursion's entering collections, all built before it.
     fn build_non_static_enter_collections(&mut self) {
+        let epoch_outputs: HashSet<u64> = self
+            .non_recursive_non_static_transformations
+            .iter()
+            .map(|step| step.output().fingerprint())
+            .collect();
         let mut read: Vec<Arc<Collection>> = Vec::new();
         for tx in &self.non_recursive_non_static_transformations {
             let (first, second) = tx.inputs();
@@ -671,7 +682,11 @@ impl StratumPlanner {
         let mut entering: Vec<Arc<Collection>> = Vec::new();
         let mut listed: HashSet<u64> = HashSet::new();
         for collection in read {
-            if collection.mutability().is_static() && listed.insert(collection.fingerprint()) {
+            let fingerprint = collection.fingerprint();
+            if collection.mutability().is_static()
+                && !epoch_outputs.contains(&fingerprint)
+                && listed.insert(fingerprint)
+            {
                 entering.push(collection);
             }
         }
@@ -1061,11 +1076,15 @@ mod tests {
             binding.input_seed().map(|seed| seed.fingerprint()),
             Some(relation)
         );
-        assert!(
-            !binding
-                .input_contributor_fingerprints()
-                .any(|contributor| contributor == relation)
-        );
+        let [contributor] = binding.input_contributors() else {
+            panic!("Reach has one recursive rule result");
+        };
+        let adapter = recursive
+            .recursive_transformations()
+            .iter()
+            .find(|step| step.output().fingerprint() == contributor.fingerprint())
+            .unwrap();
+        assert_ne!(adapter.unary_input().fingerprint(), relation);
         assert!(
             recursive
                 .recursion_feedback_collections()
@@ -1161,12 +1180,14 @@ mod tests {
             binding.input_seed().map(|seed| seed.fingerprint()),
             Some(relation)
         );
-        assert_eq!(binding.input_contributors().len(), 1);
-        assert!(
-            !binding
-                .input_contributor_fingerprints()
-                .any(|contributor| contributor == relation)
-        );
+        let [contributor] = binding.input_contributors() else {
+            panic!("the later stratum has one rule result for R");
+        };
+        let adapter = later
+            .non_recursive_transformations()
+            .find(|step| step.output().fingerprint() == contributor.fingerprint())
+            .unwrap();
+        assert_ne!(adapter.unary_input().fingerprint(), relation);
     }
 
     /// Static links, mutable edges, and a rule over each: one stratum.
@@ -1218,9 +1239,8 @@ mod tests {
         Path(x, z) :- Path(x, y), Link(y, z).
     ";
 
-    /// Each step outside a loop and each relation binding is static
-    /// exactly when its output is, so a non-static rule still has static
-    /// steps, and a loop's bindings are all of the loop's mutability.
+    /// Shared static work stays outside the incremental scope. A binding
+    /// runs at its output's mutability, and a loop's bindings all share it.
     // Cases: program, stratum, static steps, static relations, non-static
     // steps, non-static relations.
     #[rstest]
@@ -1233,9 +1253,10 @@ mod tests {
         3,
         &["hop"]
     )]
+    #[case::mixed_union(UNION_OF_BOTH_KINDS, 0, 1, &[], 3, &["both"])]
     #[case::non_static_loop(NON_STATIC_LOOP, 1, 1, &[], 0, &["reach"])]
     #[case::static_loop(STATIC_LOOP, 1, 1, &["path"], 0, &[])]
-    fn a_stratum_splits_its_steps_and_bindings_by_mutability(
+    fn a_stratum_splits_steps_by_scope_and_bindings_by_mutability(
         #[case] source: &str,
         #[case] stratum: usize,
         #[case] static_steps: usize,
@@ -1263,7 +1284,12 @@ mod tests {
         );
         let non_static = mutabilities(stratum.non_recursive_non_static_transformations());
         assert_eq!(non_static.len(), non_static_steps);
-        assert!(!non_static.contains(&Mutability::Static), "{non_static:?}");
+        let steps = stratum.non_recursive_non_static_transformations();
+        assert!(
+            steps
+                .iter()
+                .all(|step| { !step.output().mutability().is_static() || step.is_binding_input() })
+        );
         assert_eq!(
             relations(stratum.static_relation_bindings()),
             fingerprints(static_relations)

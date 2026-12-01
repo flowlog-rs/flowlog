@@ -1083,7 +1083,10 @@ mod tests {
             .output Again\n\
             Out(x, z) :- R(x, y), S(y, z).\n\
             Again(x, z) :- S(y, z), R(x, y).\n";
-        ProgramPlanner::from_program(&program(source), &mut plan_graph).expect("plans");
+        let pp = ProgramPlanner::from_program(&program(source), &mut plan_graph).expect("plans");
+        let bindings = pp.strata()[0].relation_bindings();
+        let out_adapter = bindings[&compute_fp("out")].input_contributors()[0].fingerprint();
+        let again_adapter = bindings[&compute_fp("again")].input_contributors()[0].fingerprint();
         let plan_graph = plan_graph.expect("set above");
         let [out, again] = plan_graph.rules() else {
             panic!("two rules recorded");
@@ -1098,9 +1101,14 @@ mod tests {
             .iter()
             .map(|node| node.fingerprint.as_str())
             .collect();
-        // Two arrangements and the join.
-        assert_eq!(out_tree.len(), 3);
-        assert_eq!(again_tree, out_tree);
+        assert_eq!(out_tree.len(), 4);
+        assert_eq!(again_tree.len(), 4);
+        assert_eq!(again_tree[..3], out_tree[..3]);
+        assert_eq!(out_tree[3], format!("0x{out_adapter:016x}"));
+        assert_eq!(again_tree[3], format!("0x{again_adapter:016x}"));
+        assert_ne!(out_tree[3], again_tree[3]);
+        assert_eq!(out.plan_tree[3].parents, [out_tree[2]]);
+        assert_eq!(again.plan_tree[3].parents, [again_tree[2]]);
     }
 
     #[test]
@@ -1116,6 +1124,9 @@ mod tests {
             "0x{:016x}",
             rule_result(&pp.strata()[0], "narrow").fingerprint()
         );
+        let bindings = pp.strata()[0].relation_bindings();
+        let wide_adapter = bindings[&compute_fp("wide")].input_contributors()[0].fingerprint();
+        let narrow_adapter = bindings[&compute_fp("narrow")].input_contributors()[0].fingerprint();
         let plan_graph = plan_graph.expect("set above");
         let [wide, narrow] = plan_graph.rules() else {
             panic!("two rules recorded");
@@ -1131,12 +1142,25 @@ mod tests {
             .map(|node| (&node.fingerprint, &node.parents))
             .collect();
 
-        assert_eq!(wide_tree.len(), 3);
-        assert_eq!(narrow_tree.len(), 4);
-        assert_eq!(narrow_tree[..3], wide_tree);
+        assert_eq!(wide_tree.len(), 4);
+        assert_eq!(narrow_tree.len(), 5);
+        assert_eq!(narrow_tree[..3], wide_tree[..3]);
         assert_eq!(wide.plan_tree[2].fingerprint, wide_head);
         assert_eq!(narrow.plan_tree[3].fingerprint, narrow_head);
-        assert_eq!(narrow.plan_tree[3].parents, [wide_head]);
+        assert_eq!(
+            narrow.plan_tree[3].parents.as_slice(),
+            std::slice::from_ref(&wide_head)
+        );
+        assert_eq!(
+            wide.plan_tree[3].fingerprint,
+            format!("0x{wide_adapter:016x}")
+        );
+        assert_eq!(wide.plan_tree[3].parents, [wide_head]);
+        assert_eq!(
+            narrow.plan_tree[4].fingerprint,
+            format!("0x{narrow_adapter:016x}")
+        );
+        assert_eq!(narrow.plan_tree[4].parents, [narrow_head]);
     }
 
     #[test]
@@ -1158,6 +1182,11 @@ mod tests {
             panic!("Q reads P in a later stratum");
         };
         let p_head = rule_result(first, "p").fingerprint();
+        let p_adapter =
+            first.relation_bindings()[&compute_fp("p")].input_contributors()[0].fingerprint();
+        let q_adapter =
+            second.relation_bindings()[&compute_fp("q")].input_contributors()[0].fingerprint();
+        let q_head = rule_result(second, "q").fingerprint();
         let arrangement = second
             .non_recursive_transformations()
             .find(|tx| tx.is_unary() && tx.unary_input().fingerprint() == p_head)
@@ -1177,10 +1206,14 @@ mod tests {
             .map(|node| (&node.fingerprint, &node.parents))
             .collect();
 
-        assert_eq!(p_tree.len(), 3);
-        assert_eq!(q_tree.len(), 6);
-        assert_eq!(q_tree[..3], p_tree);
+        assert_eq!(p_tree.len(), 4);
+        assert_eq!(q_tree.len(), 7);
+        assert_eq!(q_tree[..3], p_tree[..3]);
         assert_eq!(p.plan_tree[2].fingerprint, format!("0x{p_head:016x}"));
+        assert_eq!(p.plan_tree[3].fingerprint, format!("0x{p_adapter:016x}"));
+        assert_eq!(p.plan_tree[3].parents, [format!("0x{p_head:016x}")]);
+        assert_eq!(q.plan_tree[6].fingerprint, format!("0x{q_adapter:016x}"));
+        assert_eq!(q.plan_tree[6].parents, [format!("0x{q_head:016x}")]);
         let arrangement_fp = format!("0x{:016x}", arrangement.output().fingerprint());
         let recorded_arrangement = q
             .plan_tree
@@ -1633,9 +1666,9 @@ mod tests {
         assert!(producers_precede_readers(stratum));
     }
 
-    /// The identity map over the unkeyed semijoin has the semijoin's form
-    /// and shape, so the rule's tree must end at the map its relation
-    /// unions, not at the first collection of that form.
+    /// The shared semijoin, its identity map, and the binding adapter have
+    /// the same form and shape; profiling must retain the full path to the
+    /// collection the relation unions.
     #[test]
     fn a_rules_tree_ends_at_the_identity_map_its_relation_unions() {
         let mut plan_graph = Some(PlanGraph::new(false));
@@ -1655,6 +1688,8 @@ mod tests {
         .expect("plans");
         let stratum = &pp.strata()[0];
         let head = rule_result(stratum, "v").fingerprint();
+        let adapter =
+            stratum.relation_bindings()[&compute_fp("v")].input_contributors()[0].fingerprint();
         let semijoin = stratum
             .non_recursive_transformations()
             .find(|tx| !tx.is_unary())
@@ -1665,9 +1700,11 @@ mod tests {
         let [rule] = plan_graph.rules() else {
             panic!("one rule recorded");
         };
-        let last = rule.plan_tree.last().expect("the tree has the head");
-        assert_eq!(last.fingerprint, format!("0x{head:016x}"));
-        assert_eq!(last.parents, [format!("0x{semijoin:016x}")]);
+        assert_eq!(rule.plan_tree.len(), 5);
+        assert_eq!(rule.plan_tree[3].fingerprint, format!("0x{head:016x}"));
+        assert_eq!(rule.plan_tree[3].parents, [format!("0x{semijoin:016x}")]);
+        assert_eq!(rule.plan_tree[4].fingerprint, format!("0x{adapter:016x}"));
+        assert_eq!(rule.plan_tree[4].parents, [format!("0x{head:016x}")]);
     }
 
     /// `CountB` counts the `b` column of the join `CountAB` counts, so

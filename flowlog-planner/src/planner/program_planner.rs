@@ -431,10 +431,19 @@ mod tests {
         let heads: Vec<u64> = pp
             .strata()
             .iter()
-            .flat_map(|s| {
-                s.relation_bindings()
+            .flat_map(|stratum| {
+                stratum
+                    .relation_bindings()
                     .values()
                     .flat_map(|binding| binding.input_contributor_fingerprints())
+                    .map(|fingerprint| {
+                        stratum
+                            .non_recursive_transformations()
+                            .find(|step| step.output().fingerprint() == fingerprint)
+                            .expect("each binding contributor has an input adapter")
+                            .unary_input()
+                            .fingerprint()
+                    })
             })
             .collect();
         assert_eq!(heads.len(), 2, "P and Q must each keep their own head");
