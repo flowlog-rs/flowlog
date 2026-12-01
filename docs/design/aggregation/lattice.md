@@ -48,6 +48,27 @@ takes the same place, `d: MyLattice<int32>`. A relation has at most one
 lattice column, of a numeric or string type. Strings merge in the order
 `<` compares them: by their text, even under `--str-intern`.
 
+## Reading a value inside its loop
+
+Inside the loop that derives it, a lattice value may still improve, and a
+static loop retracts nothing: a rule there can read a value a later round
+beats (#600). So in a recursive stratum, the value of a lattice column the
+stratum derives may only go into a lattice column, be compared, or be
+ignored with `_`. In any other column, of the rule's head or of a body
+atom, every value the lattice passed through would stay as a row, so the
+stratifier rejects it (`LatticeValueInNonLatticeColumn`):
+
+```text
+Dist(y, d + w) :- Seen(x, d), Edge(x, y, w).
+Seen(n, d) :- Dist(n, d).    // rejected: `Seen` is in `Dist`'s loop
+```
+
+A rule of a later stratum reads the final value and may use it anywhere.
+Flix draws the same line: a lattice variable takes no relational position
+unless `fix` puts the read after the fixpoint. What a rule computes from
+the value, or tests of it, must keep the lattice's order; that is not
+checked.
+
 ## Planner: `Lattice`
 
 Nothing of a rule: a rule deriving a lattice relation plans as any other,

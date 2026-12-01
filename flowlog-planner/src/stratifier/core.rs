@@ -10,11 +10,15 @@ use std::collections::HashSet;
 use std::fmt;
 
 use flowlog_common::SUBSECTION_BAR;
+use flowlog_common::Span;
+use flowlog_parser::Atom;
+use flowlog_parser::AtomArg;
 use flowlog_parser::FlowLogRule;
 use flowlog_parser::Mutability;
 use flowlog_parser::Predicate;
 use flowlog_parser::Program;
 use flowlog_parser::Relation;
+use flowlog_parser::Variable;
 use itertools::Itertools;
 use tracing::debug;
 use tracing::info;
@@ -127,6 +131,8 @@ impl Stratifier {
     ///
     /// Returns [`PlanError::AggregateInRecursion`] when an aggregate reads a
     /// relation of its own recursion,
+    /// [`PlanError::LatticeValueInNonLatticeColumn`] when a rule uses a
+    /// lattice value of its own recursion in a non-lattice column,
     /// [`PlanError::ChoiceBesideLatticeInChangingRecursion`] when a choice
     /// and a lattice feed back into one recursion over append or mutable
     /// input, and an internal [`PlanError`] when a rule reads a relation
@@ -152,6 +158,7 @@ impl Stratifier {
 
         instance.reject_aggregates_in_recursion()?;
         instance.build_stratum_metadata();
+        instance.reject_lattice_values_in_non_lattice_columns()?;
         instance.assign_mutabilities()?;
         instance.reject_choices_beside_lattices_in_changing_recursion()?;
 
@@ -245,6 +252,48 @@ impl Stratifier {
                         return Err(PlanError::AggregateInRecursion {
                             relation: atom.raw_name().to_string(),
                             read_span: atom.span(),
+                            rule_span: rule.span(),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // --- Lattice values in recursion ---
+
+    /// Rejects a rule that reads the lattice value of a relation its own
+    /// recursive stratum derives and uses it in a column that is not a
+    /// lattice column. The value may still improve in a later round, and
+    /// such a column would keep every value it passed through (issue #600).
+    /// A later stratum reads the final value, so it may use it anywhere.
+    fn reject_lattice_values_in_non_lattice_columns(&self) -> Result<(), PlanError> {
+        let program_rules = self.program.rules();
+        let lattice_column = |fp: u64| {
+            let (column, _) = self.program.relation_by_fingerprint(fp)?.lattice()?;
+            Some(column)
+        };
+        for stratum in self.strata.iter().filter(|stratum| stratum.is_recursive) {
+            for &rule_id in &stratum.rule_ids {
+                let rule = &program_rules[rule_id];
+                for predicate in rule.rhs() {
+                    let Predicate::PositiveAtom(read) = predicate else {
+                        continue;
+                    };
+                    let fp = read.fingerprint();
+                    if !stratum.recursive_relations.contains(&fp) {
+                        continue;
+                    }
+                    let value = lattice_column(fp).and_then(|column| read.arguments().get(column));
+                    let Some(AtomArg::Var(value)) = value else {
+                        continue;
+                    };
+                    if let Some(use_span) = non_lattice_use(rule, value, &lattice_column) {
+                        return Err(PlanError::LatticeValueInNonLatticeColumn {
+                            relation: read.raw_name().to_string(),
+                            read_span: read.span(),
+                            use_span,
                             rule_span: rule.span(),
                         });
                     }
@@ -595,6 +644,34 @@ fn body_mutability(
         }
     }
     Ok(derived_mutability(positive, negated))
+}
+
+/// Returns where `rule` uses `value` in a column that is not a lattice
+/// column: its head, or the first such atom of its body, aggregates
+/// included. `lattice_column` answers a relation's lattice column.
+fn non_lattice_use(
+    rule: &FlowLogRule,
+    value: &Variable,
+    lattice_column: &impl Fn(u64) -> Option<usize>,
+) -> Option<Span> {
+    let head = rule.head();
+    let head_lattice = lattice_column(head.head_fingerprint());
+    let mut head_columns = head.head_arguments().iter().enumerate();
+    if head_columns.any(|(column, arg)| Some(column) != head_lattice && arg.vars().contains(&value))
+    {
+        return Some(head.span());
+    }
+    let uses_value = |atom: &&Atom| {
+        let lattice = lattice_column(atom.fingerprint());
+        let mut columns = atom.arguments().iter().enumerate();
+        columns.any(|(column, arg)| {
+            Some(column) != lattice && matches!(arg, AtomArg::Var(var) if var == value)
+        })
+    };
+    rule.body_atoms()
+        .into_iter()
+        .find(uses_value)
+        .map(Atom::span)
 }
 
 fn body_atom_fps(rule: &FlowLogRule) -> impl Iterator<Item = u64> + '_ {
@@ -959,6 +1036,65 @@ mod tests {
         );
     }
 
+    /// Shared declarations for the lattice-value tests: a graph, the
+    /// lattices `Near`, seeded at node 1, and `Cand`, and two relations
+    /// without a lattice column.
+    const LATTICE_VALUE_DECLS: &str = "\
+        .decl Edge(x: int32, y: int32, w: int32)\n.input Edge\n\
+        .decl Near(n: int32, d: min<int32>)\n.output Near\n\
+        .decl Cand(n: int32, d: min<int32>)\n.output Cand\n\
+        .decl Seen(n: int32, d: int32)\n.output Seen\n\
+        .decl Reached(n: int32)\n.output Reached\n\
+        Near(1, 0).\n";
+
+    /// Inside its own recursion a lattice value reaches no column but a
+    /// lattice column: not of the head, as written or inside an expression,
+    /// and not of a body atom, negated or aggregated ones included. The
+    /// error names the lattice relation.
+    // Cases: rules.
+    #[rstest]
+    #[case::copied("Seen(n, d) :- Near(n, d).\nNear(y, d + w) :- Seen(x, d), Edge(x, y, w).")]
+    #[case::copied_in_an_expression("Seen(n, d + 1) :- Near(n, d).\nNear(y, d) :- Seen(y, d).")]
+    #[case::copied_into_a_key_of_a_lattice("Near(d, 0) :- Near(_, d).")]
+    #[case::joined("Near(y, d) :- Near(x, d), Edge(x, y, d).")]
+    #[case::negated("Near(y, d) :- Near(x, d), Edge(x, y, _), !Edge(d, _, _).")]
+    #[case::aggregated("Near(y, d + c) :- Near(x, d), Edge(x, y, _), c = count : Edge(d, _, _).")]
+    fn a_lattice_value_in_a_non_lattice_column_of_its_recursion_is_rejected(#[case] rules: &str) {
+        let program = program(&format!("{LATTICE_VALUE_DECLS}{rules}\n"));
+        let err = Stratifier::from_program(&program).expect_err("must be rejected");
+        assert!(
+            matches!(
+                &err,
+                PlanError::LatticeValueInNonLatticeColumn { relation, .. } if relation == "Near"
+            ),
+            "{err:?}"
+        );
+    }
+
+    /// Inside its recursion a lattice value may go into a lattice column
+    /// or a comparison, or be ignored; a later stratum may copy it.
+    // Cases: rules.
+    #[rstest]
+    #[case::into_its_own_lattice("Near(y, d + w) :- Near(x, d), Edge(x, y, w).")]
+    #[case::into_another_lattice(
+        "Cand(y, d + w) :- Near(x, d), Edge(x, y, w).\nNear(n, d) :- Cand(n, d)."
+    )]
+    #[case::compared("Near(y, d + w) :- Near(x, d), Edge(x, y, w), d < 100.")]
+    #[case::ignored(
+        "Reached(y) :- Near(y, _).\nNear(y, d + w) :- Near(x, d), Edge(x, y, w), Reached(x)."
+    )]
+    #[case::copied_after_its_recursion(
+        "Near(y, d + w) :- Near(x, d), Edge(x, y, w).\nSeen(n, d) :- Near(n, d)."
+    )]
+    #[case::copied_in_a_later_recursion(
+        "Near(y, d + w) :- Near(x, d), Edge(x, y, w).\n\
+         Seen(n, d) :- Near(n, d).\nSeen(y, d) :- Seen(x, d), Edge(x, y, _)."
+    )]
+    fn a_lattice_value_kept_in_lattice_columns_is_accepted(#[case] rules: &str) {
+        let program = program(&format!("{LATTICE_VALUE_DECLS}{rules}\n"));
+        Stratifier::from_program(&program).expect("stratifies");
+    }
+
     /// A spanning tree over edges of the given mutability: the choice keeps
     /// one parent per node.
     fn spanning_tree(mutability: &str) -> String {
@@ -988,15 +1124,15 @@ mod tests {
         assert_eq!(mutability_at(&s, 1, "t"), Some(expected));
     }
 
-    /// A recursion where the choice `C` feeds the lattice `A` and reads it
-    /// back, over edges of the given mutability.
+    /// A recursion where the choice `C` feeds the lattice `A` and reads
+    /// back which keys it holds, over edges of the given mutability.
     fn choice_beside_lattice(mutability: &str) -> String {
         format!(
             ".decl E(k: int32, v: int32) {mutability}\n.input E\n\
              .decl A(k: int32, v: min<int32>)\n.output A\n\
              .decl C(k: int32, v: int32) choice-domain k\n.output C\n\
              A(k, v) :- E(k, v).\n\
-             C(k, v) :- A(k, v).\n\
+             C(k, v) :- A(k, _), E(k, v).\n\
              A(k, 1) :- C(k, 10).\n"
         )
     }
