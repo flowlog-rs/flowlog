@@ -120,6 +120,7 @@ impl Codegen {
 #[cfg(test)]
 mod tests {
     use flowlog_planner::planner::ProgramPlanner;
+    use flowlog_profiler::PlanGraph;
     use proc_macro2::TokenStream;
     use quote::quote;
     use rstest::rstest;
@@ -162,6 +163,36 @@ mod tests {
         }
         assert!(!dataflow.contains("arrange_by_key ()"), "{dataflow}");
         assert!(!dataflow.contains("arrange_by_self ()"), "{dataflow}");
+    }
+
+    #[test]
+    fn identity_binding_input_maps_emit_no_runtime_operators() {
+        let mut codegen = codegen(
+            ".decl A(x:int32,z:int32)\n.input A\n\
+             .decl B(z:int32,y:int32)\n.input B\n\
+             .decl V(x:int32,y:int32)\n.output V\n\
+             .decl W(x:int32,y:int32)\n.output W\n\
+             V(x,y) :- A(x,z), B(z,y).\nW(x,y) :- A(x,z), B(z,y).",
+        );
+        let planner = ProgramPlanner::from_program(&codegen.program, &mut None).unwrap();
+        let adapters: Vec<_> = planner.strata()[0]
+            .relation_bindings()
+            .values()
+            .flat_map(|binding| binding.input_contributors())
+            .map(|input| format!("0x{:016x}", input.fingerprint()))
+            .collect();
+        assert_eq!(adapters.len(), 2);
+        let mut graph = Some(PlanGraph::new(false));
+        codegen.generate(&planner, &mut graph).unwrap();
+        let graph = graph.unwrap();
+        for fingerprint in adapters {
+            let adapter = graph
+                .nodes()
+                .iter()
+                .find(|node| node.fingerprint.as_ref() == Some(&fingerprint))
+                .unwrap();
+            assert!(adapter.operators.is_empty(), "{adapter:?}");
+        }
     }
 
     /// A program whose every output was pruned has nothing to build, so it
