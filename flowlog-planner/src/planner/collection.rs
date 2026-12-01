@@ -125,8 +125,12 @@ impl Collection {
     /// Where each of a relation's `arity` declared columns is held in this
     /// collection, which holds that relation's columns: at a column's
     /// declared position, its key or value slot as `KV((is_key, index))`.
-    /// Returns `None` unless it holds each declared column exactly once as a
-    /// plain column reference.
+    ///
+    /// # Errors
+    ///
+    /// Returns `None` if a held position is not a plain column
+    /// of the relation, or the collection does not hold each declared
+    /// column exactly once.
     #[must_use]
     pub fn relation_layout(&self, arity: usize) -> Option<Vec<TransformationArgument>> {
         let mut slots: Vec<Option<TransformationArgument>> = vec![None; arity];
