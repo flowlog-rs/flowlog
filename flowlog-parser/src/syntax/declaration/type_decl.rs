@@ -1,7 +1,7 @@
 //! A `.type` declaration as written.
 //!
 //! [`TypeDecl`] names the types it refers to without looking them up;
-//! [`crate::types::TypeRegistry::register`] resolves them.
+//! [`crate::types::TypeRegistry::register_all`] resolves them.
 
 use flowlog_common::Span;
 
@@ -49,6 +49,19 @@ impl TypeDecl {
 
     /// The name of every type this declaration refers to: the parent of
     /// an alias or subtype, or each field type of a tuple.
+    pub(crate) fn type_names(&self) -> impl Iterator<Item = &str> {
+        let (parent, fields) = match &self.kind {
+            TypeDeclKind::Alias(parent) | TypeDeclKind::Subtype(parent) => (Some(parent), None),
+            TypeDeclKind::Tuple(fields) => (None, Some(fields)),
+        };
+        let field_types = fields
+            .into_iter()
+            .flatten()
+            .map(|(_, field_type)| field_type);
+        parent.into_iter().chain(field_types).map(String::as_str)
+    }
+
+    /// [`Self::type_names`], mutably.
     pub(crate) fn type_names_mut(&mut self) -> impl Iterator<Item = &mut String> {
         // A declaration has a parent or fields, never both, so one of the
         // two halves below is always empty.
