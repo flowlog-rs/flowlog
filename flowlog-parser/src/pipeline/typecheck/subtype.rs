@@ -838,6 +838,26 @@ mod tests {
         );
     }
 
+    /// Two operands compare when some type both may be exists, as for one
+    /// of `U` and one of `V`, and not when none does; the error names what
+    /// each may be.
+    #[test]
+    fn operands_at_unions_compare_through_a_type_both_may_be() {
+        checked(&unions_sharing_two_with(
+            "OutU(x)",
+            "LeftU(x), RightV(y), x = y",
+        ))
+        .expect("`x` and `y` may both be an `A` or a `D`");
+        assert_err!(
+            checked(&unions_sharing_two_with(
+                "OutU(x)",
+                "LeftU(x), RightV(x), ExactC(y), x = y"
+            )),
+            ParseError::ComparisonSubtypeMismatch { left_ty, right_ty, .. }
+                if left_ty == "a | d" && right_ty == "c"
+        );
+    }
+
     /// A union may list a type beside one it refines; the refinement adds
     /// nothing, so `U = A | B | C`, with `B <: A`, joins `V = A | D` at `A`.
     #[test]
