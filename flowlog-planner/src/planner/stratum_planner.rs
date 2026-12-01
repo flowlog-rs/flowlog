@@ -258,24 +258,44 @@ impl StratumPlanner {
             bound_relations,
         );
 
-        // Phase 8 builds the bindings after recursion-entry metadata is
-        // complete, so a recursive binding's seed is only an input available
-        // inside the loop.
-        let entered: HashSet<u64> = stratum_planner
-            .recursion_enter_collections
-            .iter()
-            .map(|collection| collection.fingerprint())
-            .collect();
+        // Phase 8 builds each binding with a private seed map over its
+        // earlier binding. Seeds are selected from the original loop inputs;
+        // their maps run outside the loop, before feedback shadows them.
+        let mut entered: BTreeMap<u64, Arc<Collection>> =
+            mem::take(&mut stratum_planner.recursion_enter_collections)
+                .into_iter()
+                .map(|collection| (collection.fingerprint(), collection))
+                .collect();
         for (relation, contributors) in rule_head_outputs {
             let declaration = declarations.get(&relation).ok_or_else(|| {
                 PlanError::internal(format!(
                     "relation binding 0x{relation:016x} has no declaration"
                 ))
             })?;
-            let seed = bound_relations
+            let seed = if let Some(&mutability) = bound_relations
                 .get(&relation)
-                .filter(|_| !is_recursive || entered.contains(&relation))
-                .map(|&mutability| Arc::new(Collection::from_relation(declaration, mutability)));
+                .filter(|_| !is_recursive || entered.contains_key(&relation))
+            {
+                let input = Arc::new(Collection::from_relation(declaration, mutability));
+                let consumer = compute_fp((stratum_scope, relation, "seed"));
+                let adapter = Transformation::binding_input(input, consumer)?;
+                let output = Arc::clone(adapter.output());
+                if mutability.is_static() && stratum_planner.mutabilities[&relation].is_static() {
+                    stratum_planner
+                        .non_recursive_static_transformations
+                        .push(adapter);
+                } else {
+                    stratum_planner
+                        .non_recursive_non_static_transformations
+                        .push(adapter);
+                }
+                if is_recursive {
+                    entered.insert(output.fingerprint(), Arc::clone(&output));
+                }
+                Some(output)
+            } else {
+                None
+            };
             stratum_planner.relation_bindings.insert(
                 relation,
                 RelationBinding::new(declaration, seed, contributors),
@@ -284,11 +304,15 @@ impl StratumPlanner {
         for relation in stratified.recursive_relations() {
             if let Some(binding) = stratum_planner.relation_bindings.get(relation) {
                 let collapse = Arc::clone(binding.collapse());
+                // Loop readers use feedback, not the old outer row. Its
+                // private seed map is the input that must enter instead.
+                entered.remove(&collapse.fingerprint());
                 stratum_planner
                     .recursion_feedback_collections
                     .push(collapse);
             }
         }
+        stratum_planner.recursion_enter_collections = entered.into_values().collect();
 
         // Phase 9 lists the static collections the non-static part reads,
         // after the transformations are classified and the bindings built:
@@ -791,11 +815,25 @@ mod tests {
             "#,
         )
         .expect("planned");
+        let seed = stratum.relation_bindings()[&compute_fp("r")]
+            .input_seed()
+            .unwrap();
+        let adapter = stratum
+            .non_recursive_transformations()
+            .find(|step| step.output().fingerprint() == seed.fingerprint())
+            .unwrap();
+        assert!(adapter.is_binding_input());
+        assert_eq!(adapter.operation(), crate::planner::Operation::RowToRow);
+        assert_eq!(adapter.unary_input().fingerprint(), compute_fp("r"));
+        assert_ne!(seed.fingerprint(), compute_fp("r"));
         assert_eq!(
-            stratum.relation_bindings()[&compute_fp("r")]
-                .input_seed()
-                .map(|seed| seed.fingerprint()),
-            Some(compute_fp("r"))
+            adapter
+                .flow()
+                .value()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["V0"],
         );
     }
 
@@ -1073,10 +1111,21 @@ mod tests {
         let relation = compute_fp("reach");
         assert_eq!(base.relation_bindings()[&relation].input_seed(), None);
         let binding = &recursive.relation_bindings()[&relation];
-        assert_eq!(
-            binding.input_seed().map(|seed| seed.fingerprint()),
-            Some(relation)
+        let seed = binding.input_seed().unwrap();
+        let seed_adapter = recursive
+            .non_recursive_transformations()
+            .find(|step| step.output().fingerprint() == seed.fingerprint())
+            .unwrap();
+        assert!(seed_adapter.is_binding_input());
+        assert_eq!(seed_adapter.unary_input().fingerprint(), relation);
+        assert_ne!(seed.fingerprint(), relation);
+        let entering = recursive.recursion_enter_collections();
+        assert!(
+            entering
+                .iter()
+                .any(|input| input.fingerprint() == seed.fingerprint())
         );
+        assert!(!entering.iter().any(|input| input.fingerprint() == relation));
         let [contributor] = binding.input_contributors() else {
             panic!("Reach has one recursive rule result");
         };
@@ -1177,10 +1226,14 @@ mod tests {
         assert!(!later.is_recursive());
         assert_eq!(base.relation_bindings()[&relation].input_seed(), None);
         let binding = &later.relation_bindings()[&relation];
-        assert_eq!(
-            binding.input_seed().map(|seed| seed.fingerprint()),
-            Some(relation)
-        );
+        let seed = binding.input_seed().unwrap();
+        let seed_adapter = later
+            .non_recursive_transformations()
+            .find(|step| step.output().fingerprint() == seed.fingerprint())
+            .unwrap();
+        assert!(seed_adapter.is_binding_input());
+        assert_eq!(seed_adapter.unary_input().fingerprint(), relation);
+        assert_ne!(seed.fingerprint(), relation);
         let [contributor] = binding.input_contributors() else {
             panic!("the later stratum has one rule result for R");
         };
@@ -1255,8 +1308,8 @@ mod tests {
         &["hop"]
     )]
     #[case::mixed_union(UNION_OF_BOTH_KINDS, 0, 1, &[], 3, &["both"])]
-    #[case::non_static_loop(NON_STATIC_LOOP, 1, 1, &[], 0, &["reach"])]
-    #[case::static_loop(STATIC_LOOP, 1, 1, &["path"], 0, &[])]
+    #[case::non_static_loop(NON_STATIC_LOOP, 1, 1, &[], 1, &["reach"])]
+    #[case::static_loop(STATIC_LOOP, 1, 2, &["path"], 0, &[])]
     fn a_stratum_splits_steps_by_scope_and_bindings_by_mutability(
         #[case] source: &str,
         #[case] stratum: usize,
@@ -1326,9 +1379,12 @@ mod tests {
     ) {
         let planner = program_planner(source);
         let recursive = &planner.strata()[1];
+        let seed = recursive.relation_bindings()[&compute_fp("reach")]
+            .input_seed()
+            .unwrap();
         let entering = recursive.recursion_enter_collections().iter();
         let reach: Vec<Mutability> = entering
-            .filter(|collection| collection.fingerprint() == compute_fp("reach"))
+            .filter(|collection| collection.fingerprint() == seed.fingerprint())
             .map(|collection| collection.mutability())
             .collect();
 

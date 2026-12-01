@@ -326,4 +326,43 @@ mod tests {
             assert!(!once.contains(&adapter), "{adapter}: {once}");
         }
     }
+
+    // Cases: input mutability.
+    #[rstest]
+    #[case::append("append")]
+    #[case::mutable("mutable")]
+    fn a_static_seed_alias_is_created_after_entering_the_epoch(#[case] mutability: &str) {
+        let mut codegen = codegen(&format!(
+            ".decl R(x:int32)\n.input R\n.output R\n\
+             .decl M(x:int32) {mutability}\n.input M\n\
+             R(x+1) :- R(x), M(x), x < 2.\n",
+        ));
+        let planner = ProgramPlanner::from_program(&codegen.program, &mut None).unwrap();
+        let stratum = planner
+            .strata()
+            .iter()
+            .find(|stratum| stratum.is_recursive())
+            .unwrap();
+        let binding = stratum.relation_bindings().values().next().unwrap();
+        let seed = binding.input_seed().unwrap();
+        let adapter = stratum
+            .non_recursive_non_static_transformations()
+            .iter()
+            .find(|step| step.output().fingerprint() == seed.fingerprint())
+            .expect("the static seed adapter runs in the non-static scope");
+        let source_fingerprint = adapter.unary_input().fingerprint();
+
+        let dataflow = codegen.generate(&planner, &mut None).unwrap().dataflow;
+        let epoch = epoch_body(dataflow.clone()).unwrap().to_string();
+        let source = codegen.find_global_ident(source_fingerprint);
+        let target = codegen.find_global_ident(seed.fingerprint());
+        let enter = quote! { let #source = #source.enter(scope); }.to_string();
+        let alias = quote! { let #target = #source.clone(); }.to_string();
+        let (_, after_enter) = epoch.split_once(&enter).unwrap();
+        let (before_loop, _) = after_enter.split_once("\"Iterative\"").unwrap();
+        assert!(before_loop.contains(&alias), "{epoch}");
+        let generated = dataflow.to_string();
+        let (once, _) = generated.split_once("\"Incremental\"").unwrap();
+        assert!(!once.contains(&alias), "{once}");
+    }
 }

@@ -326,7 +326,7 @@ impl Transformation {
     ///
     /// # Errors
     ///
-    /// Returns an internal error if the rule result is not held as rows.
+    /// Returns an internal error if the input is not held as rows.
     pub(super) fn binding_input(input: Arc<Collection>, consumer: u64) -> Result<Self, PlanError> {
         let (keys, values) = input.arity();
         if keys != 0 {

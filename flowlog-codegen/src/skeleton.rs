@@ -195,6 +195,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_identity_seed_map_is_an_alias_outside_the_loop() {
+        let mut codegen = codegen(
+            ".decl R(a:int32)\n.input R\n.output R\n\
+             R(a+1) :- R(a), a < 2.\n",
+        );
+        let planner = ProgramPlanner::from_program(&codegen.program, &mut None).unwrap();
+        let stratum = planner
+            .strata()
+            .iter()
+            .find(|stratum| stratum.is_recursive())
+            .unwrap();
+        let binding = stratum.relation_bindings().values().next().unwrap();
+        let seed = binding.input_seed().unwrap();
+        let adapter = stratum
+            .non_recursive_transformations()
+            .find(|step| step.output().fingerprint() == seed.fingerprint())
+            .expect("the seed has its private adapter");
+        let source_fingerprint = adapter.unary_input().fingerprint();
+        let fingerprint = format!("0x{:016x}", seed.fingerprint());
+
+        let mut graph = Some(PlanGraph::new(false));
+        let dataflow = codegen
+            .generate(&planner, &mut graph)
+            .unwrap()
+            .dataflow
+            .to_string();
+        let seed_name = codegen.find_global_ident(seed.fingerprint());
+        let source_name = codegen.find_global_ident(source_fingerprint);
+        let alias = quote! { let #seed_name = #source_name.clone(); }.to_string();
+        let (before_loop, _) = dataflow.split_once("\"Iterative\"").unwrap();
+        assert!(before_loop.contains(&alias), "{dataflow}");
+        let graph = graph.unwrap();
+        let adapter = graph
+            .nodes()
+            .iter()
+            .find(|node| node.fingerprint.as_ref() == Some(&fingerprint))
+            .unwrap();
+        assert!(adapter.operators.is_empty(), "{adapter:?}");
+    }
+
     /// A program whose every output was pruned has nothing to build, so it
     /// gets no dataflow, nor the `Ts` only a dataflow names. A program with
     /// no input but a derived output still builds one.

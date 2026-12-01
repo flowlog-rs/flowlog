@@ -542,9 +542,10 @@ mod tests {
         let plan = ProgramPlanner::from_program(&codegen.program, &mut None).expect("plans");
         let binding = self_recursive_binding(&plan);
         let r = compute_fp("r");
+        let seed = binding.input_seed().unwrap().fingerprint();
         let head = binding.input_contributors()[0].fingerprint();
         let mut recursion = Recursion::new(Mutability::Static);
-        recursion.entered.insert(r, ident("in_r"));
+        recursion.entered.insert(seed, ident("in_r"));
         recursion.variables.insert(r, ident("recursive_r"));
         recursion.local_fp_to_ident = [(r, ident("recursive_r")), (head, ident("t_head"))].into();
 
@@ -596,7 +597,7 @@ mod tests {
         assert!(
             error.to_string().contains(&format!(
                 "planned relation seed 0x{:016x} has no entered binding",
-                compute_fp("r")
+                binding.input_seed().unwrap().fingerprint()
             )),
             "{error}"
         );

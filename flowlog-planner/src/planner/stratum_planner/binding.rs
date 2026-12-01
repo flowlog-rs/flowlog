@@ -122,9 +122,9 @@ impl RelationBinding {
         }
     }
 
-    /// The relation's earlier binding, from an input declaration or an
-    /// earlier stratum, unioned before the rule results. Inside recursion
-    /// this is the entered outer binding, not the feedback variable.
+    /// The relation's earlier binding through its private input map, unioned
+    /// before the rule results. Inside recursion this is the entered map
+    /// output, not the feedback variable.
     #[must_use]
     pub fn input_seed(&self) -> Option<&Collection> {
         match self {
