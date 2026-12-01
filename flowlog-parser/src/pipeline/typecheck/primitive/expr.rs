@@ -13,7 +13,7 @@ use crate::error::grammar_bug;
 use crate::pipeline::typecheck::env::UdfSigs;
 use crate::pipeline::typecheck::primitive::Bindings;
 
-/// Infer an expression's type, merging factor types left to right.
+/// Infers an expression's type, merging factor types left to right.
 /// `None` iff every variable factor is unbound (reported later by the
 /// range-restriction pass).
 pub(super) fn infer_expr(
@@ -25,37 +25,36 @@ pub(super) fn infer_expr(
     let mut inferred = infer_factor(expr.init(), bindings, udfs)?;
 
     for (op, factor) in expr.rest() {
-        if let Some(k) = infer_factor(factor, bindings, udfs)? {
-            inferred =
-                match inferred {
-                    None => Some(k),
-                    Some(existing) => Some(existing.merge(&k).ok_or_else(|| {
-                        ParseError::ArithmeticTypeMismatch {
-                            span,
-                            left: existing.defaulted(),
-                            right: k.defaulted(),
-                        }
-                    })?),
-                };
+        if let Some(kind) = infer_factor(factor, bindings, udfs)? {
+            inferred = match inferred {
+                None => Some(kind),
+                Some(existing) => Some(existing.merge(&kind).ok_or_else(|| {
+                    ParseError::ArithmeticTypeMismatch {
+                        span,
+                        left: existing.defaulted(),
+                        right: kind.defaulted(),
+                    }
+                })?),
+            };
         }
-        if let Some(k) = &inferred {
-            check_arith_op(k, op, span)?;
+        if let Some(kind) = &inferred {
+            check_arith_op(kind, op, span)?;
         }
     }
     Ok(inferred)
 }
 
-/// Infer a factor's type, as [`infer_expr`] does an expression's.
+/// Infers a factor's type, as [`infer_expr`] does an expression's.
 pub(super) fn infer_factor(
     factor: &Factor,
     bindings: &Bindings,
     udfs: &UdfSigs,
 ) -> Result<Option<DataType>, ParseError> {
     Ok(match factor {
-        Factor::Var(v) => bindings.get(v).map(|(ty, _)| ty.clone()),
-        Factor::Const(c) => Some(c.ty().clone()),
-        Factor::FnCall(fc) => Some(infer_fn_call(fc, bindings, udfs)?),
-        Factor::Builtin(bc) => Some(infer_builtin_call(bc, bindings, udfs)?),
+        Factor::Var(var) => bindings.get(var).map(|(ty, _)| ty.clone()),
+        Factor::Const(constant) => Some(constant.ty().clone()),
+        Factor::FnCall(call) => Some(infer_fn_call(call, bindings, udfs)?),
+        Factor::Builtin(call) => Some(infer_builtin_call(call, bindings, udfs)?),
         // A cast is a runtime no-op, so its scalar operand must already have
         // the target's primitive, or the cast would be silently dropped. A
         // polymorphic literal takes it, so the cast, not the expression
@@ -64,44 +63,43 @@ pub(super) fn infer_factor(
         // under a cast to a tuple type as wide, and any other target is
         // illegal; the `subtype` pass checks a tuple variable bound by an
         // atom against the target's fields.
-        Factor::Cast(c) => match infer_factor(c.inner(), bindings, udfs)? {
+        Factor::Cast(cast) => match infer_factor(cast.inner(), bindings, udfs)? {
             Some(scalar) if !scalar.is_tuple() => {
-                let root = c.target()?.root();
+                let root = cast.target()?.root();
                 if !scalar.fits(root) {
                     return Err(ParseError::IllegalCast {
-                        span: c.span(),
+                        span: cast.span(),
                         from: scalar.to_string(),
-                        to: c.target_type().to_string(),
+                        to: cast.target_type().to_string(),
                     });
                 }
                 Some(root.clone())
             }
             Some(tuple) => {
-                let as_wide = match (&tuple, c.target()?.root()) {
-                    (DataType::FixedTuple(fields), DataType::FixedTuple(targets)) => {
-                        fields.len() == targets.len()
-                    }
-                    _ => false,
-                };
+                let as_wide = matches!(
+                    (&tuple, cast.target()?.root()),
+                    (DataType::FixedTuple(fields), DataType::FixedTuple(targets))
+                        if fields.len() == targets.len()
+                );
                 if !as_wide {
                     return Err(ParseError::IllegalCast {
-                        span: c.span(),
+                        span: cast.span(),
                         from: tuple.to_string(),
-                        to: c.target_type().to_string(),
+                        to: cast.target_type().to_string(),
                     });
                 }
                 Some(tuple)
             }
             None => None,
         },
-        Factor::Group(a) => infer_expr(a, bindings, udfs)?,
+        Factor::Group(expr) => infer_expr(expr, bindings, udfs)?,
         // Tuple construct `(e0, ...)`: the type is the fixed tuple of the
         // fields' concrete types.
         Factor::Tuple(fields) => {
             let mut types = Vec::with_capacity(fields.len());
-            for a in fields {
-                match infer_expr(a, bindings, udfs)? {
-                    Some(k) => types.push(k.defaulted()),
+            for field in fields {
+                match infer_expr(field, bindings, udfs)? {
+                    Some(kind) => types.push(kind.defaulted()),
                     // A field is unbound: the range-restriction pass reports
                     // it; we can't determine the tuple type yet.
                     None => return Ok(None),
@@ -140,25 +138,25 @@ pub(super) fn infer_factor(
             }
             None => None,
         },
-        Factor::Aggregate(agg) => {
+        Factor::Aggregate(aggregate) => {
             return Err(grammar_bug(format!(
-                "aggregate `{agg}` was not hoisted out of its expression"
+                "aggregate `{aggregate}` was not hoisted out of its expression"
             )));
         }
     })
 }
 
-/// Type-check a built-in call against its
+/// Type-checks a built-in call against its
 /// [`BuiltinOperator`](crate::BuiltinOperator) signature. Arity is already
 /// enforced by the parser, so only per-arg types here.
 fn infer_builtin_call(
-    bc: &BuiltinCall,
+    call: &BuiltinCall,
     bindings: &Bindings,
     udfs: &UdfSigs,
 ) -> Result<DataType, ParseError> {
-    let op = bc.op();
+    let op = call.op();
     debug_assert_eq!(
-        bc.args().len(),
+        call.args().len(),
         op.param_allowed_types().len(),
         "parser should enforce builtin arity"
     );
@@ -167,12 +165,12 @@ fn infer_builtin_call(
     // multi-element set is a polymorphic parameter (e.g. `to_string` over any
     // numeric/bool scalar). A tuple operand fits no scalar set, so it passes
     // only a parameter that accepts tuples (`ord`).
-    for (i, (arg, allowed)) in bc
+    let typed_args = call
         .args()
         .iter()
         .zip(op.param_allowed_types().iter())
-        .enumerate()
-    {
+        .enumerate();
+    for (i, (arg, allowed)) in typed_args {
         let Some(kind) = infer_expr(arg, bindings, udfs)? else {
             continue;
         };
@@ -192,31 +190,36 @@ fn infer_builtin_call(
     Ok(op.ret_type())
 }
 
-fn infer_fn_call(fc: &FnCall, bindings: &Bindings, udfs: &UdfSigs) -> Result<DataType, ParseError> {
+fn infer_fn_call(
+    call: &FnCall,
+    bindings: &Bindings,
+    udfs: &UdfSigs,
+) -> Result<DataType, ParseError> {
     let (param_types, ret_ty) = udfs
-        .get(fc.name())
+        .get(call.name())
         .ok_or_else(|| ParseError::UndeclaredUdf {
-            span: fc.span(),
-            name: fc.name().to_string(),
+            span: call.span(),
+            name: call.name().to_string(),
         })?;
 
-    if fc.args().len() != param_types.len() {
+    if call.args().len() != param_types.len() {
         return Err(ParseError::UdfArity {
-            span: fc.span(),
-            name: fc.name().to_string(),
+            span: call.span(),
+            name: call.name().to_string(),
             expected: param_types.len(),
-            found: fc.args().len(),
+            found: call.args().len(),
         });
     }
 
-    for (arg, (param_name, expected)) in fc.args().iter().zip(param_types.iter()) {
+    let typed_args = call.args().iter().zip(param_types.iter());
+    for (arg, (param_name, expected)) in typed_args {
         let Some(kind) = infer_expr(arg, bindings, udfs)? else {
             continue;
         };
         if !kind.fits(expected) {
             return Err(ParseError::UdfArgType {
                 span: arg.span(),
-                name: fc.name().to_string(),
+                name: call.name().to_string(),
                 param: param_name.clone(),
                 expected: expected.clone(),
                 found: kind.defaulted(),
@@ -248,18 +251,18 @@ fn check_arith_op(kind: &DataType, op: &ArithmeticOperator, span: Span) -> Resul
     }
 }
 
-/// Pin every polymorphic literal in `a` to `target`. Recurses into UDF
+/// Pins every polymorphic literal in `expr` to `target`. Recurses into UDF
 /// argument expressions using the UDF's declared parameter types, which are
 /// independent of the enclosing expression's `target`.
 pub(super) fn pin_expr(
-    a: &mut Arithmetic,
+    expr: &mut Arithmetic,
     target: &DataType,
     bindings: &Bindings,
     udfs: &UdfSigs,
 ) -> Result<(), ParseError> {
-    let span = a.span();
-    for f in a.factors_mut() {
-        pin_factor(f, target, span, bindings, udfs)?;
+    let span = expr.span();
+    for factor in expr.factors_mut() {
+        pin_factor(factor, target, span, bindings, udfs)?;
     }
     Ok(())
 }
@@ -272,26 +275,27 @@ fn pin_factor(
     udfs: &UdfSigs,
 ) -> Result<(), ParseError> {
     match factor {
-        Factor::Const(c) => {
-            if c.is_polymorphic() {
-                c.pin(target.clone(), span)?;
+        Factor::Const(constant) => {
+            if constant.is_polymorphic() {
+                constant.pin(target.clone(), span)?;
             }
             Ok(())
         }
         Factor::Var(_) => Ok(()),
-        Factor::FnCall(fc) => pin_fn_call(fc, bindings, udfs),
-        Factor::Builtin(bc) => pin_builtin_call(bc, bindings, udfs),
+        Factor::FnCall(call) => pin_fn_call(call, bindings, udfs),
+        Factor::Builtin(call) => pin_builtin_call(call, bindings, udfs),
         // The enclosing context pinned this expression to the type
         // `infer_factor` gave the cast: its target's root for a scalar
         // operand, the tuple's own type for a tuple. Either way `target` is
         // the width the operand's literals take.
-        Factor::Cast(c) => pin_factor(c.inner_mut(), target, span, bindings, udfs),
-        Factor::Group(a) => pin_expr(a, target, bindings, udfs),
+        Factor::Cast(cast) => pin_factor(cast.inner_mut(), target, span, bindings, udfs),
+        Factor::Group(expr) => pin_expr(expr, target, bindings, udfs),
         // Tuple construct: pin each field against its declared field type.
         Factor::Tuple(fields) => {
             if let DataType::FixedTuple(field_types) = target {
-                for (a, fty) in fields.iter_mut().zip(field_types.iter()) {
-                    pin_expr(a, fty, bindings, udfs)?;
+                let typed_fields = fields.iter_mut().zip(field_types.iter());
+                for (field, field_type) in typed_fields {
+                    pin_expr(field, field_type, bindings, udfs)?;
                 }
             }
             Ok(())
@@ -299,13 +303,13 @@ fn pin_factor(
         Factor::Placeholder => Err(grammar_bug("`_` was not named by rule construction")),
         // Projection's base is a synthesized bound variable: no literals.
         Factor::TupleProj { .. } => Ok(()),
-        Factor::Aggregate(agg) => Err(grammar_bug(format!(
-            "aggregate `{agg}` was not hoisted out of its expression"
+        Factor::Aggregate(aggregate) => Err(grammar_bug(format!(
+            "aggregate `{aggregate}` was not hoisted out of its expression"
         ))),
     }
 }
 
-/// Pin polymorphic literals in a built-in call. Every arg is pinned to its own
+/// Pins polymorphic literals in a built-in call. Every arg is pinned to its own
 /// inferred type: validation already guaranteed the arg fits the parameter's
 /// allowed set, so the operand's own type is the right (and only consistent)
 /// pin target: for fixed-type params it equals the declared type, and for
@@ -313,12 +317,13 @@ fn pin_factor(
 /// An operand the built-in numbers takes no default width
 /// ([`pin_numbered`]).
 fn pin_builtin_call(
-    bc: &mut BuiltinCall,
+    call: &mut BuiltinCall,
     bindings: &Bindings,
     udfs: &UdfSigs,
 ) -> Result<(), ParseError> {
-    let op = bc.op();
-    for (index, arg) in bc.args_mut().iter_mut().enumerate() {
+    let op = call.op();
+    let args = call.args_mut().iter_mut().enumerate();
+    for (index, arg) in args {
         if op.param_accepts_tuple(index) {
             pin_numbered(arg, bindings, udfs)?;
         } else if let Some(kind) = infer_expr(arg, bindings, udfs)? {
@@ -365,6 +370,7 @@ fn pin_numbered(
 /// A projection is not one: substitution leaves a projection only of a
 /// variable, or of a written tuple that has no such field or sits under a
 /// cast of another shape, and inference refuses both of those.
+#[must_use]
 fn holds_tuple(factor: &Factor) -> bool {
     match factor {
         Factor::Tuple(_) => true,
@@ -402,16 +408,17 @@ fn pin_numbered_tuple(
     }
 }
 
-fn pin_fn_call(fc: &mut FnCall, bindings: &Bindings, udfs: &UdfSigs) -> Result<(), ParseError> {
+fn pin_fn_call(call: &mut FnCall, bindings: &Bindings, udfs: &UdfSigs) -> Result<(), ParseError> {
     // Collected by value so the recursive `pin_expr` below can reborrow `udfs`;
     // holding `&param_types` from `udfs.get(...)` across the recursion would
     // block it.
     let param_types: Vec<DataType> = udfs
-        .get(fc.name())
+        .get(call.name())
         .map(|(params, _)| params.iter().map(|(_, ty)| ty.clone()).collect())
-        .ok_or_else(|| grammar_bug(format!("pin_fn_call: UDF `{}` not declared", fc.name())))?;
-    for (arg, pty) in fc.args_mut().iter_mut().zip(param_types.iter()) {
-        pin_expr(arg, pty, bindings, udfs)?;
+        .ok_or_else(|| grammar_bug(format!("pin_fn_call: UDF `{}` not declared", call.name())))?;
+    let typed_args = call.args_mut().iter_mut().zip(param_types.iter());
+    for (arg, param_type) in typed_args {
+        pin_expr(arg, param_type, bindings, udfs)?;
     }
     Ok(())
 }
