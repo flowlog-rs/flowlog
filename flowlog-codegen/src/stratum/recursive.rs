@@ -563,6 +563,11 @@ fn settled(stratum: &StratumPlanner, arranged: &HashMap<u64, Ident>) -> HashSet<
 /// other reader needs its input arranged: it reads the arrangement, or,
 /// for a key-only input, the bare keys a streamed collection pairs with
 /// `()`.
+///
+/// A keying that several joins read streams to each of them, and each
+/// lookup exchanges and sorts its own copy of the pairs. Measured on the
+/// benchmarks, that costs less than arranging the pairs once and joining
+/// the arrangement in each.
 fn streamed_outputs(
     steps: &[Transformation],
     settled: &HashSet<u64>,
@@ -821,6 +826,30 @@ mod tests {
         assert_eq!(
             nodes.iter().filter(keying).collect::<Vec<_>>(),
             [&("Map: K:(V1), V:(V0) <- Tc".to_string(), 1)],
+            "{nodes:#?}"
+        );
+    }
+
+    /// A keying that two joins with static relations read streams to both:
+    /// one map, looked up twice, and nothing arranges it.
+    #[test]
+    fn a_keying_two_lookups_read_streams_to_both() {
+        let nodes = plan_nodes(
+            "Reach(y) :- Arc(y, _).\nReach(y) :- Reach(x), Arc(x, y).\n\
+             Reach(y) :- Reach(x), Arc(y, x).\n",
+        );
+        let keyings: Vec<_> = nodes
+            .iter()
+            .filter(|(name, _)| name.ends_with("<- Reach"))
+            .collect();
+        let lookups = nodes
+            .iter()
+            .filter(|(name, _)| name.starts_with("Lookup"))
+            .count();
+
+        assert_eq!(
+            (keyings, lookups),
+            (vec![&("Map: K:(V0) <- Reach".to_string(), 1)], 2),
             "{nodes:#?}"
         );
     }
