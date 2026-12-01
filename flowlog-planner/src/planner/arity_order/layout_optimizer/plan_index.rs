@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 
 use flowlog_parser::Atom;
 
-use super::super::plan::LayoutLocation;
-use super::super::plan::StepLocation;
-use super::super::plan::StepScope;
+use super::super::layout_plan::LayoutLocation;
+use super::super::layout_plan::StepLocation;
+use super::super::layout_plan::StepScope;
 use crate::planner::PlanError;
 use crate::planner::RelationBinding;
 use crate::planner::StratumPlanner;

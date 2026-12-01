@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 
-use super::super::plan::LayoutAssignment;
-use super::super::plan::LayoutLocation;
-use super::super::plan::StepLocation;
+use super::super::layout_plan::LayoutAssignment;
+use super::super::layout_plan::LayoutLocation;
+use super::super::layout_plan::StepLocation;
 use super::plan_index::PlanIndex;
 use super::plan_index::Source;
 use super::variables::Column;

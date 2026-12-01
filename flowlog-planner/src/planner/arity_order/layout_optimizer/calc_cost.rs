@@ -3,9 +3,9 @@
 
 use std::collections::HashMap;
 
-use super::super::plan::LayoutAssignment;
-use super::super::plan::LayoutLocation;
-use super::super::plan::StepScope;
+use super::super::layout_plan::LayoutAssignment;
+use super::super::layout_plan::LayoutLocation;
+use super::super::layout_plan::StepScope;
 use super::feed_cost::FeedCost;
 use super::feed_cost::feed_cost;
 use super::feed_cost::feed_work;
