@@ -222,10 +222,12 @@ impl StratumPlanner {
         };
         stratum_planner.dedup_transformations(preludes, &mut rule_head_outputs)?;
 
+        let stratum_scope = compute_fp(stratified.rule_ids());
+        stratum_planner.private_arrangement_inputs(stratum_scope, &mut rule_head_outputs);
+
         // Keep a binding's input layout independent of every shared producer.
         // Insert these boundaries after sharing so equal identity maps stay
         // distinct; codegen aliases them until their layouts actually differ.
-        let stratum_scope = compute_fp(stratified.rule_ids());
         for (&relation, contributors) in &mut rule_head_outputs {
             let consumer = compute_fp((stratum_scope, relation));
             for contributor in contributors {
@@ -298,6 +300,30 @@ impl StratumPlanner {
         debug!("\n{}", stratum_planner);
 
         Ok(stratum_planner)
+    }
+
+    /// Preserves an independently rewritable view for every arranged consumer
+    /// input after sharing. Renames propagate in producer order, so identical
+    /// logical producers stay shared without coupling consumer layouts.
+    fn private_arrangement_inputs(&mut self, scope: u64, rule_head_outputs: &mut RuleHeadOutputs) {
+        let mut renamed = HashMap::new();
+        let mut outputs = HashMap::new();
+        for original in mem::take(&mut self.transformations) {
+            let before = original.output().fingerprint();
+            let consumer = compute_fp((scope, before));
+            let mut step = original.fingerprinted(&renamed);
+            let adapters = step.private_arrangement_inputs(consumer);
+            renamed.insert(before, step.output().fingerprint());
+            outputs.insert(before, Arc::clone(step.output()));
+            self.transformations.extend(adapters);
+            self.transformations.push(step);
+        }
+        let contributors = rule_head_outputs.values_mut().flatten();
+        for contributor in contributors {
+            if let Some(output) = outputs.get(&contributor.fingerprint()) {
+                *contributor = Arc::clone(output);
+            }
+        }
     }
 
     /// The preludes, then this stratum's own transformations: everything
@@ -1249,14 +1275,14 @@ mod tests {
     #[case::static_step_of_a_non_static_rule(
         STATIC_STEP_OF_A_NON_STATIC_RULE,
         0,
-        1,
+        2,
         &[],
-        3,
+        4,
         &["hop"]
     )]
     #[case::mixed_union(UNION_OF_BOTH_KINDS, 0, 1, &[], 3, &["both"])]
-    #[case::non_static_loop(NON_STATIC_LOOP, 1, 1, &[], 0, &["reach"])]
-    #[case::static_loop(STATIC_LOOP, 1, 1, &["path"], 0, &[])]
+    #[case::non_static_loop(NON_STATIC_LOOP, 1, 2, &[], 0, &["reach"])]
+    #[case::static_loop(STATIC_LOOP, 1, 2, &["path"], 0, &[])]
     fn a_stratum_splits_steps_by_scope_and_bindings_by_mutability(
         #[case] source: &str,
         #[case] stratum: usize,

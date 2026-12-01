@@ -45,6 +45,9 @@ struct Operator<'a> {
     arrange: Option<String>,
     /// Whether the step sits inside a loop.
     recursive: bool,
+    /// Whether the step is a consumer-private input adapter. A keyed one
+    /// feeds only an arranged reader, so an identity adapter needs no rows.
+    private_input: bool,
     /// Whether string columns are interned.
     si: bool,
     /// The binding of every collection in scope: the global ones outside
@@ -98,6 +101,7 @@ impl Codegen {
             arrange: keyed.then(|| format!("Arrange: {}", transformation.output())),
             name,
             recursive,
+            private_input: transformation.is_private_input(),
             si: self.config.str_intern_enabled(),
             local_fp_to_ident,
         };
