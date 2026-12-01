@@ -41,10 +41,27 @@ use crate::diff::Weight;
 // once stalls the rest of the dataflow and queues all of its output
 // before anything downstream runs. The million-unit scale follows
 // Differential's join budget per input, but counts rows and matches here,
-// not output records. A row finishes before yielding; reading its values
-// and running its output iterator can exceed the budget. Tests use eight
-// units to exercise resumption with small, explicit expectations.
+// not output records. A row finishes before yielding, and with the values
+// outer so does every row of its key, as a key does in Differential's
+// join; reading values and running the output iterator can exceed the
+// budget. Tests use eight units to exercise resumption with small,
+// explicit expectations.
 const FUEL: usize = if cfg!(test) { 8 } else { 1_000_000 };
+
+/// The outer loop of a [`lookup`]'s answer to a key: over the key's rows,
+/// or over the values they match.
+// The order changes no answer, only how sorted the output arrives where
+// it is next arranged, which sorts and merges it at a cost that grows
+// with its disorder. Differential's join emits a key's pairs with its
+// left input outer, so a lookup in place of a join keeps the join's
+// order by taking the outer loop over the side that was its left input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outer {
+    /// Each row, with every value it matches in turn.
+    Rows,
+    /// Each value, with every row of its key in turn.
+    Values,
+}
 
 // Follows differential-dogs3 0.26's `half_join`:
 // https://github.com/TimelyDataflow/differential-dataflow/tree/e7c2470
@@ -66,10 +83,12 @@ const FUEL: usize = if cfg!(test) { 8 } else { 1_000_000 };
 //   `half_join` holds one capability set for everything staged and
 //   stamps each unit of work's output with all of it.
 // - Each key's values are read once per run of rows with that key, where
-//   `half_join` reads them for each row.
-// - Yielding uses `FUEL` at row boundaries. The upstream driver accepts
-//   a time/output-count yield function at container boundaries, but its
-//   default wrapper disables yielding.
+//   `half_join` reads them for each row, and `Outer` may emit the run
+//   value by value, where `half_join` emits row by row.
+// - Yielding uses `FUEL` at row boundaries, or at run boundaries with
+//   the values outer. The upstream driver accepts a time/output-count
+//   yield function at container boundaries, but its default wrapper
+//   disables yielding.
 // - An activation takes one cursor over the trace's batches, where
 //   `half_join` holds batches for each unit of work; the compaction bound
 //   keeps answers fixed in between.
@@ -84,6 +103,10 @@ const FUEL: usize = if cfg!(test) { 8 } else { 1_000_000 };
 /// waiting together at one time are consolidated before being answered,
 /// with equal rows' weights summed. Later arrivals at that same time form
 /// another group and may produce more updates for an already answered row.
+///
+/// A group is answered key by key, and `outer` orders each key's answers:
+/// [`Outer::Rows`] emits them row by row, [`Outer::Values`] value by
+/// value.
 ///
 /// The rows' weight must be at least the arrangement's, in the order
 /// [`diff`](crate::diff) gives the weights, and the output keeps it.
@@ -100,6 +123,7 @@ const FUEL: usize = if cfg!(test) { 8 } else { 1_000_000 };
 /// use differential_dataflow::VecCollection;
 /// use flowlog_runtime::diff;
 /// use flowlog_runtime::operators::New;
+/// use flowlog_runtime::operators::Outer;
 /// use flowlog_runtime::operators::arrange;
 /// use flowlog_runtime::operators::lookup;
 ///
@@ -108,7 +132,7 @@ const FUEL: usize = if cfg!(test) { 8 } else { 1_000_000 };
 ///     values: VecCollection<'scope, u32, (u64, u64), diff::Mutable>,
 /// ) {
 ///     let values = arrange(values, "Values");
-///     lookup(rows, values, "Lookup", New, |_, _, _| None::<u64>);
+///     lookup(rows, values, "Lookup", New, Outer::Rows, |_, _, _| None::<u64>);
 /// }
 /// ```
 ///
@@ -129,6 +153,7 @@ pub fn lookup<'scope, Tr, K, D, R, V, I, L>(
     arranged: Arranged<'scope, Tr>,
     name: &str,
     version: V,
+    outer: Outer,
     mut logic: L,
 ) -> VecCollection<'scope, Tr::Time, I::Item, R>
 where
@@ -190,19 +215,35 @@ where
                                 time,
                                 &mut matches,
                             );
-                            for ((_, data), weight) in run {
-                                if fuel == 0 {
-                                    break 'answer;
+                            let mut answer = |data, value, weight: &R, sum| {
+                                let weight = weight.multiply(sum);
+                                let items = logic(key, data, value).into_iter();
+                                session
+                                    .give_iterator(items.map(|item| (item, time.clone(), weight)));
+                            };
+                            match outer {
+                                Outer::Rows => {
+                                    for ((_, data), weight) in run {
+                                        if fuel == 0 {
+                                            break 'answer;
+                                        }
+                                        for (value, sum) in &matches {
+                                            answer(data, *value, weight, sum);
+                                        }
+                                        group.answered += 1;
+                                        fuel = fuel.saturating_sub(1 + matches.len());
+                                    }
                                 }
-                                for &(value, sum) in &matches {
-                                    let weight = weight.multiply(&sum);
-                                    let items = logic(key, data, value).into_iter();
-                                    session.give_iterator(
-                                        items.map(|item| (item, time.clone(), weight)),
-                                    );
+                                Outer::Values => {
+                                    for (value, sum) in &matches {
+                                        for ((_, data), weight) in run {
+                                            answer(data, *value, weight, sum);
+                                        }
+                                    }
+                                    group.answered += run.len();
+                                    let cost = run.len() * (1 + matches.len());
+                                    fuel = fuel.saturating_sub(cost);
                                 }
-                                group.answered += 1;
-                                fuel = fuel.saturating_sub(1 + matches.len());
                             }
                         }
                         drop(session);
@@ -427,6 +468,7 @@ mod tests {
                 arrange(r, "Right"),
                 "Lookup",
                 New,
+                Outer::Rows,
                 |_, &x, &z| Some((x, z)),
             )
         });
@@ -455,6 +497,7 @@ mod tests {
                 arrange(r, "Right"),
                 "Lookup",
                 New,
+                Outer::Rows,
                 |_, &x, &z| (z > x).then_some((x, z)),
             )
         });
@@ -469,6 +512,7 @@ mod tests {
                 arrange(values, "Values"),
                 "Lookup",
                 New,
+                Outer::Rows,
                 |_, &data, &value| [(data, value), (data, value + 1)],
             )
         });
@@ -491,6 +535,7 @@ mod tests {
                     arrange(rc, "Right"),
                     "Lookup",
                     New,
+                    Outer::Rows,
                     |_, &x, &z| Some((x, z)),
                 )
                 .inspect(move |(row, ..)| seen.borrow_mut().push(*row));
@@ -546,6 +591,7 @@ mod tests {
                     arrange(rc, "Right"),
                     "Lookup",
                     New,
+                    Outer::Rows,
                     |_, &x, &z| Some((x, z)),
                 )
                 .inspect(move |update| seen.borrow_mut().push(*update))
@@ -611,6 +657,7 @@ mod tests {
                     arrange(vc, "Values"),
                     "Lookup",
                     New,
+                    Outer::Rows,
                     |_, &data, &value| Some((data, value)),
                 )
                 .inspect(move |update| seen.borrow_mut().push(*update));
@@ -644,6 +691,7 @@ mod tests {
                     arrange(vc, "Values"),
                     "Lookup",
                     New,
+                    Outer::Rows,
                     |_, &data, &value| Some((data, value)),
                 )
                 .inspect(move |update| seen.borrow_mut().push(*update));
@@ -677,6 +725,7 @@ mod tests {
                     arrange(vc, "Values"),
                     "Lookup",
                     New,
+                    Outer::Rows,
                     |_, &data, &value| Some((data, value)),
                 )
                 .inspect(move |update| seen.borrow_mut().push(*update));
@@ -713,11 +762,54 @@ mod tests {
         );
     }
 
-    /// The group must yield before it finishes, then resume within a key's
-    /// rows without losing or repeating an answer.
-    #[test]
-    fn a_group_beyond_the_fuel_yields_and_resumes_in_full() {
-        let (done, yielded, mut output) = timely::execute_directly(|worker| {
+    /// A key's answers come out row by row or value by value, as `outer`
+    /// says.
+    // Cases: outer, the answers as emitted.
+    #[rstest]
+    #[case(Outer::Rows, vec![(1, 100), (1, 101), (2, 100), (2, 101)])]
+    #[case(Outer::Values, vec![(1, 100), (2, 100), (1, 101), (2, 101)])]
+    fn outer_orders_a_keys_answers(#[case] outer: Outer, #[case] expected: Vec<(u64, u64)>) {
+        let output = timely::execute_directly(move |worker| {
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let (mut rows, mut values) = worker.dataflow::<Epoch, _, _>(|scope| {
+                let (rows, rows_stream) = scope.new_collection::<(u64, u64), diff::Mutable>();
+                let (values, values_stream) = scope.new_collection::<(u64, u64), diff::Mutable>();
+                let seen = Rc::clone(&seen);
+                lookup(
+                    rows_stream,
+                    arrange(values_stream, "Values"),
+                    "Lookup",
+                    New,
+                    outer,
+                    |_, &data, &value| Some((data, value)),
+                )
+                .inspect(move |(answer, ..)| seen.borrow_mut().push(*answer));
+                (rows, values)
+            });
+            for value in [101, 100] {
+                values.update((10, value), 1);
+            }
+            for data in [2, 1] {
+                rows.update((10, data), 1);
+            }
+            rows.close();
+            values.close();
+            while worker.step() {}
+            seen.take()
+        });
+        // As the operator emits it, before anything downstream sorts it.
+        assert_eq!(output, expected);
+    }
+
+    /// The group must yield before it finishes, then resume where it
+    /// stopped, within a key's rows or at the next key, without losing or
+    /// repeating an answer.
+    // Cases: outer.
+    #[rstest]
+    #[case(Outer::Rows)]
+    #[case(Outer::Values)]
+    fn a_group_beyond_the_fuel_yields_and_resumes_in_full(#[case] outer: Outer) {
+        let (done, yielded, mut output) = timely::execute_directly(move |worker| {
             let seen = Rc::new(RefCell::new(Vec::new()));
             let calls = Rc::new(Cell::new(0));
             let probe = Handle::new();
@@ -731,6 +823,7 @@ mod tests {
                     arrange(values_stream, "Values"),
                     "Lookup",
                     New,
+                    outer,
                     move |&key, &data, &value| {
                         calls.set(calls.get() + 1);
                         Some((key, data, value))
@@ -854,20 +947,33 @@ mod tests {
                                     e_by_y,
                                     "E by y",
                                     New,
+                                    Outer::Rows,
                                     |_, &x, &w| Some((w, x)),
                                 );
-                                let first =
-                                    lookup(first, t_by_w, "old T by w", Old, |_, &x, &z| {
-                                        Some((x, z))
-                                    });
-                                let second =
-                                    lookup(t.clone(), e_by_w, "E by w", New, |_, &z, &y| {
-                                        Some((y, z))
-                                    });
-                                let second =
-                                    lookup(second, t_by_y, "new T by y", New, |_, &z, &x| {
-                                        Some((x, z))
-                                    });
+                                let first = lookup(
+                                    first,
+                                    t_by_w,
+                                    "old T by w",
+                                    Old,
+                                    Outer::Rows,
+                                    |_, &x, &z| Some((x, z)),
+                                );
+                                let second = lookup(
+                                    t.clone(),
+                                    e_by_w,
+                                    "E by w",
+                                    New,
+                                    Outer::Rows,
+                                    |_, &z, &y| Some((y, z)),
+                                );
+                                let second = lookup(
+                                    second,
+                                    t_by_y,
+                                    "new T by y",
+                                    New,
+                                    Outer::Rows,
+                                    |_, &z, &x| Some((x, z)),
+                                );
                                 first.concat(second)
                             }
                             Evaluation::Join => {
@@ -1009,6 +1115,7 @@ mod tests {
                 arrange(r.clone(), "Right"),
                 "Left looks up right",
                 New,
+                Outer::Rows,
                 |_, &x, &z| Some((x, z)),
             );
             let from_right = lookup(
@@ -1016,6 +1123,7 @@ mod tests {
                 arrange(l.map(|(x, y)| (y, x)), "Left by y"),
                 "Right looks up left",
                 Old,
+                Outer::Rows,
                 |_, &z, &x| Some((x, z)),
             );
             from_left.concat(from_right)
@@ -1055,11 +1163,14 @@ mod tests {
                     let hops = hops.enter(inner);
                     let by_node = reach.map(|(start, node)| (node, start));
                     let step = match evaluation {
-                        Evaluation::Lookup => {
-                            lookup(by_node, hops, "Step", New, |_, &start, &next| {
-                                Some((start, next))
-                            })
-                        }
+                        Evaluation::Lookup => lookup(
+                            by_node,
+                            hops,
+                            "Step",
+                            New,
+                            Outer::Rows,
+                            |_, &start, &next| Some((start, next)),
+                        ),
                         Evaluation::Join => {
                             let by_node = arrange(by_node, "Reach by node");
                             join(by_node, hops, "Step", |_, &start, &next| {
