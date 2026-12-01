@@ -1,10 +1,9 @@
-//! Binary inversion scores and bounded evaluation of native sorting sites.
+//! Binary inversion scores and bounded evaluation of local layout conversions.
 
 use std::collections::HashMap;
 
 use super::super::layout_plan::LayoutAssignment;
 use super::conversion_cost::SortSite;
-use super::conversion_cost::sorted_operation;
 use super::plan_index::PlanIndex;
 use super::plan_index::Source;
 
@@ -18,9 +17,9 @@ pub(super) struct CostTerm {
 
 #[must_use]
 pub(super) fn prepare_costs(index: &PlanIndex<'_>) -> Vec<CostTerm> {
-    let transformations = index.transformations().filter_map(|(location, step)| {
-        sorted_operation(step.operation()).then_some(SortSite::Transformation(location))
-    });
+    let transformations = index
+        .transformations()
+        .map(|(location, _)| SortSite::Transformation(location));
     let bindings = index.bindings().flat_map(|((stratum, relation), _)| {
         (0..index.binding_inputs(stratum, relation).len()).map(move |input| {
             SortSite::BindingInput {
@@ -30,8 +29,31 @@ pub(super) fn prepare_costs(index: &PlanIndex<'_>) -> Vec<CostTerm> {
             }
         })
     });
+    let seed_adapters = index
+        .bindings()
+        .filter_map(|((stratum, relation), binding)| {
+            binding
+                .input_seed()
+                .is_some()
+                .then_some(SortSite::SeedAdapter { stratum, relation })
+        });
+    let exports = index
+        .bindings()
+        .filter_map(|((stratum, relation), binding)| {
+            if binding.collapse() == binding.output() {
+                return None;
+            }
+            let planned = &index.plan()[stratum];
+            (!planned.is_recursive()
+                || planned
+                    .recursion_leave_bindings()
+                    .any(|binding| binding.output().fingerprint() == relation))
+            .then_some(SortSite::BindingExport { stratum, relation })
+        });
     transformations
+        .chain(seed_adapters)
         .chain(bindings)
+        .chain(exports)
         .map(|site| {
             let (dependencies, work) = site.prepare(index);
             CostTerm {
@@ -149,6 +171,7 @@ mod tests {
     use rstest::rstest;
 
     use super::super::super::layout_plan::LayoutLocation;
+    use super::super::super::rewrite::LayoutPermutation;
     use super::super::variables::Variable;
     use super::super::variables::Variables;
     use super::*;
@@ -216,7 +239,7 @@ mod tests {
             })
             .copied()
             .unwrap();
-        let output = p.site.output();
+        let output = p.site.output().layout().unwrap();
         let LayoutLocation::BindingCollapse { stratum, relation } = output else {
             unreachable!()
         };
@@ -257,8 +280,151 @@ mod tests {
             .unwrap();
         assert_eq!(
             evaluator.score(&index, std::slice::from_ref(q), &choice),
+            Some(0)
+        );
+        let SortSite::BindingInput {
+            stratum,
+            relation,
+            input,
+        } = q.site
+        else {
+            unreachable!()
+        };
+        let Source::Transformation(projection) = index.binding_inputs(stratum, relation)[input]
+        else {
+            panic!("Q projects the shared join output");
+        };
+        let projection = costs
+            .iter()
+            .find(|cost| cost.site == SortSite::Transformation(projection))
+            .unwrap();
+        assert_eq!(
+            evaluator.score(&index, std::slice::from_ref(projection), &choice),
             Some(1)
         );
+    }
+
+    #[test]
+    fn a_shared_projection_is_charged_once_before_aligned_binding_inputs() {
+        let plan = program_planner(
+            ".decl R(a:int32,b:int32,c:int32)\n.input R\n\
+             .decl P(b:int32,c:int32)\n.printsize P\n\
+             .decl Q(b:int32,c:int32)\n.printsize Q\n\
+             P(b,c) :- R(_,b,c).\nQ(b,c) :- R(_,b,c).",
+        );
+        let relation = compute_fp("r");
+        let inputs = BTreeMap::from([(relation, plan.input_layout(relation).unwrap().to_vec())]);
+        let index = PlanIndex::try_new(plan.strata(), &inputs).unwrap();
+        let costs = prepare_costs(&index);
+        let projections = costs
+            .iter()
+            .filter(|cost| matches!(cost.site, SortSite::Transformation(_)));
+        assert_eq!(projections.count(), 1);
+        let binding_inputs: Vec<_> = costs
+            .iter()
+            .filter(|cost| matches!(cost.site, SortSite::BindingInput { .. }))
+            .cloned()
+            .collect();
+        let mut evaluator = CostEvaluator::new(usize::MAX);
+        let choice = LayoutAssignment::default();
+        assert_eq!(evaluator.score(&index, &costs, &choice), Some(6));
+        assert_eq!(evaluator.score(&index, &binding_inputs, &choice), Some(0));
+    }
+
+    #[test]
+    fn an_identity_binding_exports_its_selected_collapse_without_another_map() {
+        let plan = program_planner(
+            ".decl R(x:int32,y:int32)\n.input R\n\
+             .decl Out(x:int32,y:int32)\n.printsize Out\nOut(x,y) :- R(x,y).",
+        );
+        let input = compute_fp("r");
+        let inputs = BTreeMap::from([(input, plan.input_layout(input).unwrap().to_vec())]);
+        let index = PlanIndex::try_new(plan.strata(), &inputs).unwrap();
+        let costs = prepare_costs(&index);
+        assert!(
+            !costs
+                .iter()
+                .any(|cost| matches!(cost.site, SortSite::BindingExport { .. }))
+        );
+        let ((stratum, relation), _) = index.bindings().next().unwrap();
+        let Source::Transformation(contributor) = index.binding_inputs(stratum, relation)[0] else {
+            panic!("Out reads its sole map contributor");
+        };
+        let variables = Variables::try_new(&index).unwrap();
+        let output = LayoutLocation::BindingCollapse { stratum, relation };
+        let Variable::Layout(region) = variables.output(output)[1] else {
+            panic!("Out has a movable row layout");
+        };
+        let mut choice = LayoutAssignment::default();
+        variables
+            .set_order(&index, &mut choice, region, &[1, 0])
+            .unwrap();
+        let cases = [
+            (SortSite::Transformation(contributor), 1),
+            (
+                SortSite::BindingInput {
+                    stratum,
+                    relation,
+                    input: 0,
+                },
+                0,
+            ),
+        ];
+        let mut evaluator = CostEvaluator::new(usize::MAX);
+        for (site, expected) in cases {
+            let cost = costs.iter().find(|cost| cost.site == site).unwrap();
+            assert_eq!(
+                evaluator.score(&index, std::slice::from_ref(cost), &choice),
+                Some(expected),
+                "{site:?}",
+            );
+        }
+        assert_eq!(evaluator.score(&index, &costs, &choice), Some(1));
+    }
+
+    #[test]
+    fn a_lattice_seed_adapter_and_grouping_have_separate_conversion_costs() {
+        let plan = program_planner(
+            ".decl Dist(a:int32,v:min<int32>,b:int32)\n.input Dist\n\
+             .decl Cand(a:int32,v:int32,b:int32)\n.input Cand\n\
+             Dist(a,v,b) :- Cand(a,v,b).\n.printsize Dist\n",
+        );
+        let dist = compute_fp("dist");
+        let inputs: BTreeMap<_, _> = [dist, compute_fp("cand")]
+            .map(|relation| (relation, plan.input_layout(relation).unwrap().to_vec()))
+            .into_iter()
+            .collect();
+        let index = PlanIndex::try_new(plan.strata(), &inputs).unwrap();
+        let ((stratum, relation), _) = index
+            .bindings()
+            .find(|((_, relation), _)| *relation == dist)
+            .unwrap();
+        let costs = prepare_costs(&index);
+        let mut choice = LayoutAssignment::default();
+        choice.layouts.insert(
+            LayoutLocation::Input(dist),
+            LayoutPermutation::try_new(Vec::new(), vec![0, 2, 1]).unwrap(),
+        );
+        let sites = [
+            SortSite::SeedAdapter { stratum, relation },
+            SortSite::BindingInput {
+                stratum,
+                relation,
+                input: 0,
+            },
+        ];
+        let mut evaluator = CostEvaluator::new(usize::MAX);
+        let mut selected = Vec::new();
+        for site in sites {
+            let cost = costs.iter().find(|cost| cost.site == site).unwrap();
+            assert_eq!(
+                evaluator.score(&index, std::slice::from_ref(cost), &choice),
+                Some(2),
+                "{site:?}",
+            );
+            selected.push(cost.clone());
+        }
+        assert_eq!(evaluator.score(&index, &selected, &choice), Some(4));
     }
 
     /// The formula depends only on coordinate order, not planner construction.
@@ -268,7 +434,7 @@ mod tests {
     #[case::late_swap(&[0, 2, 1], 2)]
     #[case::early_swap(&[1, 0, 2], 4)]
     #[case::projection_completion(&[2, 0, 1], 6)]
-    #[case::projection_chain_completion(&[2, 3, 4, 0, 1], 168)]
+    #[case::wide_projection_completion(&[2, 3, 4, 0, 1], 168)]
     fn binary_cost_counts_inversions(#[case] permutation: &[usize], #[case] expected: u128) {
         assert_eq!(binary_inversions(permutation), Some(expected));
     }

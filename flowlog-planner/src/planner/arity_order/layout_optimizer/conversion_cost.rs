@@ -1,5 +1,6 @@
-//! Native sorting sites and the scan orders feeding them. Projections keep
-//! dropped scan coordinates until the conversion target is complete.
+//! Local layout conversions. Every map is modeled as a sort into its output
+//! layout; a conversion reads only its immediate inputs. Projection appends
+//! dropped input coordinates when completing that conversion's permutation.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -18,40 +19,47 @@ use crate::planner::RelationBinding;
 use crate::planner::TransformationArgument;
 use crate::planner::TransformationFlow;
 
-/// A native sort, with separate contributions from each binding union input.
+/// A modeled output sort, including every map and each binding union input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum SortSite {
     Transformation(StepLocation),
+    SeedAdapter {
+        stratum: usize,
+        relation: u64,
+    },
     BindingInput {
         stratum: usize,
         relation: u64,
         input: usize,
     },
+    BindingExport {
+        stratum: usize,
+        relation: u64,
+    },
 }
 
 impl SortSite {
     #[must_use]
-    pub(super) fn output(self) -> LayoutLocation {
+    pub(super) fn output(self) -> Source {
         match self {
-            Self::Transformation(location) => LayoutLocation::Transformation(location),
-            Self::BindingInput {
+            Self::Transformation(location) => Source::Transformation(location),
+            Self::SeedAdapter { stratum, relation }
+            | Self::BindingInput {
                 stratum, relation, ..
-            } => LayoutLocation::BindingCollapse { stratum, relation },
+            } => Source::BindingCollapse { stratum, relation },
+            Self::BindingExport { stratum, relation } => {
+                Source::BindingOutput { stratum, relation }
+            }
         }
     }
 
-    /// Returns choice-independent dependencies and a squared field-work bound.
-    /// Traversal stops at upstream sorts, even across export maps.
+    /// Returns direct layout dependencies and a squared field-work bound.
     #[must_use]
     pub(super) fn prepare(self, index: &PlanIndex<'_>) -> (Vec<Source>, usize) {
-        let arity = index.arity(self.output());
-        let mut fields = arity.0.saturating_add(arity.1).saturating_add(1);
-        let mut dependencies = BTreeSet::new();
-        let mut pending = match self {
-            Self::Transformation(location) => {
-                dependencies.insert(Source::Transformation(location));
-                fields = fields.saturating_mul(2);
-                index.inputs(location).to_vec()
+        let mut sources = match self {
+            Self::Transformation(location) => index.inputs(location).to_vec(),
+            Self::SeedAdapter { stratum, relation } => {
+                vec![index.binding_inputs(stratum, relation)[0]]
             }
             Self::BindingInput {
                 stratum,
@@ -60,39 +68,25 @@ impl SortSite {
             } => {
                 vec![index.binding_inputs(stratum, relation)[input]]
             }
+            Self::BindingExport { stratum, relation } => {
+                vec![Source::BindingCollapse { stratum, relation }]
+            }
         };
-        while let Some(source) = pending.pop() {
-            dependencies.insert(source);
-            let arity = match source {
-                Source::Input(relation) => index.arity(LayoutLocation::Input(relation)),
-                Source::Unit => (0, 0),
-                Source::Transformation(location) => {
-                    let step = index.transformation(location);
-                    if !sorted_operation(step.operation()) {
-                        pending.extend_from_slice(index.inputs(location));
-                    }
-                    step.output().arity()
-                }
-                Source::BindingCollapse { stratum, relation } => {
-                    index.binding(stratum, relation).collapse().arity()
-                }
-                Source::BindingOutput { stratum, relation } => {
-                    pending.push(Source::BindingCollapse { stratum, relation });
-                    index.binding(stratum, relation).output().arity()
-                }
-            };
+        sources.push(self.output());
+        let mut fields = 0_usize;
+        for &source in &sources {
+            let arity = source_arity(index, source);
             fields = fields
                 .saturating_add(arity.0)
                 .saturating_add(arity.1)
                 .saturating_add(1);
         }
-        (
-            dependencies.into_iter().collect(),
-            fields.saturating_mul(fields),
-        )
+        sources.sort_unstable();
+        sources.dedup();
+        (sources, fields.saturating_mul(fields))
     }
 
-    /// Resolves this sort's input scan and target columns for one selection.
+    /// Resolves the immediate input scan and the selected output layout.
     #[must_use]
     pub(super) fn analyze(
         self,
@@ -101,21 +95,69 @@ impl SortSite {
     ) -> Option<ScanOrder> {
         let row = match self {
             Self::Transformation(location) => scan_step(index, choice, location, &mut 0)?,
+            Self::SeedAdapter { stratum, relation } => {
+                let adapter = seed_adapter(index, choice, stratum, relation)?;
+                let output = LayoutLocation::BindingCollapse { stratum, relation };
+                let slots = if adapter.required {
+                    selected_slots(index, choice, output)
+                } else {
+                    Vec::new()
+                };
+                return Some(ScanOrder {
+                    row: adapter.row,
+                    slots,
+                    output: Some(output),
+                });
+            }
             Self::BindingInput {
                 stratum,
                 relation,
                 input,
             } => {
                 let source = index.binding_inputs(stratum, relation)[input];
-                scan_source(index, choice, source, &mut 0)?
+                if input == 0
+                    && index.binding(stratum, relation).input_seed().is_some()
+                    && seed_adapter(index, choice, stratum, relation)?.required
+                {
+                    let output = LayoutLocation::BindingCollapse { stratum, relation };
+                    let mut row = sorted_row(index, choice, self.output(), &mut 0);
+                    // The adapter sorts the complete row before reduction
+                    // extracts its grouping key.
+                    row.order = selected_slots(index, choice, output)
+                        .into_iter()
+                        .filter_map(|slot| row.fields[slot])
+                        .collect();
+                    row
+                } else {
+                    sorted_row(index, choice, source, &mut 0)
+                }
+            }
+            Self::BindingExport { stratum, relation } => {
+                let binding = index.binding(stratum, relation);
+                let row = sorted_row(
+                    index,
+                    choice,
+                    Source::BindingCollapse { stratum, relation },
+                    &mut 0,
+                );
+                let mut next = row.order.len();
+                project(
+                    binding.flow(),
+                    vec![row],
+                    &[binding.collapse().arity()],
+                    /* negative */ false,
+                    &mut next,
+                )?
             }
         };
-        let output = self.output();
-        let columns = sorting_slots(index, choice, output)
-            .into_iter()
-            .map(|field| Column { output, field })
-            .collect();
-        Some(ScanOrder { row, columns })
+        let output = self.output().layout();
+        let slots = if let Some(output) = output {
+            sorting_slots(index, choice, output)
+        } else {
+            let arity = source_arity(index, self.output());
+            (0..arity.0 + arity.1).collect()
+        };
+        Some(ScanOrder { row, slots, output })
     }
 }
 
@@ -127,7 +169,8 @@ impl SortSite {
 #[derive(Debug)]
 pub(super) struct ScanOrder {
     row: Row,
-    columns: Vec<Column>,
+    slots: Vec<usize>,
+    output: Option<LayoutLocation>,
 }
 
 impl ScanOrder {
@@ -137,8 +180,8 @@ impl ScanOrder {
     pub(super) fn permutation(&self) -> Option<Vec<usize>> {
         let mut seen = vec![false; self.row.order.len()];
         let mut permutation = Vec::with_capacity(seen.len());
-        for column in &self.columns {
-            let Some(coordinate) = self.row.fields.get(column.field).copied()? else {
+        for &slot in &self.slots {
+            let Some(coordinate) = self.row.fields.get(slot).copied()? else {
                 continue;
             };
             let position = self
@@ -163,7 +206,14 @@ impl ScanOrder {
     /// Orders target columns by their coordinates in the upstream scan.
     #[must_use]
     pub(super) fn target_columns(&self) -> Vec<Column> {
-        let mut columns = self.columns.clone();
+        let Some(output) = self.output else {
+            return Vec::new();
+        };
+        let mut columns: Vec<_> = self
+            .slots
+            .iter()
+            .map(|&field| Column { output, field })
+            .collect();
         columns.sort_by_key(|column| {
             self.row.fields[column.field]
                 .and_then(|coordinate| self.row.order.iter().position(|&field| field == coordinate))
@@ -175,31 +225,14 @@ impl ScanOrder {
     /// Maps the selected target order back to the columns supplying it.
     #[must_use]
     pub(super) fn source_columns(&self) -> Vec<Column> {
-        self.columns
+        self.slots
             .iter()
-            .filter_map(|column| self.row.origins[column.field])
+            .filter_map(|&slot| self.row.origins[slot])
             .collect()
     }
 }
 
-#[must_use]
-pub(super) fn sorted_operation(operation: Operation) -> bool {
-    match operation {
-        Operation::RowToKv
-        | Operation::KvToKv
-        | Operation::JoinToKv
-        | Operation::AntiJoinToKv
-        | Operation::AggregateToKv
-        | Operation::JoinToRow => true,
-        Operation::RowToRow
-        | Operation::KvToRow
-        | Operation::AntiJoinToRow
-        | Operation::AggregateToRow => false,
-    }
-}
-
-/// Visible slots retain coordinates from the last sorted scan; `order` also
-/// retains coordinates that intervening projections dropped.
+/// Coordinates in one conversion, including dimensions its projection drops.
 #[derive(Debug)]
 struct Row {
     fields: Vec<Option<usize>>,
@@ -214,6 +247,71 @@ impl Row {
             .get(if key { slot } else { key_width + slot })
             .copied()
     }
+}
+
+/// An optional seed sort, with fields indexed by original collapse slots.
+#[derive(Debug)]
+struct SeedAdapter {
+    row: Row,
+    required: bool,
+}
+
+#[must_use]
+fn seed_adapter(
+    index: &PlanIndex<'_>,
+    choice: &LayoutAssignment,
+    stratum: usize,
+    relation: u64,
+) -> Option<SeedAdapter> {
+    let binding = index.binding(stratum, relation);
+    let seed = binding.input_seed()?;
+    let collapse = binding.collapse();
+    let (keys, width) = collapse.arity();
+    if keys != 0 {
+        return None;
+    }
+    let flatten = |argument, key_width| match argument {
+        TransformationArgument::KV((true, slot)) => Some(slot),
+        TransformationArgument::KV((false, slot)) => Some(key_width + slot),
+        TransformationArgument::Jn(_) => None,
+    };
+    let seed_slots: Vec<_> = seed
+        .relation_layout(width)?
+        .into_iter()
+        .map(|argument| flatten(argument, seed.arity().0))
+        .collect::<Option<_>>()?;
+    let collapse_slots: Vec<_> = collapse
+        .relation_layout(width)?
+        .into_iter()
+        .map(|argument| flatten(argument, keys))
+        .collect::<Option<_>>()?;
+    let source = index.binding_inputs(stratum, relation)[0];
+    let seed_order = source.layout().map_or_else(
+        || (0..width).collect(),
+        |output| selected_slots(index, choice, output),
+    );
+    let collapse_order = selected_slots(
+        index,
+        choice,
+        LayoutLocation::BindingCollapse { stratum, relation },
+    );
+    let columns = seed_slots.iter().zip(&collapse_slots);
+    let required = seed.arity().0 != keys
+        || columns.clone().any(|(source, target)| {
+            seed_order.iter().position(|slot| slot == source)
+                != collapse_order.iter().position(|slot| slot == target)
+        });
+    let input = sorted_row(index, choice, source, &mut 0);
+    let mut row = Row {
+        fields: vec![None; width],
+        order: input.order,
+        origins: vec![None; width],
+    };
+    for (&source, &target) in columns {
+        row.fields[target] = input.fields[source];
+        row.origins[target] = input.origins[source];
+    }
+    Some(SeedAdapter { row, required })
 }
 
 #[must_use]
@@ -287,92 +385,57 @@ fn sorting_slots(
 }
 
 #[must_use]
+fn source_arity(index: &PlanIndex<'_>, source: Source) -> (usize, usize) {
+    match source {
+        Source::Input(relation) => index.arity(LayoutLocation::Input(relation)),
+        Source::Transformation(location) => index.transformation(location).output().arity(),
+        Source::BindingCollapse { stratum, relation } => {
+            index.binding(stratum, relation).collapse().arity()
+        }
+        Source::BindingOutput { stratum, relation } => {
+            index.binding(stratum, relation).output().arity()
+        }
+        Source::Unit => (0, 0),
+    }
+}
+
+#[must_use]
 fn sorted_row(
     index: &PlanIndex<'_>,
     choice: &LayoutAssignment,
-    output: LayoutLocation,
+    source: Source,
     next: &mut usize,
 ) -> Row {
-    let arity = index.arity(output);
+    let arity = source_arity(index, source);
     let width = arity.0 + arity.1;
+    let output = source.layout();
     let mut row = Row {
         fields: vec![None; width],
         order: Vec::with_capacity(width),
         origins: vec![None; width],
     };
-    let mut slots = grouping_slots(index, choice, output);
-    let remaining = selected_slots(index, choice, output);
-    for slot in remaining {
-        if !slots.contains(&slot) {
-            slots.push(slot);
+    let slots = if let Some(output) = output {
+        let mut slots = grouping_slots(index, choice, output);
+        let remaining = selected_slots(index, choice, output);
+        for slot in remaining {
+            if !slots.contains(&slot) {
+                slots.push(slot);
+            }
         }
-    }
+        slots
+    } else {
+        (0..width).collect()
+    };
     for slot in slots {
         row.fields[slot] = Some(*next);
         row.order.push(*next);
-        row.origins[slot] = Some(Column {
+        row.origins[slot] = output.map(|output| Column {
             output,
             field: slot,
         });
         *next += 1;
     }
     row
-}
-
-#[must_use]
-fn scan_source(
-    index: &PlanIndex<'_>,
-    choice: &LayoutAssignment,
-    source: Source,
-    next: &mut usize,
-) -> Option<Row> {
-    match source {
-        Source::Unit => Some(Row {
-            fields: Vec::new(),
-            order: Vec::new(),
-            origins: Vec::new(),
-        }),
-        Source::Input(relation) => Some(sorted_row(
-            index,
-            choice,
-            LayoutLocation::Input(relation),
-            next,
-        )),
-        Source::BindingCollapse { stratum, relation } => Some(sorted_row(
-            index,
-            choice,
-            LayoutLocation::BindingCollapse { stratum, relation },
-            next,
-        )),
-        Source::BindingOutput { stratum, relation } => {
-            let row = sorted_row(
-                index,
-                choice,
-                LayoutLocation::BindingCollapse { stratum, relation },
-                next,
-            );
-            let binding = index.binding(stratum, relation);
-            project(
-                binding.flow(),
-                vec![row],
-                &[binding.collapse().arity()],
-                /* negative */ false,
-                next,
-            )
-        }
-        Source::Transformation(location) => {
-            if sorted_operation(index.transformation(location).operation()) {
-                Some(sorted_row(
-                    index,
-                    choice,
-                    LayoutLocation::Transformation(location),
-                    next,
-                ))
-            } else {
-                scan_step(index, choice, location, next)
-            }
-        }
-    }
 }
 
 #[must_use]
@@ -389,7 +452,7 @@ fn scan_step(
         .collect();
     let mut rows = Vec::with_capacity(inputs.len());
     for &source in index.inputs(location) {
-        rows.push(scan_source(index, choice, source, next)?);
+        rows.push(sorted_row(index, choice, source, next));
     }
     let arities: Vec<_> = inputs.iter().map(|input| input.arity()).collect();
     let negative = match step.operation() {
@@ -537,7 +600,7 @@ mod tests {
     #[case::projection(3, &[Some(2)], &[2, 0, 1])]
     #[case::retained_prefix(3, &[Some(0), Some(1)], &[0, 1, 2])]
     #[case::constant_copy(3, &[None, Some(0), Some(0), Some(1)], &[0, 1, 2])]
-    #[case::projection_chain(5, &[Some(2), Some(3), Some(4)], &[2, 3, 4, 0, 1])]
+    #[case::wide_projection(5, &[Some(2), Some(3), Some(4)], &[2, 3, 4, 0, 1])]
     fn projections_keep_dropped_scan_dimensions(
         #[case] width: usize,
         #[case] fields: &[Option<usize>],
@@ -549,33 +612,36 @@ mod tests {
                 order: (0..width).collect(),
                 origins: vec![None; fields.len()],
             },
-            columns: (0..fields.len())
-                .map(|field| Column {
-                    output: LayoutLocation::Input(0),
-                    field,
-                })
-                .collect(),
+            slots: (0..fields.len()).collect(),
+            output: Some(LayoutLocation::Input(0)),
         };
         assert_eq!(scan.permutation().unwrap(), expected);
     }
 
-    // Cases: input mutability, completed arrangement permutation.
+    /// Target columns distinguish values stored in weights from values in
+    /// an arrangement even when permutation completion gives the same order.
+    // Cases: seed mutability, arranged target slots.
     #[rstest]
-    #[case::static_input("static", &[0, 1, 2])]
-    #[case::append_input("append", &[0, 1, 2])]
+    #[case::static_input("static", &[0, 2])]
+    #[case::append_input("append", &[0, 2])]
     #[case::mutable_input("mutable", &[0, 2, 1])]
     fn lattice_input_sort_includes_the_value_only_for_mutable_updates(
         #[case] mutability: &str,
         #[case] expected: &[usize],
     ) {
         let plan = program_planner(&format!(
-            ".decl Cand(a:int32,w:int32,v:int32) {mutability}\n\
-             .decl Dist(a:int32,v:min<int32>)\n\
-             .input Cand\n.printsize Dist\n\
-             Dist(a,v) :- Cand(a,_,v).",
+            ".decl Cand(a:int32,v:int32,b:int32)\n\
+             .decl Dist(a:int32,v:min<int32>,b:int32) {mutability}\n\
+             .input Cand\n.input Dist\n.printsize Dist\n\
+             Dist(a,v,b) :- Cand(a,v,b).",
         ));
-        let cand = compute_fp("cand");
-        let inputs = BTreeMap::from([(cand, plan.input_layout(cand).unwrap().to_vec())]);
+        let inputs: BTreeMap<_, _> = ["cand", "dist"]
+            .map(|name| {
+                let relation = compute_fp(name);
+                (relation, plan.input_layout(relation).unwrap().to_vec())
+            })
+            .into_iter()
+            .collect();
         let index = PlanIndex::try_new(plan.strata(), &inputs).unwrap();
         let ((stratum, relation), _) = index.bindings().next().unwrap();
         let scan = SortSite::BindingInput {
@@ -585,30 +651,35 @@ mod tests {
         }
         .analyze(&index, &LayoutAssignment::default())
         .unwrap();
-        assert_eq!(scan.permutation().unwrap(), expected);
+        assert_eq!(scan.slots, expected);
     }
 
-    // Cases: input mutability, completed arrangement permutation.
+    // Cases: seed mutability, arranged target slots.
     #[rstest]
-    #[case::static_input("static", &[0, 1, 2])]
-    #[case::append_input("append", &[0, 1, 2])]
-    #[case::mutable_input("mutable", &[0, 2, 1])]
+    #[case::static_input("static", &[0])]
+    #[case::append_input("append", &[0])]
+    #[case::mutable_input("mutable", &[0, 1, 2])]
     fn choice_input_sort_uses_union_mutability_instead_of_output_mutability(
         #[case] mutability: &str,
         #[case] expected: &[usize],
     ) {
         let plan = program_planner(&format!(
-            ".decl Cand(k:int32,a:int32,b:int32) {mutability}\n\
-             .decl Pick(k:int32,a:int32,b:int32) choice-domain k\n\
-             .input Cand\n.printsize Pick\n\
+            ".decl Cand(k:int32,a:int32,b:int32)\n\
+             .decl Pick(k:int32,a:int32,b:int32) {mutability} choice-domain k\n\
+             .input Cand\n.input Pick\n.printsize Pick\n\
              Pick(k,a,b) :- Cand(k,a,b).",
         ));
-        let cand = compute_fp("cand");
-        let inputs = BTreeMap::from([(cand, plan.input_layout(cand).unwrap().to_vec())]);
+        let inputs: BTreeMap<_, _> = ["cand", "pick"]
+            .map(|name| {
+                let relation = compute_fp(name);
+                (relation, plan.input_layout(relation).unwrap().to_vec())
+            })
+            .into_iter()
+            .collect();
         let index = PlanIndex::try_new(plan.strata(), &inputs).unwrap();
         let mut choice = LayoutAssignment::default();
         choice.layouts.insert(
-            LayoutLocation::Input(cand),
+            LayoutLocation::Input(compute_fp("pick")),
             LayoutPermutation::try_new(Vec::new(), vec![0, 2, 1]).unwrap(),
         );
         let ((stratum, relation), _) = index.bindings().next().unwrap();
@@ -619,7 +690,56 @@ mod tests {
         }
         .analyze(&index, &choice)
         .unwrap();
-        assert_eq!(scan.permutation().unwrap(), expected);
+        assert_eq!(scan.slots, expected);
+    }
+
+    // Cases: seed order, collapse order, adapter sort, reduction sort.
+    #[rstest]
+    #[case::unchanged(&[0, 1, 2], &[0, 1, 2], &[0, 1, 2], &[0, 2, 1])]
+    #[case::adapter(&[0, 2, 1], &[0, 1, 2], &[0, 2, 1], &[0, 2, 1])]
+    #[case::aligned(&[0, 2, 1], &[0, 2, 1], &[0, 1, 2], &[0, 1, 2])]
+    fn lattice_seed_adapter_sorts_the_full_row_before_grouping(
+        #[case] seed_order: &[usize],
+        #[case] collapse_order: &[usize],
+        #[case] adapter_sort: &[usize],
+        #[case] reduction_sort: &[usize],
+    ) {
+        let plan = program_planner(
+            ".decl Cand(a:int32,v:int32,b:int32)\n\
+             .decl Dist(a:int32,v:min<int32>,b:int32)\n\
+             .input Cand\n.input Dist\n.printsize Dist\n\
+             Dist(a,v,b) :- Cand(a,v,b).",
+        );
+        let inputs: BTreeMap<_, _> = ["cand", "dist"]
+            .map(|name| {
+                let relation = compute_fp(name);
+                (relation, plan.input_layout(relation).unwrap().to_vec())
+            })
+            .into_iter()
+            .collect();
+        let index = PlanIndex::try_new(plan.strata(), &inputs).unwrap();
+        let ((stratum, relation), _) = index.bindings().next().unwrap();
+        let mut choice = LayoutAssignment::default();
+        choice.layouts.insert(
+            LayoutLocation::Input(compute_fp("dist")),
+            LayoutPermutation::try_new(Vec::new(), seed_order.to_vec()).unwrap(),
+        );
+        choice.layouts.insert(
+            LayoutLocation::BindingCollapse { stratum, relation },
+            LayoutPermutation::try_new(Vec::new(), collapse_order.to_vec()).unwrap(),
+        );
+        let adapter = SortSite::SeedAdapter { stratum, relation }
+            .analyze(&index, &choice)
+            .unwrap();
+        let reduction = SortSite::BindingInput {
+            stratum,
+            relation,
+            input: 0,
+        }
+        .analyze(&index, &choice)
+        .unwrap();
+        assert_eq!(adapter.permutation().unwrap(), adapter_sort);
+        assert_eq!(reduction.permutation().unwrap(), reduction_sort);
     }
 
     /// This private scan metadata distinguishes grouping order from the
@@ -656,13 +776,12 @@ mod tests {
             grouping_slots(&index, &choice, output),
             [slots[2], slots[0]]
         );
-        let row = scan_source(
+        let row = sorted_row(
             &index,
             &choice,
             Source::BindingCollapse { stratum, relation },
             &mut 0,
-        )
-        .unwrap();
+        );
         assert_eq!(
             [
                 row.fields[slots[2]],
@@ -690,13 +809,12 @@ mod tests {
         let output = LayoutLocation::BindingCollapse { stratum, relation };
         let choice = LayoutAssignment::default();
         assert_eq!(grouping_slots(&index, &choice, output), [0, 2]);
-        let row = scan_source(
+        let row = sorted_row(
             &index,
             &choice,
             Source::BindingCollapse { stratum, relation },
             &mut 0,
-        )
-        .unwrap();
+        );
         assert_eq!(row.fields, [Some(0), Some(2), Some(1)]);
     }
 }
