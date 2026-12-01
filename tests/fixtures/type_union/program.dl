@@ -1,10 +1,10 @@
-// ════════════════════════════════════════════════════════════════════════════
+// =============================================================================
 // Suite   : type_union
 // Feature : union types, `.type U = A | B`
 // Covers  : members widening into a union column, a union joined with and
 //           negated against a member, as() narrowing a union to a member,
 //           a union of a union, a primitive member
-// ════════════════════════════════════════════════════════════════════════════
+// =============================================================================
 
 .type City <: symbol
 .type Town <: symbol
