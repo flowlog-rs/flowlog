@@ -8,10 +8,9 @@
     reason = "Later stack layers select and apply native layouts."
 )]
 mod layout_optimizer;
-mod plan;
+mod layout_plan;
 #[expect(
     dead_code,
-    unused_imports,
     reason = "Later stack layers connect the binding rewriter and layout optimizer."
 )]
 mod rewrite;

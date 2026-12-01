@@ -5,16 +5,16 @@ use std::collections::BTreeMap;
 
 use flowlog_parser::Atom;
 
-use super::super::plan::LayoutLocation;
-use super::super::plan::StepLocation;
-use super::super::plan::StepScope;
+use super::super::layout_plan::LayoutLocation;
+use super::super::layout_plan::StepLocation;
+use super::super::layout_plan::StepScope;
 use crate::planner::PlanError;
 use crate::planner::RelationBinding;
 use crate::planner::StratumPlanner;
 use crate::planner::Transformation;
 use crate::planner::TransformationArgument;
 
-/// An existing producer, including an export map that has no sort of its own.
+/// A direct input's producer, including a fixed export between strata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Source {
     Input(u64),
@@ -43,7 +43,6 @@ impl Source {
 pub(super) struct PlanIndex<'plan> {
     plan: &'plan [StratumPlanner],
     input_layouts: &'plan BTreeMap<u64, Vec<TransformationArgument>>,
-    steps: BTreeMap<StepLocation, &'plan Transformation>,
     inputs: BTreeMap<StepLocation, Vec<Source>>,
     bindings: BTreeMap<(usize, u64), Vec<Source>>,
 }
@@ -58,7 +57,6 @@ impl<'plan> PlanIndex<'plan> {
         let mut index = Self {
             plan,
             input_layouts,
-            steps: BTreeMap::new(),
             inputs: BTreeMap::new(),
             bindings: BTreeMap::new(),
         };
@@ -110,15 +108,19 @@ impl<'plan> PlanIndex<'plan> {
                 index.bindings.insert((stratum_index, relation), sources);
             }
             // Only exports and non-recursive steps exist outside this loop.
-            let relations = stratum.relation_bindings().keys();
-            for &relation in relations {
-                available.insert(
-                    relation,
+            for (&relation, binding) in stratum.relation_bindings() {
+                let output = if binding.collapse() == binding.output() {
+                    Source::BindingCollapse {
+                        stratum: stratum_index,
+                        relation,
+                    }
+                } else {
                     Source::BindingOutput {
                         stratum: stratum_index,
                         relation,
-                    },
-                );
+                    }
+                };
+                available.insert(relation, output);
             }
         }
         Ok(index)
@@ -148,7 +150,6 @@ impl<'plan> PlanIndex<'plan> {
                 sources.push(resolve(available, right.fingerprint())?);
             }
             self.inputs.insert(location, sources);
-            self.steps.insert(location, step);
             available.insert(
                 step.output().fingerprint(),
                 Source::Transformation(location),
@@ -166,12 +167,21 @@ impl<'plan> PlanIndex<'plan> {
     pub(super) fn transformations(
         &self,
     ) -> impl Iterator<Item = (StepLocation, &'plan Transformation)> + '_ {
-        self.steps.iter().map(|(&location, &step)| (location, step))
+        self.inputs
+            .keys()
+            .copied()
+            .map(move |location| (location, self.transformation(location)))
     }
 
     #[must_use]
     pub(super) fn transformation(&self, location: StepLocation) -> &'plan Transformation {
-        self.steps[&location]
+        let plan = &self.plan[location.stratum];
+        let steps = match location.scope {
+            StepScope::Static => plan.non_recursive_static_transformations(),
+            StepScope::NonStatic => plan.non_recursive_non_static_transformations(),
+            StepScope::Recursive => plan.recursive_transformations(),
+        };
+        &steps[location.index]
     }
 
     #[must_use]
@@ -220,7 +230,7 @@ impl<'plan> PlanIndex<'plan> {
             .map(LayoutLocation::Input)
             .collect();
         boundaries.extend(
-            self.steps
+            self.inputs
                 .keys()
                 .copied()
                 .map(LayoutLocation::Transformation),
@@ -271,7 +281,7 @@ mod tests {
         let seed = index.binding_inputs(recursive, reach)[0];
         assert!(
             matches!(seed,
-                Source::BindingOutput { stratum, relation } if stratum < recursive && relation == reach
+                Source::BindingCollapse { stratum, relation } if stratum < recursive && relation == reach
             ) || matches!(seed,
                 Source::Transformation(location) if location.scope != StepScope::Recursive
             )

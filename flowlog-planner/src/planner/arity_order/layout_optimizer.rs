@@ -2,15 +2,15 @@
 //! evaluation reads the existing plan without constructing another plan graph.
 
 pub(super) mod calc_cost;
+pub(super) mod conversion_cost;
 mod direct_mapping;
-pub(super) mod feed_cost;
 mod optimize;
 pub(super) mod plan_index;
 pub(super) mod variables;
 
 use std::collections::BTreeMap;
 
-use super::plan::LayoutAssignment;
+use super::layout_plan::LayoutAssignment;
 use crate::planner::PlanError;
 use crate::planner::StratumPlanner;
 use crate::planner::TransformationArgument;

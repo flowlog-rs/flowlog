@@ -1,61 +1,76 @@
-//! Phase costs and scoring budgets. Sorting contributions remain separate for
-//! distinct union inputs, while each join row buffer is charged once.
+//! Binary inversion scores and bounded evaluation of local layout conversions.
 
 use std::collections::HashMap;
 
-use super::super::plan::LayoutAssignment;
-use super::super::plan::LayoutLocation;
-use super::super::plan::StepScope;
-use super::feed_cost::FeedCost;
-use super::feed_cost::feed_cost;
-use super::feed_cost::feed_work;
-use super::feed_cost::sorted_operation;
+use super::super::layout_plan::LayoutAssignment;
+use super::conversion_cost::SortSite;
 use super::plan_index::PlanIndex;
 use super::plan_index::Source;
 
+/// Static dependencies and scoring work, prepared once for a sorting site.
+#[derive(Debug, Clone)]
+pub(super) struct CostTerm {
+    pub(super) site: SortSite,
+    pub(super) dependencies: Vec<Source>,
+    pub(super) work: usize,
+}
+
 #[must_use]
-pub(super) fn prepare_costs(index: &PlanIndex<'_>) -> Vec<FeedCost> {
-    let mut costs = Vec::new();
-    for (location, step) in index.transformations() {
-        if sorted_operation(step.operation()) {
-            costs.push(FeedCost {
-                output: LayoutLocation::Transformation(location),
-                source: Source::Transformation(location),
-                stratum: location.stratum,
-                recursive: location.scope == StepScope::Recursive,
-                raw_output: Some(location),
-            });
-        }
-    }
-    for ((stratum, relation), _) in index.bindings() {
-        for &source in index.binding_inputs(stratum, relation) {
-            let recursive = match source {
-                Source::Transformation(location) => {
-                    location.stratum == stratum && location.scope == StepScope::Recursive
-                }
-                Source::BindingCollapse {
-                    stratum: source, ..
-                } => source == stratum,
-                Source::Input(_) | Source::BindingOutput { .. } | Source::Unit => false,
-            };
-            costs.push(FeedCost {
-                output: LayoutLocation::BindingCollapse { stratum, relation },
-                source,
+pub(super) fn prepare_costs(index: &PlanIndex<'_>) -> Vec<CostTerm> {
+    let transformations = index
+        .transformations()
+        .map(|(location, _)| SortSite::Transformation(location));
+    let bindings = index.bindings().flat_map(|((stratum, relation), _)| {
+        (0..index.binding_inputs(stratum, relation).len()).map(move |input| {
+            SortSite::BindingInput {
                 stratum,
-                recursive,
-                raw_output: None,
-            });
-        }
-    }
-    costs
+                relation,
+                input,
+            }
+        })
+    });
+    let seed_adapters = index
+        .bindings()
+        .filter_map(|((stratum, relation), binding)| {
+            binding
+                .input_seed()
+                .is_some()
+                .then_some(SortSite::SeedAdapter { stratum, relation })
+        });
+    let exports = index
+        .bindings()
+        .filter_map(|((stratum, relation), binding)| {
+            if binding.collapse() == binding.output() {
+                return None;
+            }
+            let planned = &index.plan()[stratum];
+            (!planned.is_recursive()
+                || planned
+                    .recursion_leave_bindings()
+                    .any(|binding| binding.output().fingerprint() == relation))
+            .then_some(SortSite::BindingExport { stratum, relation })
+        });
+    transformations
+        .chain(seed_adapters)
+        .chain(bindings)
+        .chain(exports)
+        .map(|site| {
+            let (dependencies, work) = site.prepare(index);
+            CostTerm {
+                site,
+                dependencies,
+                work,
+            }
+        })
+        .collect()
 }
 
 /// Caps the estimate at `limit + 1` so exhaustion cannot overflow a budget.
 #[must_use]
-pub(super) fn cost_work(index: &PlanIndex<'_>, costs: &[FeedCost], limit: usize) -> usize {
+pub(super) fn cost_work(costs: &[CostTerm], limit: usize) -> usize {
     let mut work = 0_usize;
     for cost in costs {
-        work = work.saturating_add(feed_work(index, cost, limit));
+        work = work.saturating_add(cost.work);
         if work > limit {
             return limit.saturating_add(1);
         }
@@ -92,10 +107,10 @@ impl CostEvaluator {
     pub(super) fn score(
         &mut self,
         index: &PlanIndex<'_>,
-        costs: &[FeedCost],
+        costs: &[CostTerm],
         choice: &LayoutAssignment,
     ) -> Option<u128> {
-        let work = cost_work(index, costs, self.remaining_work);
+        let work = cost_work(costs, self.remaining_work);
         if work > self.remaining_work {
             self.remaining_work = 0;
             return None;
@@ -104,10 +119,48 @@ impl CostEvaluator {
         self.evaluations += 1;
         let mut total = 0_u128;
         for cost in costs {
-            total = total.checked_add(feed_cost(index, cost, choice, &mut self.cache)?)?;
+            let permutation = cost.site.analyze(index, choice)?.permutation()?;
+            let value = if let Some(&value) = self.cache.get(&permutation) {
+                value
+            } else {
+                let value = binary_inversions(&permutation)?;
+                self.cache.insert(permutation, value);
+                value
+            };
+            total = total.checked_add(value)?;
         }
         Some(total)
     }
+}
+
+/// Counts strict inversions among complete binary records under `permutation`.
+/// Returns `None` for an invalid permutation or more than 64 coordinates.
+#[must_use]
+fn binary_inversions(permutation: &[usize]) -> Option<u128> {
+    let width = permutation.len();
+    if width > 64 {
+        return None;
+    }
+    let mut remaining = (1_u128 << width) - 1;
+    let mut cost = 0_u128;
+    let targets = permutation.iter().enumerate();
+    for (depth, &position) in targets {
+        let bit = 1_u128.checked_shl(position.try_into().ok()?)?;
+        if remaining & bit == 0 {
+            return None;
+        }
+        let remaining_before = (remaining & (bit - 1)).count_ones() as usize;
+        if remaining_before > 0 {
+            // The first differing target bit points forward while the first
+            // differing source bit points backward. Earlier matching target
+            // bits constrain the other pair coordinates.
+            let shift = 2 * width - 3 - depth - remaining_before;
+            let prefixes = (1_u128 << remaining_before) - 1;
+            cost = cost.checked_add(prefixes.checked_shl(shift.try_into().ok()?)?)?;
+        }
+        remaining &= !bit;
+    }
+    Some(cost)
 }
 
 #[cfg(test)]
@@ -117,6 +170,8 @@ mod tests {
     use flowlog_common::compute_fp;
     use rstest::rstest;
 
+    use super::super::super::layout_plan::LayoutLocation;
+    use super::super::super::rewrite::LayoutPermutation;
     use super::super::variables::Variable;
     use super::super::variables::Variables;
     use super::*;
@@ -133,18 +188,17 @@ mod tests {
         #[case] budget: usize,
         #[case] expected: Option<u128>,
     ) {
-        let inputs = BTreeMap::from([(0, vec![TransformationArgument::KV((false, 0))])]);
-        let index = PlanIndex::try_new(&[], &inputs).unwrap();
-        let cost = FeedCost {
-            output: LayoutLocation::Input(0),
-            source: Source::Input(0),
-            stratum: 0,
-            recursive: false,
-            raw_output: None,
-        };
+        let plan = program_planner(
+            ".decl R(x:int32)\n.input R\n.decl Out(x:int32)\n.printsize Out\n\
+             Out(x) :- R(x).",
+        );
+        let relation = compute_fp("r");
+        let inputs = BTreeMap::from([(relation, plan.input_layout(relation).unwrap().to_vec())]);
+        let index = PlanIndex::try_new(plan.strata(), &inputs).unwrap();
+        let costs = prepare_costs(&index);
         let mut evaluator = CostEvaluator::new(budget);
         assert_eq!(
-            evaluator.score(&index, &[cost], &LayoutAssignment::default()),
+            evaluator.score(&index, &costs, &LayoutAssignment::default()),
             expected,
         );
     }
@@ -167,26 +221,26 @@ mod tests {
             .collect();
         let index = PlanIndex::try_new(plan.strata(), &inputs).unwrap();
         let costs = prepare_costs(&index);
-        let join_buffers: Vec<_> = costs
-            .iter()
-            .filter(|cost| {
-                cost.raw_output.is_some_and(|location| {
-                    index.transformation(location).operation() == Operation::JoinToRow
-                })
-            })
-            .collect();
-        assert_eq!(join_buffers.len(), 1);
-        let mut choice = LayoutAssignment::default();
-        let mut cache = HashMap::new();
+        let join_buffers = costs.iter().filter(|cost| {
+            matches!(cost.site, SortSite::Transformation(location)
+                if index.transformation(location).operation() == Operation::JoinToRow)
+        });
+        assert_eq!(join_buffers.count(), 1);
         let bindings: Vec<_> = costs
             .iter()
-            .filter(|cost| matches!(cost.output, LayoutLocation::BindingCollapse { .. }))
+            .filter(|cost| matches!(cost.site, SortSite::BindingInput { .. }))
             .collect();
         assert_eq!(bindings.len(), 2);
-        let p = bindings.iter().find(|cost| {
-            matches!(cost.output, LayoutLocation::BindingCollapse { relation, .. } if relation == compute_fp("p"))
-        }).unwrap();
-        let LayoutLocation::BindingCollapse { stratum, relation } = p.output else {
+        let p = bindings
+            .iter()
+            .find(|cost| {
+                matches!(cost.site, SortSite::BindingInput { relation, .. }
+                if relation == compute_fp("p"))
+            })
+            .copied()
+            .unwrap();
+        let output = p.site.output().layout().unwrap();
+        let LayoutLocation::BindingCollapse { stratum, relation } = output else {
             unreachable!()
         };
         let declaration_slots = index
@@ -203,17 +257,199 @@ mod tests {
                 }
             })
             .collect();
+        let mut choice = LayoutAssignment::default();
         let variables = Variables::try_new(&index).unwrap();
-        let Variable::Layout(region) = variables.output(p.output)[1] else {
+        let Variable::Layout(region) = variables.output(output)[1] else {
             unreachable!()
         };
         variables
             .set_order(&index, &mut choice, region, &order)
             .unwrap();
-        assert_eq!(feed_cost(&index, p, &choice, &mut cache), Some(0));
-        let q = bindings.iter().find(|cost| {
-            matches!(cost.output, LayoutLocation::BindingCollapse { relation, .. } if relation == compute_fp("q"))
-        }).unwrap();
-        assert_eq!(feed_cost(&index, q, &choice, &mut cache), Some(1));
+        let mut evaluator = CostEvaluator::new(usize::MAX);
+        assert_eq!(
+            evaluator.score(&index, std::slice::from_ref(p), &choice),
+            Some(0)
+        );
+        let q = bindings
+            .iter()
+            .find(|cost| {
+                matches!(cost.site, SortSite::BindingInput { relation, .. }
+                if relation == compute_fp("q"))
+            })
+            .copied()
+            .unwrap();
+        assert_eq!(
+            evaluator.score(&index, std::slice::from_ref(q), &choice),
+            Some(0)
+        );
+        let SortSite::BindingInput {
+            stratum,
+            relation,
+            input,
+        } = q.site
+        else {
+            unreachable!()
+        };
+        let Source::Transformation(projection) = index.binding_inputs(stratum, relation)[input]
+        else {
+            panic!("Q projects the shared join output");
+        };
+        let projection = costs
+            .iter()
+            .find(|cost| cost.site == SortSite::Transformation(projection))
+            .unwrap();
+        assert_eq!(
+            evaluator.score(&index, std::slice::from_ref(projection), &choice),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn a_shared_projection_is_charged_once_before_aligned_binding_inputs() {
+        let plan = program_planner(
+            ".decl R(a:int32,b:int32,c:int32)\n.input R\n\
+             .decl P(b:int32,c:int32)\n.printsize P\n\
+             .decl Q(b:int32,c:int32)\n.printsize Q\n\
+             P(b,c) :- R(_,b,c).\nQ(b,c) :- R(_,b,c).",
+        );
+        let relation = compute_fp("r");
+        let inputs = BTreeMap::from([(relation, plan.input_layout(relation).unwrap().to_vec())]);
+        let index = PlanIndex::try_new(plan.strata(), &inputs).unwrap();
+        let costs = prepare_costs(&index);
+        let projections = costs
+            .iter()
+            .filter(|cost| matches!(cost.site, SortSite::Transformation(_)));
+        assert_eq!(projections.count(), 1);
+        let binding_inputs: Vec<_> = costs
+            .iter()
+            .filter(|cost| matches!(cost.site, SortSite::BindingInput { .. }))
+            .cloned()
+            .collect();
+        let mut evaluator = CostEvaluator::new(usize::MAX);
+        let choice = LayoutAssignment::default();
+        assert_eq!(evaluator.score(&index, &costs, &choice), Some(6));
+        assert_eq!(evaluator.score(&index, &binding_inputs, &choice), Some(0));
+    }
+
+    #[test]
+    fn an_identity_binding_exports_its_selected_collapse_without_another_map() {
+        let plan = program_planner(
+            ".decl R(x:int32,y:int32)\n.input R\n\
+             .decl Out(x:int32,y:int32)\n.printsize Out\nOut(x,y) :- R(x,y).",
+        );
+        let input = compute_fp("r");
+        let inputs = BTreeMap::from([(input, plan.input_layout(input).unwrap().to_vec())]);
+        let index = PlanIndex::try_new(plan.strata(), &inputs).unwrap();
+        let costs = prepare_costs(&index);
+        assert!(
+            !costs
+                .iter()
+                .any(|cost| matches!(cost.site, SortSite::BindingExport { .. }))
+        );
+        let ((stratum, relation), _) = index.bindings().next().unwrap();
+        let Source::Transformation(contributor) = index.binding_inputs(stratum, relation)[0] else {
+            panic!("Out reads its sole map contributor");
+        };
+        let variables = Variables::try_new(&index).unwrap();
+        let output = LayoutLocation::BindingCollapse { stratum, relation };
+        let Variable::Layout(region) = variables.output(output)[1] else {
+            panic!("Out has a movable row layout");
+        };
+        let mut choice = LayoutAssignment::default();
+        variables
+            .set_order(&index, &mut choice, region, &[1, 0])
+            .unwrap();
+        let cases = [
+            (SortSite::Transformation(contributor), 1),
+            (
+                SortSite::BindingInput {
+                    stratum,
+                    relation,
+                    input: 0,
+                },
+                0,
+            ),
+        ];
+        let mut evaluator = CostEvaluator::new(usize::MAX);
+        for (site, expected) in cases {
+            let cost = costs.iter().find(|cost| cost.site == site).unwrap();
+            assert_eq!(
+                evaluator.score(&index, std::slice::from_ref(cost), &choice),
+                Some(expected),
+                "{site:?}",
+            );
+        }
+        assert_eq!(evaluator.score(&index, &costs, &choice), Some(1));
+    }
+
+    #[test]
+    fn a_lattice_seed_adapter_and_grouping_have_separate_conversion_costs() {
+        let plan = program_planner(
+            ".decl Dist(a:int32,v:min<int32>,b:int32)\n.input Dist\n\
+             .decl Cand(a:int32,v:int32,b:int32)\n.input Cand\n\
+             Dist(a,v,b) :- Cand(a,v,b).\n.printsize Dist\n",
+        );
+        let dist = compute_fp("dist");
+        let inputs: BTreeMap<_, _> = [dist, compute_fp("cand")]
+            .map(|relation| (relation, plan.input_layout(relation).unwrap().to_vec()))
+            .into_iter()
+            .collect();
+        let index = PlanIndex::try_new(plan.strata(), &inputs).unwrap();
+        let ((stratum, relation), _) = index
+            .bindings()
+            .find(|((_, relation), _)| *relation == dist)
+            .unwrap();
+        let costs = prepare_costs(&index);
+        let mut choice = LayoutAssignment::default();
+        choice.layouts.insert(
+            LayoutLocation::Input(dist),
+            LayoutPermutation::try_new(Vec::new(), vec![0, 2, 1]).unwrap(),
+        );
+        let sites = [
+            SortSite::SeedAdapter { stratum, relation },
+            SortSite::BindingInput {
+                stratum,
+                relation,
+                input: 0,
+            },
+        ];
+        let mut evaluator = CostEvaluator::new(usize::MAX);
+        let mut selected = Vec::new();
+        for site in sites {
+            let cost = costs.iter().find(|cost| cost.site == site).unwrap();
+            assert_eq!(
+                evaluator.score(&index, std::slice::from_ref(cost), &choice),
+                Some(2),
+                "{site:?}",
+            );
+            selected.push(cost.clone());
+        }
+        assert_eq!(evaluator.score(&index, &selected, &choice), Some(4));
+    }
+
+    /// The formula depends only on coordinate order, not planner construction.
+    // Cases: completed target permutation, binary-record inversions.
+    #[rstest]
+    #[case::identity(&[0, 1, 2], 0)]
+    #[case::late_swap(&[0, 2, 1], 2)]
+    #[case::early_swap(&[1, 0, 2], 4)]
+    #[case::projection_completion(&[2, 0, 1], 6)]
+    #[case::wide_projection_completion(&[2, 3, 4, 0, 1], 168)]
+    fn binary_cost_counts_inversions(#[case] permutation: &[usize], #[case] expected: u128) {
+        assert_eq!(binary_inversions(permutation), Some(expected));
+    }
+
+    // Cases: invalid coordinate order.
+    #[rstest]
+    #[case::duplicate(&[0, 0])]
+    #[case::out_of_range(&[0, 2])]
+    fn binary_cost_rejects_invalid_permutations(#[case] permutation: &[usize]) {
+        assert_eq!(binary_inversions(permutation), None);
+    }
+
+    #[test]
+    fn binary_cost_rejects_more_than_64_scan_dimensions() {
+        let permutation: Vec<_> = (0..65).collect();
+        assert_eq!(binary_inversions(&permutation), None);
     }
 }
