@@ -233,17 +233,20 @@ fn bind_var(
     env: &SubtypeEnv,
     bindings: &mut Bindings,
 ) -> Result<(), ParseError> {
-    let binding = match bindings.get(var) {
+    match bindings.get_mut(var) {
         Some((bound, bound_span)) => {
-            let met = meet_var(var, (bound, *bound_span), col_id, span, env)?;
+            let met = meet_var(var, (bound.as_slice(), *bound_span), col_id, span, env)?;
             // The span follows the types: the site that narrows them is
             // where the variable took them, for a later mismatch to name.
-            let span = if &met == bound { *bound_span } else { span };
-            (met, span)
+            if met != *bound {
+                *bound = met;
+                *bound_span = span;
+            }
         }
-        None => (env.registry.held(col_id), span),
-    };
-    bindings.insert(var.clone(), binding);
+        None => {
+            bindings.insert(var.clone(), (env.registry.held(col_id), span));
+        }
+    }
     Ok(())
 }
 
