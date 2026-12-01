@@ -34,9 +34,10 @@ use crate::Variable;
 use crate::error::grammar_bug;
 use crate::pipeline::typecheck::env::SubtypeEnv;
 
-/// Variable -> (inferred TypeId, first-seen span). The TypeId is the most
-/// specific of the binding-site types seen so far.
-type Bindings = HashMap<Variable, (TypeId, Span)>;
+/// Variable -> (the scalar types it may be, the span of the site that gave
+/// it them). The types are those every binding site seen so far allows; a
+/// union's column allows each type the union holds.
+type Bindings = HashMap<Variable, (Vec<TypeId>, Span)>;
 
 /// Checks the subtype rules of every rule in `rules`.
 pub(super) fn check(rules: &[FlowLogRule], env: &SubtypeEnv) -> Result<(), ParseError> {
@@ -116,9 +117,9 @@ fn bind_aggregate_vars(
         if keeps_identity
             && let Some(var) = aggregate.var()
             && let Some(target) = aggregate.target()
-            && let Some(id) = infer_expr(target, env, bindings)?
+            && let Some(held) = infer_expr(target, env, bindings)?
         {
-            bindings.insert(var.clone(), (id, aggregate.span()));
+            bindings.insert(var.clone(), (held, aggregate.span()));
         }
     }
     Ok(())
@@ -154,9 +155,8 @@ fn check_predicates(
 // Atoms
 // =============================================================================
 
-/// Binds the variables of a positive atom: each takes its column's type on
-/// first sight, and afterwards the more specific of that and the type it
-/// has.
+/// Binds the variables of a positive atom: each takes the types its column
+/// allows on first sight, and afterwards those of them it may already be.
 fn bind_atom(atom: &Atom, env: &SubtypeEnv, bindings: &mut Bindings) -> Result<(), ParseError> {
     let typed_args = atom.arguments().iter().zip(declared_columns(atom, env)?);
     for (arg, &col_id) in typed_args {
@@ -223,8 +223,9 @@ fn declared_columns<'a>(atom: &Atom, env: &'a SubtypeEnv) -> Result<&'a [TypeId]
     Ok(col_ids)
 }
 
-/// Binds `var` to `col_id`, the type of a column it fills at `span`, or,
-/// if it is bound already, to the more specific of the two ([`meet_var`]).
+/// Binds `var` to the types `col_id` allows, the type of a column it fills
+/// at `span`, or, if it is bound already, to those of them it may already
+/// be ([`meet_var`]).
 fn bind_var(
     var: &Variable,
     col_id: TypeId,
@@ -233,11 +234,14 @@ fn bind_var(
     bindings: &mut Bindings,
 ) -> Result<(), ParseError> {
     let binding = match bindings.get(var) {
-        Some(&(bound_id, bound_span)) => {
-            let meet = meet_var(var, (bound_id, bound_span), col_id, span, env)?;
-            (meet, bound_span)
+        Some((bound, bound_span)) => {
+            let met = meet_var(var, (bound, *bound_span), col_id, span, env)?;
+            // The span follows the types: the site that narrows them is
+            // where the variable took them, for a later mismatch to name.
+            let span = if &met == bound { *bound_span } else { span };
+            (met, span)
         }
-        None => (col_id, span),
+        None => (env.registry.held(&col_id).to_vec(), span),
     };
     bindings.insert(var.clone(), binding);
     Ok(())
@@ -253,34 +257,38 @@ fn check_var(
     bindings: &Bindings,
 ) -> Result<(), ParseError> {
     match bindings.get(var) {
-        Some(&bound) => meet_var(var, bound, col_id, span, env).map(drop),
+        Some((bound, bound_span)) => {
+            meet_var(var, (bound, *bound_span), col_id, span, env).map(drop)
+        }
         None => Ok(()),
     }
 }
 
-/// Returns the meet of the type `var` is bound at and `col_id`, the type of
-/// a column it fills at `span`: the more specific of the two.
+/// Returns the meet of the types `var` is bound at and `col_id`, the type
+/// of a column it fills at `span`: the scalar types both allow.
 ///
 /// # Errors
 ///
-/// Returns [`ParseError::SubtypeMismatch`] when neither type widens to the
-/// other.
+/// Returns [`ParseError::SubtypeMismatch`] when they allow none in common.
 fn meet_var(
     var: &Variable,
-    (bound_id, bound_span): (TypeId, Span),
+    (bound, bound_span): (&[TypeId], Span),
     col_id: TypeId,
     span: Span,
     env: &SubtypeEnv,
-) -> Result<TypeId, ParseError> {
+) -> Result<Vec<TypeId>, ParseError> {
     let reg = env.registry;
-    reg.meet(bound_id, col_id)
-        .ok_or_else(|| ParseError::SubtypeMismatch {
+    let met = reg.meet(bound, reg.held(&col_id));
+    if met.is_empty() {
+        return Err(ParseError::SubtypeMismatch {
             var: var.clone(),
-            first_ty: reg.name_of(bound_id).to_string(),
+            first_ty: reg.name_of_held(bound),
             first_span: bound_span,
             later_ty: reg.name_of(col_id).to_string(),
             later_span: span,
-        })
+        });
+    }
+    Ok(met)
 }
 
 // =============================================================================
@@ -304,20 +312,20 @@ fn check_head(rule: &FlowLogRule, env: &SubtypeEnv, bindings: &Bindings) -> Resu
         let mismatch = match arg {
             HeadArg::Var(var) => bindings
                 .get(var)
-                .filter(|&&(found_id, _)| !reg.is_widening(found_id, expected_id))
-                .map(|&(found_id, _)| (found_id, expected_id)),
+                .filter(|(found, _)| !widens(found, expected_id, env))
+                .map(|(found, _)| (found.clone(), expected_id)),
             // Widening rule only applies when a single value flows
             // through. Multi-factor arithmetic drops subtype identity.
             // Tuple constructs descend field-wise (see `head_mismatch`).
             HeadArg::Arith(expr) => head_mismatch(expr, expected_id, env, bindings)?,
         };
-        if let Some((found_id, expected_id)) = mismatch {
+        if let Some((found, expected_id)) = mismatch {
             return Err(ParseError::HeadSubtypeMismatch {
                 span: head.span(),
                 rel: head.raw_name().to_string(),
                 col,
                 expected: reg.name_of(expected_id).to_string(),
-                found: reg.name_of(found_id).to_string(),
+                found: reg.name_of_held(&found),
             });
         }
         if let HeadArg::Arith(expr) = arg {
@@ -338,7 +346,7 @@ fn head_mismatch(
     expected_id: TypeId,
     env: &SubtypeEnv,
     bindings: &Bindings,
-) -> Result<Option<(TypeId, TypeId)>, ParseError> {
+) -> Result<Option<(Vec<TypeId>, TypeId)>, ParseError> {
     if let Some(fields) = expr.as_tuple()
         && let Some(field_ids) = env.registry.tuple_field_ids(expected_id)
     {
@@ -350,39 +358,53 @@ fn head_mismatch(
         }
         return Ok(None);
     }
-    if let Some(found_id) = infer_expr(expr, env, bindings)?
-        && !env.registry.is_widening(found_id, expected_id)
+    if let Some(found) = infer_expr(expr, env, bindings)?
+        && !widens(&found, expected_id, env)
     {
-        return Ok(Some((found_id, expected_id)));
+        return Ok(Some((found, expected_id)));
     }
     Ok(None)
+}
+
+/// Returns `true` if a value of any type of `held`, the scalar types it
+/// may be, widens into `expected_id`.
+#[must_use]
+fn widens(held: &[TypeId], expected_id: TypeId, env: &SubtypeEnv) -> bool {
+    let mut held = held.iter();
+    held.all(|&id| env.registry.is_widening(id, expected_id))
 }
 
 // =============================================================================
 // Expressions
 // =============================================================================
 
-/// Infers the type identity `expr` carries when it is a single factor that
-/// has one: a bound variable, an `as()` cast, or a field of a tuple. `None`
-/// for multi-factor arithmetic and unbound variables: arithmetic drops
-/// subtype identity, and the primitive pass already validated the underlying
-/// types.
+/// Infers the scalar types `expr` may be when it is a single factor that
+/// carries a type identity: a bound variable, an `as()` cast, or a field of
+/// a tuple. `None` for multi-factor arithmetic and unbound variables:
+/// arithmetic drops subtype identity, and the primitive pass already
+/// validated the underlying types.
 fn infer_expr(
     expr: &Arithmetic,
     env: &SubtypeEnv,
     bindings: &Bindings,
-) -> Result<Option<TypeId>, ParseError> {
+) -> Result<Option<Vec<TypeId>>, ParseError> {
     if !expr.rest().is_empty() {
         return Ok(None);
     }
+    let reg = env.registry;
     Ok(match expr.init() {
-        Factor::Var(var) => bindings.get(var).map(|&(id, _)| id),
-        Factor::Cast(cast) => Some(cast.target()?.id()),
+        Factor::Var(var) => bindings.get(var).map(|(held, _)| held.clone()),
+        Factor::Cast(cast) => Some(reg.held(&cast.target()?.id()).to_vec()),
         // A projection carries the declared identity of the indexed field:
-        // resolve the base tuple's type, then read its field's `TypeId`.
-        Factor::TupleProj { tuple, index } => infer_expr(tuple, env, bindings)?
-            .and_then(|tuple_id| env.registry.tuple_field_ids(tuple_id))
-            .and_then(|field_ids| field_ids.get(*index).copied()),
+        // resolve the base tuple's type, which is no union and so the one
+        // type the tuple may be, then read its field's `TypeId`.
+        Factor::TupleProj { tuple, index } => match infer_expr(tuple, env, bindings)?.as_deref() {
+            Some([tuple_id]) => reg
+                .tuple_field_ids(*tuple_id)
+                .and_then(|field_ids| field_ids.get(*index))
+                .map(|field_id| reg.held(field_id).to_vec()),
+            Some(_) | None => None,
+        },
         // A tuple construct has no single identity (validated field-wise by
         // `head_mismatch`); constants/arithmetic/calls carry none either.
         Factor::Const(_)
@@ -396,7 +418,8 @@ fn infer_expr(
 }
 
 /// Checks that the operands of `comparison`, when both carry a type
-/// identity, may hold one value: one of the two types widens to the other.
+/// identity, may hold one value: some type one may be widens to one the
+/// other may be.
 /// Skipped when either side is a constant, arithmetic expression, or
 /// UDF/builtin call (no subtype identity flows through those).
 fn check_comparison(
@@ -411,11 +434,11 @@ fn check_comparison(
         return Ok(());
     };
     let reg = env.registry;
-    if reg.meet(left, right).is_none() {
+    if reg.meet(&left, &right).is_empty() {
         return Err(ParseError::ComparisonSubtypeMismatch {
             span: comparison.span(),
-            left_ty: reg.name_of(left).to_string(),
-            right_ty: reg.name_of(right).to_string(),
+            left_ty: reg.name_of_held(&left),
+            right_ty: reg.name_of_held(&right),
         });
     }
     Ok(())
@@ -483,9 +506,11 @@ fn factor_primitive_root(
     bindings: &Bindings,
 ) -> Result<Option<DataType>, ParseError> {
     Ok(match factor {
+        // Every type a variable may be has one primitive root.
         Factor::Var(var) => bindings
             .get(var)
-            .map(|&(id, _)| env.registry.root_primitive(id)),
+            .and_then(|(held, _)| held.first())
+            .map(|&id| env.registry.root_primitive(id)),
         Factor::Const(_) | Factor::FnCall(_) | Factor::Builtin(_) => None,
         Factor::Cast(cast) => Some(cast.target()?.root().clone()),
         // A grouped expression drops subtype identity, like multi-factor
@@ -505,6 +530,7 @@ fn factor_primitive_root(
 
 #[cfg(test)]
 mod tests {
+    use flowlog_common::Span;
     use rstest::rstest;
 
     use crate::ParseError;
@@ -701,6 +727,149 @@ mod tests {
                 "Out(x) :- Plain(x), t = x + 1, !Banned(t), !Retired(t).",
             )),
             ParseError::SubtypeMismatch { var, .. } if var == "t"
+        );
+    }
+
+    /// A rule with `body` over relations of `U = A | B` and `V = A | C`,
+    /// which share `A` alone, and of `A` and `B`.
+    fn overlapping_unions_with(body: &str) -> String {
+        format!(
+            ".type A <: number\n\
+             .type B <: number\n\
+             .type C <: number\n\
+             .type U = A | B\n\
+             .type V = A | C\n\
+             .decl LeftU(x: U)\n.input LeftU\n\
+             .decl RightV(x: V)\n.input RightV\n\
+             .decl ExactA(x: A)\n.input ExactA\n\
+             .decl ExactB(x: B)\n.input ExactB\n\
+             .decl Out(x: A)\n.output Out\n\
+             Out(x) :- {body}.\n"
+        )
+    }
+
+    /// A variable joined at `U` and `V` is an `A`, the one type both hold,
+    /// in whatever order its atoms stand and whether or not one of them
+    /// says so: it fills the `A` head column without an `as()`.
+    // Cases: body.
+    #[rstest]
+    #[case("LeftU(x), RightV(x)")]
+    #[case("RightV(x), LeftU(x)")]
+    #[case("LeftU(x), RightV(x), ExactA(x)")]
+    #[case("LeftU(x), ExactA(x), RightV(x)")]
+    #[case("ExactA(x), RightV(x), LeftU(x)")]
+    #[case("x = min y : ExactA(y), c = count : { LeftU(x), RightV(x) }, c > 0")]
+    fn a_variable_at_overlapping_unions_is_the_type_they_share(#[case] body: &str) {
+        checked(&overlapping_unions_with(body)).expect("`x` is an `A`");
+    }
+
+    /// `B` is in `U` alone, so no value is in `U`, `V` and `B`, wherever
+    /// the atom of `B` stands.
+    // Cases: body.
+    #[rstest]
+    #[case("LeftU(x), RightV(x), ExactB(x)")]
+    #[case("LeftU(x), ExactB(x), RightV(x)")]
+    #[case("ExactB(x), RightV(x), LeftU(x)")]
+    fn a_variable_at_overlapping_unions_cannot_be_what_one_holds_alone(#[case] body: &str) {
+        assert_err!(
+            checked(&overlapping_unions_with(body)),
+            ParseError::SubtypeMismatch { var, .. } if var == "x"
+        );
+    }
+
+    /// `head :- body.` over relations of `U = A | B | D` and
+    /// `V = A | C | D`, which share `A` and `D`, and of `A` and `C`; `OutA`
+    /// takes an `A` and `OutU` a `U`.
+    fn unions_sharing_two_with(head: &str, body: &str) -> String {
+        format!(
+            ".type A <: number\n\
+             .type B <: number\n\
+             .type C <: number\n\
+             .type D <: number\n\
+             .type U = A | B | D\n\
+             .type V = A | C | D\n\
+             .decl LeftU(x: U)\n.input LeftU\n\
+             .decl RightV(x: V)\n.input RightV\n\
+             .decl ExactA(x: A)\n.input ExactA\n\
+             .decl ExactC(x: C)\n.input ExactC\n\
+             .decl OutA(x: A)\n.output OutA\n\
+             .decl OutU(x: U)\n.output OutU\n\
+             {head} :- {body}.\n"
+        )
+    }
+
+    /// A variable joined at two unions that share two types may be either,
+    /// so it fills a column of a union that holds both, and one of `A` once
+    /// an atom of `A` narrows it, wherever that atom stands.
+    // Cases: head, body.
+    #[rstest]
+    #[case("OutU(x)", "LeftU(x), RightV(x)")]
+    #[case("OutA(x)", "LeftU(x), RightV(x), ExactA(x)")]
+    #[case("OutA(x)", "ExactA(x), LeftU(x), RightV(x)")]
+    fn a_variable_at_unions_sharing_two_types_may_be_either(
+        #[case] head: &str,
+        #[case] body: &str,
+    ) {
+        checked(&unions_sharing_two_with(head, body)).expect("`x` is an `A` or a `D`");
+    }
+
+    /// A variable that may be an `A` or a `D` fills no column of `A` alone,
+    /// and the error names both.
+    #[test]
+    fn a_variable_of_two_types_fills_no_column_of_one() {
+        assert_err!(
+            checked(&unions_sharing_two_with("OutA(x)", "LeftU(x), RightV(x)")),
+            ParseError::HeadSubtypeMismatch { expected, found, .. }
+                if expected == "a" && found == "a | d"
+        );
+    }
+
+    /// `C` is in `V` alone, so a variable joined at `U` and `V` is no `C`,
+    /// and the error names the types the two left it.
+    #[test]
+    fn a_variable_at_unions_cannot_be_a_type_only_one_holds() {
+        assert_err!(
+            checked(&unions_sharing_two_with("OutU(x)", "LeftU(x), RightV(x), ExactC(x)")),
+            ParseError::SubtypeMismatch { first_ty, later_ty, .. }
+                if first_ty == "a | d" && later_ty == "c"
+        );
+    }
+
+    /// A union may list a type beside one it refines; the refinement adds
+    /// nothing, so `U = A | B | C`, with `B <: A`, joins `V = A | D` at `A`.
+    #[test]
+    fn a_union_member_that_refines_another_does_not_split_the_join() {
+        let src = ".type A <: number\n\
+             .type B <: A\n\
+             .type C <: number\n\
+             .type D <: number\n\
+             .type U = A | B | C\n\
+             .type V = A | D\n\
+             .decl LeftU(x: U)\n.input LeftU\n\
+             .decl RightV(x: V)\n.input RightV\n\
+             .decl Out(x: A)\n.output Out\n\
+             Out(x) :- LeftU(x), RightV(x).\n";
+        checked(src).expect("`x` is an `A`");
+    }
+
+    /// A mismatch names the atom that narrowed the variable to the type it
+    /// reports, not the first atom the variable stands in.
+    #[test]
+    fn a_mismatch_names_the_atom_that_gave_the_type() {
+        let src = banned_from("Out(x) :- Plain(x), Banned(x), Retired(x).");
+        let Err(ParseError::SubtypeMismatch {
+            first_ty,
+            first_span,
+            later_span,
+            ..
+        }) = checked(&src)
+        else {
+            panic!("`x` is no `UserId` and `ProductId`");
+        };
+        let text = |span: Span| &src[span.start() as usize..span.end() as usize];
+        assert_eq!(
+            (first_ty.as_str(), text(first_span), text(later_span)),
+            ("userid", "Banned(x)", "Retired(x)")
         );
     }
 }

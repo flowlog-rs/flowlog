@@ -233,10 +233,45 @@ pub enum ParseError {
         parent: String,
     },
 
+    /// `.type X <: Y` where `Y` is a union type. Unions are not
+    /// subtypeable.
+    #[error("`.type {name} <: {parent}`: unions cannot be subtyped")]
+    SubtypeOfUnion {
+        span: Span,
+        name: String,
+        parent: String,
+    },
+
     /// `.type T <: ( ... )`: an inline tuple RHS declared with `<:`. A tuple
     /// definition is its own kind of `.type` and must use `=`.
     #[error("`.type {name} <: ( ... )`: a tuple type must be defined with `=`, not `<:`")]
     TupleSubtypeDecl { span: Span, name: String },
+
+    /// `.type T <: A | B`: a union RHS declared with `<:`. A union
+    /// definition is its own kind of `.type` and must use `=`.
+    #[error("`.type {name} <: ... | ...`: a union type must be defined with `=`, not `<:`")]
+    UnionSubtypeDecl { span: Span, name: String },
+
+    /// `.type T = A | B` where member `B` is a tuple type.
+    #[error("union type `{name}` has the tuple type `{member}` as a member")]
+    UnionOfTuple {
+        span: Span,
+        name: String,
+        member: String,
+    },
+
+    /// `.type T = A | B` where `B` lowers to another primitive than `A`,
+    /// whose primitive is `root`.
+    #[error(
+        "union type `{name}` mixes primitives: member `{member}` is a `{member_root}`, not a `{root}`"
+    )]
+    UnionRootMismatch {
+        span: Span,
+        name: String,
+        root: String,
+        member: String,
+        member_root: String,
+    },
 
     /// `.decl R(...)` with more columns than a row holds.
     #[error(
@@ -577,9 +612,11 @@ pub enum ParseError {
         found: usize,
     },
 
-    /// Sibling subtypes joined at the same variable (no meet).
+    /// A variable its atoms so far bind as `first_ty`, the last of them at
+    /// `first_span`, fills a column of `later_ty` at `later_span`, and no
+    /// value is both: sibling subtypes, or unions that share no type.
     #[error(
-        "variable `{var}` declared as `{first_ty}` but later used as `{later_ty}` (no common subtype)"
+        "variable `{var}` is bound as `{first_ty}` but used as `{later_ty}` (no common subtype)"
     )]
     SubtypeMismatch {
         var: Variable,
@@ -970,10 +1007,35 @@ impl Diagnostic for ParseError {
                     "`{parent}` is a tuple type; use `=` to alias it instead of `<:` to subtype it"
                 )]),
 
+            ParseError::SubtypeOfUnion { span, parent, .. } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![format!(
+                    "`{parent}` is a union type; subtype one of its members instead"
+                )]),
+
             ParseError::TupleSubtypeDecl { span, .. } => base
                 .with_labels(primary_only(*span))
                 .with_notes(vec![
                     "tuples cannot be subtyped; define the tuple with `=`".into(),
+                ]),
+
+            ParseError::UnionSubtypeDecl { span, .. } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![
+                    "`<:` names one parent; define the union with `=`".into(),
+                ]),
+
+            ParseError::UnionOfTuple { span, .. } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![
+                    "a union's members are scalar types: primitives, subtypes, and other unions"
+                        .into(),
+                ]),
+
+            ParseError::UnionRootMismatch { span, .. } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![
+                    "every member of a union must lower to the same primitive".into(),
                 ]),
 
             ParseError::RelationTooWide { span, .. } => base
@@ -1244,10 +1306,11 @@ impl Diagnostic for ParseError {
                     label_vec.push(l.with_message(format!("`{var}` used as `{later_ty}` here")));
                 }
                 if let Some(l) = secondary_label(*first_span) {
-                    label_vec.push(l.with_message(format!("`{var}` first bound as `{first_ty}`")));
+                    label_vec.push(l.with_message(format!("`{var}` bound as `{first_ty}` here")));
                 }
                 base.with_labels(label_vec).with_notes(vec![
-                    "sibling subtypes of the same primitive are intentionally incompatible; \
+                    "sibling subtypes of the same primitive are intentionally incompatible, \
+                     and two unions join only through the types both hold; \
                      wrap one side with `as(expr, OtherType)` if you really mean to join them"
                         .into(),
                 ])

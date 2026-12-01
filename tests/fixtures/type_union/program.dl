@@ -1,0 +1,69 @@
+// ════════════════════════════════════════════════════════════════════════════
+// Suite   : type_union
+// Feature : union types, `.type U = A | B`
+// Covers  : members widening into a union column, a union joined with and
+//           negated against a member, as() narrowing a union to a member,
+//           a union of a union, a primitive member
+// ════════════════════════════════════════════════════════════════════════════
+
+.type City <: symbol
+.type Town <: symbol
+.type Place = City | Town
+
+// Inputs load at a primitive type and are cast to their named type: the
+// library runner decodes input columns by primitive type name only.
+.decl CityIn(name: symbol)
+.input CityIn(IO="file", filename="CityIn.csv", delimiter=",")
+.decl Cities(name: City)
+Cities(as(x, City)) :- CityIn(x).
+
+.decl TownIn(name: symbol)
+.input TownIn(IO="file", filename="TownIn.csv", delimiter=",")
+.decl Towns(name: Town)
+Towns(as(x, Town)) :- TownIn(x).
+
+.decl VisitedIn(name: symbol)
+.input VisitedIn(IO="file", filename="VisitedIn.csv", delimiter=",")
+.decl Visited(name: Place)
+Visited(as(x, Place)) :- VisitedIn(x).
+
+// R1: each member widens into the union column
+.decl Places(name: Place)
+Places(x) :- Cities(x).
+Places(x) :- Towns(x).
+.output Places
+
+// R2: a union joined with a member is that member
+.decl VisitedCities(name: City)
+VisitedCities(x) :- Visited(x), Cities(x).
+.output VisitedCities
+
+// R3: as() narrows a union to a member; the negated member only filters
+.decl VisitedTowns(name: Town)
+VisitedTowns(as(x, Town)) :- Visited(x), !Cities(x).
+.output VisitedTowns
+
+// R4: a union of a union and a primitive member, over another primitive
+.type Low <: number
+.type High <: number
+.type Level = Low | High
+.type Reading = Level | number
+
+.decl LowIn(v: number)
+.input LowIn(IO="file", filename="LowIn.csv", delimiter=",")
+.decl Lows(v: Low)
+Lows(as(v, Low)) :- LowIn(v).
+
+.decl HighIn(v: number)
+.input HighIn(IO="file", filename="HighIn.csv", delimiter=",")
+.decl Highs(v: High)
+Highs(as(v, High)) :- HighIn(v).
+
+.decl Levels(v: Level)
+Levels(v) :- Lows(v).
+Levels(v) :- Highs(v).
+
+.decl Readings(v: Reading)
+Readings(v) :- Levels(v).
+Readings(v + 1) :- Lows(v).
+.output Readings
