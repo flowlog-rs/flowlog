@@ -44,8 +44,9 @@ use crate::diff::Weight;
 // Differential's join budget per input, but counts answers and rows
 // here, not output records. An activation may stop between any two
 // answers, even within a key, where Differential's join finishes the
-// key; it then keeps the key's values, so that a key is read once however
-// many activations answer it. Reading a key's values and running the
+// key; it then keeps the key's values and how many rows it has, so that
+// a key's values are read, and its rows scanned, once however many
+// activations answer it. Reading a key's values and running the
 // output iterator can exceed the budget. Tests use eight units to
 // exercise resumption with small, explicit expectations.
 const FUEL: usize = if cfg!(test) { 8 } else { 1_000_000 };
@@ -201,8 +202,15 @@ where
                         let mut session = output.session(&group.capability);
                         cursor.rewind_keys(&storage);
                         let unanswered = &group.rows[group.answered..];
-                        let runs =
-                            unanswered.chunk_by(|((left, _), _), ((right, _), _)| left == right);
+                        // A run stopped within comes first, as long as it was:
+                        // finding its end again would read all its rows at
+                        // each activation that resumes it.
+                        let kept = stopped.as_ref().map_or(0, |stopped| stopped.rows);
+                        let (resumed, rest) = unanswered.split_at(kept);
+                        let runs = (kept > 0)
+                            .then_some(resumed)
+                            .into_iter()
+                            .chain(rest.chunk_by(|((left, _), _), ((right, _), _)| left == right));
                         for run in runs {
                             if fuel == 0 {
                                 break 'answer;
@@ -222,6 +230,7 @@ where
                                     values,
                                     sums,
                                     position,
+                                    ..
                                 }) => position.answer(
                                     outer,
                                     run.len(),
@@ -284,7 +293,8 @@ where
                                         },
                                     );
                                     if !answered {
-                                        stopped = Some(Stopped::keep(&matches, position));
+                                        stopped =
+                                            Some(Stopped::keep(run.len(), &matches, position));
                                     }
                                     answered
                                 }
@@ -425,9 +435,10 @@ impl Position {
     }
 }
 
-/// A run an activation stopped within: the values its key matches, kept
-/// so that the next activation answers the rest without reading them
-/// again, and how far it is answered.
+/// A run an activation stopped within, kept so that the next activation
+/// answers the rest without finding the run's end or reading its values
+/// again: how many rows it has, the values its key matches, and how far
+/// it is answered.
 // Only the front ready group's first unanswered run can be stopped within:
 // the group stays at the front until it is answered, and its rows do not
 // change once it is ready. Neither do the values, as no update still to
@@ -435,6 +446,8 @@ impl Position {
 // a run answered within one activation reads them in place.
 #[derive(Debug)]
 struct Stopped<C: Cursor> {
+    /// How many rows the run has, from the group's first unanswered row.
+    rows: usize,
     values: C::ValContainer,
     sums: Vec<C::Diff>,
     position: Position,
@@ -442,7 +455,7 @@ struct Stopped<C: Cursor> {
 
 impl<C: Cursor> Stopped<C> {
     #[must_use]
-    fn keep(matches: &[(C::Val<'_>, C::Diff)], position: Position) -> Self {
+    fn keep(rows: usize, matches: &[(C::Val<'_>, C::Diff)], position: Position) -> Self {
         let mut values = C::ValContainer::with_capacity(matches.len());
         let mut sums = Vec::with_capacity(matches.len());
         for (value, sum) in matches {
@@ -450,6 +463,7 @@ impl<C: Cursor> Stopped<C> {
             sums.push(sum.clone());
         }
         Self {
+            rows,
             values,
             sums,
             position,
@@ -538,7 +552,10 @@ impl<T: Timestamp, K: Ord, D: Ord, R: Semigroup> Pending<T, K, D, R> {
 mod tests {
     use std::cell::Cell;
     use std::cell::RefCell;
+    use std::cmp::Ordering;
     use std::collections::BTreeSet;
+    use std::hash::Hash;
+    use std::hash::Hasher;
     // Inspect callbacks are 'static; shared buffers let the test retain
     // access while the dataflow owns the callbacks.
     use std::rc::Rc;
@@ -547,6 +564,8 @@ mod tests {
     use differential_dataflow::input::Input;
     use differential_dataflow::operators::iterate::Variable;
     use rstest::rstest;
+    use serde::Deserialize;
+    use serde::Serialize;
     use timely::dataflow::operators::probe::Handle;
     use timely::order::Product;
     use timely::progress::frontier::AntichainRef;
@@ -1157,6 +1176,107 @@ mod tests {
 
         fn ready(self, frontier: AntichainRef<'_, T>, row: &T) -> bool {
             New.ready(frontier, row)
+        }
+    }
+
+    /// A key stopped within resumes without its rows scanned again for
+    /// where they end, so they are scanned once however many activations
+    /// answer the key.
+    // Cases: outer.
+    #[rstest]
+    #[case(Outer::Rows)]
+    #[case(Outer::Values)]
+    fn a_key_stopped_within_resumes_without_scanning_its_rows(#[case] outer: Outer) {
+        // Rows of one key matching one value: an answer each, so eight
+        // activations at the test budget of eight. A scan compares each row
+        // but the last with the next.
+        const ROWS: usize = 64;
+        let (done, first, answers, compared) = timely::execute_directly(move |worker| {
+            let calls = Rc::new(Cell::new(0));
+            let probe = Handle::new();
+            let (mut rows, mut values) = worker.dataflow::<Epoch, _, _>(|scope| {
+                let (rows, rows_stream) = scope.new_collection::<(Key, u64), diff::Mutable>();
+                let (values, values_stream) = scope.new_collection::<(Key, u64), diff::Mutable>();
+                let calls = Rc::clone(&calls);
+                lookup(
+                    rows_stream,
+                    arrange(values_stream, "Values"),
+                    "Lookup",
+                    New,
+                    outer,
+                    move |_, _, _| {
+                        calls.set(calls.get() + 1);
+                        Some(())
+                    },
+                )
+                .probe_with(&probe);
+                (rows, values)
+            });
+            values.update((Key(10), 100), 1);
+            for data in 0..ROWS {
+                rows.update((Key(10), u64::try_from(data).unwrap()), 1);
+            }
+            rows.close();
+            values.close();
+            // Counts from the first activation that answers, so only the
+            // resumptions.
+            let mut first = None;
+            let done = (0..1_000).any(|_| {
+                worker.step();
+                if first.is_none() && calls.get() > 0 {
+                    first = Some(calls.get());
+                    COMPARED.set(0);
+                }
+                probe.done()
+            });
+            (done, first, calls.get(), COMPARED.get())
+        });
+        assert!(done, "lookup did not finish within 1,000 scheduler steps");
+        assert_eq!(answers, ROWS);
+        assert!(
+            first.is_some_and(|first| first < ROWS),
+            "the key's answers ran without returning control to the worker"
+        );
+        assert!(
+            compared < ROWS - 1,
+            "resuming the key compared keys {compared} times, as many as a scan of its rows"
+        );
+    }
+
+    thread_local! {
+        /// How many times [`Key`]s have been compared for equality on this
+        /// thread.
+        static COMPARED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// A `u64` key, counting in [`COMPARED`] each equality comparison.
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+    struct Key(u64);
+
+    impl PartialEq for Key {
+        fn eq(&self, other: &Self) -> bool {
+            COMPARED.set(COMPARED.get() + 1);
+            self.0 == other.0
+        }
+    }
+
+    impl Eq for Key {}
+
+    impl PartialOrd for Key {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    impl Ord for Key {
+        fn cmp(&self, other: &Self) -> Ordering {
+            self.0.cmp(&other.0)
+        }
+    }
+
+    impl Hash for Key {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.0.hash(state);
         }
     }
 
