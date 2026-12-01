@@ -4,14 +4,17 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 
 use flowlog_parser::Atom;
+use flowlog_parser::Mutability;
 
 use super::super::layout_plan::LayoutAssignment;
 use super::super::layout_plan::StepLocation;
 use super::super::layout_plan::StepScope;
 use super::Source;
+use super::conversion_cost::SortColumns;
 use super::conversion_cost::SortSite;
 use super::utils::lookup_source;
 use crate::planner::PlanError;
+use crate::planner::RelationBinding;
 use crate::planner::StratumPlanner;
 use crate::planner::Transformation;
 use crate::planner::TransformationArgument;
@@ -22,12 +25,18 @@ pub(super) struct CostTerm<'plan> {
     pub(super) site: SortSite,
     pub(super) inputs: Vec<Source<'plan>>,
     pub(super) output: Source<'plan>,
+    pub(super) sort_columns: SortColumns,
     pub(super) work: usize,
 }
 
 impl<'plan> CostTerm<'plan> {
     #[must_use]
-    fn new(site: SortSite, inputs: Vec<Source<'plan>>, output: Source<'plan>) -> Self {
+    fn new(
+        site: SortSite,
+        inputs: Vec<Source<'plan>>,
+        output: Source<'plan>,
+        sort_columns: SortColumns,
+    ) -> Self {
         let mut fields = 0_usize;
         let sources = inputs.iter().chain(std::iter::once(&output));
         for source in sources {
@@ -41,6 +50,7 @@ impl<'plan> CostTerm<'plan> {
             site,
             inputs,
             output,
+            sort_columns,
             work: fields.saturating_mul(fields),
         }
     }
@@ -113,6 +123,27 @@ pub(super) fn prepare_costs<'plan>(
             &mut costs,
         )?;
         for (&relation, binding) in planned.relation_bindings() {
+            let sort_columns = match binding {
+                RelationBinding::Dedup { .. } => SortColumns::All,
+                RelationBinding::Lattice { .. } | RelationBinding::Choice { .. } => {
+                    let inputs = binding.input_seed().into_iter().chain(
+                        binding
+                            .input_contributors()
+                            .iter()
+                            .map(|input| input.as_ref()),
+                    );
+                    // This property is shared by all union inputs and does
+                    // not change with a candidate layout.
+                    if inputs
+                        .into_iter()
+                        .any(|input| input.mutability() == Mutability::Mutable)
+                    {
+                        SortColumns::All
+                    } else {
+                        SortColumns::GroupKey
+                    }
+                }
+            };
             let output = Source::BindingCollapse {
                 stratum,
                 relation,
@@ -124,6 +155,7 @@ pub(super) fn prepare_costs<'plan>(
                     SortSite::SeedAdapter { stratum, relation },
                     vec![source],
                     output,
+                    SortColumns::All,
                 ));
                 costs.push(CostTerm::new(
                     SortSite::BindingInput {
@@ -133,6 +165,7 @@ pub(super) fn prepare_costs<'plan>(
                     },
                     vec![source],
                     output,
+                    sort_columns,
                 ));
             }
             let offset = usize::from(binding.input_seed().is_some());
@@ -147,6 +180,7 @@ pub(super) fn prepare_costs<'plan>(
                     },
                     vec![source],
                     output,
+                    sort_columns,
                 ));
             }
         }
@@ -172,6 +206,7 @@ pub(super) fn prepare_costs<'plan>(
                     SortSite::BindingExport { stratum, relation },
                     vec![collapse],
                     output,
+                    SortColumns::All,
                 ));
                 output
             };
@@ -206,6 +241,7 @@ fn prepare_transformations<'plan>(
             SortSite::Transformation(location),
             inputs,
             output,
+            SortColumns::All,
         ));
         available.insert(step.output().fingerprint(), output);
     }
@@ -318,8 +354,6 @@ mod tests {
 
     use super::super::super::layout_plan::LayoutLocation;
     use super::super::super::rewrite::LayoutPermutation;
-    use super::super::variables::Variable;
-    use super::super::variables::Variables;
     use super::*;
     use crate::planner::Operation;
     use crate::planner::TransformationArgument;
@@ -439,11 +473,11 @@ mod tests {
             })
             .collect();
         let mut choice = LayoutAssignment::default();
-        let variables = Variables::try_new(&costs).unwrap();
-        let Variable::Layout(region) = variables.output(output)[1] else {
-            unreachable!()
-        };
-        variables.set_order(&mut choice, region, &order).unwrap();
+        let permutation = LayoutPermutation::try_new(vec![], order).unwrap();
+        choice.layouts.insert(output, permutation.clone());
+        choice
+            .layouts
+            .insert(p.inputs[0].layout().unwrap(), permutation);
         let mut evaluator = CostEvaluator::new(usize::MAX);
         assert_eq!(evaluator.score(std::slice::from_ref(p), &choice), Some(0));
         let q = bindings
@@ -529,13 +563,14 @@ mod tests {
         else {
             panic!("Out reads its sole map contributor");
         };
-        let variables = Variables::try_new(&costs).unwrap();
         let output = LayoutLocation::BindingCollapse { stratum, relation };
-        let Variable::Layout(region) = variables.output(output)[1] else {
-            panic!("Out has a movable row layout");
-        };
         let mut choice = LayoutAssignment::default();
-        variables.set_order(&mut choice, region, &[1, 0]).unwrap();
+        for location in [output, LayoutLocation::Transformation(contributor)] {
+            choice.layouts.insert(
+                location,
+                LayoutPermutation::try_new(vec![], vec![1, 0]).unwrap(),
+            );
+        }
         let cases = [
             (SortSite::Transformation(contributor), 1),
             (

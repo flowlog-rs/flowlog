@@ -1,4 +1,4 @@
-//! Layout variables and conversion costs over native plan objects. Each cost
+//! Local conversion costs over native plan objects. Each cost
 //! holds its direct inputs; evaluation does not traverse producer chains.
 
 use super::layout_plan::LayoutLocation;
@@ -9,7 +9,6 @@ use crate::planner::Transformation;
 pub(super) mod calc_cost;
 pub(super) mod conversion_cost;
 mod utils;
-pub(super) mod variables;
 
 /// An immediate producer with its original physical layout. Native objects
 /// are borrowed so candidate evaluation does not need another plan lookup.

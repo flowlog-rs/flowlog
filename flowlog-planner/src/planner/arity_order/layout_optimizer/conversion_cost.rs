@@ -5,20 +5,24 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
-use flowlog_parser::Mutability;
-
 use super::super::layout_plan::LayoutAssignment;
 use super::super::layout_plan::LayoutLocation;
 use super::super::layout_plan::StepLocation;
 use super::Source;
 use super::calc_cost::CostTerm;
-use super::variables::Column;
 use crate::planner::FactorArgument;
 use crate::planner::Operation;
 use crate::planner::RelationBinding;
 use crate::planner::Transformation;
 use crate::planner::TransformationArgument;
 use crate::planner::TransformationFlow;
+
+/// One original field position in a native layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Column {
+    pub(super) output: LayoutLocation,
+    pub(super) field: usize,
+}
 
 /// A modeled output sort, including every map and each binding union input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -37,6 +41,14 @@ pub(super) enum SortSite {
         stratum: usize,
         relation: u64,
     },
+}
+
+/// Mutable reductions arrange payload columns after their grouping key;
+/// Static and Append reductions carry payloads in weights instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SortColumns {
+    All,
+    GroupKey,
 }
 
 impl CostTerm<'_> {
@@ -104,7 +116,7 @@ impl CostTerm<'_> {
         };
         Some(ScanOrder {
             row,
-            slots: sorting_slots(choice, self.output),
+            slots: sorting_slots(choice, self.output, self.sort_columns),
             output: self.output.layout(),
         })
     }
@@ -288,21 +300,14 @@ fn grouping_slots(choice: &LayoutAssignment, source: Source<'_>) -> Vec<usize> {
 }
 
 #[must_use]
-fn sorting_slots(choice: &LayoutAssignment, source: Source<'_>) -> Vec<usize> {
+fn sorting_slots(
+    choice: &LayoutAssignment,
+    source: Source<'_>,
+    columns: SortColumns,
+) -> Vec<usize> {
     let mut slots = grouping_slots(choice, source);
-    if let Source::BindingCollapse { binding, .. } = source {
-        let inputs = binding.input_seed().into_iter().chain(
-            binding
-                .input_contributors()
-                .iter()
-                .map(|input| input.as_ref()),
-        );
-        if inputs
-            .into_iter()
-            .any(|input| input.mutability() == Mutability::Mutable)
-        {
-            // Mutable reduction arranges (key, value); Static and Append
-            // carry values in weights and arrange only grouping columns.
+    match columns {
+        SortColumns::All if slots.len() < source.arity().0 + source.arity().1 => {
             let remaining = selected_slots(choice, source);
             for slot in remaining {
                 if !slots.contains(&slot) {
@@ -310,6 +315,7 @@ fn sorting_slots(choice: &LayoutAssignment, source: Source<'_>) -> Vec<usize> {
                 }
             }
         }
+        SortColumns::All | SortColumns::GroupKey => {}
     }
     slots
 }
@@ -560,6 +566,57 @@ mod tests {
             .unwrap();
         let scan = cost.analyze(&LayoutAssignment::default()).unwrap();
         assert_eq!(scan.slots, expected);
+    }
+
+    #[test]
+    fn union_inputs_share_the_prepared_sort_columns() {
+        let plan = program_planner(
+            ".decl A(a:int32,v:int32,b:int32)\n.input A\n\
+             .decl B(a:int32,v:int32,b:int32) mutable\n.input B\n\
+             .decl Dist(a:int32,v:min<int32>,b:int32)\n.printsize Dist\n\
+             Dist(a,v,b) :- A(a,v,b).\nDist(a,v,b) :- B(a,v,b).",
+        );
+        let inputs: BTreeMap<_, _> = ["a", "b"]
+            .map(|name| {
+                let relation = compute_fp(name);
+                (relation, plan.input_layout(relation).unwrap().to_vec())
+            })
+            .into_iter()
+            .collect();
+        let costs = prepare_costs(plan.strata(), &inputs).unwrap();
+        let relation = compute_fp("dist");
+        let stratum = costs
+            .iter()
+            .filter_map(|cost| match cost.site {
+                SortSite::BindingInput {
+                    stratum,
+                    relation: output,
+                    ..
+                } if output == relation => Some(stratum),
+                SortSite::Transformation(_)
+                | SortSite::SeedAdapter { .. }
+                | SortSite::BindingInput { .. }
+                | SortSite::BindingExport { .. } => None,
+            })
+            .max()
+            .unwrap();
+        let choice = LayoutAssignment::default();
+        let targets: Vec<_> = costs
+            .iter()
+            .filter(|cost| {
+                matches!(cost.site,
+                SortSite::BindingInput { stratum: owner, relation: output, .. }
+                if owner == stratum && output == relation)
+            })
+            .map(|cost| (cost.sort_columns, cost.analyze(&choice).unwrap().slots))
+            .collect();
+        assert_eq!(
+            targets,
+            [
+                (SortColumns::All, vec![0, 2, 1]),
+                (SortColumns::All, vec![0, 2, 1]),
+            ]
+        );
     }
 
     // Cases: seed mutability, arranged target slots.
