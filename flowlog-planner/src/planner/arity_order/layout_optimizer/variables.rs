@@ -4,9 +4,9 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
-use super::super::plan::LayoutAssignment;
-use super::super::plan::LayoutLocation;
-use super::super::plan::StepLocation;
+use super::super::layout_plan::LayoutAssignment;
+use super::super::layout_plan::LayoutLocation;
+use super::super::layout_plan::StepLocation;
 use super::super::rewrite::LayoutPermutation;
 use super::plan_index::PlanIndex;
 use crate::planner::PlanError;

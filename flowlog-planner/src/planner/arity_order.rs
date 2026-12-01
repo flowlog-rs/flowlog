@@ -5,7 +5,7 @@
 //! interfaces and content fingerprints consistent.
 
 mod layout_optimizer;
-mod plan;
+mod layout_plan;
 mod rewrite;
 
 use std::collections::BTreeMap;
