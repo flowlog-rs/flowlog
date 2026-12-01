@@ -978,7 +978,7 @@ impl Diagnostic for ParseError {
             ParseError::TupleFieldUnknownType {
                 span, field_type, ..
             } => base.with_labels(primary_only(*span)).with_notes(vec![format!(
-                "either use a built-in primitive or add `.type {field_type} = ...`"
+                "either use a built-in primitive or declare `{field_type}` with a `.type`"
             )]),
 
             ParseError::RecursiveTuple { span, name } => base
