@@ -61,11 +61,12 @@ crate in the workspace.
    force the reader to jump.
 
 7. **Module entries may define their central contract.** A module entry
-   file (`foo.rs` or `foo/mod.rs`) may define its central traits and
-   types alongside submodule declarations and re-exports. Substantial
-   implementations belong in child modules. Prefer `foo.rs` with a
-   `foo/` directory for its children; do not create a separate file solely
-   to hold a small central contract. `lib.rs` remains limited to module
+   file (`foo.rs`) may define its central traits and types alongside
+   submodule declarations and re-exports. Substantial implementations
+   belong in child modules. Name the entry `foo.rs` and put its children
+   in a `foo/` directory, never `foo/mod.rs` (clippy's `mod_module_files`
+   rejects it); do not create a separate file solely to hold a small
+   central contract. `lib.rs` remains limited to module
    declarations and re-exports.
 
 8. **Generated code allows only the lints the user's program causes.**
