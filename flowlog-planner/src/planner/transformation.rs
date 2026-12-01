@@ -11,9 +11,13 @@ use std::sync::Arc;
 use flowlog_common::compute_fp;
 use flowlog_parser::Mutability;
 
+use crate::planner::ArithmeticArgument;
 use crate::planner::CanonicalForm;
 use crate::planner::Collection;
+use crate::planner::Constraints;
+use crate::planner::FactorArgument;
 use crate::planner::PlanError;
+use crate::planner::TransformationArgument;
 use crate::stratifier::aggregate_mutability;
 use crate::stratifier::derived_mutability;
 
@@ -129,9 +133,10 @@ impl fmt::Display for Operation {
 /// The fingerprint of the step doing `operation` on `inputs`, each given
 /// by its fingerprint and the layout the step reads it in, left before
 /// right, through `flow` into a collection laid out as `output`. It is
-/// the one recipe for a step's fingerprint, an info's and a materialized
-/// step's alike, so two steps with equal fingerprints compute the same
-/// collection in the same shape and either can stand for the other.
+/// the recipe shared by infos and materialized steps. Private input adapters
+/// additionally include their consumer; see
+/// [`Transformation::content_fingerprint`].
+/// Equal fingerprints compute the same collection in the same shape.
 #[must_use]
 pub(crate) fn step_fingerprint(
     operation: Operation,
@@ -160,6 +165,14 @@ pub struct Transformation {
     right: Option<Arc<Collection>>,
     output: Arc<Collection>,
     flow: TransformationFlow,
+    /// Identifies the consumer that owns this independently rewritable input.
+    input_consumer: Option<InputConsumer>,
+}
+
+#[derive(Clone, Copy, Hash, Eq, PartialEq, Debug)]
+enum InputConsumer {
+    Binding(u64),
+    Transformation(u64),
 }
 
 // --- Getters ---
@@ -169,6 +182,18 @@ impl Transformation {
     #[must_use]
     pub fn operation(&self) -> Operation {
         self.operation
+    }
+
+    /// Returns `true` for a binding-private input adapter.
+    #[must_use]
+    pub fn is_binding_input(&self) -> bool {
+        matches!(self.input_consumer, Some(InputConsumer::Binding(_)))
+    }
+
+    /// Returns `true` for a consumer-private input adapter.
+    #[must_use]
+    pub fn is_private_input(&self) -> bool {
+        self.input_consumer.is_some()
     }
 
     /// Returns `true` if this transformation reads one collection.
@@ -303,7 +328,78 @@ impl Transformation {
             right: None,
             output,
             flow,
+            input_consumer: None,
         })
+    }
+
+    /// An identity row adapter owned by one relation binding. `consumer`
+    /// identifies that binding within its stratum, so identical
+    /// adapters for different bindings have distinct output fingerprints.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error if the rule result is not held as rows.
+    pub(super) fn binding_input(input: Arc<Collection>, consumer: u64) -> Result<Self, PlanError> {
+        let (keys, _) = input.arity();
+        if keys != 0 {
+            return Err(PlanError::internal(format!(
+                "binding input must hold rows, got {input}"
+            )));
+        }
+        Ok(Self::input_adapter(input, InputConsumer::Binding(consumer)))
+    }
+
+    /// Gives each arranged input its own output before layout selection.
+    /// The returned input views must precede this consumer, whose content
+    /// identity includes their new fingerprints. Maps already express their
+    /// own input conversion and do not need an additional view.
+    #[must_use]
+    pub(super) fn private_arrangement_inputs(&mut self, consumer: u64) -> Vec<Self> {
+        if self.is_map() {
+            return Vec::new();
+        }
+        let mut adapters = Vec::with_capacity(1 + usize::from(self.right.is_some()));
+        let inputs = std::iter::once(&mut self.left)
+            .chain(self.right.as_mut())
+            .enumerate();
+        for (side, input) in inputs {
+            let consumer = InputConsumer::Transformation(compute_fp((consumer, side)));
+            let adapter = Self::input_adapter(Arc::clone(input), consumer);
+            *input = Arc::clone(adapter.output());
+            adapters.push(adapter);
+        }
+        self.output = Arc::new(self.output.renamed(self.content_fingerprint()));
+        adapters
+    }
+
+    fn input_adapter(input: Arc<Collection>, consumer: InputConsumer) -> Self {
+        let (keys, values) = input.arity();
+        let identity = |is_key, width| {
+            (0..width)
+                .map(|index| ArithmeticArgument {
+                    init: FactorArgument::Var(TransformationArgument::KV((is_key, index))),
+                    rest: Vec::new(),
+                })
+                .collect()
+        };
+        let mut adapter = Self {
+            operation: match consumer {
+                InputConsumer::Binding(_) => Operation::RowToRow,
+                InputConsumer::Transformation(_) => Operation::KvToKv,
+            },
+            left: Arc::clone(&input),
+            right: None,
+            output: input,
+            flow: TransformationFlow::KVToKV {
+                key: Arc::new(identity(/* is_key */ true, keys)),
+                value: Arc::new(identity(/* is_key */ false, values)),
+                constraints: Constraints::new(Vec::new(), Vec::new()),
+                compares: Vec::new(),
+            },
+            input_consumer: Some(consumer),
+        };
+        adapter.output = Arc::new(adapter.output.renamed(adapter.content_fingerprint()));
+        adapter
     }
 
     /// Materializes `info` into a transformation. The output collection
@@ -393,6 +489,7 @@ impl Transformation {
             right,
             output,
             flow: info.flow(),
+            input_consumer: None,
         })
     }
 
@@ -409,7 +506,8 @@ impl Transformation {
     }
 
     /// The fingerprint of this step as it stands (see
-    /// [`step_fingerprint`]). The output carries it from materialization
+    /// [`step_fingerprint`]), including its consumer for a private input
+    /// adapter. The output carries it from materialization
     /// on, except while sharing rewrites the step.
     #[must_use]
     pub(crate) fn content_fingerprint(&self) -> u64 {
@@ -417,7 +515,17 @@ impl Transformation {
             .chain(&self.right)
             .map(|input| (input.fingerprint(), input.kv_layout()))
             .collect();
-        step_fingerprint(self.operation, &inputs, &self.flow, self.output.kv_layout())
+        let fingerprint =
+            step_fingerprint(self.operation, &inputs, &self.flow, self.output.kv_layout());
+        match self.input_consumer {
+            Some(InputConsumer::Binding(consumer)) => {
+                compute_fp(("binding_input", consumer, fingerprint))
+            }
+            Some(InputConsumer::Transformation(consumer)) => {
+                compute_fp(("arrangement_input", consumer, fingerprint))
+            }
+            None => fingerprint,
+        }
     }
 
     /// Checks, in debug builds, what `phase` must leave behind in `steps`:
@@ -489,6 +597,7 @@ impl Transformation {
             right: self.right.clone(),
             output: Arc::new(self.output.unkeyed()),
             flow: self.flow.unkeyed(),
+            input_consumer: self.input_consumer,
         }
     }
 
@@ -918,6 +1027,28 @@ mod tests {
             join("s", "t").content_fingerprint(),
             join("s", "a").content_fingerprint()
         );
+    }
+
+    #[test]
+    fn binding_input_fingerprints_distinguish_consumers_and_survive_refresh() {
+        let input = copied("s", &mut HashMap::new());
+        let first = Transformation::binding_input(Arc::clone(&input), 1).unwrap();
+        let second = Transformation::binding_input(Arc::clone(&input), 2).unwrap();
+        let same = Transformation::binding_input(input, 1).unwrap();
+        assert_ne!(first.output().fingerprint(), second.output().fingerprint());
+        assert_eq!(first.output().fingerprint(), same.output().fingerprint());
+        assert_eq!(
+            first.fingerprinted(&HashMap::new()).output().fingerprint(),
+            first.output().fingerprint(),
+        );
+    }
+
+    #[test]
+    fn binding_inputs_reject_arranged_results() {
+        let input = arranged("s", false, &mut HashMap::new());
+        let error = Transformation::binding_input(input, 1).unwrap_err();
+        assert!(matches!(&error, PlanError::Internal(_)));
+        assert!(error.to_string().contains("binding input must hold rows"));
     }
 
     /// A step held as rows no longer stands for the keyed one, which a
