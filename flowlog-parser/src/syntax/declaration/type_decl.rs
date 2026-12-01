@@ -48,19 +48,24 @@ impl TypeDecl {
     }
 
     /// The name of every type this declaration refers to: the parent of
-    /// an alias or subtype, or each field type of a tuple.
+    /// an alias or subtype, each field type of a tuple, or each member of
+    /// a union.
     pub(crate) fn type_names_mut(&mut self) -> impl Iterator<Item = &mut String> {
-        // A declaration has a parent or fields, never both, so one of the
-        // two halves below is always empty.
-        let (parent, fields) = match &mut self.kind {
-            TypeDeclKind::Alias(parent) | TypeDeclKind::Subtype(parent) => (Some(parent), None),
-            TypeDeclKind::Tuple(fields) => (None, Some(fields)),
+        // A declaration has a parent, fields or members, never two of them,
+        // so all but one of the three parts below are empty.
+        let (parent, fields, members) = match &mut self.kind {
+            TypeDeclKind::Alias(parent) | TypeDeclKind::Subtype(parent) => {
+                (Some(parent), None, None)
+            }
+            TypeDeclKind::Tuple(fields) => (None, Some(fields), None),
+            TypeDeclKind::Union(members) => (None, None, Some(members)),
         };
         let field_types = fields
             .into_iter()
             .flatten()
             .map(|(_, field_type)| field_type);
-        parent.into_iter().chain(field_types)
+        let members = members.into_iter().flatten();
+        parent.into_iter().chain(field_types).chain(members)
     }
 }
 
@@ -78,10 +83,20 @@ impl Lexeme for TypeDecl {
             .rule();
         let rhs = children.next_any("RHS type")?;
         // `children()` consumes `rhs` below, so read its text first. It is
-        // the parent's name unless the right side is a tuple.
+        // the parent's name unless the right side is a tuple or a union.
         let rhs_text = rhs.text().trim().to_string();
 
-        let kind = if let Some(tuple_type) = rhs.children().take_if(Rule::tuple_type) {
+        let kind = if rhs.rule() == Rule::union_type {
+            // A union names no one parent, so it must be defined with `=`.
+            if op != Rule::alias_op {
+                return Err(ParseError::UnionSubtypeDecl { span, name });
+            }
+            let members = rhs
+                .children()
+                .map(|member| member.text().trim().to_string())
+                .collect();
+            TypeDeclKind::Union(members)
+        } else if let Some(tuple_type) = rhs.children().take_if(Rule::tuple_type) {
             // A tuple cannot be subtyped, so it must be defined with `=`.
             if op != Rule::alias_op {
                 return Err(ParseError::TupleSubtypeDecl { span, name });
@@ -132,6 +147,8 @@ pub(crate) enum TypeDeclKind {
     Subtype(String),
     /// `.type X = (f0: T0, ...)`, as `(field_name, field_type)` pairs.
     Tuple(Vec<(String, String)>),
+    /// `.type X = A | B`, as its members in source order.
+    Union(Vec<String>),
 }
 
 // =============================================================================
@@ -193,6 +210,10 @@ mod tests {
         )
     }
 
+    fn members(names: &[&str]) -> TypeDeclKind {
+        TypeDeclKind::Union(names.iter().map(|name| name.to_string()).collect())
+    }
+
     // Cases: source, declared name, kind.
     #[rstest]
     #[case::alias(".type Money = number", "Money", TypeDeclKind::Alias("number".to_string()))]
@@ -211,6 +232,18 @@ mod tests {
         "Pair",
         fields(&[("?var", "symbol"), ("?as", "number")])
     )]
+    #[case::union(
+        ".type Place = City | cfg.Town\n  | symbol",
+        "Place",
+        members(&["City", "cfg.Town", "symbol"])
+    )]
+    // A member is read whole, even one that begins as a primitive is
+    // spelled, bare or qualified.
+    #[case::union_members_spelled_like_primitives(
+        ".type U = numberTag | symbol.Kind | int32",
+        "U",
+        members(&["numberTag", "symbol.Kind", "int32"])
+    )]
     fn type_decl_lowers_each_form(
         #[case] source: &str,
         #[case] name: &str,
@@ -228,11 +261,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_union_declared_with_the_subtype_operator_is_rejected() {
+        assert_err!(
+            type_decl(".type Place <: City | Town"),
+            ParseError::UnionSubtypeDecl { name, .. } if name == "Place"
+        );
+    }
+
+    /// A union's members are type names. An inline tuple is no member, so
+    /// the declaration ends at the tuple and the `|` after it does not
+    /// parse.
+    #[test]
+    fn an_inline_tuple_is_no_union_member() {
+        let source = ".type Pair = (a: number) | number";
+        let err = FlowLogParser::parse(Rule::main_grammar, source).unwrap_err();
+        assert!(matches!(err.variant, ErrorVariant::ParsingError { .. }));
+    }
+
     // Cases: source, kind after `!` is appended to each type name.
     #[rstest]
     #[case::alias(".type A = T", TypeDeclKind::Alias("T!".to_string()))]
     #[case::subtype(".type A <: T", TypeDeclKind::Subtype("T!".to_string()))]
     #[case::tuple(".type A = (x: T, y: U)", fields(&[("x", "T!"), ("y", "U!")]))]
+    #[case::union(".type A = T | U", members(&["T!", "U!"]))]
     fn type_names_mut_reaches_every_referenced_type(
         #[case] source: &str,
         #[case] expected: TypeDeclKind,
