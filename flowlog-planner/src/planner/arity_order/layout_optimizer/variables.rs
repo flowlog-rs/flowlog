@@ -8,7 +8,9 @@ use super::super::layout_plan::LayoutAssignment;
 use super::super::layout_plan::LayoutLocation;
 use super::super::layout_plan::StepLocation;
 use super::super::rewrite::LayoutPermutation;
-use super::plan_index::PlanIndex;
+use super::Source;
+use super::calc_cost::CostTerm;
+use super::conversion_cost::SortSite;
 use crate::planner::PlanError;
 use crate::planner::RelationBinding;
 
@@ -38,68 +40,98 @@ struct RegionMember {
 }
 
 #[derive(Debug)]
+struct OutputRegions {
+    arity: (usize, usize),
+    regions: [usize; 2],
+}
+
+#[derive(Debug)]
 pub(super) struct Variables {
     regions: Vec<Region>,
-    outputs: BTreeMap<LayoutLocation, [usize; 2]>,
+    outputs: BTreeMap<LayoutLocation, OutputRegions>,
 }
 
 impl Variables {
     /// Couples equal join-key slots and each binding's contributor rows.
     /// Choice rows are fixed because physical value order selects a winner.
-    pub(super) fn try_new(index: &PlanIndex<'_>) -> Result<Self, PlanError> {
-        let boundaries = index.boundaries();
+    pub(super) fn try_new(costs: &[CostTerm<'_>]) -> Result<Self, PlanError> {
         let mut outputs = BTreeMap::new();
+        for cost in costs {
+            let sources = cost.inputs.iter().chain(std::iter::once(&cost.output));
+            for source in sources {
+                if let Some(output) = source.layout() {
+                    outputs.entry(output).or_insert_with(|| OutputRegions {
+                        arity: source.arity(),
+                        regions: [0; 2],
+                    });
+                }
+            }
+        }
         let mut widths = Vec::new();
-        for &output in &boundaries {
-            let (key, value) = index.arity(output);
-            outputs.insert(output, [widths.len(), widths.len() + 1]);
-            widths.extend([key, value]);
+        for output in outputs.values_mut() {
+            output.regions = [widths.len(), widths.len() + 1];
+            widths.extend([output.arity.0, output.arity.1]);
         }
         let mut parents: Vec<_> = (0..widths.len()).collect();
-        for (location, step) in index.transformations() {
+        for cost in costs {
+            let Source::Transformation { step, .. } = cost.output else {
+                continue;
+            };
             if step.is_unary() {
                 continue;
             }
-            let sources = index.inputs(location);
+            let sources = &cost.inputs;
             if let [Some(left), Some(right)] = [sources[0].layout(), sources[1].layout()] {
-                merge(&mut parents, &widths, outputs[&left][0], outputs[&right][0])?;
+                merge(
+                    &mut parents,
+                    &widths,
+                    outputs[&left].regions[0],
+                    outputs[&right].regions[0],
+                )?;
             }
         }
         let mut fixed = BTreeSet::new();
-        for ((stratum, relation), binding) in index.bindings() {
+        for cost in costs {
+            let Source::BindingCollapse {
+                stratum,
+                relation,
+                binding,
+            } = cost.output
+            else {
+                continue;
+            };
             let collapse = LayoutLocation::BindingCollapse { stratum, relation };
-            let collapse_regions = outputs[&collapse];
+            let collapse_regions = outputs[&collapse].regions;
             if matches!(binding, RelationBinding::Choice { .. }) {
                 fixed.extend(collapse_regions);
             }
-            let skip_seed = usize::from(binding.input_seed().is_some());
-            let contributors = index
-                .binding_inputs(stratum, relation)
-                .iter()
-                .skip(skip_seed);
-            for &source in contributors {
-                let Some(output) = source.layout() else {
-                    continue;
-                };
-                let source_regions = outputs[&output];
-                let arity = index.arity(output);
-                let expected = index.arity(collapse);
-                if arity != expected {
-                    return Err(PlanError::internal(format!(
-                        "binding 0x{relation:016x} requires arity {expected:?}, but \
-                         contributor {output:?} has arity {arity:?}"
-                    )));
-                }
-                let regions = source_regions.into_iter().zip(collapse_regions);
-                for (source, target) in regions {
-                    merge(&mut parents, &widths, source, target)?;
-                }
+            let SortSite::BindingInput { input, .. } = cost.site else {
+                continue;
+            };
+            if input == 0 && binding.input_seed().is_some() {
+                continue;
+            }
+            let Some(output) = cost.inputs[0].layout() else {
+                continue;
+            };
+            let source = &outputs[&output];
+            let expected = outputs[&collapse].arity;
+            if source.arity != expected {
+                return Err(PlanError::internal(format!(
+                    "binding 0x{relation:016x} requires arity {expected:?}, but \
+                     contributor {output:?} has arity {:?}",
+                    source.arity,
+                )));
+            }
+            let regions = source.regions.into_iter().zip(collapse_regions);
+            for (source, target) in regions {
+                merge(&mut parents, &widths, source, target)?;
             }
         }
         let mut regions = Vec::<Region>::new();
         let mut roots = BTreeMap::new();
-        for (&output, members) in &mut outputs {
-            let members = members.iter_mut().enumerate();
+        for (&output, assigned) in &mut outputs {
+            let members = assigned.regions.iter_mut().enumerate();
             for (side, member) in members {
                 let original = *member;
                 let root = root(&parents, original);
@@ -124,7 +156,17 @@ impl Variables {
 
     #[must_use]
     pub(super) fn output(&self, output: LayoutLocation) -> [Variable; 2] {
-        self.outputs[&output].map(Variable::Layout)
+        self.outputs[&output].regions.map(Variable::Layout)
+    }
+
+    #[must_use]
+    pub(super) fn arity(&self, output: LayoutLocation) -> (usize, usize) {
+        self.outputs[&output].arity
+    }
+
+    #[must_use = "consume the iterator to read layout locations"]
+    pub(super) fn locations(&self) -> impl Iterator<Item = LayoutLocation> + '_ {
+        self.outputs.keys().copied()
     }
 
     #[must_use]
@@ -138,21 +180,16 @@ impl Variables {
             .collect()
     }
 
-    /// Returns the movable whole-row region of an unkeyed output.
+    /// Returns the whole-row region of an unkeyed output.
     #[must_use]
-    pub(super) fn row(&self, index: &PlanIndex<'_>, output: LayoutLocation) -> Option<usize> {
-        (index.arity(output).0 == 0).then_some(self.outputs[&output][1])
+    pub(super) fn row(&self, output: LayoutLocation) -> Option<usize> {
+        (self.arity(output).0 == 0).then_some(self.outputs[&output].regions[1])
     }
 
     #[must_use]
-    pub(super) fn order(
-        &self,
-        index: &PlanIndex<'_>,
-        choice: &LayoutAssignment,
-        region: usize,
-    ) -> Vec<usize> {
+    pub(super) fn order(&self, choice: &LayoutAssignment, region: usize) -> Vec<usize> {
         let RegionMember { output, key } = self.regions[region].members[0];
-        let layout = choice.layout(output, index.arity(output));
+        let layout = choice.layout(output, self.arity(output));
         if key {
             layout.key().to_vec()
         } else {
@@ -163,7 +200,6 @@ impl Variables {
     /// Applies a valid region permutation to all its coupled native outputs.
     pub(super) fn set_order(
         &self,
-        index: &PlanIndex<'_>,
         choice: &mut LayoutAssignment,
         region: usize,
         order: &[usize],
@@ -177,7 +213,7 @@ impl Variables {
             )));
         }
         for &RegionMember { output, key } in &self.regions[region].members {
-            let arity = index.arity(output);
+            let arity = self.arity(output);
             let current = choice.layout(output, arity);
             let layout = if key {
                 LayoutPermutation::try_new(order.to_vec(), current.value().to_vec())?
@@ -196,14 +232,13 @@ impl Variables {
     /// Preserves unmentioned columns after the requested original columns.
     pub(super) fn align(
         &self,
-        index: &PlanIndex<'_>,
         choice: &mut LayoutAssignment,
         region: usize,
         requested: &[Column],
     ) -> Result<(), PlanError> {
         let mut ranks = BTreeMap::new();
         for &RegionMember { output, key } in &self.regions[region].members {
-            let key_width = index.arity(output).0;
+            let key_width = self.arity(output).0;
             let columns = requested.iter().enumerate();
             for (rank, column) in columns {
                 if column.output != output {
@@ -219,9 +254,9 @@ impl Variables {
                 }
             }
         }
-        let mut order = self.order(index, choice, region);
+        let mut order = self.order(choice, region);
         order.sort_by_key(|slot| ranks.get(slot).copied().unwrap_or(usize::MAX));
-        self.set_order(index, choice, region, &order)
+        self.set_order(choice, region, &order)
     }
 }
 
@@ -257,6 +292,7 @@ mod tests {
 
     use super::*;
     use crate::planner::Operation;
+    use crate::planner::arity_order::layout_optimizer::calc_cost::prepare_costs;
     use crate::test_harness::program_planner;
 
     #[test]
@@ -275,17 +311,17 @@ mod tests {
             })
             .into_iter()
             .collect();
-        let index = PlanIndex::try_new(plan.strata(), &inputs).unwrap();
-        let variables = Variables::try_new(&index).unwrap();
-        let (join, _) = index
-            .transformations()
-            .find(|(_, step)| {
-                matches!(step.operation(), Operation::JoinToRow | Operation::JoinToKv)
+        let costs = prepare_costs(plan.strata(), &inputs).unwrap();
+        let variables = Variables::try_new(&costs).unwrap();
+        let join = costs
+            .iter()
+            .find(|cost| {
+                matches!(cost.output, Source::Transformation { step, .. }
+                    if matches!(step.operation(), Operation::JoinToRow | Operation::JoinToKv))
             })
             .unwrap();
-        let inputs = index.inputs(join);
-        let left = inputs[0].layout().unwrap();
-        let right = inputs[1].layout().unwrap();
+        let left = join.inputs[0].layout().unwrap();
+        let right = join.inputs[1].layout().unwrap();
         let [left_key, left_value] = variables.output(left);
         let [right_key, right_value] = variables.output(right);
         assert_eq!(left_key, right_key);
@@ -294,11 +330,9 @@ mod tests {
             unreachable!()
         };
         let mut choice = LayoutAssignment::default();
-        variables
-            .set_order(&index, &mut choice, region, &[1, 0])
-            .unwrap();
-        assert_eq!(choice.layout(left, index.arity(left)).key(), [1, 0]);
-        assert_eq!(choice.layout(right, index.arity(right)).key(), [1, 0]);
+        variables.set_order(&mut choice, region, &[1, 0]).unwrap();
+        assert_eq!(choice.layout(left, variables.arity(left)).key(), [1, 0]);
+        assert_eq!(choice.layout(right, variables.arity(right)).key(), [1, 0]);
     }
 
     #[test]
@@ -317,15 +351,26 @@ mod tests {
             })
             .into_iter()
             .collect();
-        let index = PlanIndex::try_new(plan.strata(), &inputs).unwrap();
-        let variables = Variables::try_new(&index).unwrap();
-        let bindings: Vec<_> = index
-            .bindings()
-            .map(|((stratum, relation), binding)| {
-                (
+        let costs = prepare_costs(plan.strata(), &inputs).unwrap();
+        let variables = Variables::try_new(&costs).unwrap();
+        let bindings: Vec<_> = costs
+            .iter()
+            .filter_map(|cost| {
+                if !matches!(cost.site, SortSite::BindingInput { .. }) {
+                    return None;
+                }
+                let Source::BindingCollapse {
+                    stratum,
+                    relation,
+                    binding,
+                } = cost.output
+                else {
+                    return None;
+                };
+                Some((
                     LayoutLocation::BindingCollapse { stratum, relation },
                     binding.input_contributors()[0].fingerprint(),
-                )
+                ))
             })
             .collect();
         assert_eq!(bindings.len(), 2);
