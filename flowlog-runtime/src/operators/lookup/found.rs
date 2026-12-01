@@ -41,11 +41,11 @@ use crate::diff::Weight;
 // once stalls the rest of the dataflow and queues all of its output
 // before anything downstream runs. The million-unit scale follows
 // Differential's join budget per input, but counts rows and matches here,
-// not output records. A row finishes before yielding, and with the values
-// outer so does every row of its key, as a key does in Differential's
-// join; reading values and running the output iterator can exceed the
-// budget. Tests use eight units to exercise resumption with small,
-// explicit expectations.
+// not output records. A row finishes before yielding, with every value it
+// matches, or with the values outer a value does, with every row of its
+// key; Differential's join finishes the whole key. Reading values and
+// running the output iterator can exceed the budget. Tests use eight
+// units to exercise resumption with small, explicit expectations.
 const FUEL: usize = if cfg!(test) { 8 } else { 1_000_000 };
 
 /// The outer loop of a [`lookup`]'s answer to a key: over the key's rows,
@@ -85,7 +85,7 @@ pub enum Outer {
 // - Each key's values are read once per run of rows with that key, where
 //   `half_join` reads them for each row, and `Outer` may emit the run
 //   value by value, where `half_join` emits row by row.
-// - Yielding uses `FUEL` at row boundaries, or at run boundaries with
+// - Yielding uses `FUEL` at row boundaries, or at value boundaries with
 //   the values outer. The upstream driver accepts a time/output-count
 //   yield function at container boundaries, but its default wrapper
 //   disables yielding.
@@ -235,14 +235,22 @@ where
                                     }
                                 }
                                 Outer::Values => {
-                                    for (value, sum) in &matches {
+                                    // A value costs a unit per row it answers, and
+                                    // each row a unit once the run is done, as with
+                                    // the rows outer.
+                                    for (value, sum) in &matches[group.values_answered..] {
+                                        if fuel == 0 {
+                                            break 'answer;
+                                        }
                                         for ((_, data), weight) in run {
                                             answer(data, *value, weight, sum);
                                         }
+                                        group.values_answered += 1;
+                                        fuel = fuel.saturating_sub(run.len());
                                     }
                                     group.answered += run.len();
-                                    let cost = run.len() * (1 + matches.len());
-                                    fuel = fuel.saturating_sub(cost);
+                                    group.values_answered = 0;
+                                    fuel = fuel.saturating_sub(run.len());
                                 }
                             }
                         }
@@ -322,6 +330,11 @@ struct Group<T: Timestamp, K, D, R> {
     rows: Vec<((K, D), R)>,
     /// How many rows, from the front, are answered.
     answered: usize,
+    /// With the values outer, how many values of the first unanswered
+    /// run are answered, for each of its rows. A resumed run reads the
+    /// same values in the same order: no update still to come is visible
+    /// to a ready group, and compaction holds back to its time.
+    values_answered: usize,
 }
 
 /// The rows not yet answered: groups waiting for the arrangement, one per
@@ -357,6 +370,7 @@ impl<T: Timestamp, K: Ord, D: Ord, R: Semigroup> Pending<T, K, D, R> {
                         capability,
                         rows: Vec::new(),
                         answered: 0,
+                        values_answered: 0,
                     });
                     self.waiting.len() - 1
                 }
@@ -896,6 +910,73 @@ mod tests {
                 ((1, 7, 1), 1, 1),
             ]
         );
+    }
+
+    /// A key whose answers outrun the fuel yields among them, between one
+    /// row or value and the next, and resumes in the order `outer` says.
+    // Cases: outer.
+    #[rstest]
+    #[case(Outer::Rows)]
+    #[case(Outer::Values)]
+    fn a_key_beyond_the_fuel_yields_within_its_answers(#[case] outer: Outer) {
+        let (done, yielded, output) = timely::execute_directly(move |worker| {
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let calls = Rc::new(Cell::new(0));
+            let probe = Handle::new();
+            let (mut rows, mut values) = worker.dataflow::<Epoch, _, _>(|scope| {
+                let (rows, rows_stream) = scope.new_collection::<(u64, u64), diff::Mutable>();
+                let (values, values_stream) = scope.new_collection::<(u64, u64), diff::Mutable>();
+                let seen = Rc::clone(&seen);
+                let calls = Rc::clone(&calls);
+                lookup(
+                    rows_stream,
+                    arrange(values_stream, "Values"),
+                    "Lookup",
+                    New,
+                    outer,
+                    move |_, &data, &value| {
+                        calls.set(calls.get() + 1);
+                        Some((data, value))
+                    },
+                )
+                .inspect(move |(answer, ..)| seen.borrow_mut().push(*answer))
+                .probe_with(&probe);
+                (rows, values)
+            });
+            // Sixteen answers to one key at one time: a row costs five
+            // units and a value four, so the test budget of eight runs out
+            // within the key.
+            for value in 100..104 {
+                values.update((10, value), 1);
+            }
+            for data in 0..4 {
+                rows.update((10, data), 1);
+            }
+            rows.close();
+            values.close();
+            let mut yielded = false;
+            let done = (0..1_000).any(|_| {
+                worker.step();
+                yielded |= (1..16).contains(&calls.get());
+                probe.done()
+            });
+            (done, yielded, seen.take())
+        });
+        assert!(done, "lookup did not finish within 1,000 scheduler steps");
+        assert!(
+            yielded,
+            "the key's answers ran without returning control to the worker"
+        );
+        let expected: Vec<(u64, u64)> = match outer {
+            Outer::Rows => (0..4)
+                .flat_map(|data| (100..104).map(move |value| (data, value)))
+                .collect(),
+            Outer::Values => (100..104)
+                .flat_map(|value| (0..4).map(move |data| (data, value)))
+                .collect(),
+        };
+        // As the operator emits it, across its activations.
+        assert_eq!(output, expected);
     }
 
     /// Deterministic pseudo-random edges among `nodes` nodes.
