@@ -1,5 +1,5 @@
-//! Local conversion costs over native plan objects. Each cost
-//! holds its direct inputs; evaluation does not traverse producer chains.
+//! Layout constraints, direct alignment search, and local conversion costs.
+//! Costs hold their direct inputs without traversing producer chains.
 
 use super::layout_plan::LayoutLocation;
 use super::layout_plan::StepLocation;
