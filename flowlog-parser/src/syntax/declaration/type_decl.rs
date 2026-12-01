@@ -51,15 +51,21 @@ impl TypeDecl {
     /// an alias or subtype, each field type of a tuple, or each member of
     /// a union.
     pub(crate) fn type_names_mut(&mut self) -> impl Iterator<Item = &mut String> {
-        let names: Vec<&mut String> = match &mut self.kind {
-            TypeDeclKind::Alias(parent) | TypeDeclKind::Subtype(parent) => vec![parent],
-            TypeDeclKind::Tuple(fields) => fields
-                .iter_mut()
-                .map(|(_, field_type)| field_type)
-                .collect(),
-            TypeDeclKind::Union(members) => members.iter_mut().collect(),
+        // A declaration has a parent, fields or members, never two of them,
+        // so all but one of the three parts below are empty.
+        let (parent, fields, members) = match &mut self.kind {
+            TypeDeclKind::Alias(parent) | TypeDeclKind::Subtype(parent) => {
+                (Some(parent), None, None)
+            }
+            TypeDeclKind::Tuple(fields) => (None, Some(fields), None),
+            TypeDeclKind::Union(members) => (None, None, Some(members)),
         };
-        names.into_iter()
+        let field_types = fields
+            .into_iter()
+            .flatten()
+            .map(|(_, field_type)| field_type);
+        let members = members.into_iter().flatten();
+        parent.into_iter().chain(field_types).chain(members)
     }
 }
 

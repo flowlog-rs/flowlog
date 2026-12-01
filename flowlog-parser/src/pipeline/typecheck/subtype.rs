@@ -241,7 +241,7 @@ fn bind_var(
             let span = if &met == bound { *bound_span } else { span };
             (met, span)
         }
-        None => (env.registry.held(&col_id).to_vec(), span),
+        None => (env.registry.held(col_id), span),
     };
     bindings.insert(var.clone(), binding);
     Ok(())
@@ -278,7 +278,7 @@ fn meet_var(
     env: &SubtypeEnv,
 ) -> Result<Vec<TypeId>, ParseError> {
     let reg = env.registry;
-    let met = reg.meet(bound, reg.held(&col_id));
+    let met = reg.meet(bound, &reg.held(col_id));
     if met.is_empty() {
         return Err(ParseError::SubtypeMismatch {
             var: var.clone(),
@@ -370,8 +370,8 @@ fn head_mismatch(
 /// may be, widens into `expected_id`.
 #[must_use]
 fn widens(held: &[TypeId], expected_id: TypeId, env: &SubtypeEnv) -> bool {
-    let mut held = held.iter();
-    held.all(|&id| env.registry.is_widening(id, expected_id))
+    held.iter()
+        .all(|&id| env.registry.is_widening(id, expected_id))
 }
 
 // =============================================================================
@@ -394,7 +394,7 @@ fn infer_expr(
     let reg = env.registry;
     Ok(match expr.init() {
         Factor::Var(var) => bindings.get(var).map(|(held, _)| held.clone()),
-        Factor::Cast(cast) => Some(reg.held(&cast.target()?.id()).to_vec()),
+        Factor::Cast(cast) => Some(reg.held(cast.target()?.id())),
         // A projection carries the declared identity of the indexed field:
         // resolve the base tuple's type, which is no union and so the one
         // type the tuple may be, then read its field's `TypeId`.
@@ -402,7 +402,7 @@ fn infer_expr(
             Some([tuple_id]) => reg
                 .tuple_field_ids(*tuple_id)
                 .and_then(|field_ids| field_ids.get(*index))
-                .map(|field_id| reg.held(field_id).to_vec()),
+                .map(|&field_id| reg.held(field_id)),
             Some(_) | None => None,
         },
         // A tuple construct has no single identity (validated field-wise by

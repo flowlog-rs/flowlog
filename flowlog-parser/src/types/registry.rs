@@ -9,7 +9,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::iter;
-use std::slice;
 
 use flowlog_common::MAX_ROW_WIDTH;
 use flowlog_common::Span;
@@ -243,8 +242,8 @@ impl TypeRegistry {
         // repeat constant: a union over wide unions holds many scalars.
         let mut seen = HashSet::new();
         let mut held = Vec::with_capacity(member_ids.len());
-        for member_id in &member_ids {
-            for &scalar in self.held(member_id) {
+        for &member_id in &member_ids {
+            for scalar in self.held(member_id) {
                 if seen.insert(scalar) {
                     held.push(scalar);
                 }
@@ -384,22 +383,26 @@ impl TypeRegistry {
         if sub == sup {
             return true;
         }
-        let targets = self.held(&sup);
-        self.held(&sub).iter().all(|&scalar| {
-            // `scalar` and each type it refines, in turn. No union is among
-            // them: a subtype's parent is never one.
-            let mut refined = iter::successors(Some(scalar), |&id| self.types[id.0].parent);
-            refined.any(|id| targets.contains(&id))
-        })
+        let targets = self.held(sup);
+        let covers = |scalar: TypeId| targets.iter().any(|&target| self.refines(scalar, target));
+        self.held(sub).into_iter().all(covers)
+    }
+
+    /// Returns `true` if the scalar type `sub` is the scalar type `sup`, or
+    /// refines it through a chain of subtype declarations.
+    #[must_use]
+    fn refines(&self, sub: TypeId, sup: TypeId) -> bool {
+        // `sub` and each type it refines, in turn. No union is among them:
+        // a subtype's parent is never one.
+        let mut refined = iter::successors(Some(sub), |&id| self.types[id.0].parent);
+        refined.any(|id| id == sup)
     }
 
     /// The scalar types `id` holds: a union's, and for any other type `id`
     /// alone.
     #[must_use]
-    pub(crate) fn held<'a>(&'a self, id: &'a TypeId) -> &'a [TypeId] {
-        self.unions
-            .get(id)
-            .map_or_else(|| slice::from_ref(id), Vec::as_slice)
+    pub(crate) fn held(&self, id: TypeId) -> Vec<TypeId> {
+        self.unions.get(&id).cloned().unwrap_or_else(|| vec![id])
     }
 
     /// Returns the meet of `left` and `right`, each the scalar types a
@@ -410,12 +413,12 @@ impl TypeRegistry {
     /// subtypes, and types with different primitive roots.
     #[must_use]
     pub(crate) fn meet(&self, left: &[TypeId], right: &[TypeId]) -> Vec<TypeId> {
-        let mut shared = Vec::new();
+        let mut shared: Vec<TypeId> = Vec::new();
         for &left_id in left {
             for &right_id in right {
-                let lower = if self.is_widening(left_id, right_id) {
+                let lower = if self.refines(left_id, right_id) {
                     left_id
-                } else if self.is_widening(right_id, left_id) {
+                } else if self.refines(right_id, left_id) {
                     right_id
                 } else {
                     continue;
@@ -435,7 +438,7 @@ impl TypeRegistry {
     fn uncovered(&self, held: &[TypeId]) -> Vec<TypeId> {
         let covered = |id: TypeId| {
             let mut others = held.iter().filter(|&&other| other != id);
-            others.any(|&other| self.is_widening(id, other))
+            others.any(|&other| self.refines(id, other))
         };
         let uncovered = held.iter().copied().filter(|&id| !covered(id));
         uncovered.collect()
@@ -456,13 +459,16 @@ impl TypeRegistry {
         if let [id] = held {
             return self.name_of(*id).to_string();
         }
-        let holds_these = |union: &Vec<TypeId>| {
+        let holds_these = |union: &[TypeId]| {
             union.len() == held.len() && held.iter().all(|id| union.contains(id))
         };
         // In declaration order, as a map's own order would change the name
         // from run to run.
         let mut ids = (0..self.types.len()).map(TypeId);
-        let union = ids.find(|id| self.unions.get(id).is_some_and(holds_these));
+        let union = ids.find(|id| {
+            let union = self.unions.get(id);
+            union.is_some_and(|union| holds_these(union))
+        });
         match union {
             Some(id) => self.name_of(id).to_string(),
             None => {
@@ -572,11 +578,11 @@ mod tests {
         assert_eq!(r.root_primitive(a), DataType::Int32);
     }
 
-    /// The names of the scalar types in the meet of what `a` and `b` hold,
-    /// sorted.
-    fn meet(r: &TypeRegistry, a: TypeId, b: TypeId) -> Vec<&str> {
-        let met = r.meet(r.held(&a), r.held(&b));
-        let mut names: Vec<&str> = met.iter().map(|&id| r.name_of(id)).collect();
+    /// The names of the scalar types in the meet of what `left` and `right`
+    /// hold, sorted.
+    fn meet(registry: &TypeRegistry, left: TypeId, right: TypeId) -> Vec<&str> {
+        let met = registry.meet(&registry.held(left), &registry.held(right));
+        let mut names: Vec<&str> = met.iter().map(|&id| registry.name_of(id)).collect();
         names.sort_unstable();
         names
     }
@@ -782,6 +788,27 @@ mod tests {
         assert!(r.is_widening(top, other_top));
         assert!(!r.is_widening(top, other));
         assert!(!r.is_widening(other, top));
+    }
+
+    /// A union holds its members' scalar types, flattened through a member
+    /// that is a union, and none that refines another: `B` and `C` refine
+    /// `A`, so a union of the three holds `A` alone.
+    // Cases: the union's members, the scalar types it holds.
+    #[rstest]
+    #[case::scalar_members(&["B", "D"], &["b", "d"])]
+    #[case::a_union_member(&["BC", "E"], &["b", "c", "e"])]
+    #[case::a_type_listed_twice(&["B", "BC"], &["b", "c"])]
+    #[case::members_another_covers(&["B", "A", "C"], &["a"])]
+    fn a_union_holds_the_scalar_types_none_of_which_refines_another(
+        #[case] members: &[&str],
+        #[case] expected: &[&str],
+    ) {
+        let mut r = unions();
+        let members: Vec<String> = members.iter().map(ToString::to_string).collect();
+        let union = r.register_union("U", &members, Span::DUMMY).unwrap();
+        let held = r.held(union);
+        let names: Vec<&str> = held.iter().map(|&id| r.name_of(id)).collect();
+        assert_eq!(names, expected);
     }
 
     /// The meet of two types is every scalar type a value of both may be,
