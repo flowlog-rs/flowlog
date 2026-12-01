@@ -440,11 +440,14 @@ mod tests {
             .into_iter()
             .collect();
         let costs = prepare_costs(plan.strata(), &inputs).unwrap();
-        let join_buffers = costs.iter().filter(|cost| {
-            matches!(cost.output, Source::Transformation { step, .. }
-                if step.operation() == Operation::JoinToRow)
-        });
-        assert_eq!(join_buffers.count(), 1);
+        let join_buffers: Vec<_> = costs
+            .iter()
+            .filter(|cost| {
+                matches!(cost.output, Source::Transformation { step, .. }
+                    if step.operation() == Operation::JoinToRow)
+            })
+            .collect();
+        assert_eq!(join_buffers.len(), 1);
         let bindings: Vec<_> = costs
             .iter()
             .filter(|cost| matches!(cost.site, SortSite::BindingInput { .. }))
@@ -475,6 +478,10 @@ mod tests {
         let mut choice = LayoutAssignment::default();
         let permutation = LayoutPermutation::try_new(vec![], order).unwrap();
         choice.layouts.insert(output, permutation.clone());
+        choice.layouts.insert(
+            join_buffers[0].output.layout().unwrap(),
+            permutation.clone(),
+        );
         choice
             .layouts
             .insert(p.inputs[0].layout().unwrap(), permutation);
@@ -490,9 +497,23 @@ mod tests {
             .unwrap();
         assert_eq!(evaluator.score(std::slice::from_ref(q), &choice), Some(0));
         let Source::Transformation {
+            location: adapter, ..
+        } = q.inputs[0]
+        else {
+            panic!("Q has a private binding input map");
+        };
+        let adapter = costs
+            .iter()
+            .find(|cost| cost.site == SortSite::Transformation(adapter))
+            .unwrap();
+        assert_eq!(
+            evaluator.score(std::slice::from_ref(adapter), &choice),
+            Some(0)
+        );
+        let Source::Transformation {
             location: projection,
             ..
-        } = q.inputs[0]
+        } = adapter.inputs[0]
         else {
             panic!("Q projects the shared join output");
         };
@@ -517,9 +538,10 @@ mod tests {
         let relation = compute_fp("r");
         let inputs = BTreeMap::from([(relation, plan.input_layout(relation).unwrap().to_vec())]);
         let costs = prepare_costs(plan.strata(), &inputs).unwrap();
-        let projections = costs
-            .iter()
-            .filter(|cost| matches!(cost.site, SortSite::Transformation(_)));
+        let projections = costs.iter().filter(|cost| {
+            matches!(cost.output, Source::Transformation { step, .. }
+                if !step.is_private_input())
+        });
         assert_eq!(projections.count(), 1);
         let binding_inputs: Vec<_> = costs
             .iter()
