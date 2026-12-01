@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use flowlog_common::SECTION_BAR;
 use flowlog_common::SUBSECTION_BAR;
+use flowlog_common::compute_fp;
 use flowlog_parser::Atom;
 use flowlog_parser::FlowLogRule;
 use flowlog_parser::Mutability;
@@ -233,6 +234,18 @@ impl StratumPlanner {
                 plan_graph.insert_rule(rule.to_string(), plan);
             }
         });
+
+        // Keep a binding's input layout independent of every shared producer.
+        // Insert these boundaries after sharing so equal identity maps stay
+        // distinct; codegen aliases them until their layouts actually differ.
+        for (&relation, contributors) in &mut rule_head_outputs {
+            let consumer = compute_fp((stratified.rule_ids(), relation));
+            for contributor in contributors {
+                let adapter = Transformation::binding_input(Arc::clone(contributor), consumer)?;
+                *contributor = Arc::clone(adapter.output());
+                stratum_planner.transformations.push(adapter);
+            }
+        }
 
         // Phase 7 classifies each transformation by where it runs and builds
         // the recursion's metadata.
@@ -932,14 +945,14 @@ mod tests {
         };
         let head = stratum
             .non_recursive_transformations()
-            .last()
+            .find(|step| !step.is_unary())
             .expect("the rule derives its head");
 
         assert_eq!(head.profile_operation_name(), "AntiJoin");
     }
 
     #[test]
-    fn binding_contributors_are_the_producing_heads_themselves() {
+    fn binding_contributors_are_their_input_adapters_outputs() {
         let plan = program_planner(
             ".decl A(a:symbol,b:int32,c:int64)\n.input A\n\
              .decl B(a:symbol,b:int32,c:int64)\n.input B\n\
@@ -953,27 +966,58 @@ mod tests {
             let head = stratum
                 .non_recursive_transformations()
                 .find(|step| step.output().fingerprint() == contributor.fingerprint())
-                .expect("each contributor is a head of this stratum");
+                .expect("each contributor has an input adapter in this stratum");
             assert!(Arc::ptr_eq(contributor, head.output()));
         }
     }
 
     #[test]
-    fn shared_rule_results_are_referenced_directly_by_each_binding() {
+    fn shared_rule_results_keep_independent_binding_input_maps() {
         let plan = program_planner(
             ".decl A(a:int32,b:int32)\n.input A\n\
              .decl Out(a:int32,b:int32)\n.output Out\n\
              .decl Other(a:int32,b:int32)\n.output Other\n\
              Out(b,a) :- A(a,b).\nOther(b,a) :- A(a,b).\n",
         );
-        let bindings = plan.strata()[0].relation_bindings();
+        let stratum = &plan.strata()[0];
+        let bindings = stratum.relation_bindings();
         let [out] = bindings[&compute_fp("out")].input_contributors() else {
             panic!("Out has one head");
         };
         let [other] = bindings[&compute_fp("other")].input_contributors() else {
             panic!("Other has one head");
         };
-        assert!(Arc::ptr_eq(out, other));
+        assert_ne!(out.fingerprint(), other.fingerprint());
+        let adapters = [out, other].map(|contributor| {
+            stratum
+                .non_recursive_transformations()
+                .find(|step| step.output().fingerprint() == contributor.fingerprint())
+                .unwrap()
+        });
+        assert!(Arc::ptr_eq(
+            adapters[0].unary_input(),
+            adapters[1].unary_input(),
+        ));
+        for adapter in adapters {
+            assert_eq!(adapter.operation(), crate::planner::Operation::RowToRow);
+            assert_eq!(
+                adapter
+                    .flow()
+                    .value()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>(),
+                ["V0", "V1"],
+            );
+            assert_eq!(
+                adapter.output().canonical(),
+                adapter.unary_input().canonical()
+            );
+            assert_eq!(
+                adapter.output().fingerprint(),
+                adapter.content_fingerprint()
+            );
+        }
     }
 
     #[test]
@@ -1180,13 +1224,13 @@ mod tests {
     // Cases: program, stratum, static steps, static relations, non-static
     // steps, non-static relations.
     #[rstest]
-    #[case::rules_of_both_kinds(RULES_OF_BOTH_KINDS, 0, 1, &["path"], 1, &["hop"])]
+    #[case::rules_of_both_kinds(RULES_OF_BOTH_KINDS, 0, 2, &["path"], 2, &["hop"])]
     #[case::static_step_of_a_non_static_rule(
         STATIC_STEP_OF_A_NON_STATIC_RULE,
         0,
         1,
         &[],
-        2,
+        3,
         &["hop"]
     )]
     #[case::non_static_loop(NON_STATIC_LOOP, 1, 1, &[], 0, &["reach"])]

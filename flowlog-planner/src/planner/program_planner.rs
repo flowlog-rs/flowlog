@@ -77,7 +77,12 @@ impl ProgramPlanner {
                 })?;
                 bound_relations.insert(relation, mutability);
             }
-            preludes.extend(planned.non_recursive_transformations().cloned());
+            preludes.extend(
+                planned
+                    .non_recursive_transformations()
+                    .filter(|step| !step.is_binding_input())
+                    .cloned(),
+            );
             strata.push(planned);
         }
 
@@ -232,7 +237,10 @@ mod tests {
         // No prelude collection is computed by two strata.
         let mut owner: HashMap<u64, usize> = HashMap::new();
         for (idx, stratum) in pp.strata().iter().enumerate() {
-            for t in stratum.non_recursive_transformations() {
+            let shared = stratum
+                .non_recursive_transformations()
+                .filter(|step| !step.is_binding_input());
+            for t in shared {
                 let fp = t.output().fingerprint();
                 if let Some(prev) = owner.insert(fp, idx) {
                     panic!("fp 0x{fp:016x} survives in both stratum {prev} and stratum {idx}");
@@ -341,7 +349,7 @@ mod tests {
         assert!(!tail.is_recursive());
         let arrangements = tail
             .non_recursive_transformations()
-            .filter(|tx| tx.is_unary())
+            .filter(|tx| tx.need_arrange())
             .count();
         assert_eq!(
             arrangements, 2,

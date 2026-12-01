@@ -608,7 +608,7 @@ mod tests {
         let stmts = codegen.gen_binding_export(&binding, &mut None).unwrap();
         let expected = quote! {
             let rel_1_s = ::flowlog_runtime::operators::map(
-                t_6418852543848822435.clone(),
+                t_4230847014191995514.clone(),
                 "Map: S",
                 |(x0, x1): (i32, i64), t, d| { std::iter::once(((x1, x0), t, d)) },
             );
@@ -653,7 +653,7 @@ mod tests {
         let stmts = codegen.gen_binding_export(&binding, &mut None).unwrap();
         let expected = quote! {
             let t_5630250810448206133 = ::flowlog_runtime::operators::map(
-                t_7302686537893854793.clone(),
+                t_3868498899441384700.clone(),
                 "Map: t_5630250810448206133",
                 |(x0, x1): (i32, i64), t, d| { std::iter::once((((x0,), (x1,)), t, d)) },
             );
