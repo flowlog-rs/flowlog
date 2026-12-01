@@ -982,6 +982,7 @@ mod tests {
                 .non_recursive_transformations()
                 .find(|step| step.output().fingerprint() == contributor.fingerprint())
                 .expect("each contributor has an input adapter in this stratum");
+            assert!(head.is_binding_input(), "{head}");
             assert!(Arc::ptr_eq(contributor, head.output()));
         }
     }
