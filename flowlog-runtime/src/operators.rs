@@ -31,6 +31,7 @@ pub use lattice::lattice;
 pub use lattice::lattice_leave;
 pub use lookup::New;
 pub use lookup::Old;
+pub use lookup::Outer;
 pub use lookup::Version;
 pub use lookup::lookup;
 pub use map::filter;
