@@ -612,9 +612,9 @@ pub enum ParseError {
         found: usize,
     },
 
-    /// A variable its atoms so far bind as `first_ty`, the last of them at
-    /// `first_span`, fills a column of `later_ty` at `later_span`, and no
-    /// value is both: sibling subtypes, or unions that share no type.
+    /// A variable bound as `first_ty` at `first_span` is used as `later_ty` at
+    /// `later_span`, but the types have no value in common: sibling subtypes
+    /// or unions that share no type.
     #[error(
         "variable `{var}` is bound as `{first_ty}` but used as `{later_ty}` (no common subtype)"
     )]
