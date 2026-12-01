@@ -1,6 +1,7 @@
 //! Lowers a checked program by stripping its `as()` casts. A cast converts
-//! nothing at run time: it only tells the subtype pass which type a value
-//! is taken as, so once that pass has approved a program, later stages see
+//! nothing at run time: it only tells the type checker which type a value
+//! is taken as, a literal's width in the primitive pass and a declared type
+//! in the subtype pass. Once both have approved a program, later stages see
 //! no cast.
 
 use std::mem;
