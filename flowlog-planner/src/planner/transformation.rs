@@ -180,7 +180,7 @@ impl Transformation {
 
     /// Returns `true` for a binding-private input adapter.
     #[must_use]
-    pub(super) fn is_binding_input(&self) -> bool {
+    pub fn is_binding_input(&self) -> bool {
         self.binding_consumer.is_some()
     }
 
