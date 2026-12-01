@@ -136,6 +136,10 @@ mod tests {
         "plain(strlen(to_string(x))) :- Plain(x)."
     )]
     #[case::tuple_field("Pairs((as(x, number), x)) :- Plain(x).", "pairs((x, x)) :- Plain(x).")]
+    #[case::tuple_projection(
+        "Plain(a) :- Pairs(p), q = as(p, Pair), q = (a, b).",
+        "plain((p).0) :- Pairs(p)."
+    )]
     #[case::aggregate(
         "Plain(m) :- m = max as(x, UserId) : { Plain(x), as(x, UserId) > 0 }.",
         "plain(@agg_0) :- @agg_0 = max x : { Plain(x), x > 0 }."

@@ -232,14 +232,14 @@ fn bind_var(
     env: &SubtypeEnv,
     bindings: &mut Bindings,
 ) -> Result<(), ParseError> {
-    let binding = match bindings.get(var) {
-        Some(&(bound_id, bound_span)) => {
-            let meet = meet_var(var, (bound_id, bound_span), col_id, span, env)?;
-            (meet, bound_span)
+    match bindings.get_mut(var) {
+        Some((bound_id, bound_span)) => {
+            *bound_id = meet_var(var, (*bound_id, *bound_span), col_id, span, env)?;
         }
-        None => (col_id, span),
-    };
-    bindings.insert(var.clone(), binding);
+        None => {
+            bindings.insert(var.clone(), (col_id, span));
+        }
+    }
     Ok(())
 }
 
