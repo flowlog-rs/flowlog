@@ -655,7 +655,7 @@ fn body_mutability(
 /// Returns where `rule` uses `value` outside the places it may go: column
 /// `read_column` of body predicate `read_at`, which reads it, column
 /// `head_lattice` of the head, and a comparison. The use is the head, or
-/// the first atom, aggregate, or assignment of the body.
+/// the first atom, aggregate, or assignment for a negated atom of the body.
 #[must_use]
 fn lattice_value_use(
     rule: &FlowLogRule,
@@ -684,13 +684,15 @@ fn lattice_value_use(
                     return Some(atom.span());
                 }
             }
-            // An aggregate's answer and an assigned variable would carry
-            // the value on under another name, so neither may mention it.
+            // An aggregate's answer would carry the value on under another
+            // name, so an aggregate may not mention it at all.
             Predicate::Aggregate(aggregate) => {
                 if aggregate.vars().contains(value) {
                     return Some(aggregate.span());
                 }
             }
+            // Substitution keeps an assignment only for a negated atom to
+            // read its variable, so one that reads the value puts it there.
             Predicate::Compare(comparison) => {
                 let assignment = comparison.as_assignment(|var| bound.contains(var));
                 if assignment.is_some_and(|(_, assigned)| assigned.vars().contains(&value)) {
@@ -1077,56 +1079,83 @@ mod tests {
 
     /// Inside its own recursion a lattice value goes into no column of the
     /// head but a lattice column, no atom of the body but the one that
-    /// reads it, not even a lattice column of one, and no aggregate or
-    /// assignment. The error names the lattice relation.
-    // Cases: rules.
+    /// reads it, not even a lattice column of one, no aggregate, and no
+    /// negated atom by way of an assignment. The error names the lattice
+    /// relation and points at the use.
+    // Cases: the source the error points at as the use, rules.
     #[rstest]
-    #[case::copied("Seen(n, d) :- Near(n, d).\nNear(y, d + w) :- Seen(x, d), Edge(x, y, w).")]
-    #[case::copied_in_an_expression("Seen(n, d + 1) :- Near(n, d).\nNear(y, d) :- Seen(y, d).")]
-    #[case::copied_into_a_key_of_a_lattice("Near(d, 0) :- Near(_, d).")]
-    #[case::joined("Near(y, d) :- Near(x, d), Edge(x, y, d).")]
+    #[case::copied(
+        "Seen(n, d)",
+        "Seen(n, d) :- Near(n, d).\nNear(y, d + w) :- Seen(x, d), Edge(x, y, w)."
+    )]
+    #[case::copied_in_an_expression(
+        "Seen(n, d + 1)",
+        "Seen(n, d + 1) :- Near(n, d).\nNear(y, d) :- Seen(y, d)."
+    )]
+    #[case::copied_into_a_key_of_a_lattice("Near(d, 0)", "Near(d, 0) :- Near(_, d).")]
+    #[case::joined("Edge(x, y, d)", "Near(y, d) :- Near(x, d), Edge(x, y, d).")]
     #[case::joined_with_another_lattice(
+        "Cand(n, d)",
         "Reached(n) :- Near(n, d), Cand(n, d).\n\
          Near(y, d + w) :- Near(x, d), Edge(x, y, w), Reached(x)."
     )]
-    #[case::joined_with_its_own_lattice("Near(y, d) :- Near(x, d), Edge(x, y, _), Near(y, d).")]
-    #[case::negated("Near(y, d) :- Near(x, d), Edge(x, y, _), !Edge(d, _, _).")]
-    #[case::assigned_for_a_negated_atom(
+    #[case::joined_with_its_own_lattice(
+        "Near(y, d)",
+        "Near(y, d + 1) :- Near(x, d), Edge(x, y, _), Near(y, d)."
+    )]
+    #[case::negated(
+        "Edge(d, _, _)",
+        "Near(y, d) :- Near(x, d), Edge(x, y, _), !Edge(d, _, _)."
+    )]
+    #[case::assigned_then_negated(
+        "t = d + 1",
         "Near(y, d) :- Near(x, d), Edge(x, y, _), t = d + 1, !Edge(t, _, _)."
     )]
-    #[case::aggregated("Near(y, d + c) :- Near(x, d), Edge(x, y, _), c = count : Edge(d, _, _).")]
+    #[case::aggregated(
+        "count : Edge(d, _, _)",
+        "Near(y, d + c) :- Near(x, d), Edge(x, y, _), c = count : Edge(d, _, _)."
+    )]
     #[case::in_an_aggregates_target(
+        "min (d + w) : Edge(y, _, w)",
         "Near(y, c) :- Near(x, d), Edge(x, y, _), c = min (d + w) : Edge(y, _, w)."
     )]
     #[case::in_an_aggregates_comparison(
+        "count : { Edge(y, _, w), w < d }",
         "Near(y, d + c) :- Near(x, d), Edge(x, y, _), c = count : { Edge(y, _, w), w < d }."
     )]
     #[case::in_a_nested_aggregate(
+        "sum m : { Edge(y, z, _), m = min (d + w) : Edge(z, _, w) }",
         "Near(y, d + c) :- Near(x, d), Edge(x, y, _), \
          c = sum m : { Edge(y, z, _), m = min (d + w) : Edge(z, _, w) }."
     )]
-    fn a_lattice_value_outside_the_heads_lattice_or_a_comparison_is_rejected(#[case] rules: &str) {
-        let program = program(&format!("{LATTICE_VALUE_DECLS}{rules}\n"));
-        let err = Stratifier::from_program(&program).expect_err("must be rejected");
-        assert!(
-            matches!(
-                &err,
-                PlanError::LatticeValueUseInRecursion { relation, .. } if relation == "Near"
-            ),
-            "{err:?}"
-        );
+    fn a_lattice_value_outside_the_heads_lattice_or_a_comparison_is_rejected(
+        #[case] expected_use: &str,
+        #[case] rules: &str,
+    ) {
+        let source = format!("{LATTICE_VALUE_DECLS}{rules}\n");
+        let err = Stratifier::from_program(&program(&source)).expect_err("must be rejected");
+        let PlanError::LatticeValueUseInRecursion {
+            relation, use_span, ..
+        } = &err
+        else {
+            panic!("{err:?}");
+        };
+        assert_eq!(relation, "Near");
+        assert_eq!(&source[use_span.range()], expected_use);
     }
 
     /// Inside its recursion a lattice value may go into a lattice column
     /// of the head or a comparison, an equality with a variable an atom
-    /// binds included, or be ignored. An aggregate or an assignment beside
-    /// it is no use of it unless it mentions it.
+    /// binds included, or be ignored. A variable assigned from it stands
+    /// for its expression and goes where the value may. An aggregate or an
+    /// assignment that does not mention it is no use of it.
     // Cases: rules.
     #[rstest]
     #[case::into_its_own_lattice("Near(y, d + w) :- Near(x, d), Edge(x, y, w).")]
     #[case::into_another_lattice(
         "Cand(y, d + w) :- Near(x, d), Edge(x, y, w).\nNear(n, d) :- Cand(n, d)."
     )]
+    #[case::assigned_into_its_own_lattice("Near(y, t) :- Near(x, d), Edge(x, y, _), t = d + 1.")]
     #[case::compared("Near(y, d + w) :- Near(x, d), Edge(x, y, w), d < 100.")]
     #[case::compared_with_a_column("Near(y, d) :- Near(x, d), Edge(x, y, t), t = d + 1.")]
     #[case::beside_an_aggregate(
@@ -1144,13 +1173,13 @@ mod tests {
     }
 
     /// A stratum after the recursion reads the final value, so it may use
-    /// it anywhere, a recursive one included.
+    /// it anywhere, in a rule of a recursion of its own included.
     // Cases: rules.
     #[rstest]
     #[case::copied("Near(y, d + w) :- Near(x, d), Edge(x, y, w).\nSeen(n, d) :- Near(n, d).")]
-    #[case::copied_in_a_later_recursion(
+    #[case::copied_inside_a_later_recursion(
         "Near(y, d + w) :- Near(x, d), Edge(x, y, w).\n\
-         Seen(n, d) :- Near(n, d).\nSeen(y, d) :- Seen(x, d), Edge(x, y, _)."
+         Seen(n, d) :- Near(n, d).\nSeen(y, d) :- Seen(x, _), Edge(x, y, _), Near(y, d)."
     )]
     fn a_lattice_value_read_after_its_recursion_may_go_anywhere(#[case] rules: &str) {
         let program = program(&format!("{LATTICE_VALUE_DECLS}{rules}\n"));
