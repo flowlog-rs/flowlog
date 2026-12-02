@@ -134,8 +134,8 @@ impl RelationBinding {
         }
     }
 
-    /// Rule results after sharing, in concatenation order. Each is the
-    /// output of its binding-private map, in the collapse layout.
+    /// Rule results after sharing, in concatenation order. Each is its
+    /// producing transformation's own output, in the collapse layout.
     #[must_use]
     pub fn input_contributors(&self) -> &[Arc<Collection>] {
         match self {

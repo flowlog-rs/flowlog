@@ -1,5 +1,5 @@
 //! Direct alignment requests and local key or binding-input constraints.
-//! Shared producers keep independent layouts at each private consumer map.
+//! Shared producers keep independent requirements at each consumer input.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -61,7 +61,7 @@ impl LayoutTarget {
         [LayoutPart::Key, LayoutPart::Value].map(|part| Self { output, part })
     }
 
-    /// Resolves one private boundary to the native order it must follow.
+    /// Resolves one consumer requirement to the order it must follow.
     #[must_use]
     pub(super) fn owner(self, coupled: &BTreeMap<Self, Self>) -> Self {
         coupled.get(&self).copied().unwrap_or(self)
@@ -80,7 +80,7 @@ impl LayoutTarget {
         }
     }
 
-    /// Updates this order and its private dependents, preserving their other
+    /// Updates this order and its dependent inputs, preserving their other
     /// layout part. Returns an internal error for an incompatible arity.
     pub(super) fn set_order(
         self,
@@ -159,8 +159,8 @@ pub(super) enum Target {
     Join(StepLocation),
 }
 
-/// Couples only private consumer boundaries: binary keys follow the left
-/// input, and binding contributors follow their own collapse. These are
+/// Couples only consumer requirements: binary keys follow the left input,
+/// and binding contributors follow their own collapse. These are
 /// disjoint boundaries, so the dependencies have no chains.
 #[must_use]
 pub(super) fn coupled_targets(costs: &[CostTerm<'_>]) -> BTreeMap<LayoutTarget, LayoutTarget> {
@@ -392,16 +392,14 @@ mod tests {
                     return None;
                 }
                 let Source::BindingCollapse {
-                    stratum,
-                    relation,
-                    binding,
+                    stratum, relation, ..
                 } = cost.output
                 else {
                     return None;
                 };
                 Some((
                     LayoutLocation::BindingCollapse { stratum, relation },
-                    binding.input_contributors()[0].fingerprint(),
+                    cost.inputs[0].layout().unwrap(),
                 ))
             })
             .collect();
@@ -409,13 +407,10 @@ mod tests {
         assert_ne!(bindings[0].1, bindings[1].1);
         let adapters: Vec<_> = bindings
             .iter()
-            .map(|(_, fingerprint)| {
+            .map(|(_, input)| {
                 costs
                     .iter()
-                    .find(|cost| {
-                        matches!(cost.output, Source::Transformation { step, .. }
-                            if step.is_binding_input() && step.output().fingerprint() == *fingerprint)
-                    })
+                    .find(|cost| cost.site == SortSite::InputAdapter(*input))
                     .unwrap()
             })
             .collect();
@@ -460,7 +455,7 @@ mod tests {
          Out(k,l,n) :- R(k,l), n = count : { L(k,l,v) }.",
         &[Operation::AggregateToRow, Operation::AggregateToKv], &[0], &[]
     )]
-    fn aligning_either_private_key_preserves_values_and_shared_producers(
+    fn aligning_either_consumer_key_preserves_values_and_shared_producers(
         #[case] source: &str,
         #[case] operations: &[Operation],
         #[case] left_values: &[usize],

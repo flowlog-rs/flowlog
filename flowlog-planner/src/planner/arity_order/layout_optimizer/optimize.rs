@@ -265,21 +265,35 @@ fn belongs_to_phase(
         SortSite::Transformation(location) => {
             (location.stratum, location.scope == StepScope::Recursive)
         }
+        SortSite::InputAdapter(LayoutLocation::TransformationInput { step, .. }) => {
+            (step.stratum, step.scope == StepScope::Recursive)
+        }
         SortSite::SeedAdapter { stratum, .. } | SortSite::BindingExport { stratum, .. } => {
             (stratum, false)
         }
-        SortSite::BindingInput { stratum, .. } => {
-            let inside_loop = match cost.inputs[0] {
-                Source::Transformation { location, .. } => {
+        SortSite::InputAdapter(LayoutLocation::BindingContributor { stratum, .. })
+        | SortSite::BindingInput { stratum, .. } => {
+            let inside_loop = match cost.inputs[0].producer_layout() {
+                Some(LayoutLocation::Transformation(location)) => {
                     location.stratum == stratum && location.scope == StepScope::Recursive
                 }
-                Source::BindingCollapse { stratum: owner, .. } => {
+                Some(LayoutLocation::BindingCollapse { stratum: owner, .. }) => {
                     owner == stratum && plan[stratum].is_recursive()
                 }
-                Source::Input { .. } | Source::BindingOutput { .. } | Source::Unit => false,
+                Some(
+                    LayoutLocation::Input(_)
+                    | LayoutLocation::TransformationInput { .. }
+                    | LayoutLocation::BindingContributor { .. },
+                )
+                | None => false,
             };
             (stratum, inside_loop)
         }
+        SortSite::InputAdapter(
+            LayoutLocation::Input(_)
+            | LayoutLocation::Transformation(_)
+            | LayoutLocation::BindingCollapse { .. },
+        ) => return false,
     };
     owner == stratum && inside_loop == recursive
 }
@@ -494,6 +508,15 @@ fn traversal_order(
                     scope,
                     index: position,
                 };
+                if !step.is_map() {
+                    let inputs = 1 + usize::from(!step.is_unary());
+                    for input in 0..inputs {
+                        append(VisitTarget::Layout(LayoutLocation::TransformationInput {
+                            step: location,
+                            input,
+                        }));
+                    }
+                }
                 if matches!(step.operation(), Operation::JoinToRow | Operation::JoinToKv) {
                     append(VisitTarget::Join(location));
                 }
@@ -514,7 +537,7 @@ fn traversal_order(
     order
 }
 
-/// Returns each independent, nontrivial key/value order once. Coupled private
+/// Returns each independent, nontrivial key/value order once. Coupled consumer
 /// inputs follow their owner, and choice bindings keep their declared order.
 #[must_use]
 fn random_targets(
@@ -840,7 +863,7 @@ mod tests {
     }
 
     #[test]
-    fn choice_freezes_its_private_input_without_freezing_the_shared_producer() {
+    fn choice_freezes_its_input_requirement_without_freezing_the_shared_producer() {
         let plan = program_planner(
             ".decl Cand(k:int32,a:int32,b:int32)\n.input Cand\n\
              .decl Pick(k:int32,a:int32,b:int32) choice-domain b\n.printsize Pick\n\
@@ -875,10 +898,10 @@ mod tests {
             })
             .unwrap();
         let collapse = input.output.layout().unwrap();
-        let private = input.inputs[0].layout().unwrap();
+        let required = input.inputs[0].layout().unwrap();
         let adapter = costs
             .iter()
-            .find(|cost| cost.output.layout() == Some(private))
+            .find(|cost| cost.site == SortSite::InputAdapter(required))
             .unwrap();
         let producer = LayoutTarget {
             output: adapter.inputs[0].layout().unwrap(),
@@ -894,7 +917,7 @@ mod tests {
             .iter()
             .find(|phase| phase.costs.iter().any(|cost| cost.site == input.site))
             .unwrap();
-        let targets = LayoutTarget::for_output(private)
+        let targets = LayoutTarget::for_output(required)
             .into_iter()
             .zip(LayoutTarget::for_output(collapse));
         for (dependent, owner) in targets {
@@ -904,7 +927,7 @@ mod tests {
         assert!(!phase.frozen.contains(&Target::Layout(producer)));
 
         let choice = optimize(plan.strata(), &costs).unwrap();
-        for output in [collapse, private] {
+        for output in [collapse, required] {
             assert_eq!(choice.layout(output, (0, 3)).value(), [0, 1, 2]);
         }
     }

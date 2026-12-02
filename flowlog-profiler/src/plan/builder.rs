@@ -2,9 +2,6 @@
 //! one transformation's node to the plan graph, delegating id and address
 //! allocation to [`crate::plan::manager::NodeManager`].
 
-use std::collections::HashMap;
-use std::ops::Range;
-
 use flowlog_parser::AggregationOperator;
 use flowlog_parser::Mutability;
 
@@ -31,45 +28,32 @@ impl PlanGraph {
         self.rules.push(Rule::new(rule_text, plan_tree_info));
     }
 
-    /// Renames each recorded rule node once using its original fingerprint.
-    /// The range names rules planned in one stratum. Operator nodes have not
-    /// been emitted yet and are recorded with their final fingerprints later.
+    /// Replaces a recorded rule's transformation DAG, preserving its text.
     ///
     /// # Errors
     ///
-    /// Returns an internal error if the range exceeds the recorded rules.
-    pub fn rename_rule_fingerprints(
+    /// Returns an internal error if `rule` has not been recorded.
+    pub fn replace_rule_plan(
         &mut self,
-        rules: Range<usize>,
-        renamed: &HashMap<u64, u64>,
+        rule: usize,
+        plan_tree_info: Vec<((u64, Option<u64>), u64)>,
     ) -> Result<(), ProfilerError> {
-        let rendered: HashMap<String, String> = renamed
-            .iter()
-            .map(|(&before, &after)| {
-                (
-                    super::graph::format_fingerprint(before),
-                    super::graph::format_fingerprint(after),
-                )
-            })
-            .collect();
-        let Some(rules) = self.rules.get_mut(rules.clone()) else {
-            return Err(ProfilerError::internal(format!(
-                "cannot rename unrecorded rules {rules:?}"
-            )));
-        };
-        for rule in rules {
-            for node in &mut rule.plan_tree {
-                if let Some(fingerprint) = rendered.get(&node.fingerprint) {
-                    node.fingerprint = fingerprint.clone();
-                }
-                for parent in &mut node.parents {
-                    if let Some(fingerprint) = rendered.get(parent) {
-                        *parent = fingerprint.clone();
-                    }
-                }
-            }
-        }
+        let recorded = self.rules.get_mut(rule).ok_or_else(|| {
+            ProfilerError::internal(format!("cannot replace unrecorded rule {rule}"))
+        })?;
+        *recorded = Rule::new(std::mem::take(&mut recorded.text), plan_tree_info);
         Ok(())
+    }
+
+    /// Registers `alias` as another name for a recorded output, without adding
+    /// a node or consuming operator addresses. Leaving the current scope
+    /// restores any producer previously bound to `alias`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error if `output` has not been recorded.
+    pub fn alias_output(&mut self, alias: String, output: &str) -> Result<(), ProfilerError> {
+        self.node_manager.alias_output(alias, output)
     }
 
     /// Switch to the input block.

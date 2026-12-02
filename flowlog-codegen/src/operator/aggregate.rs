@@ -46,7 +46,7 @@ impl Codegen {
     /// aggregation, answering the arrangement of `groups` or, without
     /// groups, the empty key when the matches have no key, its answer
     /// rows mapped into `output` by `flow`, as rows or keyed as
-    /// `operator` says. An arrangement is built only when requested.
+    /// `operator` says, and the arrangement of a keyed output.
     ///
     /// A filter on the answer row needs its own map after the reduce;
     /// without one the projection runs inside the reduce's merge.
@@ -169,7 +169,8 @@ impl Codegen {
         // The merge sees the answer as a scalar; the projection reads it
         // as the answer row's one value column.
         let rebind = (v.to_string() == "v").then(|| quote! { let v = (v,); });
-        let arrange_stmt = register_arrangement(arranged_map, output, &out, arrange.as_deref());
+        let arrange_stmt =
+            register_arrangement(arranged_map, output, &out, arrange.as_deref(), plan_graph)?;
         let step = match pred {
             None => quote! {
                 let #out = #aggregate(
