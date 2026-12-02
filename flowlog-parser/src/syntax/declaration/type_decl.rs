@@ -312,6 +312,17 @@ mod tests {
         "U",
         members(&["numberTag", "symbol.Kind", "int32"])
     )]
+    // So is any other name of a type: an alias's parent, a tuple's field.
+    #[case::parent_spelled_like_a_primitive(
+        ".type A <: numberTag",
+        "A",
+        TypeDeclKind::Subtype("numberTag".to_string())
+    )]
+    #[case::tuple_fields_spelled_like_primitives(
+        ".type Pair = (a: numberTag, b: symbol.Kind, c: int32)",
+        "Pair",
+        fields(&[("a", "numberTag"), ("b", "symbol.Kind"), ("c", "int32")])
+    )]
     fn type_decl_lowers_each_form(
         #[case] source: &str,
         #[case] name: &str,
@@ -350,10 +361,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_variant_with_fields_is_rejected() {
+    /// Whatever type a field names: a primitive, a type whose name begins
+    /// as one is spelled, or a tuple that holds such a type.
+    #[rstest]
+    #[case::of_a_primitive("v: number")]
+    #[case::of_a_type_spelled_like_a_primitive("v: numberTag")]
+    #[case::of_a_tuple("p: (v: numberTag)")]
+    fn a_variant_with_fields_is_rejected(#[case] field: &str) {
         assert_err!(
-            type_decl(".type Const = Top {} | Cst { v: number }"),
+            type_decl(&format!(".type Const = Top {{}} | Cst {{ {field} }}")),
             ParseError::AdtVariantFields { name, variant, .. } if name == "Const" && variant == "Cst"
         );
     }

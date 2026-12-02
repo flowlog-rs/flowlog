@@ -73,8 +73,12 @@ relation_ref = @{ identifier ~ ("." ~ identifier)* }
 //   data_type    `symbol`                    a built-in primitive
 //   alias_name   `MyType`                    a user-defined `.type`
 // data_type before alias_name so primitives win over the catch-all identifier.
+// A name that only begins as a primitive is spelled, `numberTag` or
+// `symbol.Kind`, is an alias_name: data_type would match its start and
+// leave the rest unparsed.
 // (`[ ... ]` is reserved for a future array type.)
-type_ref = { tuple_type | data_type | alias_name }
+type_ref = { tuple_type | !primitive_prefixed_name ~ data_type | alias_name }
+primitive_prefixed_name = @{ data_type ~ (ASCII_ALPHANUMERIC | "_" | ".") }
 
 // A fixed tuple type, e.g. `(a: symbol, b: number)`: one or more fields, each a
 // `type_ref` (so tuples nest). Recursion is rejected by the type registry.
