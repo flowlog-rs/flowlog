@@ -479,7 +479,7 @@ mod tests {
     /// Each instance would declare the type's variants again, and a
     /// variant is named without its type.
     #[test]
-    fn an_adt_declared_in_a_component_is_rejected() {
+    fn an_adt_declared_in_an_instantiated_component_is_rejected() {
         let src = "
             .comp C {
               .type Sign = Neg {} | Pos {}
@@ -492,6 +492,19 @@ mod tests {
             assembled(src),
             ParseError::AdtInComponent { name, .. } if name == "Sign"
         );
+    }
+
+    /// A component no `.init` names is not expanded, so its body declares
+    /// nothing, whatever it holds.
+    #[test]
+    fn an_adt_declared_in_a_component_never_instantiated_is_not_reached() {
+        let src = "
+            .comp C { .type Sign = Neg {} | Pos {} }
+            .decl R(x: number)
+            .output R
+        ";
+        let program = assembled(src).expect("assembles");
+        assert_eq!(program.type_registry.variant_type("Neg"), None);
     }
 
     /// A *bare* member type declared by a concrete subtype resolves in an

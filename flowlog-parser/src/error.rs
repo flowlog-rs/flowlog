@@ -292,7 +292,9 @@ pub enum ParseError {
     #[error("algebraic data type `{name}` is declared, which cannot be compiled yet")]
     AdtUnsupported { span: Span, name: String },
 
-    /// A component body declares an algebraic data type.
+    /// An instantiated component declares an algebraic data type. A
+    /// component no `.init` names is never expanded, so nothing in its
+    /// body is checked, this included.
     #[error("algebraic data type `{name}` is declared in a component, which is not supported yet")]
     AdtInComponent { span: Span, name: String },
 
