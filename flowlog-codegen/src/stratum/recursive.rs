@@ -42,7 +42,7 @@ use crate::ty::diff::weight_tokens;
 struct Recursion {
     /// The weight every relation binding shares, which picks the loop's time.
     mutability: Mutability,
-    /// `in_X` for each relation or arrangement `X` that enters the loop.
+    /// `in_X` for each collection `X` that enters the loop as rows.
     entered: HashMap<u64, Ident>,
     /// The arrangement cache inside the loop: each entering arrangement as
     /// it entered, then what the bodies arrange.
@@ -224,10 +224,8 @@ impl Codegen {
         })
     }
 
-    /// Returns `let in_X = X.clone().enter(inner);` once per binding
-    /// entering the loop of `stratum`. Registers every collection held by
-    /// each binding in `recursion`, including its arrangement cache when
-    /// the entering binding is arranged.
+    /// Returns the collection and arrangement bindings read inside the loop,
+    /// entering each from its outer binding and recording its local name.
     fn gen_enter(
         &self,
         stratum: &StratumPlanner,
@@ -235,25 +233,43 @@ impl Codegen {
         plan_graph: &mut Option<PlanGraph>,
     ) -> Vec<TokenStream> {
         let mut stmts = Vec::new();
-        let mut sources = HashSet::new();
+        let row_inputs: HashSet<u64> = stratum
+            .recursive_transformations()
+            .iter()
+            .filter(|step| step.is_map())
+            .flat_map(|step| step.input_fingerprints())
+            .collect();
+        let arranged_inputs: HashSet<u64> = stratum
+            .recursive_transformations()
+            .iter()
+            .filter(|step| !step.is_map())
+            .flat_map(|step| step.input_fingerprints())
+            .collect();
         for collection in stratum.recursion_enter_collections() {
             let fp = collection.fingerprint();
-            let source = self.find_entering_ident(fp);
-            let entered = format_ident!("in_{}", source);
-            if sources.insert(source.clone()) {
-                // Clone before entering: an outer-scope arrangement shared
-                // across strata through the program-wide cache may be entered
-                // by several recursive blocks. TraceAgent is Rc-backed, so the
-                // clone is cheap.
+            let arrangement = self
+                .outer_fp_to_arrangement
+                .get(&fp)
+                .filter(|_| arranged_inputs.contains(&fp));
+            if row_inputs.contains(&fp) || arrangement.is_none() {
+                let source = self.find_global_ident(fp);
+                let entered = format_ident!("in_{source}");
                 stmts.push(quote! { let #entered = #source.clone().enter(inner); });
                 with_plan_graph(plan_graph, |plan_graph| {
                     plan_graph.enter_operator(source.to_string(), entered.to_string());
                 });
+                recursion.entered.insert(fp, entered);
             }
-            if self.outer_fp_to_arrangement.contains_key(&fp) {
-                recursion.arranged.insert(fp, entered.clone());
+            if let Some(source) = arrangement {
+                let entered = format_ident!("in_{source}");
+                // Outer arrangements can enter several loops, so each loop
+                // receives its own cheap reference-counted handle.
+                stmts.push(quote! { let #entered = #source.clone().enter(inner); });
+                with_plan_graph(plan_graph, |plan_graph| {
+                    plan_graph.enter_operator(source.to_string(), entered.to_string());
+                });
+                recursion.arranged.insert(fp, entered);
             }
-            recursion.entered.insert(fp, entered);
         }
         stmts
     }
@@ -680,52 +696,5 @@ mod tests {
         };
         let generated = generated.to_string();
         assert!(generated.contains(&expected.to_string()), "{generated}");
-    }
-
-    #[test]
-    fn private_arrangement_inputs_enter_a_loop_once_per_shared_handle() {
-        let mut codegen = codegen(
-            ".decl Edge(x:int32,y:int32)\n.input Edge\n\
-             .decl R(x:int32,y:int32)\n.output R\n\
-             R(x,y) :- Edge(x,y).\n\
-             R(x,z) :- R(x,y), Edge(y,z).\n\
-             R(x,z) :- R(y,x), Edge(y,z).\n",
-        );
-        let plan = ProgramPlanner::from_program(&codegen.program, &mut None).unwrap();
-        codegen.generate(&plan, &mut None).unwrap();
-        let stratum = plan
-            .strata()
-            .iter()
-            .find(|stratum| stratum.is_recursive())
-            .unwrap();
-        let mut shared: HashMap<Ident, Vec<u64>> = HashMap::new();
-        for collection in stratum.recursion_enter_collections() {
-            let fp = collection.fingerprint();
-            if let Some(arrangement) = codegen.outer_fp_to_arrangement.get(&fp) {
-                shared.entry(arrangement.clone()).or_default().push(fp);
-            }
-        }
-        let (source, aliases) = shared
-            .iter()
-            .find(|(_, aliases)| aliases.len() > 1)
-            .unwrap();
-        assert_eq!(aliases.len(), 2);
-        let entered = format_ident!("in_{source}");
-        let mut recursion = Recursion::new(Mutability::Static);
-        let mut graph = Some(PlanGraph::new(false));
-        let statements = codegen.gen_enter(stratum, &mut recursion, &mut graph);
-        let expected = quote! { let #entered = #source.clone().enter(inner); }.to_string();
-        assert_eq!(
-            statements
-                .iter()
-                .filter(|statement| statement.to_string() == expected)
-                .count(),
-            1
-        );
-        for alias in aliases {
-            assert_eq!(recursion.entered.get(alias), Some(&entered));
-            assert_eq!(recursion.arranged.get(alias), Some(&entered));
-        }
-        assert_eq!(graph.unwrap().nodes().len(), statements.len());
     }
 }

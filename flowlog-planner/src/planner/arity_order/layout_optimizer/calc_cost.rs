@@ -7,6 +7,7 @@ use flowlog_parser::Atom;
 use flowlog_parser::Mutability;
 
 use super::super::layout_plan::LayoutAssignment;
+use super::super::layout_plan::LayoutLocation;
 use super::super::layout_plan::StepLocation;
 use super::super::layout_plan::StepScope;
 use super::Source;
@@ -172,13 +173,25 @@ pub(super) fn prepare_costs<'plan>(
             let contributors = binding.input_contributors().iter().enumerate();
             for (input, contributor) in contributors {
                 let source = lookup_source(&recursive, contributor.fingerprint())?;
+                let location = LayoutLocation::BindingContributor {
+                    stratum,
+                    relation,
+                    contributor: input,
+                };
+                let view = source.input_view(location, contributor);
+                costs.push(CostTerm::new(
+                    SortSite::InputAdapter(location),
+                    vec![source],
+                    view,
+                    SortColumns::All,
+                ));
                 costs.push(CostTerm::new(
                     SortSite::BindingInput {
                         stratum,
                         relation,
                         input: input + offset,
                     },
-                    vec![source],
+                    vec![view],
                     output,
                     sort_columns,
                 ));
@@ -235,6 +248,24 @@ fn prepare_transformations<'plan>(
         let mut inputs = vec![lookup_source(available, left.fingerprint())?];
         if let Some(right) = right {
             inputs.push(lookup_source(available, right.fingerprint())?);
+        }
+        if !step.is_map() {
+            let readers = std::iter::once(left.as_ref()).chain(right.map(|reader| reader.as_ref()));
+            let sources = inputs.iter_mut().zip(readers).enumerate();
+            for (input, (source, reader)) in sources {
+                let location = LayoutLocation::TransformationInput {
+                    step: location,
+                    input,
+                };
+                let view = source.input_view(location, reader);
+                costs.push(CostTerm::new(
+                    SortSite::InputAdapter(location),
+                    vec![*source],
+                    view,
+                    SortColumns::All,
+                ));
+                *source = view;
+            }
         }
         let output = Source::Transformation { location, step };
         costs.push(CostTerm::new(
@@ -419,7 +450,7 @@ mod tests {
                 && cost
                     .inputs
                     .iter()
-                    .any(|source| source.layout() == Some(feedback))
+                    .any(|source| source.producer_layout() == Some(feedback))
         }));
     }
 
@@ -496,15 +527,10 @@ mod tests {
             .copied()
             .unwrap();
         assert_eq!(evaluator.score(std::slice::from_ref(q), &choice), Some(0));
-        let Source::Transformation {
-            location: adapter, ..
-        } = q.inputs[0]
-        else {
-            panic!("Q has a private binding input map");
-        };
+        let adapter = q.inputs[0].layout().unwrap();
         let adapter = costs
             .iter()
-            .find(|cost| cost.site == SortSite::Transformation(adapter))
+            .find(|cost| cost.site == SortSite::InputAdapter(adapter))
             .unwrap();
         assert_eq!(
             evaluator.score(std::slice::from_ref(adapter), &choice),
@@ -538,10 +564,9 @@ mod tests {
         let relation = compute_fp("r");
         let inputs = BTreeMap::from([(relation, plan.input_layout(relation).unwrap().to_vec())]);
         let costs = prepare_costs(plan.strata(), &inputs).unwrap();
-        let projections = costs.iter().filter(|cost| {
-            matches!(cost.output, Source::Transformation { step, .. }
-                if !step.is_private_input())
-        });
+        let projections = costs
+            .iter()
+            .filter(|cost| matches!(cost.output, Source::Transformation { .. }));
         assert_eq!(projections.count(), 1);
         let binding_inputs: Vec<_> = costs
             .iter()
@@ -578,16 +603,17 @@ mod tests {
         else {
             panic!("Out has a relation binding collapse");
         };
-        let Source::Transformation {
-            location: contributor,
-            ..
-        } = binding.inputs[0]
+        let Some(LayoutLocation::Transformation(contributor)) = binding.inputs[0].producer_layout()
         else {
             panic!("Out reads its sole map contributor");
         };
         let output = LayoutLocation::BindingCollapse { stratum, relation };
         let mut choice = LayoutAssignment::default();
-        for location in [output, LayoutLocation::Transformation(contributor)] {
+        for location in [
+            output,
+            binding.inputs[0].layout().unwrap(),
+            LayoutLocation::Transformation(contributor),
+        ] {
             choice.layouts.insert(
                 location,
                 LayoutPermutation::try_new(vec![], vec![1, 0]).unwrap(),

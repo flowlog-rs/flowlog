@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use super::layout_plan::LayoutAssignment;
 use super::layout_plan::LayoutLocation;
 use super::layout_plan::StepLocation;
+use crate::planner::Collection;
 use crate::planner::PlanError;
 use crate::planner::RelationBinding;
 use crate::planner::StratumPlanner;
@@ -18,7 +19,7 @@ mod direct_mapping;
 mod optimize;
 mod utils;
 
-/// An immediate producer with its original physical layout. Native objects
+/// An immediate producer or a consumer's required view of it. Native objects
 /// are borrowed so candidate evaluation does not need another plan lookup.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Source<'plan> {
@@ -38,10 +39,16 @@ pub(super) enum Source<'plan> {
     BindingOutput {
         binding: &'plan RelationBinding,
     },
+    InputView {
+        location: LayoutLocation,
+        producer: Option<LayoutLocation>,
+        reader: &'plan Collection,
+        collapse: Option<&'plan RelationBinding>,
+    },
     Unit,
 }
 
-impl Source<'_> {
+impl<'plan> Source<'plan> {
     #[must_use]
     pub(super) fn layout(self) -> Option<LayoutLocation> {
         match self {
@@ -50,6 +57,7 @@ impl Source<'_> {
             Self::BindingCollapse {
                 stratum, relation, ..
             } => Some(LayoutLocation::BindingCollapse { stratum, relation }),
+            Self::InputView { location, .. } => Some(location),
             Self::BindingOutput { .. } | Self::Unit => None,
         }
     }
@@ -61,7 +69,38 @@ impl Source<'_> {
             Self::Transformation { step, .. } => step.output().arity(),
             Self::BindingCollapse { binding, .. } => binding.collapse().arity(),
             Self::BindingOutput { binding, .. } => binding.output().arity(),
+            Self::InputView { reader, .. } => reader.arity(),
             Self::Unit => (0, 0),
+        }
+    }
+
+    #[must_use]
+    fn input_view(self, location: LayoutLocation, reader: &'plan Collection) -> Self {
+        let collapse = match self {
+            Self::BindingCollapse { binding, .. } => Some(binding),
+            Self::InputView { collapse, .. } => collapse,
+            Self::Input { .. }
+            | Self::Transformation { .. }
+            | Self::BindingOutput { .. }
+            | Self::Unit => None,
+        };
+        Self::InputView {
+            location,
+            producer: self.producer_layout(),
+            reader,
+            collapse,
+        }
+    }
+
+    #[must_use]
+    fn producer_layout(self) -> Option<LayoutLocation> {
+        match self {
+            Self::InputView { producer, .. } => producer,
+            Self::Input { .. }
+            | Self::Transformation { .. }
+            | Self::BindingCollapse { .. }
+            | Self::BindingOutput { .. }
+            | Self::Unit => self.layout(),
         }
     }
 }

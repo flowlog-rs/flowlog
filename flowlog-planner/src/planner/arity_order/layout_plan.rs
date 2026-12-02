@@ -24,7 +24,20 @@ pub(super) struct StepLocation {
 pub(super) enum LayoutLocation {
     Input(u64),
     Transformation(StepLocation),
-    BindingCollapse { stratum: usize, relation: u64 },
+    /// Input indices name the original sides: zero is left and one is right.
+    TransformationInput {
+        step: StepLocation,
+        input: usize,
+    },
+    BindingContributor {
+        stratum: usize,
+        relation: u64,
+        contributor: usize,
+    },
+    BindingCollapse {
+        stratum: usize,
+        relation: u64,
+    },
 }
 
 /// Permutations use the original slots within each key or value region.
