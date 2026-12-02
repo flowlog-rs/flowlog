@@ -17,7 +17,6 @@ use proc_macro2::TokenStream;
 use quote::quote;
 
 use super::Operator;
-use super::arranged_input;
 use super::keyed_output;
 use super::register_arrangement;
 use crate::Codegen;
@@ -144,8 +143,8 @@ impl Codegen {
         }
     }
 
-    /// Returns the operator arranging the rows of `input` into the keyed
-    /// `output` by `flow`, and the arrangement.
+    /// Returns the operator mapping rows into keyed `output` by `flow`,
+    /// with an arrangement only when `operator` requests one.
     pub(super) fn gen_row_to_kv(
         &mut self,
         operator: Operator<'_>,
@@ -182,8 +181,8 @@ impl Codegen {
         );
         let pred = self.row_predicate(flow, &row_fields, si, &input_type)?;
 
-        // An identity projection into a key-only arrangement aliases
-        // the input, which the arrangement then reads directly.
+        // The key-only representation is the row itself, so an identity
+        // projection needs no runtime map even before it is arranged.
         let is_identity = pred.is_none()
             && output.is_k_only()
             && flow.value().is_empty()
@@ -191,12 +190,17 @@ impl Codegen {
 
         with_plan_graph(plan_graph, |plan_graph| {
             let inputs = vec![inp.to_string()];
-            let arr = arrangement_ident(&out).to_string();
             let fp = output.fingerprint();
-            if is_identity {
+            if arrange.is_some() && is_identity {
+                let arr = arrangement_ident(&out).to_string();
                 plan_graph.arrange_operator(name, inputs, arr, fp, output.is_k_only());
-            } else {
+            } else if arrange.is_some() {
+                let arr = arrangement_ident(&out).to_string();
                 plan_graph.map_join_arrange_operator(name, inputs, arr, fp, output.is_k_only());
+            } else if is_identity {
+                plan_graph.identity_alias_operator(name, inputs, out.to_string(), fp);
+            } else {
+                plan_graph.map_join_operator(name, inputs, out.to_string(), fp);
             }
         });
 
@@ -220,8 +224,8 @@ impl Codegen {
     }
 
     /// Returns the operator mapping the keyed `input` into `output` by
-    /// `flow`, as rows or keyed as `operator` says, and the arrangement of
-    /// a keyed output.
+    /// `flow`, as rows or keyed as `operator` says. Private keyed inputs
+    /// materialize or reuse the arrangement their consumer reads.
     pub(super) fn gen_kv_map(
         &mut self,
         operator: Operator<'_>,
@@ -236,6 +240,7 @@ impl Codegen {
         let Operator {
             name,
             literal,
+            keyed,
             arrange,
             private_input,
             si,
@@ -243,33 +248,49 @@ impl Codegen {
         } = operator;
 
         if private_input
-            && arrange.is_some()
+            && keyed
             && input.arity() == output.arity()
             && flow.compares().is_empty()
             && flow.constraints().is_empty()
             && is_identity_kv_projection(flow, input.arity())
         {
-            let input_arrangement =
-                arranged_input(operator.local_fp_to_ident, arranged_map, input)?;
-            // Scope entry deduplicates bindings, so every private identity
-            // over this arrangement must retain the same physical name.
-            arranged_map.insert(output.fingerprint(), input_arrangement.clone());
-            with_plan_graph(plan_graph, |plan_graph| {
-                // A distinct model name keeps aliases from replacing their
-                // shared arrangement's producer.
-                plan_graph.identity_alias_operator(
-                    name,
-                    vec![input_arrangement.to_string()],
-                    arrangement_ident(&out).to_string(),
-                    output.fingerprint(),
-                );
-            });
-            return Ok(TokenStream::new());
+            let (input_arrangement, tokens) = match arranged_map.get(&input.fingerprint()) {
+                Some(arrangement) => {
+                    with_plan_graph(plan_graph, |plan_graph| {
+                        // Aliases need distinct model names so they do not
+                        // replace the shared arrangement's producer.
+                        plan_graph.identity_alias_operator(
+                            name,
+                            vec![arrangement.to_string()],
+                            arrangement_ident(&out).to_string(),
+                            output.fingerprint(),
+                        );
+                    });
+                    (arrangement.clone(), TokenStream::new())
+                }
+                None => {
+                    let arrangement = arrangement_ident(&inp);
+                    let label = format!("Arrange: {input}");
+                    let tokens = register_arrangement(arranged_map, input, &inp, Some(&label));
+                    with_plan_graph(plan_graph, |plan_graph| {
+                        plan_graph.arrange_operator(
+                            name,
+                            vec![inp.to_string()],
+                            arrangement.to_string(),
+                            output.fingerprint(),
+                            input.is_k_only(),
+                        );
+                    });
+                    (arrangement, tokens)
+                }
+            };
+            arranged_map.insert(output.fingerprint(), input_arrangement);
+            return Ok(tokens);
         }
 
         let input_type = self.find_global_type(input.fingerprint())?.clone();
         let value = self.kv_projection(flow.value(), si, &input_type)?;
-        let out_expr = if arrange.is_some() {
+        let out_expr = if keyed {
             keyed_output(
                 output,
                 self.kv_projection(flow.key(), si, &input_type)?,
@@ -532,6 +553,7 @@ mod tests {
                 Operator {
                     name: "private input".into(),
                     literal: LitStr::new("private input", Span::call_site()),
+                    keyed: true,
                     arrange: Some("arrangement".into()),
                     recursive: false,
                     private_input: true,
@@ -563,7 +585,7 @@ mod tests {
     }
 
     #[test]
-    fn private_identity_aliases_keep_independent_profiler_parents() {
+    fn private_identity_inputs_build_one_shared_arrangement() {
         let mut codegen = codegen(
             ".decl A(x:int32,z:int32)\n.input A\n\
              .decl B(z:int32,y:int32)\n.input B\n\
@@ -592,25 +614,25 @@ mod tests {
             .unwrap();
         let input = aliases[0].unary_input();
         let local = HashMap::from([
-            (input.fingerprint(), format_ident!("shared_arr")),
+            (input.fingerprint(), format_ident!("shared")),
             (aliases[0].output().fingerprint(), format_ident!("first")),
             (aliases[1].output().fingerprint(), format_ident!("second")),
         ]);
-        let mut arranged = HashMap::from([(input.fingerprint(), format_ident!("shared_arr"))]);
+        let mut arranged = HashMap::new();
         let mut graph = Some(PlanGraph::new(false));
-        graph.as_mut().unwrap().arrange_operator(
+        graph.as_mut().unwrap().identity_alias_operator(
             "source".into(),
             Vec::new(),
-            "shared_arr".into(),
+            "shared".into(),
             input.fingerprint(),
-            input.is_k_only(),
         );
-        for alias in aliases {
+        for (index, alias) in aliases.iter().enumerate() {
             let tokens = codegen
                 .gen_kv_map(
                     Operator {
                         name: "private input".into(),
                         literal: LitStr::new("private input", Span::call_site()),
+                        keyed: true,
                         arrange: Some("arrangement".into()),
                         recursive: false,
                         private_input: true,
@@ -624,7 +646,7 @@ mod tests {
                     &mut graph,
                 )
                 .unwrap();
-            assert!(tokens.is_empty(), "{tokens}");
+            assert_eq!(tokens.is_empty(), index != 0, "{tokens}");
             assert_eq!(
                 arranged.get(&alias.output().fingerprint()),
                 Some(&format_ident!("shared_arr"))
@@ -638,9 +660,9 @@ mod tests {
             99,
         );
         assert_eq!(graph.nodes()[1].parents, vec![0]);
-        assert_eq!(graph.nodes()[2].parents, vec![0]);
-        assert_eq!(graph.nodes()[3].parents, vec![0]);
-        assert!(graph.nodes()[1].operators.is_empty());
+        assert_eq!(graph.nodes()[2].parents, vec![1]);
+        assert_eq!(graph.nodes()[3].parents, vec![1]);
+        assert_eq!(graph.nodes()[1].operators.len(), 1);
         assert!(graph.nodes()[2].operators.is_empty());
     }
 
@@ -649,7 +671,7 @@ mod tests {
     #[case::ordinary_identity(false, false, false)]
     #[case::different_projection(true, true, false)]
     #[case::filtered_identity(true, false, true)]
-    fn kv_maps_that_need_row_processing_keep_the_map_and_arrangement(
+    fn kv_maps_arrange_only_the_consumer_input(
         #[case] private_input: bool,
         #[case] swap: bool,
         #[case] filtered: bool,
@@ -686,7 +708,8 @@ mod tests {
                 Operator {
                     name: "map".into(),
                     literal: LitStr::new("map", Span::call_site()),
-                    arrange: Some("arrangement".into()),
+                    keyed: true,
+                    arrange: private_input.then(|| "arrangement".into()),
                     recursive: false,
                     private_input,
                     si: false,
@@ -701,29 +724,53 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(tokens.contains(":: operators :: map ("), "{tokens}");
-        assert!(tokens.contains(":: operators :: arrange ("), "{tokens}");
-        assert_eq!(graph.unwrap().nodes()[0].operators.len(), 2);
+        assert_eq!(
+            tokens.contains(":: operators :: arrange ("),
+            private_input,
+            "{tokens}"
+        );
+        assert!(!arranged.contains_key(&input.fingerprint()));
+        assert_eq!(arranged.contains_key(&output.fingerprint()), private_input);
+        assert_eq!(
+            graph.unwrap().nodes()[0].operators.len(),
+            1 + usize::from(private_input)
+        );
     }
 
-    #[test]
-    fn a_private_identity_kv_input_requires_an_existing_arrangement() {
+    // Cases: source, key arity, value arity, arrangement steps.
+    #[rstest]
+    #[case::key_value(KEY_VALUE_INPUTS, 1, 1, 1)]
+    #[case::key_only(KEY_ONLY_INPUTS, 1, 0, 2)]
+    #[case::empty_key(EMPTY_KEY_INPUTS, 0, 1, 1)]
+    fn a_private_identity_kv_input_materializes_an_uncached_source(
+        #[case] source: &str,
+        #[case] keys: usize,
+        #[case] values: usize,
+        #[case] steps: usize,
+    ) {
         let KeyedInputs {
             mut codegen,
             input,
             output,
-        } = keyed_inputs(KEY_VALUE_INPUTS);
-        let local = HashMap::from([(input.fingerprint(), format_ident!("input"))]);
+        } = keyed_inputs(source);
+        let local = HashMap::from([
+            (input.fingerprint(), format_ident!("input")),
+            (output.fingerprint(), format_ident!("output")),
+        ]);
         let flow = TransformationFlow::KVToKV {
-            key: Arc::new(vec![col(true, 0)]),
-            value: Arc::new(vec![col(false, 0)]),
+            key: Arc::new((0..keys).map(|column| col(true, column)).collect()),
+            value: Arc::new((0..values).map(|column| col(false, column)).collect()),
             constraints: Constraints::new(Vec::new(), Vec::new()),
             compares: Vec::new(),
         };
-        let error = codegen
+        let mut arranged = HashMap::new();
+        let mut graph = Some(PlanGraph::new(false));
+        let tokens = codegen
             .gen_kv_map(
                 Operator {
                     name: "private input".into(),
                     literal: LitStr::new("private input", Span::call_site()),
+                    keyed: true,
                     arrange: Some("arrangement".into()),
                     recursive: false,
                     private_input: true,
@@ -733,19 +780,77 @@ mod tests {
                 &input,
                 &output,
                 &flow,
-                &mut HashMap::new(),
-                &mut None,
+                &mut arranged,
+                &mut graph,
             )
-            .unwrap_err();
-        assert!(matches!(error, CodegenError::Internal(_)), "{error}");
-        assert_eq!(
-            error.to_string(),
-            format!(
-                "internal compiler error at stage `codegen`: collection `input` \
-                 (fingerprint 0x{:016x}) must be arranged before use",
-                input.fingerprint()
-            )
+            .unwrap()
+            .to_string();
+        assert!(tokens.contains("let input_arr ="), "{tokens}");
+        assert!(!tokens.contains(":: operators :: map ("), "{tokens}");
+        assert_eq!(arranged[&input.fingerprint()], format_ident!("input_arr"));
+        assert_eq!(arranged[&output.fingerprint()], format_ident!("input_arr"));
+        assert_eq!(graph.unwrap().nodes()[0].operators.len(), steps);
+    }
+
+    #[test]
+    fn a_reordered_consumer_leaves_the_source_unarranged() {
+        let mut codegen = codegen(
+            ".decl A(x:int32,y:int32)\n.input A\n\
+             .decl B(x:int32,y:int32)\n.input B\n\
+             .decl C(x:int32,y:int32)\n.output C\n\
+             C(x,y) :- A(x,y), B(x,y).\n",
         );
+        let plan = ProgramPlanner::from_program(&codegen.program, &mut None).unwrap();
+        let stratum = &plan.strata()[0];
+        let mut projections = stratum
+            .non_recursive_transformations()
+            .filter(|step| step.operation() == Operation::RowToKv);
+        let producer = projections.next().unwrap();
+        let source = producer.output();
+        let consumer = projections.next().unwrap().output();
+        assert_eq!(source.arity(), (2, 0));
+        let local = HashMap::from([
+            (producer.unary_input().fingerprint(), format_ident!("rows")),
+            (source.fingerprint(), format_ident!("source")),
+            (consumer.fingerprint(), format_ident!("consumer")),
+        ]);
+        let mut arranged = HashMap::new();
+        let mut graph = Some(PlanGraph::new(false));
+        let producer_tokens = codegen
+            .gen_operator(&local, producer, &mut arranged, stratum, &mut graph)
+            .unwrap();
+        assert!(arranged.is_empty(), "{producer_tokens}");
+        let flow = TransformationFlow::KVToKV {
+            key: Arc::new(vec![col(true, 1), col(true, 0)]),
+            value: Arc::new(Vec::new()),
+            constraints: Constraints::new(Vec::new(), Vec::new()),
+            compares: Vec::new(),
+        };
+        let consumer_tokens = codegen
+            .gen_kv_map(
+                Operator {
+                    name: "private input".into(),
+                    literal: LitStr::new("private input", Span::call_site()),
+                    keyed: true,
+                    arrange: Some("arrangement".into()),
+                    recursive: false,
+                    private_input: true,
+                    si: false,
+                    local_fp_to_ident: &local,
+                },
+                source,
+                consumer,
+                &flow,
+                &mut arranged,
+                &mut graph,
+            )
+            .unwrap();
+        let tokens = quote! { #producer_tokens #consumer_tokens }.to_string();
+        assert!(!tokens.contains("source_arr"), "{tokens}");
+        assert!(tokens.contains("let consumer_arr ="), "{tokens}");
+        assert!(tokens.contains("((k . 1 , k . 0)"), "{tokens}");
+        assert!(!arranged.contains_key(&source.fingerprint()));
+        assert_eq!(graph.unwrap().nodes()[1].operators.len(), 3);
     }
 
     /// A bare row column `KV((is_key, idx))`.
