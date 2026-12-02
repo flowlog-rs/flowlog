@@ -389,6 +389,20 @@ mod tests {
         assert_eq!(dt.is_literal(), literal, "is_literal({dt})");
     }
 
+    /// A type is its declaration: a value of one fits a column of that
+    /// one, and of no other type, whatever its variants are called.
+    #[test]
+    fn an_adt_fits_itself_and_no_other_type() {
+        let adt = |name: &str| {
+            let variants = vec!["Neg".to_string(), "Pos".to_string()];
+            DataType::Adt(Arc::new(AdtType::new(name.to_string(), variants)))
+        };
+        assert!(adt("Sign").fits(&adt("Sign")));
+        assert!(!adt("Sign").fits(&adt("Charge")));
+        assert!(!adt("Sign").fits(&DataType::Int32));
+        assert!(!DataType::IntLit.fits(&adt("Sign")));
+    }
+
     /// The variant list takes no part: no program holds two types of one
     /// name, and a type with many variants hashes as fast as one with few.
     #[test]

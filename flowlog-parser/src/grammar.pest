@@ -561,8 +561,9 @@ disjunction_group = { paren_factor }
 //   .type Pair    = (a: T, b: U)   tuple (see `tuple_type`)
 //   .type Sign    = Neg {} | Pos {}  algebraic data type (see `adt_type`)
 //
-// A `.type` is global, and names only types declared before it. Subtypes
-// and unions are zero-cost: only the type-checker distinguishes them.
+// A `.type` is global, and names any other, wherever the two are written.
+// Subtypes and unions are zero-cost: only the type-checker distinguishes
+// them.
 
 // adt_type and union_type come first: type_ref would match the first
 // variant's name or the first member and leave the rest unparsed.
