@@ -5,11 +5,17 @@ arrangement can prove that it receives all equal keys on the correct worker.
 It runs after arity-order rewriting and does not change physical layouts,
 join order, complete join keys, or deduplication equality.
 
-Enable it on the generated executable:
+Build generated executables against this branch's local runtime, since its
+partition entry points are not in the published runtime:
 
 ```bash
+cargo build --release -p flowlog-compiler
+FLOWLOG_RUNTIME_PATH="$PWD/flowlog-runtime" \
+  target/release/flowlog-compiler query.dl -F facts -o program
 FLOWLOG_SUBSET_PARTITION=1 ./program -w 32
 ```
+
+`query.dl` and `facts` are the query and input directory to test.
 
 With the variable unset or set to `0`, partitioned operators exchange by the
 complete key. Hashing uses Differential Dataflow's existing `Hashable`
@@ -93,3 +99,25 @@ This stacked branch keeps the layout optimizer from its
 `arity-order/greedy-optm` parent (`cc4a69bf`), which differs from the frozen
 benchmark optimizer. The report describes the historical experiments, not
 fresh performance measurements of this checkout.
+
+## Validation of the extracted prototype
+
+The 2026-12-02 extraction passed formatting, all-targets/all-features clippy,
+spelling, TOML formatting/lint and cargo-deny checks. The seven new planner
+partition tests passed. All other workspace crates and doctests passed;
+637 runtime tests passed with propagation enabled, and seven partition tests
+also passed with forced exchange.
+
+The full fixture suite with propagation enabled reported 367 passes and
+14 compiler output-order failures. Every failing case reproduced on the
+untouched parent; independent parent/propagation executions matched complete
+output multisets, including duplicate counts. The planner suite reported
+344 passes and five layout-expectation failures, with the same failures on
+the untouched parent (337 passes). These known failures remain visible.
+
+The new raw-collection regression passed both lowering paths, plus direct
+checks at 1, 3, 4 and 8 workers in full-key, propagation and forced-exchange
+modes: 12 executions, 24 complete-relation comparisons and no invalid local
+placements. Its four-worker profile also matched the predicted operator
+addresses. Full logs and the per-fixture comparison are preserved under
+`/data/flowlog-foldhash-partition-pr-20261202/` on the test host.
