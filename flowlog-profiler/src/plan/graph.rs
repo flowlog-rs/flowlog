@@ -126,33 +126,17 @@ mod tests {
     }
 
     #[test]
-    fn rule_renaming_changes_only_the_selected_rules() {
+    fn replacing_a_rule_plan_preserves_text_and_other_rules() {
         let mut graph = PlanGraph::new(/* incremental */ false);
-        graph.insert_rule("first".into(), vec![((1, None), 2), ((2, None), 3)]);
-        graph.insert_rule("second".into(), vec![((1, None), 2), ((2, None), 3)]);
+        graph.insert_rule("first".into(), vec![((1, None), 2)]);
+        graph.insert_rule("second".into(), vec![((1, None), 2)]);
         graph
-            .rename_rule_fingerprints(0..1, &std::collections::HashMap::from([(2, 4), (3, 5)]))
+            .replace_rule_plan(1, vec![((1, None), 2), ((2, None), 3)])
             .unwrap();
-        assert_eq!(
-            graph.rules()[0].plan_tree[0].fingerprint,
-            "0x0000000000000004"
-        );
-        assert_eq!(
-            graph.rules()[0].plan_tree[1].fingerprint,
-            "0x0000000000000005"
-        );
-        assert_eq!(
-            graph.rules()[0].plan_tree[1].parents,
-            ["0x0000000000000004"]
-        );
-        assert_eq!(
-            graph.rules()[1].plan_tree[0].fingerprint,
-            "0x0000000000000002"
-        );
-        assert_eq!(
-            graph.rules()[1].plan_tree[1].fingerprint,
-            "0x0000000000000003"
-        );
+        assert_eq!(graph.rules()[0].text, "first");
+        assert_eq!(graph.rules()[0].plan_tree.len(), 1);
+        assert_eq!(graph.rules()[1].text, "second");
+        assert_eq!(graph.rules()[1].plan_tree.len(), 2);
         assert_eq!(
             graph.rules()[1].plan_tree[1].parents,
             ["0x0000000000000002"]
@@ -160,39 +144,53 @@ mod tests {
     }
 
     #[test]
-    fn rule_renaming_does_not_follow_rename_chains() {
+    fn replacing_an_unrecorded_rule_is_an_internal_error() {
         let mut graph = PlanGraph::new(/* incremental */ false);
-        graph.insert_rule("first".into(), vec![((1, None), 2), ((2, None), 3)]);
-        graph
-            .rename_rule_fingerprints(0..1, &std::collections::HashMap::from([(2, 3), (3, 4)]))
-            .unwrap();
+        let Err(ProfilerError::Internal(error)) = graph.replace_rule_plan(0, vec![]) else {
+            panic!("an unrecorded rule must be an internal error");
+        };
         assert_eq!(
-            graph.rules()[0].plan_tree[0].fingerprint,
-            "0x0000000000000003"
-        );
-        assert_eq!(
-            graph.rules()[0].plan_tree[1].fingerprint,
-            "0x0000000000000004"
-        );
-        assert_eq!(
-            graph.rules()[0].plan_tree[1].parents,
-            ["0x0000000000000003"]
+            error.to_string(),
+            "internal compiler error at stage `profiler`: cannot replace unrecorded rule 0",
         );
     }
 
     #[test]
-    fn renaming_unrecorded_rules_is_an_internal_error() {
+    fn an_output_alias_shares_the_producer_without_an_extra_operator() {
         let mut graph = PlanGraph::new(/* incremental */ false);
-        graph.insert_rule("first".into(), vec![((1, None), 2)]);
+        graph.map_join_operator("source".into(), vec![], "arranged".into(), 1);
+        graph.alias_output("rows".into(), "arranged").unwrap();
+        graph.map_join_operator("consumer".into(), vec!["rows".into()], "out".into(), 2);
+        assert_eq!(graph.nodes().len(), 2);
+        assert_eq!(graph.nodes()[1].parents, [0]);
+        assert_eq!(graph.nodes()[1].operators, [crate::Addr(vec![1])]);
+    }
 
-        let result = graph.rename_rule_fingerprints(0..2, &std::collections::HashMap::new());
+    #[test]
+    fn leaving_a_scope_restores_an_aliased_outer_output() {
+        let mut graph = PlanGraph::new(/* incremental */ false);
+        graph.map_join_operator("outer".into(), vec![], "rows".into(), 1);
+        graph.enter_scope();
+        graph.enter_operator("rows".into(), "rows".into());
+        graph.map_join_operator("inner".into(), vec!["rows".into()], "arranged".into(), 2);
+        graph.alias_output("rows".into(), "arranged").unwrap();
+        graph.map_join_operator("inside".into(), vec!["rows".into()], "inside".into(), 3);
+        graph.leave_scope().unwrap();
+        graph.map_join_operator("outside".into(), vec!["rows".into()], "outside".into(), 4);
+        assert_eq!(graph.nodes()[3].parents, [2]);
+        assert_eq!(graph.nodes()[4].parents, [0]);
+    }
 
-        let Err(ProfilerError::Internal(error)) = result else {
-            panic!("an unrecorded rule range must be an internal error");
+    #[test]
+    fn aliasing_an_unrecorded_output_is_an_internal_error() {
+        let mut graph = PlanGraph::new(/* incremental */ false);
+        let Err(ProfilerError::Internal(error)) = graph.alias_output("rows".into(), "missing")
+        else {
+            panic!("an unrecorded output must be an internal error");
         };
         assert_eq!(
             error.to_string(),
-            "internal compiler error at stage `profiler`: cannot rename unrecorded rules 0..2",
+            "internal compiler error at stage `profiler`: cannot alias unrecorded output \"missing\"",
         );
     }
 
