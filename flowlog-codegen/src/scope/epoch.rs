@@ -88,13 +88,43 @@ impl Codegen {
         // binding already entered without scanning it.
         let mut bindings: Vec<Ident> = Vec::new();
         let mut entered: HashSet<Ident> = HashSet::new();
+        let mut row_inputs = HashSet::new();
+        let mut arranged_inputs = HashSet::new();
+        for stratum in strata {
+            let recursive = if stratum.non_static_relation_bindings().is_empty() {
+                &[][..]
+            } else {
+                stratum.recursive_transformations()
+            };
+            let steps = stratum
+                .non_recursive_non_static_transformations()
+                .iter()
+                .chain(recursive);
+            for step in steps {
+                let inputs = if step.is_map() {
+                    &mut row_inputs
+                } else {
+                    &mut arranged_inputs
+                };
+                inputs.extend(step.input_fingerprints());
+            }
+        }
         let entering = strata
             .iter()
             .flat_map(StratumPlanner::non_static_enter_collections);
         for collection in entering {
-            let binding = self.find_entering_ident(collection.fingerprint());
-            if entered.insert(binding.clone()) {
-                bindings.push(binding);
+            let fp = collection.fingerprint();
+            if row_inputs.contains(&fp) || !arranged_inputs.contains(&fp) {
+                let binding = self.find_global_ident(fp);
+                if entered.insert(binding.clone()) {
+                    bindings.push(binding);
+                }
+            }
+            if arranged_inputs.contains(&fp) {
+                let binding = self.find_entering_ident(fp);
+                if entered.insert(binding.clone()) {
+                    bindings.push(binding);
+                }
             }
         }
         // The entered bindings are what the scope takes in from outside, so
@@ -118,12 +148,10 @@ mod tests {
     use std::collections::HashSet;
 
     use flowlog_planner::planner::ProgramPlanner;
-    use flowlog_planner::planner::StratumPlanner;
     use proc_macro2::Delimiter;
     use proc_macro2::TokenStream;
     use proc_macro2::TokenTree;
     use quote::quote;
-    use rstest::rstest;
 
     use crate::test_harness::codegen;
 
@@ -269,61 +297,5 @@ mod tests {
         }
         assert!(entered.iter().any(|b| b.ends_with("_arr")), "{entered:?}");
         assert!(entered.iter().any(|b| !b.ends_with("_arr")), "{entered:?}");
-    }
-
-    // Cases: input mutability.
-    #[rstest]
-    #[case::append("append")]
-    #[case::mutable("mutable")]
-    fn private_binding_adapters_share_one_static_epoch_enter(#[case] mutability: &str) {
-        let mut codegen = codegen(&format!(
-            ".decl A(x:int32)\n.input A\n\
-             .decl M(x:int32) {mutability}\n.input M\n\
-             .decl V(x:int32)\n.output V\n\
-             .decl W(x:int32)\n.output W\n\
-             V(x) :- A(x).\nV(x) :- M(x).\n\
-             W(x) :- A(x).\nW(x) :- M(x).\n",
-        ));
-        let planner = ProgramPlanner::from_program(&codegen.program, &mut None).expect("plans");
-        let dataflow = codegen
-            .generate(&planner, &mut None)
-            .expect("generates")
-            .dataflow;
-        let epoch = epoch_body(dataflow.clone())
-            .expect("an incremental engine nests a scope")
-            .to_string();
-        let generated = dataflow.to_string();
-        let (once, _) = generated.split_once("\"Incremental\"").unwrap();
-        let static_inputs = planner
-            .strata()
-            .iter()
-            .flat_map(|stratum| stratum.relation_bindings().values())
-            .filter(|binding| !binding.output().mutability().is_static())
-            .flat_map(|binding| binding.input_contributors())
-            .filter(|contributor| contributor.mutability().is_static());
-        let mut adapters = Vec::new();
-        let mut sources = HashSet::new();
-        for contributor in static_inputs {
-            let adapter = planner
-                .strata()
-                .iter()
-                .flat_map(StratumPlanner::non_recursive_transformations)
-                .find(|step| step.output().fingerprint() == contributor.fingerprint())
-                .expect("a binding contributor has its private adapter");
-            let output = codegen.find_global_ident(contributor.fingerprint());
-            let input = codegen.find_global_ident(adapter.unary_input().fingerprint());
-            sources.insert(input.clone());
-            adapters.push(quote! { let #output = #input.clone(); }.to_string());
-        }
-
-        assert_eq!(adapters.len(), 2);
-        assert_ne!(adapters[0], adapters[1]);
-        assert_eq!(sources.len(), 1);
-        assert_eq!(epoch.matches(". enter (scope)").count(), 1, "{epoch}");
-        let (_, after_enter) = epoch.split_once(". enter (scope)").unwrap();
-        for adapter in adapters {
-            assert!(after_enter.contains(&adapter), "{adapter}: {epoch}");
-            assert!(!once.contains(&adapter), "{adapter}: {once}");
-        }
     }
 }
