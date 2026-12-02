@@ -114,7 +114,8 @@ mod tests {
              .decl S(amount:int64,label:symbol,n:int32)\n.printsize S\n\
              S(amount,label,n) :- R(n,label,amount).",
         );
-        let plan = ProgramPlanner::from_program(&codegen.program, &mut None).unwrap();
+        let plan = ProgramPlanner::from_program_with_original_layouts(&codegen.program, &mut None)
+            .unwrap();
         let relation = compute_fp("r");
         let projection = plan
             .strata()

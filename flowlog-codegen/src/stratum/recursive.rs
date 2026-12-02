@@ -648,7 +648,8 @@ mod tests {
              R(a+1,b,c) :- R(a,b,c), a < 2.\n",
         );
         codegen.config.str_intern = false;
-        let plan = ProgramPlanner::from_program(&codegen.program, &mut None).unwrap();
+        let plan = ProgramPlanner::from_program_with_original_layouts(&codegen.program, &mut None)
+            .unwrap();
         let stratum = plan
             .strata()
             .iter()

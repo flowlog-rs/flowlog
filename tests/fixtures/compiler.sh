@@ -105,9 +105,9 @@ run_compiler_task() {
         return
     fi
 
-    # 4) Compare. SQLite rows and multi-worker output have no pinned order.
+    # 4) Compare. SQLite queries have no pinned order; text outputs follow
+    # each relation's order_by even with multiple workers.
     local use_sort=$sqlite detail
-    [[ -f "$test_dir/runtime_flags" ]] && grep -q -- '-w' "$test_dir/runtime_flags" && use_sort=1
     if ! detail=$(compare_expected_outputs "$test_dir" "$output_dir" "$use_sort"); then
         fail_task "output mismatch" "$detail"
         return

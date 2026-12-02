@@ -1,16 +1,32 @@
 //! Physical field-layout choices and their application to native plan steps.
 //!
-//! `rewrite` keeps expressions and collection metadata consistent when an
-//! operator's inputs, output columns, or join direction change.
+//! `layout_optimizer` reads the existing plan and selects permutations.
+//! `rewrite` applies them in execution order, keeping expressions, physical
+//! interfaces and content fingerprints consistent.
 
-#[expect(
-    dead_code,
-    reason = "Later stack layers select and apply native layouts."
-)]
 mod layout_optimizer;
 mod layout_plan;
-#[expect(
-    dead_code,
-    reason = "Later stack layers connect the binding rewriter and layout optimizer."
-)]
 mod rewrite;
+
+use std::collections::BTreeMap;
+
+use flowlog_parser::Program;
+use flowlog_profiler::PlanGraph;
+
+use super::PlanError;
+use super::StratumPlanner;
+use super::TransformationArgument;
+
+/// Optimizes layouts after sharing and before final output layouts are read.
+/// Returns an internal error for an unresolved source or an incompatible
+/// physical interface; no runtime operators are introduced except seed maps
+/// where an earlier binding and the new collapse need different layouts.
+pub(super) fn optimize(
+    plan: &mut [StratumPlanner],
+    program: &Program,
+    input_layouts: &mut BTreeMap<u64, Vec<TransformationArgument>>,
+    plan_graph: &mut Option<PlanGraph>,
+) -> Result<(), PlanError> {
+    let assignment = layout_optimizer::optimize(plan, input_layouts)?;
+    rewrite::apply(plan, program, input_layouts, &assignment, plan_graph)
+}

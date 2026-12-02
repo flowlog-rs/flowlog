@@ -484,7 +484,8 @@ mod tests {
             R(a,b,c) :- E(a,b,c).
         "#,
         );
-        let plan = ProgramPlanner::from_program(&codegen.program, &mut None).expect("plans");
+        let plan = ProgramPlanner::from_program_with_original_layouts(&codegen.program, &mut None)
+            .expect("plans");
         let binding = binding_of(&plan, "r");
         let rows = codegen
             .gen_relation_binding(
