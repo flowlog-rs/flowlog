@@ -81,36 +81,15 @@ FLOWLOG_SUBSET_PARTITION=1 FLOWLOG_SUBSET_VALIDATE=1 \
   cargo test -p flowlog-runtime operators::partition_hash::tests
 ```
 
-## Historical experiment
+## Historical experiments
 
-The implementation was extracted from the 2026-11-20 four-way hash/propagation
-experiment. These are historical dataflow-time medians in seconds, using 32
-workers and three measured runs per group after one warmup:
-
-| Workload | foldhash, full key | foldhash, propagation |
-| --- | ---: | ---: |
-| TC / G10K-0.001 | 6.484 | 5.719 |
-| SG / G10K-0.001 | 20.823 | 18.280 |
-| CRDT | 2.722 | 2.588 |
-| CVC5 | 6.209 | 6.006 |
-| Z3 | 8.860 | 8.131 |
-| DOOP Batik | 8.381 | 8.147 |
-| DOOP Avrora | 1.577 | 1.540 |
-
-The equal-weight geometric mean of elapsed-time ratios decreased by 6.58%.
-The experiment held generated source, layout, and join plan fixed between
-these two groups and switched propagation at runtime. Runs used CPU 0-31 and
-NUMA memory node 0, with interleaved configurations. This is a seven-case
-quick test, not the complete benchmark suite; small differences need more
-samples.
-
-Provenance on the experiment host:
-
-- Frozen propagation source: `/data/flowlog-subset-partition-20261120/source`.
-- Report: `/data/flowlog-fnv-partition-20261120/REPORT.md`.
-- Raw records: `/data/flowlog-fnv-partition-20261120/results/factorial/runs.json`.
+The [benchmark report](partition-propagation-benchmarks.md) records the
+original four-way hash/propagation comparison, the earlier propagation
+experiment and CRDT repeat, the 19-dataset DOOP run and Cassandra repeat,
+and the two Jython runs per mode. It includes timing, memory, sample counts,
+correctness checks and the scope of those checks.
 
 This stacked branch keeps the layout optimizer from its
-`arity-order/greedy-optm` parent (`cc4a69bf`). That parent differs from the
-frozen benchmark's layout optimizer. The table is evidence motivating the
-prototype, not a new performance measurement of this PR's exact checkout.
+`arity-order/greedy-optm` parent (`cc4a69bf`), which differs from the frozen
+benchmark optimizer. The report describes the historical experiments, not
+fresh performance measurements of this checkout.
