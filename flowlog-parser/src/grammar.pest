@@ -131,7 +131,12 @@ string_type = { "string" | "symbol" }
 bool_type = { "bool" }
 
 // Constant values
-constant = { boolean | float | integer | string } 
+constant = { boolean | float | integer | string | variant_constant }
+
+// A value of an algebraic data type, named by its variant: `$Pos()`. The
+// parentheses are required, as in Souffle, and hold nothing while a
+// variant has no fields.
+variant_constant = { "$" ~ identifier ~ "(" ~ ")" }
 
 // Float with optional sign, must contain a decimal point
 // Examples: 1.5, -3.14, +0.0
@@ -554,13 +559,23 @@ disjunction_group = { paren_factor }
 //   .type UserId <: number         subtype (distinct compile-time identity)
 //   .type Place   = City | Town    union (every member widens to it)
 //   .type Pair    = (a: T, b: U)   tuple (see `tuple_type`)
+//   .type Sign    = Neg {} | Pos {}  algebraic data type (see `adt_type`)
 //
 // A `.type` is global, and names only types declared before it. Subtypes
 // and unions are zero-cost: only the type-checker distinguishes them.
 
-// union_type comes first: type_ref would match a union's first member and
-// leave the `|` unparsed.
-type_alias_decl = { ".type" ~ identifier ~ type_decl_op ~ (union_type | type_ref) }
+// adt_type and union_type come first: type_ref would match the first
+// variant's name or the first member and leave the rest unparsed.
+type_alias_decl = {
+    ".type" ~ identifier ~ type_decl_op ~ (adt_type | union_type | type_ref)
+}
+
+// One or more variants in Souffle's syntax, which calls them branches,
+// each a name and its fields in braces: `Neg {} | Cst { v: number }`.
+// The braces tell a variant from a union's member, and one variant from
+// an alias's parent.
+adt_type = { adt_variant ~ ("|" ~ adt_variant)* }
+adt_variant = { identifier ~ "{" ~ (tuple_field ~ ("," ~ tuple_field)*)? ~ "}" }
 
 // Two or more scalar members; one name alone is an alias, and a tuple
 // cannot be a member. A member is a whole name, a primitive's included:

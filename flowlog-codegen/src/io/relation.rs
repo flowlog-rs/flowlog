@@ -370,6 +370,8 @@ fn resolve_string_leaves(access: &TokenStream, data_type: &DataType) -> TokenStr
         }
         DataType::IntLit
         | DataType::FloatLit
+        | DataType::VariantLit
+        | DataType::Adt(_)
         | DataType::Int8
         | DataType::Int16
         | DataType::Int32

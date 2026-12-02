@@ -2,8 +2,9 @@
 //! declared twice, a malformed lattice declaration, or a lattice column
 //! beside a choice domain, attaches each directive to the relation it
 //! names, and rejects a rule, fact, or directive naming an undeclared
-//! relation. Also resolves each `as()` target type name against the type
-//! registry, and replaces the `.` in an instance-qualified relation name.
+//! relation. Also resolves each `as()` target type name and each variant
+//! constant against the type registry, and replaces the `.` in an
+//! instance-qualified relation name.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -11,6 +12,7 @@ use std::collections::HashSet;
 use flowlog_common::Span;
 
 use crate::Arithmetic;
+use crate::AtomArg;
 use crate::Factor;
 use crate::HeadArg;
 use crate::Predicate;
@@ -240,52 +242,64 @@ pub(super) fn check_references(
     Ok(())
 }
 
-/// Resolves the target type of every `as()` in `rules`. A fact's head holds
-/// only constants, so facts have no casts to resolve.
+/// Resolves the names that `rules` and `facts` take from the type
+/// registry: each `as()` target type, and each variant constant's
+/// algebraic data type.
 ///
-/// Errors with [`ParseError::UnknownCastType`] on a target no `.type` or
-/// primitive declares.
-pub(super) fn resolve_casts(
+/// Errors with [`ParseError::UnknownCastType`] or
+/// [`ParseError::UnknownVariant`] for a name the registry does not hold.
+pub(super) fn resolve_type_names(
     rules: &mut [FlowLogRule],
+    facts: &mut [FlowLogRule],
     registry: &TypeRegistry,
 ) -> Result<(), ParseError> {
-    for rule in rules {
-        resolve_predicate_casts(rule.rhs_mut(), registry)?;
+    let clauses = rules.iter_mut().chain(facts);
+    for rule in clauses {
+        resolve_predicate_names(rule.rhs_mut(), registry)?;
         for arg in rule.head_mut().head_arguments_mut() {
             match arg {
                 HeadArg::Var(_) => {}
-                HeadArg::Arith(a) => resolve_arith_casts(a, registry)?,
+                HeadArg::Arith(a) => resolve_arith_names(a, registry)?,
             }
         }
     }
     Ok(())
 }
 
-fn resolve_predicate_casts(
+fn resolve_predicate_names(
     predicates: &mut [Predicate],
     registry: &TypeRegistry,
 ) -> Result<(), ParseError> {
     for predicate in predicates {
         match predicate {
-            Predicate::PositiveAtom(_) | Predicate::NegativeAtom(_) => {}
+            Predicate::PositiveAtom(atom) | Predicate::NegativeAtom(atom) => {
+                let span = atom.span();
+                for arg in atom.arguments_mut() {
+                    match arg {
+                        AtomArg::Const(constant) => constant.resolve_variant(registry, span)?,
+                        AtomArg::Var(_) | AtomArg::Placeholder => {}
+                    }
+                }
+            }
             Predicate::Compare(cmp) => {
-                resolve_arith_casts(cmp.left_mut(), registry)?;
-                resolve_arith_casts(cmp.right_mut(), registry)?;
+                resolve_arith_names(cmp.left_mut(), registry)?;
+                resolve_arith_names(cmp.right_mut(), registry)?;
             }
             Predicate::Aggregate(aggregate) => {
                 if let Some(target) = aggregate.target_mut() {
-                    resolve_arith_casts(target, registry)?;
+                    resolve_arith_names(target, registry)?;
                 }
-                resolve_predicate_casts(aggregate.body_mut(), registry)?;
+                resolve_predicate_names(aggregate.body_mut(), registry)?;
             }
         }
     }
     Ok(())
 }
 
-fn resolve_arith_casts(a: &mut Arithmetic, registry: &TypeRegistry) -> Result<(), ParseError> {
+fn resolve_arith_names(a: &mut Arithmetic, registry: &TypeRegistry) -> Result<(), ParseError> {
+    let span = a.span();
     for f in a.factors_mut() {
-        resolve_factor_casts(f, registry)?;
+        resolve_factor_names(f, span, registry)?;
     }
     Ok(())
 }
@@ -307,19 +321,25 @@ fn cast_target(id: TypeId, registry: &TypeRegistry) -> CastTarget {
     )
 }
 
-fn resolve_factor_casts(f: &mut Factor, registry: &TypeRegistry) -> Result<(), ParseError> {
+/// Resolves the names in `f`, a factor of the expression at `span`.
+fn resolve_factor_names(
+    f: &mut Factor,
+    span: Span,
+    registry: &TypeRegistry,
+) -> Result<(), ParseError> {
     match f {
         // Rule construction hoisted every aggregate into a binding and named
         // every placeholder.
-        Factor::Var(_) | Factor::Const(_) | Factor::Placeholder | Factor::Aggregate(_) => Ok(()),
+        Factor::Var(_) | Factor::Placeholder | Factor::Aggregate(_) => Ok(()),
+        Factor::Const(constant) => constant.resolve_variant(registry, span),
         Factor::FnCall(fc) => fc
             .args_mut()
             .iter_mut()
-            .try_for_each(|a| resolve_arith_casts(a, registry)),
+            .try_for_each(|a| resolve_arith_names(a, registry)),
         Factor::Builtin(bc) => bc
             .args_mut()
             .iter_mut()
-            .try_for_each(|a| resolve_arith_casts(a, registry)),
+            .try_for_each(|a| resolve_arith_names(a, registry)),
         Factor::Cast(c) => {
             let id =
                 registry
@@ -329,13 +349,13 @@ fn resolve_factor_casts(f: &mut Factor, registry: &TypeRegistry) -> Result<(), P
                         name: c.target_type().to_string(),
                     })?;
             c.set_target(cast_target(id, registry));
-            resolve_factor_casts(c.inner_mut(), registry)
+            resolve_factor_names(c.inner_mut(), span, registry)
         }
-        Factor::Group(a) => resolve_arith_casts(a, registry),
+        Factor::Group(a) => resolve_arith_names(a, registry),
         Factor::Tuple(fields) => fields
             .iter_mut()
-            .try_for_each(|a| resolve_arith_casts(a, registry)),
-        Factor::TupleProj { tuple, .. } => resolve_arith_casts(tuple, registry),
+            .try_for_each(|a| resolve_arith_names(a, registry)),
+        Factor::TupleProj { tuple, .. } => resolve_arith_names(tuple, registry),
     }
 }
 
@@ -385,6 +405,8 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::AdtType;
+    use crate::Constant;
     use crate::DataType;
     use crate::Lattice;
     use crate::Rule;
@@ -580,6 +602,51 @@ mod tests {
         assert_err!(
             assembled(&program_with_rule(rule)),
             ParseError::UnknownCastType { name, .. } if name == "Nope"
+        );
+    }
+
+    /// A program over the algebraic data type `Sign`, holding `clause`.
+    fn sign_program(clause: &str) -> String {
+        format!(
+            ".type Sign = Neg {{}} | Pos {{}}\n\
+             .decl K(x: int32, s: Sign)\n\
+             .decl O(x: int32, s: Sign)\n\
+             .input K(IO=\"file\", filename=\"K.csv\", delimiter=\",\")\n\
+             .output O\n\
+             {clause}\n"
+        )
+    }
+
+    #[test]
+    fn a_variant_constant_takes_the_type_that_declares_its_variant() {
+        let program = assembled(&sign_program("O(x, $Pos()) :- K(x, _).")).unwrap();
+        let HeadArg::Arith(arith) = &program.rules()[0].head().head_arguments()[1] else {
+            panic!("expected a constant as the head's second argument");
+        };
+        let Factor::Const(constant) = arith.init() else {
+            panic!("expected a constant, got {arith}");
+        };
+        let variants = vec!["Neg".to_string(), "Pos".to_string()];
+        let sign = DataType::Adt(Box::new(AdtType::new("Sign".to_string(), variants)));
+        assert_eq!(constant, &Constant::new(sign, "Pos"));
+    }
+
+    /// Every position a variant constant can take is resolved: an
+    /// undeclared variant in any of them is reported, not left for type
+    /// checking to trip over.
+    // Cases: clause.
+    #[rstest]
+    #[case::fact("O(1, $Nope()).")]
+    #[case::head("O(x, $Nope()) :- K(x, _).")]
+    #[case::atom("O(x, s) :- K(x, s), K(x, $Nope()).")]
+    #[case::negated_atom("O(x, s) :- K(x, s), !K(x, $Nope()).")]
+    #[case::comparison("O(x, s) :- K(x, s), s != $Nope().")]
+    #[case::tuple_field("O(x, s) :- K(x, s), (s, x) = ($Nope(), 1).")]
+    #[case::aggregate_body("O(n, s) :- K(_, s), n = count : { K(_, $Nope()) }.")]
+    fn an_undeclared_variant_is_rejected(#[case] clause: &str) {
+        assert_err!(
+            assembled(&sign_program(clause)),
+            ParseError::UnknownVariant { variant, .. } if variant == "Nope"
         );
     }
 }

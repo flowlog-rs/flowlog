@@ -3,6 +3,8 @@
 //! - [`DataType`]: the type vocabulary and its compatibility algebra.
 //!   After type checking only the concrete types remain; codegen,
 //!   planner, and storage work in those exclusively.
+//! - [`AdtType`]: an algebraic data type, which a [`DataType`] carries
+//!   whole, as it has no registry downstream to look its variants up in.
 
 use std::fmt;
 use std::str::FromStr;
@@ -13,9 +15,10 @@ use std::str::FromStr;
 
 /// The type vocabulary of FlowLog programs.
 ///
-/// Twelve scalar primitives and fixed tuples are the column types a
-/// `.decl` can declare; `IntLit`/`FloatLit` type not-yet-pinned
-/// literals and never survive type checking.
+/// Twelve scalar primitives, fixed tuples, and algebraic data types are
+/// the column types a `.decl` can declare; `IntLit`/`FloatLit` type
+/// not-yet-pinned literals and never survive type checking, and
+/// `VariantLit` types a variant constant until assembly looks its variant up.
 ///
 /// The grammar spelling of each primitive (canonical name plus accepted
 /// aliases, e.g. `number` for `Int32`) is defined once in `PRIM_NAMES`.
@@ -27,6 +30,9 @@ pub enum DataType {
     /// A float literal's type before the typechecker pins its width.
     #[doc(hidden)]
     FloatLit,
+    /// A `$Variant()` constant's type before its variant is looked up.
+    #[doc(hidden)]
+    VariantLit,
 
     Int8,
     Int16,
@@ -43,6 +49,13 @@ pub enum DataType {
     Bool,
     /// Fixed-arity tuple column; fields may nest but not recurse.
     FixedTuple(Vec<DataType>),
+    /// An algebraic data type, whose values are its variants. Two such
+    /// types are equal when they are one declaration; `<` does not order
+    /// a type's values.
+    // Boxed so that a `DataType` stays three words: `ParseError` holds
+    // two by value, and unboxed they push it past the size clippy's
+    // `result_large_err` allows, at the cost of one allocation per clone.
+    Adt(Box<AdtType>),
 }
 
 /// Surface spellings for each primitive, the single source of truth for
@@ -185,6 +198,8 @@ impl fmt::Display for DataType {
         match self {
             Self::IntLit => write!(f, "integer literal"),
             Self::FloatLit => write!(f, "float literal"),
+            Self::VariantLit => write!(f, "variant constant"),
+            Self::Adt(adt) => write!(f, "{}", adt.name()),
             Self::FixedTuple(fields) => {
                 let inner = fields
                     .iter()
@@ -193,14 +208,66 @@ impl fmt::Display for DataType {
                     .join(", ");
                 write!(f, "({inner})")
             }
-            scalar => {
+            Self::Int8
+            | Self::Int16
+            | Self::Int32
+            | Self::Int64
+            | Self::UInt8
+            | Self::UInt16
+            | Self::UInt32
+            | Self::UInt64
+            | Self::Float32
+            | Self::Float64
+            | Self::String
+            | Self::Bool => {
                 let name = PRIM_NAMES
                     .iter()
-                    .find(|(dt, _)| dt == scalar)
+                    .find(|(dt, _)| dt == self)
                     .map_or("<unknown-type>", |(_, names)| names[0]);
                 write!(f, "{name}")
             }
         }
+    }
+}
+
+// =============================================================================
+// AdtType
+// =============================================================================
+
+/// An algebraic data type, `.type Sign = Neg {} | Zer {} | Pos {}`: its
+/// name and its variants, each as written and in declaration order.
+///
+/// A variant has no fields yet, so a value of the type is one variant's
+/// name.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct AdtType {
+    name: String,
+    variants: Vec<String>,
+}
+
+impl AdtType {
+    pub(crate) fn new(name: String, variants: Vec<String>) -> Self {
+        Self { name, variants }
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn variants(&self) -> &[String] {
+        &self.variants
+    }
+}
+
+impl fmt::Debug for AdtType {
+    /// Prints the name, which is the type's identity. The derived output
+    /// would list every variant at each mention of the type.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.name)
     }
 }
 
@@ -283,6 +350,10 @@ mod tests {
     #[case(DataType::String, (false, false, false, true, false, false))]
     #[case(DataType::Bool, (false, false, false, false, false, false))]
     #[case(DataType::FixedTuple(vec![DataType::Int32]), (false, false, false, false, true, false))]
+    #[case(
+        DataType::Adt(Box::new(AdtType::new("Sign".to_string(), vec!["Neg".to_string()]))),
+        (false, false, false, false, false, false)
+    )]
     // The public predicates answer for concrete types only; the lit
     // families classify as nothing.
     #[case(DataType::IntLit, (false, false, false, false, false, true))]
@@ -298,6 +369,14 @@ mod tests {
         assert_eq!(dt.is_ordered(), ordered, "is_ordered({dt})");
         assert_eq!(dt.is_tuple(), tuple, "is_tuple({dt})");
         assert_eq!(dt.is_literal(), literal, "is_literal({dt})");
+    }
+
+    #[test]
+    fn an_adt_is_printed_by_its_name_as_written() {
+        let variants = vec!["Neg".to_string(), "Pos".to_string()];
+        let sign = DataType::Adt(Box::new(AdtType::new("Sign".to_string(), variants)));
+        assert_eq!(sign.to_string(), "Sign");
+        assert_eq!(format!("{sign:?}"), "Adt(Sign)");
     }
 
     #[test]

@@ -245,7 +245,7 @@ impl Assembler {
         // Before substitution, which turns a cast over a tuple it takes
         // apart into a cast of the field it reads, and needs the cast's
         // resolved target to name that field's type.
-        resolve::resolve_casts(&mut self.rules, &self.type_registry)?;
+        resolve::resolve_type_names(&mut self.rules, &mut self.raw_facts, &self.type_registry)?;
         substitute::substitute_assignments(&mut self.rules)?;
         resolve::check_references(&self.relations, &self.rules, &self.raw_facts)?;
 

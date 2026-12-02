@@ -124,11 +124,15 @@ pub(super) fn eval_compare(op: &ComparisonOperator, a: &Constant, b: &Constant) 
             b.text().parse::<f64>().ok()?,
         ),
         // Equality on bool/string is unambiguous; ordering on strings is not
-        // (interning), and the typechecker forbids ordering on bool. Bool
-        // spellings are canonical (`True`/`False`) and string spellings are
-        // the decoded contents, so spelling equality is value equality.
-        DataType::Bool | DataType::String => bool_eq(op, a.text() == b.text()),
-        _ => None,
+        // (interning), and the typechecker forbids ordering on bool and on
+        // an algebraic data type. Bool spellings are canonical
+        // (`True`/`False`), string spellings are the decoded contents, and
+        // a variant is spelled as declared, so spelling equality is value
+        // equality.
+        DataType::Bool | DataType::String | DataType::Adt(_) => bool_eq(op, a.text() == b.text()),
+        DataType::IntLit | DataType::FloatLit | DataType::VariantLit | DataType::FixedTuple(_) => {
+            None
+        }
     }
 }
 
@@ -178,9 +182,15 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::AdtType;
 
     fn c(ty: DataType, text: &str) -> Constant {
         Constant::new(ty, text)
+    }
+
+    fn sign() -> DataType {
+        let variants = vec!["Neg".to_string(), "Pos".to_string()];
+        DataType::Adt(Box::new(AdtType::new("Sign".to_string(), variants)))
     }
 
     #[rstest]
@@ -391,6 +401,18 @@ mod tests {
         c(DataType::String, "a"),
         c(DataType::String, "b"),
         Some(false)
+    )]
+    #[case::variant_eq(
+        ComparisonOperator::NotEqual,
+        c(sign(), "Neg"),
+        c(sign(), "Pos"),
+        Some(true)
+    )]
+    #[case::variant_ordering(
+        ComparisonOperator::LessThan,
+        c(sign(), "Neg"),
+        c(sign(), "Pos"),
+        None
     )]
     // Not foldable -> None: width mismatch, interning-dependent string ordering,
     // and a NaN float operand (raw runtime semantics not reproduced here).

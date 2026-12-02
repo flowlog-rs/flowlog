@@ -10,6 +10,8 @@
 //! - every variable of a negated atom or a comparison is bound (range
 //!   restriction);
 //! - only an EDB declares a mutability;
+//! - no column holds an algebraic data type, which later stages cannot
+//!   compile yet;
 //! - no two SQLite outputs of one database are named `X` and `_X`, and
 //!   none is named `_SymbolTable`.
 //!
@@ -21,6 +23,7 @@
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 
+use crate::DataType;
 use crate::OutputSink;
 use crate::Relation;
 use crate::ast::FlowLogRule;
@@ -50,6 +53,7 @@ pub(crate) fn validate(program: &Program) -> Result<(), ParseError> {
         check_body_vars_bound(rule, &body_bound)?;
     }
     check_mutability_on_edbs_only(program)?;
+    check_no_adt_columns(program)?;
     check_sqlite_outputs_distinct(program)?;
     Ok(())
 }
@@ -228,6 +232,27 @@ fn check_mutability_on_edbs_only(program: &Program) -> Result<(), ParseError> {
     Ok(())
 }
 
+/// Rejects a column of an algebraic data type, alone or as a tuple's
+/// field. Every value of such a type comes from a column or goes into
+/// one, so no later stage meets the type.
+// TODO: remove with `ParseError::AdtColumn` once flowlog-codegen emits a
+// Rust enum for an algebraic data type and flowlog-runtime writes one.
+fn check_no_adt_columns(program: &Program) -> Result<(), ParseError> {
+    for rel in program.relations() {
+        for attribute in rel.attributes() {
+            let ty = attribute.data_type();
+            if ty.any_scalar(&|scalar| matches!(scalar, DataType::Adt(_))) {
+                return Err(ParseError::AdtColumn {
+                    span: attribute.type_span(),
+                    relation: rel.raw_name().to_string(),
+                    column: attribute.name().to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Rejects SQLite outputs whose dictionary-layout table would replace
 /// another object: `X` and `_X` to one database, as `X` is stored in a table
 /// named `_X`, which `_X`'s view would replace; and `_SymbolTable`, stored
@@ -283,6 +308,28 @@ mod tests {
     /// Drive `validate` on the pruned program, the rung below this stage.
     fn validated(src: &str) -> Result<(), ParseError> {
         validate(&pruned(src).expect("earlier stages should accept"))
+    }
+
+    // --- Algebraic data types ---
+
+    // Cases: the type of `R`'s column, the value a rule gives it.
+    #[rstest]
+    #[case::alone("Sign", "$Pos()")]
+    #[case::tuple_field("Tagged", "($Pos(), x)")]
+    fn a_column_of_an_adt_is_rejected(#[case] column_type: &str, #[case] value: &str) {
+        let src = format!(
+            ".type Sign = Neg {{}} | Pos {{}}\n\
+             .type Tagged = (s: Sign, n: int32)\n\
+             .decl K(x: int32)\n\
+             .decl R(c: {column_type})\n\
+             .input K(IO=\"file\", filename=\"K.csv\", delimiter=\",\")\n\
+             .output R\n\
+             R({value}) :- K(x).\n"
+        );
+        assert_err!(
+            validated(&src),
+            ParseError::AdtColumn { relation, column, .. } if relation == "R" && column == "c"
+        );
     }
 
     // --- Aggregate variables ---

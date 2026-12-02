@@ -260,6 +260,63 @@ pub enum ParseError {
         member: String,
     },
 
+    /// `.type T <: A {} | B {}`: an algebraic data type declared with
+    /// `<:`. Its definition is its own kind of `.type` and must use `=`.
+    #[error(
+        "`.type {name} <: ... {{}}`: an algebraic data type must be defined with `=`, not `<:`"
+    )]
+    AdtSubtypeDecl { span: Span, name: String },
+
+    /// `.type T = A { x: number }`: a variant that declares fields.
+    #[error("variant `{variant}` of `{name}` has fields, which a variant cannot hold yet")]
+    AdtVariantFields {
+        span: Span,
+        name: String,
+        variant: String,
+    },
+
+    /// A column holds an algebraic data type, alone or in a tuple.
+    #[error(
+        "column `{column}` of `{relation}` holds an algebraic data type, which cannot be compiled yet"
+    )]
+    AdtColumn {
+        span: Span,
+        relation: String,
+        column: String,
+    },
+
+    /// A component body declares an algebraic data type.
+    #[error("algebraic data type `{name}` is declared in a component, which is not supported yet")]
+    AdtInComponent { span: Span, name: String },
+
+    /// Two variants share a name, in one algebraic data type or in two.
+    #[error("duplicate variant `{variant}`")]
+    DuplicateVariant {
+        span: Span,
+        prior: Span,
+        variant: String,
+    },
+
+    /// `.type T <: A` where `A` is an algebraic data type.
+    #[error("cannot subtype the algebraic data type `{parent}` in `.type {name} <: {parent}`")]
+    SubtypeOfAdt {
+        span: Span,
+        name: String,
+        parent: String,
+    },
+
+    /// `.type T = A | B` where member `B` is an algebraic data type.
+    #[error("union type `{name}` has the algebraic data type `{member}` as a member")]
+    UnionOfAdt {
+        span: Span,
+        name: String,
+        member: String,
+    },
+
+    /// `$B()` where no algebraic data type declares a variant `B`.
+    #[error("unknown variant `{variant}`")]
+    UnknownVariant { span: Span, variant: String },
+
     /// `.type T = A | B` where `B` lowers to another primitive than `A`,
     /// whose primitive is `root`.
     #[error(
@@ -1031,6 +1088,58 @@ impl Diagnostic for ParseError {
                     "a union's members are scalar types: primitives, subtypes, and other unions"
                         .into(),
                 ]),
+
+            ParseError::AdtSubtypeDecl { span, .. } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![
+                    "`<:` names one parent; define the data type with `=`".into(),
+                ]),
+
+            ParseError::AdtVariantFields { span, variant, .. } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![format!("declare the variant as `{variant} {{}}`")]),
+
+            ParseError::AdtColumn { span, .. } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![
+                    "the type is declared and checked; storing its values is not built yet".into(),
+                ]),
+
+            ParseError::AdtInComponent { span, .. } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![
+                    "declare the type outside the component, whose body may still name it".into(),
+                ]),
+
+            ParseError::DuplicateVariant { span, prior, .. } => base
+                .with_labels(dup_labels(
+                    *span,
+                    *prior,
+                    "redeclared here",
+                    "first declared here",
+                ))
+                .with_notes(vec![
+                    "a variant is named without its type, so no two types may share one".into(),
+                ]),
+
+            ParseError::SubtypeOfAdt { span, parent, .. } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![format!(
+                    "`{parent}` is an algebraic data type; use `=` to alias it instead of `<:` to subtype it"
+                )]),
+
+            ParseError::UnionOfAdt { span, .. } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![
+                    "a union's members are scalar types: primitives, subtypes, and other unions"
+                        .into(),
+                ]),
+
+            ParseError::UnknownVariant { span, variant } => base
+                .with_labels(labels(*span, format!("no type declares a variant `{variant}`")))
+                .with_notes(vec![format!(
+                    "add `.type ... = {variant} {{}} | ...`; a variant's name is spelled exactly as declared"
+                )]),
 
             ParseError::UnionRootMismatch { span, .. } => base
                 .with_labels(primary_only(*span))
