@@ -7,6 +7,8 @@
 //!   whole, as it has no registry downstream to look its variants up in.
 
 use std::fmt;
+use std::hash::Hash;
+use std::hash::Hasher;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -244,7 +246,7 @@ impl fmt::Display for DataType {
 ///
 /// A variant has no fields yet, so a value of the type is one variant's
 /// name.
-#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct AdtType {
     name: String,
     variants: Vec<String>,
@@ -268,6 +270,15 @@ impl AdtType {
     }
 }
 
+impl Hash for AdtType {
+    /// Hashes the name alone. A program declares one type of a name, so
+    /// two equal types hash alike, and a constant's hash does not read
+    /// every variant of its type, as the derived one would.
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+    }
+}
+
 impl fmt::Debug for AdtType {
     /// Prints the name, which is the type's identity. The derived output
     /// would list every variant at each mention of the type.
@@ -282,6 +293,7 @@ impl fmt::Debug for AdtType {
 
 #[cfg(test)]
 mod tests {
+    use std::hash::DefaultHasher;
     use std::str::FromStr;
     use std::sync::Arc;
 
@@ -375,6 +387,20 @@ mod tests {
         assert_eq!(dt.is_ordered(), ordered, "is_ordered({dt})");
         assert_eq!(dt.is_tuple(), tuple, "is_tuple({dt})");
         assert_eq!(dt.is_literal(), literal, "is_literal({dt})");
+    }
+
+    /// The variant list takes no part: no program holds two types of one
+    /// name, and a type with many variants hashes as fast as one with few.
+    #[test]
+    fn an_adt_hashes_by_its_name_alone() {
+        let hash = |name: &str, variants: &[&str]| {
+            let variants = variants.iter().map(|variant| variant.to_string()).collect();
+            let mut hasher = DefaultHasher::new();
+            AdtType::new(name.to_string(), variants).hash(&mut hasher);
+            hasher.finish()
+        };
+        assert_eq!(hash("Sign", &["Neg", "Pos"]), hash("Sign", &["Neg"]));
+        assert_ne!(hash("Sign", &["Neg"]), hash("Parity", &["Neg"]));
     }
 
     #[test]
