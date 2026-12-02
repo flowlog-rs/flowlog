@@ -211,8 +211,8 @@ impl Assembler {
 
     /// Normalizes and validates the expanded program before folding raw facts.
     fn finish(mut self) -> Result<Program, ParseError> {
-        // Every type first, so that a relation or an `.extern fn` may name
-        // one wherever it is declared.
+        // Every type first, so that a relation may name one wherever it
+        // is declared.
         let mut type_registry = TypeRegistry::new();
         type_registry.register_all(&self.types)?;
         for relation in &mut self.relations {
