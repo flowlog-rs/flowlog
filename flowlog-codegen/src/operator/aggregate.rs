@@ -46,7 +46,7 @@ impl Codegen {
     /// aggregation, answering the arrangement of `groups` or, without
     /// groups, the empty key when the matches have no key, its answer
     /// rows mapped into `output` by `flow`, as rows or keyed as
-    /// `operator` says, and the arrangement of a keyed output.
+    /// `operator` says. An arrangement is built only when requested.
     ///
     /// A filter on the answer row needs its own map after the reduce;
     /// without one the projection runs inside the reduce's merge.
@@ -80,6 +80,7 @@ impl Codegen {
         let Operator {
             name,
             literal,
+            keyed,
             arrange,
             recursive,
             si,
@@ -128,7 +129,7 @@ impl Codegen {
         let answer_ty = internal_column_tokens(ty, si);
         let (k, v) = kv_params(key, value, compares, None);
         let value_expr = self.kv_projection(value, si, &answer_row)?;
-        let out_expr = if arrange.is_some() {
+        let out_expr = if keyed {
             keyed_output(
                 output,
                 self.kv_projection(key, si, &answer_row)?,
