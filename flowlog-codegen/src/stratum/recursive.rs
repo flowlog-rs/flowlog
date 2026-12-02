@@ -231,6 +231,16 @@ impl Codegen {
     ) -> Vec<TokenStream> {
         let mut stmts = Vec::new();
         let mut sources = HashSet::new();
+        let mut profile_inputs = if plan_graph.is_some() {
+            self.scope_profile_inputs(
+                stratum
+                    .recursion_enter_collections()
+                    .iter()
+                    .map(Arc::as_ref),
+            )
+        } else {
+            HashMap::new()
+        };
         for collection in stratum.recursion_enter_collections() {
             let fp = collection.fingerprint();
             let source = self.find_entering_ident(fp);
@@ -241,8 +251,9 @@ impl Codegen {
                 // by several recursive blocks. TraceAgent is Rc-backed, so the
                 // clone is cheap.
                 stmts.push(quote! { let #entered = #source.clone().enter(inner); });
+                let logical = profile_inputs.remove(&source).unwrap_or_default();
                 with_plan_graph(plan_graph, |plan_graph| {
-                    plan_graph.enter_operator(source.to_string(), entered.to_string());
+                    plan_graph.enter_operator(logical, entered.to_string());
                 });
             }
             if self.outer_fp_to_arrangement.contains_key(&fp) {

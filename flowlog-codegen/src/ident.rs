@@ -63,9 +63,7 @@ pub(crate) fn unit_ident() -> Ident {
 }
 
 /// Returns the ident `<collection>_arr` of the arrangement of the keyed
-/// collection bound as `collection`. The plan graph names the arrangement
-/// by it too: a step that reads the arrangement links to the step that
-/// built it by this name, and silently loses the edge under any other.
+/// collection bound as `collection`.
 pub(crate) fn arrangement_ident(collection: &Ident) -> Ident {
     format_ident!("{collection}_arr")
 }

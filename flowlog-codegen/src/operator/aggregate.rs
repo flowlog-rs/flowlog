@@ -35,7 +35,6 @@ use crate::Codegen;
 use crate::CodegenError;
 use crate::expr::aggregation::aggregation_kind;
 use crate::expr::param::kv_params;
-use crate::ident::arrangement_ident;
 use crate::ident::find_local_ident;
 use crate::ty::data::KvTypes;
 use crate::ty::data::internal_column_tokens;
@@ -43,7 +42,7 @@ use crate::ty::diff::weight_tokens;
 
 impl Codegen {
     /// Returns the reduce of the arrangement of `matches` under `flow`'s
-    /// aggregation, answering the arrangement of `groups` or, without
+    /// aggregation, answering the arrangement of `groups_input` or, without
     /// groups, the empty key when the matches have no key, its answer
     /// rows mapped into `output` by `flow`, as rows or keyed as
     /// `operator` says. An arrangement is built only when requested.
@@ -53,7 +52,7 @@ impl Codegen {
     pub(super) fn gen_aggregate(
         &mut self,
         operator: Operator<'_>,
-        (matches, groups): (&Collection, Option<&Collection>),
+        (matches, groups_input): (&Collection, Option<&Collection>),
         output: &Collection,
         flow: &TransformationFlow,
         arranged_map: &mut HashMap<u64, Ident>,
@@ -73,7 +72,7 @@ impl Codegen {
             )));
         };
         let rows = arranged_input(operator.local_fp_to_ident, arranged_map, matches)?;
-        let groups = groups
+        let groups = groups_input
             .map(|groups| arranged_input(operator.local_fp_to_ident, arranged_map, groups))
             .transpose()?;
         let out = find_local_ident(operator.local_fp_to_ident, output.fingerprint());
@@ -141,13 +140,13 @@ impl Codegen {
         let pred = self.kv_compare_predicate(compares, si, &answer_row)?;
 
         with_plan_graph(plan_graph, |plan_graph| {
-            let inputs = std::iter::once(&rows)
-                .chain(groups.as_ref())
-                .map(Ident::to_string)
+            let inputs = std::iter::once(matches)
+                .chain(groups_input)
+                .map(|input| self.arrangement_profile_name(input.fingerprint()))
                 .collect();
             let (output_name, arrange) = match arrange.as_deref() {
                 Some(_) => (
-                    arrangement_ident(&out).to_string(),
+                    self.arrangement_profile_name(output.fingerprint()),
                     Some(output.is_k_only()),
                 ),
                 None => (out.to_string(), None),

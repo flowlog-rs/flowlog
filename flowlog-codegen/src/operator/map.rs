@@ -192,10 +192,10 @@ impl Codegen {
             let inputs = vec![inp.to_string()];
             let fp = output.fingerprint();
             if arrange.is_some() && is_identity {
-                let arr = arrangement_ident(&out).to_string();
+                let arr = self.arrangement_profile_name(output.fingerprint());
                 plan_graph.arrange_operator(name, inputs, arr, fp, output.is_k_only());
             } else if arrange.is_some() {
-                let arr = arrangement_ident(&out).to_string();
+                let arr = self.arrangement_profile_name(output.fingerprint());
                 plan_graph.map_join_arrange_operator(name, inputs, arr, fp, output.is_k_only());
             } else if is_identity {
                 plan_graph.identity_alias_operator(name, inputs, out.to_string(), fp);
@@ -255,35 +255,31 @@ impl Codegen {
             && is_identity_kv_projection(flow, input.arity())
         {
             let (input_arrangement, tokens) = match arranged_map.get(&input.fingerprint()) {
-                Some(arrangement) => {
-                    with_plan_graph(plan_graph, |plan_graph| {
-                        // Aliases need distinct model names so they do not
-                        // replace the shared arrangement's producer.
-                        plan_graph.identity_alias_operator(
-                            name,
-                            vec![arrangement.to_string()],
-                            arrangement_ident(&out).to_string(),
-                            output.fingerprint(),
-                        );
-                    });
-                    (arrangement.clone(), TokenStream::new())
-                }
+                Some(arrangement) => (arrangement.clone(), TokenStream::new()),
                 None => {
                     let arrangement = arrangement_ident(&inp);
                     let label = format!("Arrange: {input}");
                     let tokens = register_arrangement(arranged_map, input, &inp, Some(&label));
                     with_plan_graph(plan_graph, |plan_graph| {
                         plan_graph.arrange_operator(
-                            name,
+                            label,
                             vec![inp.to_string()],
-                            arrangement.to_string(),
-                            output.fingerprint(),
+                            self.arrangement_profile_name(input.fingerprint()),
+                            input.fingerprint(),
                             input.is_k_only(),
                         );
                     });
                     (arrangement, tokens)
                 }
             };
+            with_plan_graph(plan_graph, |plan_graph| {
+                plan_graph.identity_alias_operator(
+                    name,
+                    vec![self.arrangement_profile_name(input.fingerprint())],
+                    self.arrangement_profile_name(output.fingerprint()),
+                    output.fingerprint(),
+                );
+            });
             arranged_map.insert(output.fingerprint(), input_arrangement);
             return Ok(tokens);
         }
@@ -305,7 +301,7 @@ impl Codegen {
             let inputs = vec![inp.to_string()];
             let fp = output.fingerprint();
             if arrange.is_some() {
-                let arr = arrangement_ident(&out).to_string();
+                let arr = self.arrangement_profile_name(output.fingerprint());
                 plan_graph.map_join_arrange_operator(name, inputs, arr, fp, output.is_k_only());
             } else {
                 plan_graph.map_join_operator(name, inputs, out.to_string(), fp);
@@ -544,7 +540,7 @@ mod tests {
         graph.as_mut().unwrap().arrange_operator(
             "input".into(),
             Vec::new(),
-            "entered_input_arr".into(),
+            codegen.arrangement_profile_name(input.fingerprint()),
             input.fingerprint(),
             input.is_k_only(),
         );
@@ -575,13 +571,13 @@ mod tests {
         let graph = graph.as_mut().unwrap();
         graph.map_join_operator(
             "reader".into(),
-            vec!["entered_input_arr".into()],
+            vec![codegen.arrangement_profile_name(output.fingerprint())],
             "result".into(),
             99,
         );
         assert_eq!(graph.nodes()[1].parents, vec![0]);
         assert!(graph.nodes()[1].operators.is_empty());
-        assert_eq!(graph.nodes()[2].parents, vec![0]);
+        assert_eq!(graph.nodes()[2].parents, vec![1]);
     }
 
     #[test]
@@ -653,17 +649,22 @@ mod tests {
             );
         }
         let graph = graph.as_mut().unwrap();
-        graph.map_join_operator(
-            "reader".into(),
-            vec![arranged[&aliases[0].output().fingerprint()].to_string()],
-            "result".into(),
-            99,
-        );
+        for alias in aliases {
+            graph.map_join_operator(
+                "reader".into(),
+                vec![codegen.arrangement_profile_name(alias.output().fingerprint())],
+                "result".into(),
+                99,
+            );
+        }
         assert_eq!(graph.nodes()[1].parents, vec![0]);
         assert_eq!(graph.nodes()[2].parents, vec![1]);
         assert_eq!(graph.nodes()[3].parents, vec![1]);
+        assert_eq!(graph.nodes()[4].parents, vec![2]);
+        assert_eq!(graph.nodes()[5].parents, vec![3]);
         assert_eq!(graph.nodes()[1].operators.len(), 1);
         assert!(graph.nodes()[2].operators.is_empty());
+        assert!(graph.nodes()[3].operators.is_empty());
     }
 
     // Cases: private input, swap key and value, filter.

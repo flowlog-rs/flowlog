@@ -321,20 +321,21 @@ impl PlanGraph {
         );
     }
 
-    /// Registers a binding entering a nested scope, a loop or an incremental
-    /// engine's `Epoch` scope: one step either way. A binding entered under
-    /// its own name shadows the outer one until the scope is left.
-    pub fn enter_operator(&mut self, input_variable_name: String, output_variable_name: String) {
-        if input_variable_name == output_variable_name {
-            self.node_manager.shadow(&input_variable_name);
-        }
-        self.push_node(
+    /// Registers one entry operator shared by all input and output names.
+    /// Their previous bindings return when the scope ends.
+    pub fn enter_operator(&mut self, input_names: Vec<String>, output_name: String) {
+        self.node_manager.shadow(&output_name);
+        let node = self.node_manager.build_node(
             "enter".to_string(),
-            vec![input_variable_name],
-            Some(output_variable_name),
+            input_names.clone(),
+            Some(output_name),
             1,
             None,
         );
+        for input in input_names {
+            self.node_manager.bind_alias(input, node.id);
+        }
+        self.nodes.push(node);
     }
 
     pub fn recursive_feedback_operator(
@@ -469,6 +470,44 @@ mod tests {
     use crate::Addr;
     use crate::PlanGraph;
 
+    // Cases: shared output name, restored consumer parents.
+    #[rstest]
+    #[case::input_name("a", vec![0, 1, 0])]
+    #[case::existing_output("handle", vec![0, 1, 2])]
+    #[case::new_output("entered", vec![0, 1])]
+    fn a_shared_enter_binds_all_names_to_one_step_until_scope_exit(
+        #[case] output: &str,
+        #[case] restored: Vec<usize>,
+    ) {
+        let mut graph = PlanGraph::new(/* incremental */ false);
+        graph.map_join_operator("first".into(), vec![], "a".into(), 1);
+        graph.map_join_operator("second".into(), vec![], "b".into(), 2);
+        graph.map_join_operator("previous".into(), vec![], "handle".into(), 3);
+        graph.enter_scope();
+        graph.enter_operator(vec!["a".into(), "b".into()], output.into());
+        graph.map_join_operator(
+            "inside".into(),
+            vec!["a".into(), "b".into(), output.into()],
+            "inner_result".into(),
+            4,
+        );
+        graph.leave_scope().unwrap();
+        graph.map_join_operator(
+            "after".into(),
+            vec!["a".into(), "b".into(), output.into()],
+            "result".into(),
+            5,
+        );
+
+        let nodes = graph.nodes();
+        assert_eq!(nodes[3].parents, vec![0, 1]);
+        assert_eq!(nodes[3].operators, vec![Addr(vec![3, 1])]);
+        assert_eq!(nodes[4].parents, vec![3, 3, 3]);
+        assert_eq!(nodes[4].operators, vec![Addr(vec![3, 2])]);
+        assert_eq!(nodes[5].parents, restored);
+        assert_eq!(nodes[5].operators, vec![Addr(vec![4])]);
+    }
+
     /// The recording methods drive scope tracking through the aggregate:
     /// a node recorded after leaving a subscope must not reuse the subscope
     /// operator's own address slot.
@@ -485,10 +524,8 @@ mod tests {
         assert_eq!(nodes[2].operators, vec![Addr(vec![2])]);
     }
 
-    /// A binding entered under its own name is the entered one inside the
-    /// scope and the outer one after it, so an inspector recorded after the
-    /// scope reads the step that computes the binding; a binding entered
-    /// under another name, as a loop enters one, shadows nothing.
+    /// An inspector recorded after the scope reads the outer producer,
+    /// whether the entered binding keeps its name or receives a new one.
     // Cases: the entered binding's name, the inspector's parent.
     #[rstest]
     #[case::same_name("a", 0)]
@@ -500,7 +537,7 @@ mod tests {
         let mut graph = PlanGraph::new(true);
         graph.map_join_operator("outer".into(), vec![], "a".into(), 1);
         graph.enter_scope();
-        graph.enter_operator("a".into(), entered.into());
+        graph.enter_operator(vec!["a".into()], entered.into());
         graph.map_join_operator("inner".into(), vec![entered.into()], "b".into(), 1);
         graph.leave_scope().unwrap();
         graph.inspect_size_operator("a".into(), "A".into());

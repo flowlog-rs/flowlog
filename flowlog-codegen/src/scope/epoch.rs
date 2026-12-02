@@ -2,8 +2,10 @@
 //! bindings it enters, the non-static inputs, the non-static part of every
 //! stratum, then the non-static outputs' inspectors.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::iter;
+use std::sync::Arc;
 
 use flowlog_planner::planner::StratumPlanner;
 use flowlog_profiler::PlanGraph;
@@ -91,6 +93,11 @@ impl Codegen {
         let entering = strata
             .iter()
             .flat_map(StratumPlanner::non_static_enter_collections);
+        let mut profile_inputs = if plan_graph.is_some() {
+            self.scope_profile_inputs(entering.clone().map(Arc::as_ref))
+        } else {
+            HashMap::new()
+        };
         for collection in entering {
             let binding = self.find_entering_ident(collection.fingerprint());
             if entered.insert(binding.clone()) {
@@ -104,8 +111,9 @@ impl Codegen {
         });
         let mut enters = Vec::with_capacity(bindings.len());
         for binding in bindings {
+            let logical = profile_inputs.remove(&binding).unwrap_or_default();
             with_plan_graph(plan_graph, |plan_graph| {
-                plan_graph.enter_operator(binding.to_string(), binding.to_string());
+                plan_graph.enter_operator(logical, binding.to_string());
             });
             enters.push(quote! { let #binding = #binding.enter(scope); });
         }

@@ -22,15 +22,14 @@ pub(crate) struct NodeManager {
     /// Block stamped on nodes built from now on.
     block: Block,
 
-    /// The node that most recently produced each generated-code variable.
+    /// The node that most recently produced each logical output name.
     /// Last write wins, mirroring rebinding in the generated code: a
     /// consumer registered after a variable is rebound (e.g. a relation's
     /// collection after its dedup) gets the newer node as parent.
     latest_producer: HashMap<String, usize>,
-    /// For each open scope, innermost last, the producers that its enters
-    /// shadowed, by variable: a binding entered under its own name shadows
-    /// the outer one only until the scope's closure ends.
-    shadowed: Vec<Vec<(String, usize)>>,
+    /// Previous bindings for each open scope, innermost last. An absent
+    /// producer means the scope introduced a temporary name to remove.
+    shadowed: Vec<Vec<(String, Option<usize>)>>,
 }
 
 impl NodeManager {
@@ -55,14 +54,19 @@ impl NodeManager {
         self.shadowed.push(Vec::new());
     }
 
-    /// Records that the scope being recorded is about to rebind
-    /// `variable_name` under the same name, so [`Self::leave_scope`] gives
-    /// the variable back to its current producer.
+    /// Records the current binding, including absence, for restoration when
+    /// the innermost scope ends.
     pub(crate) fn shadow(&mut self, variable_name: &str) {
-        let producer = self.latest_producer.get(variable_name).copied();
-        if let (Some(scope), Some(producer)) = (self.shadowed.last_mut(), producer) {
+        if let Some(scope) = self.shadowed.last_mut() {
+            let producer = self.latest_producer.get(variable_name).copied();
             scope.push((variable_name.to_string(), producer));
         }
+    }
+
+    /// Registers a name for a producer until the current scope ends.
+    pub(super) fn bind_alias(&mut self, name: String, producer: usize) {
+        self.shadow(&name);
+        self.latest_producer.insert(name, producer);
     }
 
     /// Leave the current scope for address generation, giving each variable
@@ -81,7 +85,13 @@ impl NodeManager {
         // In first-shadowed order, the reverse of which restores the
         // outermost producer of a variable shadowed twice.
         let shadowed = self.shadowed.pop().unwrap_or_default();
-        self.latest_producer.extend(shadowed.into_iter().rev());
+        for (name, producer) in shadowed.into_iter().rev() {
+            if let Some(producer) = producer {
+                self.latest_producer.insert(name, producer);
+            } else {
+                self.latest_producer.remove(&name);
+            }
+        }
         Ok(())
     }
 

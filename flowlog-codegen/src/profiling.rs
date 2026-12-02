@@ -7,14 +7,21 @@
 //! into the binary, as the `ops.json` worker 0 writes out.
 //!
 //! [`Codegen::gen_profiling`] returns the fragments as a [`Profiling`],
-//! one per [`Skeleton`](crate::Skeleton) field they go into.
+//! one per [`Skeleton`](crate::Skeleton) field they go into. Plan inputs
+//! retain logical names even when runtime arrangements are shared.
 
+use std::collections::HashMap;
+use std::collections::HashSet;
+
+use flowlog_planner::planner::Collection;
 use flowlog_profiler::PlanGraph;
+use proc_macro2::Ident;
 use proc_macro2::TokenStream;
 use quote::quote;
 
 use crate::Codegen;
 use crate::error::CodegenError;
+use crate::ident::arrangement_ident;
 
 /// The profiler's fragments, grouped by where the
 /// [`Skeleton`](crate::Skeleton) places them. Without profiling every
@@ -34,6 +41,38 @@ pub(crate) struct Profiling {
 }
 
 impl Codegen {
+    /// Returns the logical arrangement name, independent of runtime aliases
+    /// and the names a scope gives its entering bindings.
+    #[must_use]
+    pub(super) fn arrangement_profile_name(&self, fingerprint: u64) -> String {
+        arrangement_ident(&self.find_global_ident(fingerprint)).to_string()
+    }
+
+    /// Groups distinct logical inputs by the runtime binding entering a
+    /// scope. One shared handle retains every input's profiler dependency.
+    #[must_use]
+    pub(super) fn scope_profile_inputs<'plan>(
+        &self,
+        inputs: impl Iterator<Item = &'plan Collection>,
+    ) -> HashMap<Ident, Vec<String>> {
+        let mut groups: HashMap<Ident, Vec<String>> = HashMap::new();
+        let mut seen = HashSet::new();
+        for input in inputs {
+            let fingerprint = input.fingerprint();
+            if !seen.insert(fingerprint) {
+                continue;
+            }
+            let runtime = self.find_entering_ident(fingerprint);
+            let logical = if self.outer_fp_to_arrangement.contains_key(&fingerprint) {
+                self.arrangement_profile_name(fingerprint)
+            } else {
+                self.find_global_ident(fingerprint).to_string()
+            };
+            groups.entry(runtime).or_default().push(logical);
+        }
+        groups
+    }
+
     /// Returns the profiler's fragments for this engine. `plan_graph` is
     /// baked in as it stands, so every pass that records into it has run.
     ///
