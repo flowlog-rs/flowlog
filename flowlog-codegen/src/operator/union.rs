@@ -182,6 +182,7 @@ impl Codegen {
         let label = format!("Map: {name}");
         let operator = Operator {
             literal: LitStr::new(&label, Span::call_site()),
+            keyed: keys > 0,
             arrange: (keys > 0).then(|| format!("Arrange: {output}")),
             name: label,
             recursive: false,

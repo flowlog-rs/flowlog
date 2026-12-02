@@ -39,9 +39,10 @@ struct Operator<'a> {
     name: String,
     /// The name as the literal the dataflow passes the operator.
     literal: LitStr,
-    /// The name of the output's arrangement when the output is keyed, and
-    /// `None` when it is rows. The name is the collection's, which other
-    /// steps share by fingerprint, not the step's.
+    /// Whether the output holds keys and values rather than rows.
+    keyed: bool,
+    /// The name of an arrangement to build for this output, if needed by
+    /// its consumer. Keyed producers can leave their output unarranged.
     arrange: Option<String>,
     /// Whether the step sits inside a loop.
     recursive: bool,
@@ -56,13 +57,13 @@ struct Operator<'a> {
 }
 
 impl Codegen {
-    /// Returns the operator that computes `transformation`, followed by its
-    /// output's arrangement when the output is keyed.
+    /// Returns the operator that computes `transformation`. Private keyed
+    /// inputs build or reuse the arrangement their consumer reads.
     ///
     /// `local_fp_to_ident` names every collection in scope: the global
     /// bindings outside a loop, the loop's own inside one. `arranged_map`
-    /// holds the arrangement of every keyed collection built so far; a join
-    /// reads its inputs from it and a keyed output is added to it. Also
+    /// holds the arrangements materialized so far; consumers of the same
+    /// keyed collection reuse its cached arrangement. Also
     /// records the output's types and mutability by fingerprint, and its
     /// profiler node.
     pub(crate) fn gen_operator(
@@ -96,12 +97,15 @@ impl Codegen {
             edb_suffix,
         );
         let keyed = transformation.need_arrange();
+        let private_input = transformation.is_private_input();
         let operator = Operator {
             literal: LitStr::new(&name, Span::call_site()),
-            arrange: keyed.then(|| format!("Arrange: {}", transformation.output())),
+            keyed,
+            arrange: (keyed && private_input)
+                .then(|| format!("Arrange: {}", transformation.output())),
             name,
             recursive,
-            private_input: transformation.is_private_input(),
+            private_input,
             si: self.config.str_intern_enabled(),
             local_fp_to_ident,
         };
@@ -183,8 +187,7 @@ impl Codegen {
 /// Returns the statement arranging the keyed `output`, bound as the
 /// [`arrangement_ident`] of `collection` under `name`: by itself when it is
 /// key-only, else by key. Records the arrangement in `arranged_map` for the
-/// joins that read it. Returns nothing for an output that is rows, which
-/// has no `name`.
+/// joins that read it. Returns nothing when no arrangement is requested.
 fn register_arrangement(
     arranged_map: &mut HashMap<u64, Ident>,
     output: &Collection,
