@@ -6,6 +6,8 @@
 //!   downstream stages see only root [`DataType`]s, so both are zero-cost
 //!   compile-time phantom types.
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::iter;
@@ -61,8 +63,8 @@ struct VariantDef {
 
 /// Interned table of every type the program can refer to.
 ///
-/// Built in declaration order (define-before-use, no retry) during
-/// parsing; read-only after.
+/// Built during parsing, each type after those it refers to
+/// ([`Self::register_all`]); read-only after.
 #[derive(Debug, Clone)]
 pub(crate) struct TypeRegistry {
     /// One `TypeDef` per distinct identity, append-only; a `TypeId` is
@@ -72,6 +74,10 @@ pub(crate) struct TypeRegistry {
     /// aliases (`number`) and `.type X = Y` aliases insert extra names
     /// for an existing id instead of new `types` entries.
     by_name: HashMap<String, TypeId>,
+    /// Where each `.type X = Y` alias was declared, by its lowercased
+    /// name. An alias has no entry in `types`, and the one its name leads
+    /// to holds its parent's declaration, not its own.
+    aliases: HashMap<String, Span>,
     /// Field lists for the ids in `types` that are tuples.
     tuples: HashMap<TypeId, TupleDef>,
     /// The scalar types each union holds, for the ids in `types` that are
@@ -92,6 +98,7 @@ impl TypeRegistry {
         let mut reg = Self {
             types: Vec::with_capacity(16),
             by_name: HashMap::with_capacity(20),
+            aliases: HashMap::new(),
             tuples: HashMap::new(),
             unions: HashMap::new(),
             variants: HashMap::new(),
@@ -110,9 +117,8 @@ impl TypeRegistry {
         reg
     }
 
-    /// Case-insensitive surface-name lookup; `None` for a name not yet
-    /// registered (the registry is built define-before-use, so a forward
-    /// reference does not resolve).
+    /// Case-insensitive surface-name lookup; `None` for a name no
+    /// registered type goes by.
     #[must_use]
     pub(crate) fn lookup(&self, name: &str) -> Option<TypeId> {
         self.by_name.get(&name.to_lowercase()).copied()
@@ -137,10 +143,76 @@ impl TypeRegistry {
         PRIM_NAMES.iter().position(|(p, _)| p == &dt).map(TypeId)
     }
 
+    /// Registers every `.type` declaration of a program. A declaration may
+    /// refer to any other, wherever the two are written: each is registered
+    /// after those it refers to, and otherwise in the order of `decls`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the first declaration, in that order, that
+    /// does not register, and [`ParseError::CircularTypeDecl`] for
+    /// declarations that refer to one another in a cycle.
+    pub(crate) fn register_all(&mut self, decls: &[TypeDecl]) -> Result<(), ParseError> {
+        // The declaration each name refers to: the first of that name,
+        // unless a registered type has the name already. Registering any
+        // other declaration of it reports the duplicate.
+        let mut declared: HashMap<String, usize> = HashMap::new();
+        let indexed = decls.iter().enumerate();
+        for (index, decl) in indexed.clone() {
+            if self.lookup(decl.name()).is_none() {
+                declared.entry(decl.name().to_lowercase()).or_insert(index);
+            }
+        }
+
+        // The declarations each one refers to, and those that refer to it.
+        // A tuple that names itself is left out: `register_tuple` reports
+        // it as recursive. A later declaration of a name refers to the
+        // first of it, so that the first registers first and the later one
+        // is the one reported as the duplicate.
+        let mut refers_to: Vec<Vec<usize>> = Vec::with_capacity(decls.len());
+        let mut referred_by: Vec<Vec<usize>> = vec![Vec::new(); decls.len()];
+        for (index, decl) in indexed {
+            let is_tuple = matches!(decl.kind(), TypeDeclKind::Tuple(_));
+            let first_of_name = declared.get(&decl.name().to_lowercase()).copied();
+            let referred = decl
+                .type_names()
+                .filter_map(|name| declared.get(&name.to_lowercase()).copied())
+                .filter(|&other| !(is_tuple && other == index))
+                .chain(first_of_name.filter(|&first| first != index));
+            let referred: Vec<usize> = referred.collect();
+            for &other in &referred {
+                referred_by[other].push(index);
+            }
+            refers_to.push(referred);
+        }
+
+        // Registers a declaration once all it refers to are registered,
+        // the earliest ready one first: declarations already written in
+        // such an order keep it, and so keep their `TypeId`s.
+        let mut waiting_on: Vec<usize> = refers_to.iter().map(Vec::len).collect();
+        let refers_to_none = (0..decls.len()).filter(|&index| waiting_on[index] == 0);
+        let mut ready: BinaryHeap<Reverse<usize>> = refers_to_none.map(Reverse).collect();
+        while let Some(Reverse(index)) = ready.pop() {
+            self.register(&decls[index])?;
+            for &dependent in &referred_by[index] {
+                waiting_on[dependent] -= 1;
+                if waiting_on[dependent] == 0 {
+                    ready.push(Reverse(dependent));
+                }
+            }
+        }
+
+        // A declaration that was never ready is in a cycle, or refers to
+        // one that is.
+        let Some(start) = waiting_on.iter().position(|&count| count > 0) else {
+            return Ok(());
+        };
+        Err(circular_type_decl(decls, &refers_to, &waiting_on, start))
+    }
+
     /// Registers one `.type` declaration. It may refer only to a built-in
-    /// type or one registered before it, so a cycle (including
-    /// `.type X = X`) is an unknown parent.
-    pub(crate) fn register(&mut self, decl: &TypeDecl) -> Result<(), ParseError> {
+    /// type or one registered before it.
+    fn register(&mut self, decl: &TypeDecl) -> Result<(), ParseError> {
         let (name, span) = (decl.name(), decl.span());
         match decl.kind() {
             TypeDeclKind::Alias(parent) => self.register_alias(name, parent, span)?,
@@ -163,6 +235,7 @@ impl TypeRegistry {
     ) -> Result<TypeId, ParseError> {
         let canonical = self.reject_duplicate(name, span)?;
         let parent_id = self.resolve_parent(name, parent_name, span)?;
+        self.aliases.insert(canonical.clone(), span);
         self.by_name.insert(canonical, parent_id);
         Ok(parent_id)
     }
@@ -443,9 +516,13 @@ impl TypeRegistry {
     fn reject_duplicate(&self, name: &str, span: Span) -> Result<String, ParseError> {
         let canonical = name.to_lowercase();
         if let Some(prior) = self.by_name.get(&canonical) {
+            // An alias's name leads to its parent's entry, so the alias's
+            // own declaration is read first.
+            let declared_at = self.aliases.get(&canonical);
+            let prior = declared_at.copied().unwrap_or(self.types[prior.0].span);
             return Err(ParseError::DuplicateTypeDecl {
                 span,
-                prior: self.types[prior.0].span,
+                prior,
                 name: name.to_string(),
             });
         }
@@ -582,6 +659,53 @@ impl TypeRegistry {
     }
 }
 
+/// Returns the error for a cycle among the declarations of `decls` that
+/// never registered, found from `start`, one of them. `waiting_on` holds,
+/// for each declaration, how many of those it refers to (`refers_to`)
+/// never registered.
+#[must_use]
+fn circular_type_decl(
+    decls: &[TypeDecl],
+    refers_to: &[Vec<usize>],
+    waiting_on: &[usize],
+    start: usize,
+) -> ParseError {
+    // Each declaration left refers to another that is left, so a walk
+    // along such references comes back to a declaration it has passed,
+    // and from that one on it is a cycle.
+    let mut walk: Vec<usize> = Vec::new();
+    let mut passed_at: Vec<Option<usize>> = vec![None; decls.len()];
+    let mut current = start;
+    let cycle_start = loop {
+        if let Some(at) = passed_at[current] {
+            break at;
+        }
+        passed_at[current] = Some(walk.len());
+        walk.push(current);
+        let mut left = refers_to[current]
+            .iter()
+            .filter(|&&other| waiting_on[other] > 0);
+        let Some(&next) = left.next() else {
+            return grammar_bug(format!(
+                "type `{}` did not register, yet all it refers to did",
+                decls[current].name()
+            ));
+        };
+        current = next;
+    };
+
+    // The walk came back to `current`; the rest of the cycle follows it.
+    let head = &decls[current];
+    let others = walk[cycle_start + 1..]
+        .iter()
+        .map(|&index| (decls[index].span(), decls[index].name().to_string()));
+    ParseError::CircularTypeDecl {
+        span: head.span(),
+        name: head.name().to_string(),
+        others: others.collect(),
+    }
+}
+
 impl PartialEq for TypeRegistry {
     /// Structural equality on the type list: same length, each row
     /// agreeing on name and parent, each union on the types it holds, and
@@ -611,10 +735,14 @@ impl Eq for TypeRegistry {}
 // =============================================================================
 #[cfg(test)]
 mod tests {
+    use flowlog_common::FileId;
     use rstest::rstest;
 
     use super::*;
+    use crate::Node;
+    use crate::Rule;
     use crate::assert_err;
+    use crate::test_harness::parse_pair;
 
     /// Surface aliases must resolve to the same canonical `TypeId`;
     /// otherwise `.decl R(x: number)` and `.decl S(x: int32)` would
@@ -1333,5 +1461,198 @@ mod tests {
             r.register_alias("number", "int64", Span::DUMMY),
             ParseError::DuplicateTypeDecl { .. }
         );
+    }
+
+    // --- Registering a program's declarations ---
+
+    /// Lowers each `.type` declaration of `sources` as a file of its own,
+    /// so that its span tells it from the others.
+    fn decls<S: AsRef<str>>(sources: &[S]) -> Vec<TypeDecl> {
+        let lowered = sources.iter().enumerate().map(|(file, source)| {
+            let file = FileId::new(u32::try_from(file).unwrap());
+            let pair = parse_pair(Rule::type_alias_decl, source.as_ref());
+            Node::new(pair, file).lower().unwrap()
+        });
+        lowered.collect()
+    }
+
+    /// A declaration may name one written after it: every type registers,
+    /// each after those it names.
+    #[test]
+    fn register_all_registers_a_declaration_after_those_it_names() {
+        let mut r = TypeRegistry::new();
+        r.register_all(&decls(&[
+            ".type Pair = (c: C, s: symbol)",
+            ".type C <: B",
+            ".type B = A",
+            ".type A <: number",
+        ]))
+        .unwrap();
+        let (a, c) = (r.lookup("A").unwrap(), r.lookup("C").unwrap());
+        assert_eq!(r.lookup("B"), Some(a));
+        assert!(r.is_widening(c, a));
+        assert_eq!(
+            r.root_primitive(r.lookup("Pair").unwrap()),
+            DataType::FixedTuple(vec![DataType::Int32, DataType::String])
+        );
+    }
+
+    /// A union's members are types it names, so it registers after them,
+    /// one that is itself a union included.
+    #[test]
+    fn register_all_registers_a_union_after_its_members() {
+        let mut r = TypeRegistry::new();
+        r.register_all(&decls(&[
+            ".type Place = Settlement | Camp",
+            ".type Settlement = City | Town",
+            ".type Camp <: symbol",
+            ".type Town <: symbol",
+            ".type City <: symbol",
+        ]))
+        .unwrap();
+        let place = r.lookup("Place").unwrap();
+        for member in ["City", "Town", "Camp", "Settlement"] {
+            assert!(r.is_widening(r.lookup(member).unwrap(), place), "{member}");
+        }
+    }
+
+    /// Declarations written each after those it names register in the
+    /// order written, so the first takes the id after the built-in types'.
+    #[test]
+    fn register_all_keeps_an_order_that_needs_no_change() {
+        let mut r = TypeRegistry::new();
+        r.register_all(&decls(&[
+            ".type A <: number",
+            ".type S <: symbol",
+            ".type B <: A",
+        ]))
+        .unwrap();
+        let ids = ["A", "S", "B"].map(|name| r.lookup(name).unwrap());
+        let first = PRIM_NAMES.len();
+        assert_eq!(ids, [TypeId(first), TypeId(first + 1), TypeId(first + 2)]);
+    }
+
+    /// Declarations that name one another in a cycle are reported at one
+    /// of them, with the others in the order each names the next. A
+    /// declaration that only names one of them is not of the cycle.
+    // Cases: sources, index of the declaration reported, indices of the
+    // others of its cycle.
+    #[rstest]
+    #[case::an_alias_of_itself(&[".type X = X"], 0, &[])]
+    #[case::a_subtype_of_itself(&[".type X <: X"], 0, &[])]
+    #[case::two_types(&[".type A <: B", ".type B = A"], 0, &[1])]
+    #[case::two_tuples(&[".type A = (b: B)", ".type B = (a: A)"], 0, &[1])]
+    #[case::three_types(&[".type A <: C", ".type B <: A", ".type C <: B"], 0, &[2, 1])]
+    #[case::a_type_that_names_one_of_a_cycle(
+        &[".type D <: A", ".type A <: B", ".type B <: A"],
+        1,
+        &[2]
+    )]
+    fn register_all_rejects_declarations_in_a_cycle(
+        #[case] sources: &[&str],
+        #[case] reported: usize,
+        #[case] others: &[usize],
+    ) {
+        let decls = decls(sources);
+        let reported = &decls[reported];
+        let expected: Vec<(Span, String)> = others
+            .iter()
+            .map(|&index| (decls[index].span(), decls[index].name().to_string()))
+            .collect();
+        let mut r = TypeRegistry::new();
+        assert_err!(
+            r.register_all(&decls),
+            ParseError::CircularTypeDecl { span, name, others }
+                if *span == reported.span() && name == reported.name() && *others == expected
+        );
+    }
+
+    /// A built-in type's name goes on meaning that type when a declaration
+    /// takes it: the declaration is a duplicate, not one of a cycle.
+    #[rstest]
+    #[case::named_by_itself(&[".type Number <: number"])]
+    #[case::named_by_the_type_it_names(&[".type A <: number", ".type Number = A"])]
+    fn register_all_reports_a_declaration_named_as_a_built_in_type_as_a_duplicate(
+        #[case] sources: &[&str],
+    ) {
+        let mut r = TypeRegistry::new();
+        assert_err!(
+            r.register_all(&decls(sources)),
+            ParseError::DuplicateTypeDecl { name, .. } if name == "Number"
+        );
+    }
+
+    /// A declaration that cannot register for a reason of its own is
+    /// reported as before: a tuple with itself as a field, a name no
+    /// declaration gives, and a name declared twice.
+    #[test]
+    fn register_all_reports_what_registering_one_declaration_does() {
+        let register = |sources: &[&str]| TypeRegistry::new().register_all(&decls(sources));
+        assert_err!(
+            register(&[".type T = (next: T)"]),
+            ParseError::RecursiveTuple { name, .. } if name == "T"
+        );
+        assert_err!(
+            register(&[".type A <: Nope"]),
+            ParseError::UnknownTypeParent { name, parent, .. } if name == "A" && parent == "Nope"
+        );
+        assert_err!(
+            register(&[".type A <: number", ".type a <: symbol"]),
+            ParseError::DuplicateTypeDecl { name, .. } if name == "a"
+        );
+    }
+
+    /// A name declared twice is reported at the later declaration, with
+    /// the first as the one it repeats, even when the first has to wait
+    /// for a type written after both.
+    #[test]
+    fn register_all_reports_the_later_declaration_of_a_name_as_the_duplicate() {
+        let decls = decls(&[".type A <: B", ".type A <: symbol", ".type B <: number"]);
+        let mut r = TypeRegistry::new();
+        assert_err!(
+            r.register_all(&decls),
+            ParseError::DuplicateTypeDecl { span, prior, .. }
+                if *span == decls[1].span() && *prior == decls[0].span()
+        );
+    }
+
+    /// An alias has no row of its own, and the row its name leads to is
+    /// its parent's: a second declaration of the alias's name repeats the
+    /// alias, not the parent.
+    // Cases: declarations, of which the second repeats the first.
+    #[rstest]
+    #[case::parent_written_last(&[".type A = B", ".type A <: number", ".type B <: number"])]
+    #[case::parent_written_first(&[".type B <: number", ".type A = B", ".type A <: number"])]
+    #[case::alias_of_a_built_in_type(&[".type A = number", ".type A = symbol"])]
+    fn register_all_reports_a_repeated_alias_as_repeating_the_alias(#[case] sources: &[&str]) {
+        let decls = decls(sources);
+        let alias = decls.iter().position(|decl| decl.name() == "A").unwrap();
+        let mut r = TypeRegistry::new();
+        assert_err!(
+            r.register_all(&decls),
+            ParseError::DuplicateTypeDecl { span, prior, .. }
+                if *span == decls[alias + 1].span() && *prior == decls[alias].span()
+        );
+    }
+
+    /// A chain of subtypes written from its last type back to its first
+    /// registers however long it is: registering each type from the one
+    /// that names it, by recursion, would overflow the stack on this one.
+    #[test]
+    fn register_all_registers_a_long_chain_written_backwards() {
+        // Picked to be past the calls a test thread's stack holds; nothing
+        // was measured.
+        let depth = 50_000;
+        let sources: Vec<String> = (0..depth)
+            .rev()
+            .map(|level| match level {
+                0 => ".type T0 <: number".to_string(),
+                _ => format!(".type T{level} <: T{}", level - 1),
+            })
+            .collect();
+        let mut r = TypeRegistry::new();
+        r.register_all(&decls(&sources)).unwrap();
+        let bottom = r.lookup(&format!("T{}", depth - 1)).unwrap();
+        assert!(r.is_widening(bottom, r.lookup("T0").unwrap()));
     }
 }

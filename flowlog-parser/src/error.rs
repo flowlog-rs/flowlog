@@ -207,6 +207,19 @@ pub enum ParseError {
         parent: String,
     },
 
+    /// `.type` declarations that refer to one another in a cycle, as
+    /// `.type A <: B` with `.type B = A`, or one that refers to itself.
+    /// `others` holds where the rest of the cycle is declared and the name
+    /// each declares, in the order each refers to the next. The name tells
+    /// apart the types of two instances of one component, which share a
+    /// span.
+    #[error("circular `.type` declaration involving `{name}`")]
+    CircularTypeDecl {
+        span: Span,
+        name: String,
+        others: Vec<(Span, String)>,
+    },
+
     /// `.decl R(x: T)` where `T` is undeclared.
     #[error("attribute references unknown type `{name}`")]
     UnknownAttributeType { span: Span, name: String },
@@ -938,8 +951,20 @@ impl Diagnostic for ParseError {
             ParseError::UnknownTypeParent { span, parent, .. } => base
                 .with_labels(primary_only(*span))
                 .with_notes(vec![format!(
-                    "declare `{parent}` with a `.type {parent} = ...` (or `<:`) earlier in the program"
+                    "declare `{parent}` with a `.type {parent} = ...` (or `<:`)"
                 )]),
+
+            ParseError::CircularTypeDecl { span, name, others } => {
+                let mut label_vec = primary_only(*span);
+                for (other, other_name) in others {
+                    let label = secondary_label(*other);
+                    let message = format!("the cycle passes through `{other_name}`, declared here");
+                    label_vec.extend(label.map(|l| l.with_message(message)));
+                }
+                base.with_labels(label_vec).with_notes(vec![format!(
+                    "`.type {name}` refers transitively to itself; break the cycle"
+                )])
+            }
 
             ParseError::UnknownAttributeType { span, name } => base
                 .with_labels(primary_only(*span))
@@ -1043,7 +1068,7 @@ impl Diagnostic for ParseError {
             ParseError::TupleFieldUnknownType {
                 span, field_type, ..
             } => base.with_labels(primary_only(*span)).with_notes(vec![format!(
-                "declare `{field_type}` earlier (a built-in primitive or a `.type`)"
+                "either use a built-in primitive or declare `{field_type}` with a `.type`"
             )]),
 
             ParseError::RecursiveTuple { span, name } => base
@@ -1725,6 +1750,27 @@ mod tests {
         assert!(out.contains("duplicate declaration"), "got: {out}");
         assert!(out.contains("redeclared here"), "got: {out}");
         assert!(out.contains("first declared here"), "got: {out}");
+    }
+
+    #[test]
+    fn circular_type_decl_labels_each_declaration_of_the_cycle() {
+        let (sm, f) = make_sm_with(".type A <: B\n.type B = A\n");
+        let out = render(
+            ParseError::CircularTypeDecl {
+                span: Span::new(f, 0, 12),
+                name: "A".into(),
+                others: vec![(Span::new(f, 13, 24), "B".into())],
+            },
+            &sm,
+        );
+        assert!(
+            out.contains("circular `.type` declaration involving `A`"),
+            "got: {out}"
+        );
+        assert!(
+            out.contains("the cycle passes through `B`, declared here"),
+            "got: {out}"
+        );
     }
 
     #[test]

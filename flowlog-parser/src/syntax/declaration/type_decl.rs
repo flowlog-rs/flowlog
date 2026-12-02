@@ -1,7 +1,7 @@
 //! A `.type` declaration as written.
 //!
 //! [`TypeDecl`] names the types it refers to without looking them up;
-//! [`crate::types::TypeRegistry::register`] resolves them.
+//! [`crate::types::TypeRegistry::register_all`] resolves them.
 
 use flowlog_common::Span;
 
@@ -50,6 +50,27 @@ impl TypeDecl {
     /// The name of every type this declaration refers to: the parent of
     /// an alias or subtype, each field type of a tuple, or each member of
     /// a union. An algebraic data type refers to none.
+    pub(crate) fn type_names(&self) -> impl Iterator<Item = &str> {
+        // A declaration has a parent, fields or members, never two of them,
+        // so at most one of the three parts below holds a name.
+        let (parent, fields, members) = match &self.kind {
+            TypeDeclKind::Alias(parent) | TypeDeclKind::Subtype(parent) => {
+                (Some(parent), None, None)
+            }
+            TypeDeclKind::Tuple(fields) => (None, Some(fields), None),
+            TypeDeclKind::Union(members) => (None, None, Some(members)),
+            TypeDeclKind::Adt(_) => (None, None, None),
+        };
+        let field_types = fields
+            .into_iter()
+            .flatten()
+            .map(|(_, field_type)| field_type);
+        let members = members.into_iter().flatten();
+        let names = parent.into_iter().chain(field_types).chain(members);
+        names.map(String::as_str)
+    }
+
+    /// [`Self::type_names`], mutably.
     pub(crate) fn type_names_mut(&mut self) -> impl Iterator<Item = &mut String> {
         // A declaration has a parent, fields or members, never two of them,
         // so at most one of the three parts below holds a name.
