@@ -487,6 +487,53 @@ mod tests {
         assert_eq!(r.data_type(), vec![DataType::String, DataType::String]);
     }
 
+    /// A relation a component declares does not take over a type's name
+    /// there: `City` in a type position still names the type declared
+    /// outside, whichever kind of type reference it is.
+    // Cases: the component's declarations of `P`.
+    #[rstest]
+    #[case::attribute(".decl P(x: City)")]
+    #[case::alias(".type Place = City  .decl P(x: Place)")]
+    #[case::subtype(".type Capital <: City  .decl P(x: Capital)")]
+    #[case::union_member(".type Place = City | Town  .decl P(x: Place)")]
+    fn a_local_relation_does_not_shadow_a_type(#[case] declarations: &str) {
+        let src = format!(
+            "
+            .type City <: symbol
+            .type Town <: symbol
+            .comp C {{ .decl City(x: number)  {declarations}  .output P }}
+            .init c = C
+            "
+        );
+        let program = assembled(&src).expect("assembles");
+        assert_eq!(
+            find_relation(&program, "c\u{b7}p").data_type(),
+            vec![DataType::String]
+        );
+        assert_eq!(
+            find_relation(&program, "c\u{b7}city").data_type(),
+            vec![DataType::Int32]
+        );
+    }
+
+    /// A parent's type argument reaches the members of a union the parent
+    /// declares, as it reaches an alias's parent type.
+    #[test]
+    fn a_parents_type_argument_binds_a_union_member() {
+        let src = "
+            .type City <: symbol
+            .type Town <: symbol
+            .comp Base<T> { .type Place = T | Town  .decl P(x: Place) }
+            .comp Derived : Base<City> { .decl D(x: number) .output D }
+            .init d = Derived
+        ";
+        let program = assembled(src).expect("assembles");
+        assert_eq!(
+            find_relation(&program, "d\u{b7}p").data_type(),
+            vec![DataType::String]
+        );
+    }
+
     /// A rule inside one component may reference a relation of a *sibling*
     /// instance declared in the enclosing (global) scope: `basic.SubtypeOf`
     /// inside `main`'s body resolves to the global `basic\u{b7}subtypeof`.

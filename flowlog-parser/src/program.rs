@@ -259,14 +259,6 @@ impl Program {
 
     // --- Internal ---
 
-    /// Split-borrow of the registry (shared) and rules (mutable): going
-    /// through a method lets the borrow checker see the two fields are
-    /// disjoint.
-    #[inline]
-    pub(crate) fn registry_and_rules_mut(&mut self) -> (&TypeRegistry, &mut [FlowLogRule]) {
-        (&self.type_registry, &mut self.rules)
-    }
-
     #[inline]
     pub(crate) fn is_edb_relation(&self, rel: &Relation) -> bool {
         rel.has_input() || self.has_inline_facts(rel.name())
