@@ -19,14 +19,6 @@ use thiserror::Error;
 
 use crate::catalog::CatalogError;
 
-/// Which atom of a rule used a lattice value in a column that is not a
-/// lattice column. Only affects the rendered wording.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LatticeValueUseKind {
-    Head,
-    BodyAtom,
-}
-
 #[non_exhaustive]
 #[derive(Debug, Error)]
 pub(crate) enum PlanError {
@@ -43,15 +35,15 @@ pub(crate) enum PlanError {
 
     /// A rule reads the lattice value of `relation`, which its own
     /// recursive stratum derives, at the atom `read_span` covers, and uses
-    /// it, or a value computed from it, at the atom `use_span` covers in a
-    /// column that is not a lattice column, while it may still improve.
+    /// it at `use_span` outside a lattice column of its head and outside a
+    /// comparison, while it may still improve.
     #[error(
-        "lattice value of `{relation}` is used in a non-lattice column inside its own recursion"
+        "lattice value of `{relation}` is used inside its own recursion, where it may still \
+         improve"
     )]
-    LatticeValueInNonLatticeColumn {
+    LatticeValueUseInRecursion {
         relation: String,
         read_span: Span,
-        use_kind: LatticeValueUseKind,
         use_span: Span,
         rule_span: Span,
     },
@@ -119,28 +111,15 @@ impl Diagnostic for PlanError {
                             .into(),
                     ])
             }
-            PlanError::LatticeValueInNonLatticeColumn {
+            PlanError::LatticeValueUseInRecursion {
                 relation,
                 read_span,
-                use_kind,
                 use_span,
                 rule_span,
             } => {
-                // Only a head column can become a lattice column to take
-                // the value; a body atom reads a relation as it is.
-                let (use_message, advice) = match use_kind {
-                    LatticeValueUseKind::Head => (
-                        "every value the lattice passes through stays here",
-                        "keep it in a column declared a lattice, as in `d: min<T>`, or read it \
-                         in a rule after the recursion",
-                    ),
-                    LatticeValueUseKind::BodyAtom => (
-                        "matches rows on a value that may still improve",
-                        "read it in a rule after the recursion",
-                    ),
-                };
                 let labels = [
-                    primary_label(*use_span).map(|l| l.with_message(use_message)),
+                    primary_label(*use_span)
+                        .map(|l| l.with_message("uses a value that may still improve")),
                     secondary_label(*read_span).map(|l| {
                         l.with_message(format!("reads the lattice value of `{relation}`"))
                     }),
@@ -149,10 +128,12 @@ impl Diagnostic for PlanError {
                 CsDiagnostic::error()
                     .with_message(self.to_string())
                     .with_labels(labels.into_iter().flatten().collect())
-                    .with_notes(vec![format!(
+                    .with_notes(vec![
                         "inside its recursion a lattice value may go only into a lattice column \
-                         or a comparison: {advice}"
-                    )])
+                         of the head, declared as in `d: min<T>`, or a comparison; a rule after \
+                         the recursion reads the final value and may use it anywhere"
+                            .into(),
+                    ])
             }
             PlanError::ChoiceBesideLatticeInChangingRecursion {
                 choice_span,
@@ -195,7 +176,7 @@ impl Diagnostic for PlanError {
     fn is_internal(&self) -> bool {
         match self {
             PlanError::AggregateInRecursion { .. }
-            | PlanError::LatticeValueInNonLatticeColumn { .. }
+            | PlanError::LatticeValueUseInRecursion { .. }
             | PlanError::ChoiceBesideLatticeInChangingRecursion { .. }
             | PlanError::RowTooWide { .. } => false,
             PlanError::Internal(_) => true,
@@ -211,7 +192,6 @@ impl Diagnostic for PlanError {
 #[cfg(test)]
 mod tests {
     use flowlog_common::SourceMap;
-    use rstest::rstest;
 
     use super::*;
 
@@ -252,52 +232,23 @@ mod tests {
     }
 
     /// The use of the lattice value gets the primary label; the atom that
-    /// reads it and the enclosing rule get the secondary ones. A head keeps
-    /// the value and may take it in a lattice column; a body atom only
-    /// matches rows on it, so its label and note say neither.
-    // Cases: use, its label, the note's advice.
-    #[rstest]
-    #[case(
-        LatticeValueUseKind::Head,
-        "every value the lattice passes through stays here",
-        "keep it in a column declared a lattice, as in `d: min<T>`, or read it in a rule after \
-         the recursion"
-    )]
-    #[case(
-        LatticeValueUseKind::BodyAtom,
-        "matches rows on a value that may still improve",
-        "read it in a rule after the recursion"
-    )]
-    fn lattice_value_in_non_lattice_column_labels_the_use_the_read_and_the_rule(
-        #[case] use_kind: LatticeValueUseKind,
-        #[case] use_message: &str,
-        #[case] advice: &str,
-    ) {
+    /// reads it and the enclosing rule get the secondary ones.
+    #[test]
+    fn lattice_value_use_in_recursion_labels_the_use_the_read_and_the_rule() {
         let mut sm = SourceMap::new();
         let file = sm.add("test.dl".into(), "S(n, d) :- L(n, d), S(n, _).".into());
-        let err = PlanError::LatticeValueInNonLatticeColumn {
+        let err = PlanError::LatticeValueUseInRecursion {
             relation: "L".into(),
             read_span: Span::new(file, 11, 18),
-            use_kind,
             use_span: Span::new(file, 0, 7),
             rule_span: Span::new(file, 0, 28),
         };
         assert!(!err.is_internal());
-        let diagnostic = err.to_diagnostic();
-        assert_eq!(diagnostic.labels.len(), 3);
-        assert_eq!(diagnostic.labels[0].message, use_message);
-        assert_eq!(
-            diagnostic.labels[1].message,
-            "reads the lattice value of `L`"
-        );
-        assert_eq!(diagnostic.labels[2].message, "in this recursive rule");
-        assert_eq!(
-            diagnostic.notes,
-            [format!(
-                "inside its recursion a lattice value may go only into a lattice column or a \
-                 comparison: {advice}"
-            )]
-        );
+        let labels = err.to_diagnostic().labels;
+        assert_eq!(labels.len(), 3);
+        assert_eq!(labels[0].message, "uses a value that may still improve");
+        assert_eq!(labels[1].message, "reads the lattice value of `L`");
+        assert_eq!(labels[2].message, "in this recursive rule");
     }
 
     /// A rule too wide to plan is the user's to fix, not an ICE, and its

@@ -53,32 +53,27 @@ lattice column, of a numeric or string type. Strings merge in the order
 Inside the loop that derives it, a lattice value may still improve, and a
 static loop retracts nothing: a rule there can read a value a later round
 beats (#600). So in a recursive stratum, the value of a lattice column the
-stratum derives may only go into a lattice column, be compared, or be
-ignored with `_`. The stratifier rejects it in any other column
-(`LatticeValueInNonLatticeColumn`): a head would keep every value the
-lattice passed through as a row, and a body atom, joined, negated, or
-aggregated, would match rows on a value a later round beats.
+stratum derives may only go into a lattice column of the rule's head, be
+compared, or be ignored with `_`. The stratifier rejects every other use
+(`LatticeValueUseInRecursion`). Another column of the head would keep
+every value the lattice passed through as a row. Another atom of the body,
+even in a lattice column of its own, would match rows on a value a later
+round beats. An aggregate or an assignment that mentions the value would
+carry it on in its answer or its variable.
 
 ```text
 Dist(y, d + w) :- Seen(x, d), Edge(x, y, w).
 Seen(n, d) :- Dist(n, d).    // rejected: `Seen` is in `Dist`'s loop
 ```
 
-A value the rule computes from it is held to the same: an expression over
-it, the answer of an aggregate that mentions it, and a variable assigned
-one of these. A variable an atom binds is not such a value: equating it
-with one, as in `Edge(x, y, t), t = d + 1`, is a comparison.
-
-```text
-Seen(n, c) :- Dist(n, d), c = min (d + w) : Edge(n, _, w).        // rejected
-Dist(y, d) :- Dist(x, d), Edge(x, y, _), t = d + 1, !Blocked(t).  // rejected
-```
-
 A rule of a later stratum reads the final value and may use it anywhere.
-Flix draws the same line: a lattice variable takes no relational position
-unless `fix` puts the read after the fixpoint. What a rule computes from
-the value, or tests of it, must keep the lattice's order; that is not
-checked.
+Flix draws the same line for the head and for the plain columns of a body
+atom: a lattice variable takes no relational position unless `fix` puts
+the read after the fixpoint. It admits the variable in the lattice
+position of another body atom and does not follow it through a `let`;
+FlowLog rejects both, as a shared variable here is an equality join. What
+a rule computes from the value in its head, or tests of it, must keep the
+lattice's order; that is not checked.
 
 ## Planner: `Lattice`
 
