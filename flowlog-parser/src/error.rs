@@ -275,11 +275,12 @@ pub enum ParseError {
         variant: String,
     },
 
-    /// A column holds an algebraic data type, alone or in a tuple.
+    /// An `.input` relation holds an algebraic data type, alone or in a
+    /// tuple.
     #[error(
-        "column `{column}` of `{relation}` holds an algebraic data type, which cannot be compiled yet"
+        "column `{column}` of the input `{relation}` holds an algebraic data type, which cannot be read yet"
     )]
-    AdtColumn {
+    AdtInput {
         span: Span,
         relation: String,
         column: String,
@@ -296,6 +297,11 @@ pub enum ParseError {
         prior: Span,
         variant: String,
     },
+
+    /// An algebraic data type or a variant has a name the language
+    /// reserves.
+    #[error("`{name}` is reserved and cannot name an algebraic data type or a variant")]
+    ReservedAdtName { span: Span, name: String },
 
     /// `.type T <: A` where `A` is an algebraic data type.
     #[error("cannot subtype the algebraic data type `{parent}` in `.type {name} <: {parent}`")]
@@ -1099,10 +1105,10 @@ impl Diagnostic for ParseError {
                 .with_labels(primary_only(*span))
                 .with_notes(vec![format!("declare the variant as `{variant} {{}}`")]),
 
-            ParseError::AdtColumn { span, .. } => base
+            ParseError::AdtInput { span, .. } => base
                 .with_labels(primary_only(*span))
                 .with_notes(vec![
-                    "the type is declared and checked; storing its values is not built yet".into(),
+                    "fill the relation from rules or facts of the program instead".into(),
                 ]),
 
             ParseError::AdtInComponent { span, .. } => base
@@ -1120,6 +1126,13 @@ impl Diagnostic for ParseError {
                 ))
                 .with_notes(vec![
                     "a variant is named without its type, so no two types may share one".into(),
+                ]),
+
+            ParseError::ReservedAdtName { span, .. } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![
+                    "the type becomes a Rust type of this name, and the word is a Rust keyword or built-in type".into(),
+                    "another case of the word is free, as `Type` is".into(),
                 ]),
 
             ParseError::SubtypeOfAdt { span, parent, .. } => base

@@ -5,6 +5,7 @@ mod diag;
 mod fmt;
 mod hash;
 mod limits;
+mod rust;
 mod source;
 
 pub use config::Config;
@@ -24,6 +25,8 @@ pub use fmt::pretty_print;
 pub use hash::compute_fp;
 pub use limits::MAX_INSTANTIATION_DEPTH;
 pub use limits::MAX_ROW_WIDTH;
+pub use rust::is_plain_rust_ident;
+pub use rust::is_rust_primitive_type;
 pub use source::FileId;
 pub use source::SourceMap;
 pub use source::Span;

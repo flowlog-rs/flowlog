@@ -8,6 +8,7 @@ pub(crate) mod output;
 pub(crate) mod relation;
 
 use flowlog_parser::Program;
+use flowlog_parser::Relation;
 use flowlog_planner::planner::ProgramPlanner;
 use proc_macro2::TokenStream;
 use quote::quote;
@@ -22,9 +23,11 @@ use crate::io::relation::gen_relation_declaration;
 /// output stored as `program_planner` lays it out, then the `Inputs`
 /// container of the inputs' loaders.
 ///
-/// The generated code names nothing from its parent module: each loader
-/// spells the time of its own scope. Interned facts use the runtime's
-/// string pool.
+/// The generated code names one thing from its parent module, and only
+/// when a declared relation holds an algebraic data type: `types`, the
+/// module of [`gen_adt_types`](crate::gen_adt_types). Each loader spells
+/// the time of its own scope, and interned facts use the runtime's string
+/// pool.
 pub fn gen_relations(
     program: &Program,
     program_planner: &ProgramPlanner,
@@ -32,14 +35,21 @@ pub fn gen_relations(
 ) -> Result<TokenStream, CodegenError> {
     let edbs = program.edbs();
     let outputs = program.idbs();
-    let declarations = edbs
+    let declared = edbs
         .iter()
         .copied()
         .chain(outputs.into_iter().filter(|output| {
             !edbs
                 .iter()
                 .any(|input| input.fingerprint() == output.fingerprint())
-        }))
+        }));
+    let declared: Vec<&Relation> = declared.collect();
+    // Imported only where a declaration names it: the generated crate
+    // denies an unused import.
+    let names_types = declared.iter().any(|relation| relation.holds_adt());
+    let types_import = names_types.then(|| quote! { use super::types; });
+    let declarations = declared
+        .into_iter()
         .map(|relation| {
             let layouts = RelationLayouts {
                 loaded: program_planner.input_layout(relation.fingerprint()),
@@ -50,6 +60,7 @@ pub fn gen_relations(
         .collect::<Result<Vec<_>, _>>()?;
     let inputs = gen_inputs_container(program);
     Ok(quote! {
+        #types_import
         #(#declarations)*
         #inputs
     })

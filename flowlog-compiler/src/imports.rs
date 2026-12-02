@@ -63,6 +63,10 @@ pub(crate) fn gen_imports(config: &Config, program: &Program) -> TokenStream {
         #global
     });
 
+    if !program.adts().is_empty() {
+        out.push(quote! { mod types; });
+    }
+
     if !program.udfs().is_empty() {
         out.push(quote! {
             #[allow(dead_code)]

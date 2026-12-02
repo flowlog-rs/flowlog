@@ -50,6 +50,7 @@ pub use ident::relation_marker_ident;
 pub use io::gen_relations;
 use proc_macro2::Ident;
 pub use skeleton::Skeleton;
+pub use ty::adt::gen_adt_types;
 pub(crate) use ty::data::internal_tuple_tokens;
 pub(crate) use ty::data::row_is_copy;
 pub(crate) use ty::data::row_tokens;

@@ -10,8 +10,8 @@
 //! - every variable of a negated atom or a comparison is bound (range
 //!   restriction);
 //! - only an EDB declares a mutability;
-//! - no column holds an algebraic data type, which later stages cannot
-//!   compile yet;
+//! - no input holds an algebraic data type, which the runtime cannot
+//!   read yet;
 //! - no two SQLite outputs of one database are named `X` and `_X`, and
 //!   none is named `_SymbolTable`.
 //!
@@ -53,7 +53,7 @@ pub(crate) fn validate(program: &Program) -> Result<(), ParseError> {
         check_body_vars_bound(rule, &body_bound)?;
     }
     check_mutability_on_edbs_only(program)?;
-    check_no_adt_columns(program)?;
+    check_no_adt_inputs(program)?;
     check_sqlite_outputs_distinct(program)?;
     Ok(())
 }
@@ -232,17 +232,18 @@ fn check_mutability_on_edbs_only(program: &Program) -> Result<(), ParseError> {
     Ok(())
 }
 
-/// Rejects a column of an algebraic data type, alone or as a tuple's
-/// field. Every value of such a type comes from a column or goes into
-/// one, so no later stage meets the type.
-// TODO: remove with `ParseError::AdtColumn` once flowlog-codegen emits a
-// Rust enum for an algebraic data type and flowlog-runtime writes one.
-fn check_no_adt_columns(program: &Program) -> Result<(), ParseError> {
-    for rel in program.relations() {
+/// Rejects an `.input` relation with a column of an algebraic data type,
+/// alone or as a tuple's field. A relation the program's own rules and
+/// facts fill may hold one.
+// TODO: remove with `ParseError::AdtInput` once flowlog-runtime decodes a
+// variant from a file's cell, a shell's tuple, and a host's row.
+fn check_no_adt_inputs(program: &Program) -> Result<(), ParseError> {
+    let inputs = program.relations().iter().filter(|rel| rel.has_input());
+    for rel in inputs {
         for attribute in rel.attributes() {
             let ty = attribute.data_type();
             if ty.any_scalar(&|scalar| matches!(scalar, DataType::Adt(_))) {
-                return Err(ParseError::AdtColumn {
+                return Err(ParseError::AdtInput {
                     span: attribute.type_span(),
                     relation: rel.raw_name().to_string(),
                     column: attribute.name().to_string(),
@@ -312,24 +313,30 @@ mod tests {
 
     // --- Algebraic data types ---
 
-    // Cases: the type of `R`'s column, the value a rule gives it.
-    #[rstest]
-    #[case::alone("Sign", "$Pos()")]
-    #[case::tuple_field("Tagged", "($Pos(), x)")]
-    fn a_column_of_an_adt_is_rejected(#[case] column_type: &str, #[case] value: &str) {
-        let src = format!(
+    /// The program over the type `Sign` whose relation `R` holds one,
+    /// read from a file when `directive` is an `.input`.
+    fn sign_program(directive: &str) -> String {
+        format!(
             ".type Sign = Neg {{}} | Pos {{}}\n\
-             .type Tagged = (s: Sign, n: int32)\n\
-             .decl K(x: int32)\n\
-             .decl R(c: {column_type})\n\
-             .input K(IO=\"file\", filename=\"K.csv\", delimiter=\",\")\n\
+             .decl R(x: int32, s: Sign)\n\
+             {directive}\n\
              .output R\n\
-             R({value}) :- K(x).\n"
-        );
+             R(1, $Pos()).\n"
+        )
+    }
+
+    #[test]
+    fn an_input_holding_an_adt_is_rejected() {
+        let input = ".input R(IO=\"file\", filename=\"R.csv\", delimiter=\",\")";
         assert_err!(
-            validated(&src),
-            ParseError::AdtColumn { relation, column, .. } if relation == "R" && column == "c"
+            validated(&sign_program(input)),
+            ParseError::AdtInput { relation, column, .. } if relation == "R" && column == "s"
         );
+    }
+
+    #[test]
+    fn a_relation_the_program_fills_may_hold_an_adt() {
+        validated(&sign_program("")).unwrap();
     }
 
     // --- Aggregate variables ---

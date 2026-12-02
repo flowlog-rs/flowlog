@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::io;
 
 use flowlog_codegen::user_tuple_tokens;
+use flowlog_common::is_plain_rust_ident;
 use flowlog_parser::Program;
 use flowlog_parser::Relation;
 use proc_macro2::Ident;
@@ -74,8 +75,15 @@ pub(super) fn gen_public_rel_module(program: &Program) -> TokenStream {
         quote! { pub type #ident = #tuple_ty; }
     });
 
+    // An alias names a column of an algebraic data type through `types`.
+    // Only where one does: the import would otherwise be unused.
+    let names_types = collect_user_rels(program)
+        .into_iter()
+        .any(Relation::holds_adt);
+    let types_import = names_types.then(|| quote! { use super::types; });
     quote! {
         pub mod rel {
+            #types_import
             #(#aliases)*
         }
     }
@@ -134,9 +142,7 @@ pub(super) fn validate_api_surface(program: &Program) -> Result<(), BuildError> 
 
 /// Rejects names that cannot be emitted as plain Rust identifiers.
 fn ensure_plain_ident(name: &str, raw_name: &str, what: &str) -> Result<(), BuildError> {
-    // Let syn define identifier validity instead of maintaining a separate
-    // keyword list that could disagree with the generated Rust parser.
-    if syn::parse_str::<syn::Ident>(name).is_err() {
+    if !is_plain_rust_ident(name) {
         return Err(BuildError::from(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
@@ -272,6 +278,11 @@ mod tests {
     #[case(
         ".decl Enabled()\n.input Enabled\n.output Enabled\n",
         quote! { pub mod rel {} }
+    )]
+    #[case(
+        ".type Sign = Neg {} | Pos {}\n\
+         .decl Signs(id: int32, s: Sign)\nSigns(1, $Pos()).\n.output Signs\n",
+        quote! { pub mod rel { use super::types; pub type Signs = (i32, types::Sign); } }
     )]
     #[case(
         ".decl Seed(id: int32)\n.input Seed\n\

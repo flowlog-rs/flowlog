@@ -6,6 +6,7 @@
 use std::io;
 use std::path::Path;
 
+use flowlog_codegen::gen_adt_types;
 use flowlog_common::pretty_print;
 use proc_macro2::TokenStream;
 use quote::quote;
@@ -26,6 +27,14 @@ pub(crate) fn assemble(pipeline: &Pipeline) -> io::Result<String> {
     let lib_imports = gen_lib_imports(&pipeline.relations);
     let declarations = &pipeline.skeleton.declarations;
     let rel_module = gen_public_rel_module(&pipeline.program);
+    // Public, so that the host can name the type of a row's column.
+    let types_module = gen_adt_types(&pipeline.program).map(|types| {
+        quote! {
+            pub mod types {
+                #types
+            }
+        }
+    });
     let (results_struct, lib_engine) = if pipeline.program.is_incremental() {
         (
             gen_incremental_results(&pipeline.program),
@@ -72,6 +81,7 @@ pub(crate) fn assemble(pipeline: &Pipeline) -> io::Result<String> {
         mod __flowlog_gen {
             #lib_imports
             #declarations
+            #types_module
             #rel_module
             #results_struct
             #udf_mod

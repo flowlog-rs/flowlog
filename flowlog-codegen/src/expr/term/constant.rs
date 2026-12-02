@@ -12,6 +12,7 @@ use quote::ToTokens;
 use quote::quote;
 
 use crate::CodegenError;
+use crate::ty::adt::adt_variant_tokens;
 
 /// Returns the Rust expression for one constant, parsed from its spelling
 /// at its pinned type. A number carries its type's suffix, so it keeps its
@@ -19,11 +20,13 @@ use crate::CodegenError;
 /// in `i32`); a float is wrapped in `OrderedFloat`; a string is interned
 /// when `string_intern` is set.
 ///
-/// Returns an internal error for an unpinned literal family, a tuple, a
-/// variant of an algebraic data type, or a spelling that does not parse at
-/// its type: the typechecker pins every literal to a scalar type its
-/// spelling fits, and the parser refuses a column of an algebraic data
-/// type.
+/// A variant constant is its type's enum value in the generated `types`
+/// module.
+///
+/// Returns an internal error for an unpinned literal family, a tuple, or a
+/// spelling that does not parse at its type: the typechecker pins every
+/// literal to a scalar type its spelling fits, and the parser gives every
+/// variant constant its type.
 pub(crate) fn const_to_token(
     constant: &Constant,
     string_intern: bool,
@@ -72,10 +75,11 @@ pub(crate) fn const_to_token(
                 "tuple-typed constant `{text}` cannot appear as a literal"
             )));
         }
-        DataType::VariantLit | DataType::Adt(_) => {
+        DataType::Adt(adt) => adt_variant_tokens(adt, text),
+        DataType::VariantLit => {
             return Err(CodegenError::internal(format!(
-                "variant constant `{text}` reached codegen; the parser refuses \
-                 a column of an algebraic data type"
+                "variant constant `{text}` reached codegen without its type; \
+                 the parser should have looked its variant up"
             )));
         }
     })
@@ -107,6 +111,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::test_harness::codegen;
 
     // Cases: type, spelling, string_intern, expression.
     #[rstest]
@@ -132,5 +137,13 @@ mod tests {
     ) {
         let token = const_to_token(&Constant::new(ty, text), string_intern).expect("pinned");
         assert_eq!(token.to_string(), expected.to_string());
+    }
+
+    #[test]
+    fn a_variant_constant_lowers_to_its_enum_value() {
+        let source = ".type Sign = Neg {} | Pos {}\n.decl R(s: Sign)\nR($Pos()).\n.output R\n";
+        let sign = codegen(source).program.relations()[0].data_type().remove(0);
+        let token = const_to_token(&Constant::new(sign, "Pos"), false).expect("typed");
+        assert_eq!(token.to_string(), quote! { types::Sign::Pos }.to_string());
     }
 }

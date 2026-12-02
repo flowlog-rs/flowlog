@@ -26,12 +26,14 @@ impl Compiler {
     /// [`CompileOptions::build_dir`](crate::CompileOptions::build_dir).
     ///
     /// Arguments are pre-rendered file contents; this function only decides
-    /// _where_ they go and creates intermediate directories. The UDF module
-    /// is written only when the configuration names a UDF file.
+    /// _where_ they go and creates intermediate directories. The `types`
+    /// module is written only when `types_rs` holds one, and the UDF module
+    /// only when the configuration names a UDF file.
     pub(crate) fn write_project(
         &self,
         main_rs: &str,
         relation_rs: &str,
+        types_rs: Option<&str>,
         cargo_toml: &str,
         cargo_config: &str,
     ) -> io::Result<()> {
@@ -48,6 +50,9 @@ impl Compiler {
         )?;
         write_file(&src_dir.join("main.rs"), main_rs)?;
         write_file(&src_dir.join("relation.rs"), relation_rs.trim_start())?;
+        if let Some(types_rs) = types_rs {
+            write_file(&src_dir.join("types.rs"), types_rs.trim_start())?;
+        }
 
         // Optional UDF module, copied verbatim from a user-supplied file.
         if let Some(udf_path) = config.udf_file() {

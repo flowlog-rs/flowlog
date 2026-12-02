@@ -38,6 +38,18 @@ impl Compiler {
         } else {
             quote! {}
         };
+        let adt_types = flowlog_codegen::gen_adt_types(&self.program);
+        let types_rs = adt_types.map(|types| {
+            flowlog_common::pretty_print(quote! {
+                // A type and its variants keep the names the program gives
+                // them.
+                #![allow(non_camel_case_types)]
+                // The program may declare a type no relation holds, or a
+                // variant no rule or fact writes.
+                #![allow(dead_code)]
+                #types
+            })
+        });
         let relation_rs = flowlog_common::pretty_print(quote! {
             #![allow(non_camel_case_types)]
             #relation_body
@@ -50,8 +62,14 @@ impl Compiler {
         let cargo_toml = self.render_cargo_toml();
         let cargo_config = scaffold::render_cargo_config();
 
-        self.write_project(&main_rs, &relation_rs, &cargo_toml, &cargo_config)
-            .map_err(crate::CompilerError::from)?;
+        self.write_project(
+            &main_rs,
+            &relation_rs,
+            types_rs.as_deref(),
+            &cargo_toml,
+            &cargo_config,
+        )
+        .map_err(crate::CompilerError::from)?;
         Ok(())
     }
 

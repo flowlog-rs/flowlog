@@ -4,6 +4,7 @@ use ordered_float::OrderedFloat;
 use rusqlite::Statement;
 use rusqlite::ToSql;
 
+use crate::adt::Adt;
 use crate::error::RuntimeError;
 use crate::intern::Symbol;
 use crate::row::for_each_row;
@@ -105,6 +106,17 @@ impl EncodeField for String {
     }
 }
 
+/// A value without fields is stored as text file output writes it: `$`
+/// and its variant's name.
+impl<A: Adt> EncodeField for A {
+    fn columns(name: &str, columns: &mut Vec<(String, Column)>) {
+        columns.push((name.to_owned(), Column::Text));
+    }
+    fn write(&self, encoder: &mut SqliteEncoder<'_, '_>) -> Result<(), RuntimeError> {
+        encoder.bind(format!("${}", self.variant()))
+    }
+}
+
 /// A symbol is stored as its ordinal, which the symbol table of the
 /// dictionary layout resolves; a layout without that table cannot hold one.
 impl EncodeField for Symbol {
@@ -183,6 +195,7 @@ mod tests {
     use rusqlite::Connection;
 
     use super::*;
+    use crate::adt::Sign;
     use crate::intern::intern;
     use crate::row::Row13;
 
@@ -214,6 +227,22 @@ mod tests {
         let row = rows.next().unwrap().unwrap();
         let bound: Vec<i64> = (0..13).map(|i| row.get(i).unwrap()).collect();
         assert_eq!(bound, (0..13).collect::<Vec<i64>>());
+    }
+
+    #[test]
+    fn a_variant_is_a_text_column_holding_what_a_file_would() {
+        let mut columns = Vec::new();
+        <Sign as EncodeField>::columns("s", &mut columns);
+        assert_eq!(columns, [("s".to_owned(), Column::Text)]);
+
+        let connection = Connection::open_in_memory().unwrap();
+        let mut statement = connection.prepare("SELECT ?").unwrap();
+        Sign::Pos
+            .write(&mut SqliteEncoder::new(&mut statement))
+            .unwrap();
+        let mut rows = statement.raw_query();
+        let stored: String = rows.next().unwrap().unwrap().get(0).unwrap();
+        assert_eq!(stored, "$Pos");
     }
 
     #[test]
