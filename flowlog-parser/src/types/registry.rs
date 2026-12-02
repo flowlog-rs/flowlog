@@ -63,6 +63,10 @@ pub(crate) struct TypeRegistry {
     /// aliases (`number`) and `.type X = Y` aliases insert extra names
     /// for an existing id instead of new `types` entries.
     by_name: HashMap<String, TypeId>,
+    /// Where each `.type X = Y` alias was declared, by its lowercased
+    /// name. An alias has no entry in `types`, and the one its name leads
+    /// to holds its parent's declaration, not its own.
+    aliases: HashMap<String, Span>,
     /// Field lists for the ids in `types` that are tuples.
     tuples: HashMap<TypeId, TupleDef>,
     /// The scalar types each union holds, for the ids in `types` that are
@@ -79,6 +83,7 @@ impl TypeRegistry {
         let mut reg = Self {
             types: Vec::with_capacity(16),
             by_name: HashMap::with_capacity(20),
+            aliases: HashMap::new(),
             tuples: HashMap::new(),
             unions: HashMap::new(),
         };
@@ -212,6 +217,7 @@ impl TypeRegistry {
     ) -> Result<TypeId, ParseError> {
         let canonical = self.reject_duplicate(name, span)?;
         let parent_id = self.resolve_parent(name, parent_name, span)?;
+        self.aliases.insert(canonical.clone(), span);
         self.by_name.insert(canonical, parent_id);
         Ok(parent_id)
     }
@@ -413,9 +419,13 @@ impl TypeRegistry {
     fn reject_duplicate(&self, name: &str, span: Span) -> Result<String, ParseError> {
         let canonical = name.to_lowercase();
         if let Some(prior) = self.by_name.get(&canonical) {
+            // An alias's name leads to its parent's entry, so the alias's
+            // own declaration is read first.
+            let declared_at = self.aliases.get(&canonical);
+            let prior = declared_at.copied().unwrap_or(self.types[prior.0].span);
             return Err(ParseError::DuplicateTypeDecl {
                 span,
-                prior: self.types[prior.0].span,
+                prior,
                 name: name.to_string(),
             });
         }
@@ -1412,6 +1422,25 @@ mod tests {
             r.register_all(&decls),
             ParseError::DuplicateTypeDecl { span, prior, .. }
                 if *span == decls[1].span() && *prior == decls[0].span()
+        );
+    }
+
+    /// An alias has no row of its own, and the row its name leads to is
+    /// its parent's: a second declaration of the alias's name repeats the
+    /// alias, not the parent.
+    // Cases: declarations, of which the second repeats the first.
+    #[rstest]
+    #[case::parent_written_first(&[".type A = B", ".type A <: number", ".type B <: number"])]
+    #[case::parent_written_last(&[".type B <: number", ".type A = B", ".type A <: number"])]
+    #[case::alias_of_a_built_in_type(&[".type A = number", ".type A = symbol"])]
+    fn register_all_reports_a_repeated_alias_as_repeating_the_alias(#[case] sources: &[&str]) {
+        let decls = decls(sources);
+        let alias = decls.iter().position(|decl| decl.name() == "A").unwrap();
+        let mut r = TypeRegistry::new();
+        assert_err!(
+            r.register_all(&decls),
+            ParseError::DuplicateTypeDecl { span, prior, .. }
+                if *span == decls[alias + 1].span() && *prior == decls[alias].span()
         );
     }
 
