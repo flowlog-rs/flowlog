@@ -26,8 +26,8 @@ use crate::ident::find_local_ident;
 
 impl Codegen {
     /// Returns the join of the arrangements of `left` and `right` on their
-    /// keys into `output` by `flow`, as rows or keyed as `operator` says.
-    /// An arrangement is built only when requested.
+    /// keys into `output` by `flow`, as rows or keyed as `operator` says,
+    /// and the arrangement of a keyed output.
     pub(super) fn gen_join(
         &mut self,
         operator: Operator<'_>,
@@ -72,7 +72,8 @@ impl Codegen {
         let pred = self.join_compare_predicate(flow.compares(), si, &left_type, &right_type)?;
         let body = join_body_tokens(pred, out_expr);
 
-        let arrange_stmt = register_arrangement(arranged_map, output, &out, arrange.as_deref());
+        let arrange_stmt =
+            register_arrangement(arranged_map, output, &out, arrange.as_deref(), plan_graph)?;
         Ok(quote! {
             let #out = ::flowlog_runtime::operators::join(
                 #l.clone(),
@@ -86,8 +87,8 @@ impl Codegen {
 
     /// Returns the antijoin keeping the pairs of the `right` arrangement
     /// whose key the key-only `left` arrangement lacks, into `output` by
-    /// `flow`, as rows or keyed as `operator` says. An arrangement is built
-    /// only when requested.
+    /// `flow`, as rows or keyed as `operator` says, and the arrangement of
+    /// a keyed output.
     pub(super) fn gen_antijoin(
         &mut self,
         operator: Operator<'_>,
@@ -138,7 +139,8 @@ impl Codegen {
             value
         };
 
-        let arrange_stmt = register_arrangement(arranged_map, output, &out, arrange.as_deref());
+        let arrange_stmt =
+            register_arrangement(arranged_map, output, &out, arrange.as_deref(), plan_graph)?;
         Ok(quote! {
             let #out = ::flowlog_runtime::operators::antijoin(
                 #l.clone(),

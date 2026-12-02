@@ -3,11 +3,13 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use flowlog_parser::Program;
 use flowlog_profiler::PlanGraph;
 use upstream_rewrite::RewrittenOutput;
+use upstream_rewrite::adapt_input;
 use upstream_rewrite::resolve_upstream_output;
 
 use crate::planner::Collection;
@@ -60,17 +62,115 @@ pub(in crate::planner::arity_order) fn apply(
             },
         );
     }
-    let mut first_rule = 0;
+    // Shared contributors may acquire a different final adapter in each
+    // binding, so one global fingerprint rename cannot describe rule heads.
+    let rule_contributors = if plan_graph.is_some() {
+        plan.iter()
+            .map(rule_contributors)
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        Vec::new()
+    };
     let strata = plan.iter_mut().enumerate();
     for (stratum, planned) in strata {
-        let renames = rewrite_stratum(planned, stratum, assignment, &mut outputs)?;
-        let end = first_rule + planned.rule_count();
-        if let Some(graph) = plan_graph {
+        rewrite_stratum(planned, stratum, assignment, &mut outputs)?;
+    }
+    if let Some(graph) = plan_graph {
+        replace_rule_plans(plan, &rule_contributors, graph)?;
+    }
+    Ok(())
+}
+
+/// A rule head's position among its relation's shared contributors. Rewriting
+/// preserves this position even when a consumer requires its own adapter.
+#[derive(Debug)]
+struct RuleContributor {
+    relation: u64,
+    contributor: usize,
+}
+
+fn rule_contributors(planned: &StratumPlanner) -> Result<Vec<RuleContributor>, PlanError> {
+    planned
+        .rule_planners()
+        .iter()
+        .map(|planner| {
+            let relation = planner.rule().head().head_fingerprint();
+            let head = planner.transformations().last().ok_or_else(|| {
+                PlanError::internal(format!(
+                    "rule {} has no head transformation",
+                    planner.rule()
+                ))
+            })?;
+            let binding = planned.relation_bindings().get(&relation).ok_or_else(|| {
+                PlanError::internal(format!("rule {} has no binding", planner.rule()))
+            })?;
+            let contributor = binding
+                .input_contributors()
+                .iter()
+                .position(|input| input.canonical() == head.output().canonical())
+                .ok_or_else(|| {
+                    PlanError::internal(format!(
+                        "rule {} has no shared binding contributor",
+                        planner.rule()
+                    ))
+                })?;
+            Ok(RuleContributor {
+                relation,
+                contributor,
+            })
+        })
+        .collect()
+}
+
+/// Rebuilds rule DAGs from their final heads, including inserted adapters.
+/// Earlier recursive internals are unavailable outside their own stratum.
+fn replace_rule_plans(
+    plan: &[StratumPlanner],
+    contributors: &[Vec<RuleContributor>],
+    graph: &mut PlanGraph,
+) -> Result<(), PlanError> {
+    let mut preludes = Vec::new();
+    let mut rule_index = 0;
+    for (planned, heads) in plan.iter().zip(contributors) {
+        let pipeline: Vec<_> = preludes
+            .iter()
+            .copied()
+            .chain(planned.non_recursive_transformations())
+            .chain(planned.recursive_transformations())
+            .collect();
+        let producers: HashMap<_, _> = pipeline
+            .iter()
+            .map(|step| (step.output().fingerprint(), *step))
+            .collect();
+        for head in heads {
+            let contributor =
+                &planned.relation_bindings()[&head.relation].input_contributors()[head.contributor];
+            let mut pending = vec![contributor.fingerprint()];
+            let mut reached = HashSet::new();
+            while let Some(fingerprint) = pending.pop() {
+                if let Some(step) = producers.get(&fingerprint)
+                    && reached.insert(fingerprint)
+                {
+                    pending.extend(step.input_fingerprints());
+                }
+            }
+            let tree = pipeline
+                .iter()
+                .filter(|step| reached.contains(&step.output().fingerprint()))
+                .map(|step| {
+                    let (left, right) = step.inputs();
+                    (
+                        (left.fingerprint(), right.map(|input| input.fingerprint())),
+                        step.output().fingerprint(),
+                    )
+                })
+                .collect();
             graph
-                .rename_rule_fingerprints(first_rule..end, &renames)
+                .replace_rule_plan(rule_index, tree)
                 .map_err(|error| PlanError::internal(error.to_string()))?;
+            rule_index += 1;
         }
-        first_rule = end;
+        preludes.extend(planned.non_recursive_transformations());
     }
     Ok(())
 }
@@ -80,7 +180,25 @@ fn rewrite_stratum(
     stratum: usize,
     assignment: &LayoutAssignment,
     outer: &mut HashMap<u64, RewrittenOutput>,
-) -> Result<HashMap<u64, u64>, PlanError> {
+) -> Result<(), PlanError> {
+    let producer_scopes: HashMap<_, _> = [
+        (
+            StepScope::Static,
+            planned.non_recursive_static_transformations(),
+        ),
+        (
+            StepScope::NonStatic,
+            planned.non_recursive_non_static_transformations(),
+        ),
+        (StepScope::Recursive, planned.recursive_transformations()),
+    ]
+    .into_iter()
+    .flat_map(|(scope, steps)| {
+        steps
+            .iter()
+            .map(move |step| (step.output().fingerprint(), scope))
+    })
+    .collect();
     rewrite_steps(
         planned.non_recursive_static_transformations_mut(),
         stratum,
@@ -139,18 +257,49 @@ fn rewrite_stratum(
             binding.collapse().arity(),
         );
         let mut contributors = Vec::with_capacity(binding.input_contributors().len());
-        for contributor in binding.input_contributors() {
-            let output = inner.get(&contributor.fingerprint()).ok_or_else(|| {
-                PlanError::internal(format!("binding contributor {contributor} has no producer"))
-            })?;
-            if output.permutation != permutation {
+        let inputs = binding.input_contributors().iter().enumerate();
+        for (index, contributor) in inputs {
+            let desired = assignment.layout(
+                LayoutLocation::BindingContributor {
+                    stratum,
+                    relation,
+                    contributor: index,
+                },
+                contributor.arity(),
+            );
+            if desired != permutation {
                 return Err(PlanError::internal(format!(
                     "binding {relation:#018x} requires {permutation:?}, but contributor \
-                     {contributor} emits {:?}",
-                    output.permutation,
+                     {contributor} selects {desired:?}",
                 )));
             }
-            contributors.push(Arc::clone(&output.collection));
+            let upstream = resolve_upstream_output(contributor, &inner)?;
+            let (input, adapter) =
+                adapt_input(contributor, upstream, &desired, /* keyed */ false)?;
+            if let Some(adapter) = adapter {
+                let scope = producer_scopes
+                    .get(&contributor.fingerprint())
+                    .copied()
+                    .unwrap_or_else(|| {
+                        if adapter.unary_input().mutability().is_static() {
+                            StepScope::Static
+                        } else {
+                            StepScope::NonStatic
+                        }
+                    });
+                let steps = match scope {
+                    StepScope::Static => planned.non_recursive_static_transformations_mut(),
+                    StepScope::NonStatic => planned.non_recursive_non_static_transformations_mut(),
+                    StepScope::Recursive => planned.recursive_transformations_mut(),
+                };
+                if !steps
+                    .iter()
+                    .any(|step| step.output().fingerprint() == adapter.output().fingerprint())
+                {
+                    steps.push(adapter);
+                }
+            }
+            contributors.push(Arc::clone(input.collection()));
         }
         // Do not publish this stratum's outputs until every seed has read the
         // preceding binding, even when feedback uses the same fingerprint.
@@ -207,6 +356,16 @@ fn rewrite_stratum(
         .flat_map(Transformation::input_fingerprints)
         .filter(|fp| !feedback_fps.contains(fp) && !body_outputs.contains(fp))
         .collect();
+    let contributor_entries: Vec<_> = bindings
+        .values()
+        .flat_map(|binding| binding.input_contributors())
+        .filter(|input| {
+            !feedback_fps.contains(&input.fingerprint())
+                && !body_outputs.contains(&input.fingerprint())
+        })
+        .cloned()
+        .collect();
+    needed.extend(contributor_entries.iter().map(|input| input.fingerprint()));
     needed.extend(seed_entries.iter().map(|seed| seed.fingerprint()));
     let mut entered = BTreeMap::new();
     for collection in planned.recursion_enter_collections() {
@@ -219,12 +378,13 @@ fn rewrite_stratum(
     for seed in seed_entries {
         entered.insert(seed.fingerprint(), seed);
     }
+    if recursive {
+        for contributor in contributor_entries {
+            entered.insert(contributor.fingerprint(), contributor);
+        }
+    }
     *planned.recursion_enter_collections_mut() = entered.into_values().collect();
     *planned.recursion_feedback_collections_mut() = feedback;
-    let renames = inner
-        .iter()
-        .map(|(&before, output)| (before, output.collection.fingerprint()))
-        .collect();
     for (&relation, binding) in &bindings {
         if !recursive || leaving.contains(&relation) {
             let permutation = if binding.collapse() == binding.output() {
@@ -246,7 +406,7 @@ fn rewrite_stratum(
     }
     *planned.relation_bindings_mut() = bindings;
     planned.build_non_static_enter_collections();
-    Ok(renames)
+    Ok(())
 }
 
 fn rewrite_steps(
@@ -256,18 +416,37 @@ fn rewrite_steps(
     assignment: &LayoutAssignment,
     outputs: &mut HashMap<u64, RewrittenOutput>,
 ) -> Result<(), PlanError> {
-    let originals = steps.iter_mut().enumerate();
+    let originals = std::mem::take(steps).into_iter().enumerate();
     for (index, original) in originals {
         let location = StepLocation {
             stratum,
             scope,
             index,
         };
+        let mut inputs = Vec::with_capacity(2);
         let (left, right) = original.inputs();
-        let left = resolve_upstream_output(left, outputs)?;
-        let right = right
-            .map(|input| resolve_upstream_output(input, outputs))
-            .transpose()?;
+        let readers = std::iter::once(left).chain(right).enumerate();
+        for (input, reader) in readers {
+            let upstream = resolve_upstream_output(reader, outputs)?;
+            let rewritten = if original.is_map() {
+                upstream
+            } else {
+                let desired = assignment.layout(
+                    LayoutLocation::TransformationInput {
+                        step: location,
+                        input,
+                    },
+                    reader.arity(),
+                );
+                let (rewritten, adapter) =
+                    adapt_input(reader, upstream, &desired, /* keyed */ true)?;
+                if let Some(adapter) = adapter {
+                    steps.push(adapter);
+                }
+                rewritten
+            };
+            inputs.push(rewritten);
+        }
         let permutation = assignment.layout(
             LayoutLocation::Transformation(location),
             original.output().arity(),
@@ -278,9 +457,9 @@ fn rewrite_steps(
             JoinOrientation::Original
         };
         let step = transformation_rewrite::rewrite(
-            original,
-            &left,
-            right.as_ref(),
+            &original,
+            &inputs[0],
+            inputs.get(1),
             &permutation,
             orientation,
         )?;
@@ -291,7 +470,7 @@ fn rewrite_steps(
                 permutation,
             },
         );
-        *original = step;
+        steps.push(step);
     }
     // Distinct original layouts can become the same physical step. Keep every
     // old reference above, but emit the step once within this execution scope.
@@ -321,6 +500,16 @@ mod tests {
             permutation.clone(),
         );
         let binding = &plan[stratum].relation_bindings()[&relation];
+        for contributor in 0..binding.input_contributors().len() {
+            assignment.layouts.insert(
+                LayoutLocation::BindingContributor {
+                    stratum,
+                    relation,
+                    contributor,
+                },
+                permutation.clone(),
+            );
+        }
         let steps = [
             (
                 StepScope::Static,
@@ -453,7 +642,12 @@ mod tests {
             panic!("independent nonrecursive rules share a stratum");
         };
         let relation = compute_fp("b");
-        let binding = &stratum.relation_bindings()[&relation];
+        let original_steps = stratum.non_recursive_static_transformations().len();
+        let original = stratum.relation_bindings()[&relation].input_contributors()[0].fingerprint();
+        assert_eq!(
+            stratum.relation_bindings()[&compute_fp("a")].input_contributors()[0].fingerprint(),
+            original,
+        );
         let mut assignment = LayoutAssignment::default();
         let permutation = LayoutPermutation::try_new(vec![], vec![1, 0]).unwrap();
         assignment.layouts.insert(
@@ -463,28 +657,17 @@ mod tests {
             },
             permutation.clone(),
         );
-        let steps = stratum
-            .non_recursive_static_transformations()
-            .iter()
-            .enumerate();
-        for (index, step) in steps {
-            if binding
-                .input_contributor_fingerprints()
-                .any(|fp| fp == step.output().fingerprint())
-            {
-                assignment.layouts.insert(
-                    LayoutLocation::Transformation(StepLocation {
-                        stratum: 0,
-                        scope: StepScope::Static,
-                        index,
-                    }),
-                    permutation.clone(),
-                );
-            }
-        }
+        assignment.layouts.insert(
+            LayoutLocation::BindingContributor {
+                stratum: 0,
+                relation,
+                contributor: 0,
+            },
+            permutation,
+        );
         rewrite_stratum(stratum, 0, &assignment, &mut initial_inputs(source)).unwrap();
         let steps = stratum.non_recursive_static_transformations();
-        assert_eq!(steps.len(), 3);
+        assert_eq!(steps.len(), original_steps + 1);
         let a = &stratum.relation_bindings()[&compute_fp("a")];
         let b = &stratum.relation_bindings()[&relation];
         let [a_input] = a.input_contributors() else {
@@ -494,35 +677,234 @@ mod tests {
             panic!("B has one rule result");
         };
         assert_ne!(a_input.fingerprint(), b_input.fingerprint());
-        let adapters = [a_input, b_input].map(|input| {
-            steps
-                .iter()
-                .find(|step| step.output().fingerprint() == input.fingerprint())
-                .unwrap()
-        });
+        assert_eq!(a_input.fingerprint(), original);
+        let adapter = steps
+            .iter()
+            .find(|step| step.output().fingerprint() == b_input.fingerprint())
+            .unwrap();
+        assert_eq!(adapter.unary_input().fingerprint(), a_input.fingerprint(),);
         assert_eq!(
-            adapters[0].unary_input().fingerprint(),
-            adapters[1].unary_input().fingerprint(),
+            adapter
+                .flow()
+                .value()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["V1", "V0"]
         );
-        let expectations = [
-            (adapters[0], a, ["V0", "V1"], [0, 1]),
-            (adapters[1], b, ["V1", "V0"], [1, 0]),
-        ];
-        for (adapter, binding, expressions, slots) in expectations {
-            assert!(adapter.is_binding_input());
-            assert_eq!(
-                adapter
-                    .flow()
-                    .value()
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>(),
-                expressions,
-            );
-            assert_eq!(
-                binding.collapse().relation_layout(2).unwrap(),
-                slots.map(|index| TransformationArgument::KV((false, index))),
+        assert_eq!(
+            a.collapse().relation_layout(2).unwrap(),
+            [
+                TransformationArgument::KV((false, 0)),
+                TransformationArgument::KV((false, 1))
+            ]
+        );
+        assert_eq!(
+            b.collapse().relation_layout(2).unwrap(),
+            [
+                TransformationArgument::KV((false, 1)),
+                TransformationArgument::KV((false, 0))
+            ]
+        );
+    }
+
+    #[test]
+    fn rule_profiles_include_only_their_own_shared_contributor_adapter() {
+        let source = "\
+            .decl E(a: int32, b: int32)\n.input E\n\
+            .decl A(a: int32, b: int32)\n.output A\n\
+            .decl B(a: int32, b: int32)\n.output B\n\
+            A(x, y) :- E(x, y).\nB(x, y) :- E(x, y).\n";
+        let program = flowlog_parser::test_harness::program(source);
+        let mut graph = Some(PlanGraph::new(/* incremental */ false));
+        let mut plan = crate::planner::ProgramPlanner::from_program(&program, &mut graph)
+            .unwrap()
+            .into_strata();
+        let relation = compute_fp("b");
+        let mut assignment = LayoutAssignment::default();
+        let permutation = LayoutPermutation::try_new(vec![], vec![1, 0]).unwrap();
+        for location in [
+            LayoutLocation::BindingCollapse {
+                stratum: 0,
+                relation,
+            },
+            LayoutLocation::BindingContributor {
+                stratum: 0,
+                relation,
+                contributor: 0,
+            },
+        ] {
+            assignment.layouts.insert(location, permutation.clone());
+        }
+        apply(
+            &mut plan,
+            &program,
+            &mut BTreeMap::new(),
+            &assignment,
+            &mut graph,
+        )
+        .unwrap();
+        let a = &plan[0].relation_bindings()[&compute_fp("a")].input_contributors()[0];
+        let b = &plan[0].relation_bindings()[&relation].input_contributors()[0];
+        let graph = graph.unwrap();
+        let rules = graph.rules();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].plan_tree.len(), 1);
+        assert_eq!(rules[1].plan_tree.len(), 2);
+        assert_eq!(
+            rules[0].plan_tree[0].fingerprint,
+            format!("{:#018x}", a.fingerprint())
+        );
+        assert_eq!(
+            rules[1].plan_tree[1].fingerprint,
+            format!("{:#018x}", b.fingerprint())
+        );
+        assert_eq!(
+            rules[1].plan_tree[1].parents,
+            [format!("{:#018x}", a.fingerprint())]
+        );
+    }
+
+    #[test]
+    fn a_recursive_contributor_adapter_stays_inside_the_loop() {
+        let mut plan = program_planner(TC).into_strata();
+        let relation = compute_fp("reach");
+        let mut assignment = LayoutAssignment::default();
+        let permutation = LayoutPermutation::try_new(vec![], vec![1, 0]).unwrap();
+        for location in [
+            LayoutLocation::BindingCollapse {
+                stratum: 1,
+                relation,
+            },
+            LayoutLocation::BindingContributor {
+                stratum: 1,
+                relation,
+                contributor: 0,
+            },
+        ] {
+            assignment.layouts.insert(location, permutation.clone());
+        }
+        let original_body_steps = plan[1].recursive_transformations().len();
+        let mut outer = initial_inputs(TC);
+        rewrite_stratum(&mut plan[0], 0, &assignment, &mut outer).unwrap();
+        rewrite_stratum(&mut plan[1], 1, &assignment, &mut outer).unwrap();
+        let stratum = &plan[1];
+        let contributor = &stratum.relation_bindings()[&relation].input_contributors()[0];
+        assert_eq!(
+            stratum.recursive_transformations().len(),
+            original_body_steps + 1
+        );
+        let adapter = stratum.recursive_transformations().last().unwrap();
+        assert_eq!(adapter.output().fingerprint(), contributor.fingerprint());
+        assert_eq!(
+            adapter
+                .flow()
+                .value()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["V1", "V0"]
+        );
+        assert!(
+            !stratum
+                .recursion_enter_collections()
+                .iter()
+                .any(|input| input.fingerprint() == contributor.fingerprint())
+        );
+    }
+
+    #[test]
+    fn shared_join_arrangements_support_independent_consumer_layouts() {
+        let source = "\
+            .decl E(k:int32,l:int32,a:int32,b:int32)\n.input E\n\
+            .decl F(k:int32,l:int32,x:int32)\n.input F\n\
+            .decl G(k:int32,l:int32,y:int32)\n.input G\n\
+            .decl A(k:int32,l:int32,a:int32,b:int32,x:int32)\n.output A\n\
+            .decl B(k:int32,l:int32,a:int32,b:int32,y:int32)\n.output B\n\
+            A(k,l,a,b,x) :- E(k,l,a,b), F(k,l,x).\n\
+            B(k,l,a,b,y) :- E(k,l,a,b), G(k,l,y).\n";
+        let mut plan = program_planner(source).into_strata();
+        let [stratum] = plan.as_mut_slice() else {
+            panic!("independent joins share a stratum");
+        };
+        let steps = stratum.non_recursive_static_transformations();
+        let joins: Vec<_> = steps
+            .iter()
+            .enumerate()
+            .filter(|(_, step)| !step.is_unary())
+            .collect();
+        let [(.., first), (index, second)] = joins.as_slice() else {
+            panic!("each rule has one join");
+        };
+        let shared_input = |join: &Transformation| {
+            let (left, right) = join.binary_input();
+            [left, right]
+                .into_iter()
+                .find(|input| input.arity() == (2, 2))
+                .unwrap()
+                .fingerprint()
+        };
+        let shared = shared_input(first);
+        assert_eq!(shared_input(second), shared);
+        let original_count = steps.len();
+        let mut assignment = LayoutAssignment::default();
+        let (left, right) = second.binary_input();
+        for (input, reader) in [left, right].into_iter().enumerate() {
+            let value = if reader.arity().1 == 2 {
+                vec![1, 0]
+            } else {
+                vec![0]
+            };
+            assignment.layouts.insert(
+                LayoutLocation::TransformationInput {
+                    step: StepLocation {
+                        stratum: 0,
+                        scope: StepScope::Static,
+                        index: *index,
+                    },
+                    input,
+                },
+                LayoutPermutation::try_new(vec![1, 0], value).unwrap(),
             );
         }
+        rewrite_stratum(stratum, 0, &assignment, &mut initial_inputs(source)).unwrap();
+        let steps = stratum.non_recursive_static_transformations();
+        assert_eq!(steps.len(), original_count + 2);
+        let adapter = steps
+            .iter()
+            .find(|step| {
+                step.is_map()
+                    && step.unary_input().fingerprint() == shared
+                    && step.output().arity() == (2, 2)
+            })
+            .unwrap();
+        assert_eq!(
+            adapter
+                .flow()
+                .key()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["K1", "K0"]
+        );
+        assert_eq!(
+            adapter
+                .flow()
+                .value()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["V1", "V0"]
+        );
+        let consumers: Vec<_> = steps.iter().filter(|step| !step.is_unary()).collect();
+        assert!(
+            consumers
+                .iter()
+                .any(|step| step.input_fingerprints().contains(&shared))
+        );
+        assert!(consumers.iter().any(|step| {
+            step.input_fingerprints()
+                .contains(&adapter.output().fingerprint())
+        }));
     }
 }
