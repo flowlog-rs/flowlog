@@ -54,13 +54,24 @@ Inside the loop that derives it, a lattice value may still improve, and a
 static loop retracts nothing: a rule there can read a value a later round
 beats (#600). So in a recursive stratum, the value of a lattice column the
 stratum derives may only go into a lattice column, be compared, or be
-ignored with `_`. In any other column, of the rule's head or of a body
-atom, every value the lattice passed through would stay as a row, so the
-stratifier rejects it (`LatticeValueInNonLatticeColumn`):
+ignored with `_`. The stratifier rejects it in any other column
+(`LatticeValueInNonLatticeColumn`): a head would keep every value the
+lattice passed through as a row, and a body atom, joined, negated, or
+aggregated, would match rows on a value a later round beats.
 
 ```text
 Dist(y, d + w) :- Seen(x, d), Edge(x, y, w).
 Seen(n, d) :- Dist(n, d).    // rejected: `Seen` is in `Dist`'s loop
+```
+
+A value the rule computes from it is held to the same: an expression over
+it, the answer of an aggregate that mentions it, and a variable assigned
+one of these. A variable an atom binds is not such a value: equating it
+with one, as in `Edge(x, y, t), t = d + 1`, is a comparison.
+
+```text
+Seen(n, c) :- Dist(n, d), c = min (d + w) : Edge(n, _, w).        // rejected
+Dist(y, d) :- Dist(x, d), Edge(x, y, _), t = d + 1, !Blocked(t).  // rejected
 ```
 
 A rule of a later stratum reads the final value and may use it anywhere.
