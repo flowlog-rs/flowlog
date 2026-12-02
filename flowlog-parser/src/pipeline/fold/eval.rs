@@ -179,6 +179,8 @@ fn bool_eq(op: &ComparisonOperator, eq: bool) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use rstest::rstest;
 
     use super::*;
@@ -190,7 +192,7 @@ mod tests {
 
     fn sign() -> DataType {
         let variants = vec!["Neg".to_string(), "Pos".to_string()];
-        DataType::Adt(Box::new(AdtType::new("Sign".to_string(), variants)))
+        DataType::Adt(Arc::new(AdtType::new("Sign".to_string(), variants)))
     }
 
     #[rstest]

@@ -275,15 +275,9 @@ pub enum ParseError {
         variant: String,
     },
 
-    /// A column holds an algebraic data type, alone or in a tuple.
-    #[error(
-        "column `{column}` of `{relation}` holds an algebraic data type, which cannot be compiled yet"
-    )]
-    AdtColumn {
-        span: Span,
-        relation: String,
-        column: String,
-    },
+    /// The program declares an algebraic data type.
+    #[error("algebraic data type `{name}` is declared, which cannot be compiled yet")]
+    AdtUnsupported { span: Span, name: String },
 
     /// A component body declares an algebraic data type.
     #[error("algebraic data type `{name}` is declared in a component, which is not supported yet")]
@@ -1099,10 +1093,10 @@ impl Diagnostic for ParseError {
                 .with_labels(primary_only(*span))
                 .with_notes(vec![format!("declare the variant as `{variant} {{}}`")]),
 
-            ParseError::AdtColumn { span, .. } => base
+            ParseError::AdtUnsupported { span, .. } => base
                 .with_labels(primary_only(*span))
                 .with_notes(vec![
-                    "the type is declared and checked; storing its values is not built yet".into(),
+                    "the type is parsed and checked; storing its values is not built yet".into(),
                 ]),
 
             ParseError::AdtInComponent { span, .. } => base

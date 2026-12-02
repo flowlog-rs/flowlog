@@ -402,6 +402,8 @@ const INLINER_SEP: &str = "\u{b7}";
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use rstest::rstest;
 
     use super::*;
@@ -627,7 +629,7 @@ mod tests {
             panic!("expected a constant, got {arith}");
         };
         let variants = vec!["Neg".to_string(), "Pos".to_string()];
-        let sign = DataType::Adt(Box::new(AdtType::new("Sign".to_string(), variants)));
+        let sign = DataType::Adt(Arc::new(AdtType::new("Sign".to_string(), variants)));
         assert_eq!(constant, &Constant::new(sign, "Pos"));
     }
 

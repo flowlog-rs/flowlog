@@ -280,7 +280,7 @@ pub fn user_tuple_tokens(input_types: &[DataType]) -> TokenStream {
 ///
 /// Panics on `IntLit`, `FloatLit`, or `VariantLit`: the typechecker pins
 /// every literal before codegen. Panics on an algebraic data type: the
-/// parser refuses a column of one.
+/// parser refuses a program that declares one.
 pub(crate) fn user_column_tokens(dt: &DataType) -> TokenStream {
     match dt {
         DataType::Int8 => quote! { i8 },
@@ -300,7 +300,7 @@ pub(crate) fn user_column_tokens(dt: &DataType) -> TokenStream {
             unreachable!("unpinned literal type reached codegen; the typechecker pins all literals")
         }
         DataType::Adt(adt) => unreachable!(
-            "algebraic data type `{}` reached codegen; the parser refuses a column of one",
+            "algebraic data type `{}` reached codegen; the parser refuses a program that declares one",
             adt.name()
         ),
     }

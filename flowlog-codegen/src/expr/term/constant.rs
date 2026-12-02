@@ -22,8 +22,8 @@ use crate::CodegenError;
 /// Returns an internal error for an unpinned literal family, a tuple, a
 /// variant of an algebraic data type, or a spelling that does not parse at
 /// its type: the typechecker pins every literal to a scalar type its
-/// spelling fits, and the parser refuses a column of an algebraic data
-/// type.
+/// spelling fits, and the parser refuses a program that declares an
+/// algebraic data type.
 pub(crate) fn const_to_token(
     constant: &Constant,
     string_intern: bool,
@@ -75,7 +75,7 @@ pub(crate) fn const_to_token(
         DataType::VariantLit | DataType::Adt(_) => {
             return Err(CodegenError::internal(format!(
                 "variant constant `{text}` reached codegen; the parser refuses \
-                 a column of an algebraic data type"
+                 a program that declares an algebraic data type"
             )));
         }
     })
