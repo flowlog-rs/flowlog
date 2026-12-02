@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::iter;
+use std::sync::Arc;
 
 use flowlog_common::MAX_ROW_WIDTH;
 use flowlog_common::Span;
@@ -344,7 +345,7 @@ impl TypeRegistry {
             parent: None,
             // As written, where the row's own name is lowercased: this is
             // the name the type is printed by.
-            root_primitive: DataType::Adt(Box::new(AdtType::new(name.to_string(), variant_names))),
+            root_primitive: DataType::Adt(Arc::new(AdtType::new(name.to_string(), variant_names))),
             span,
         });
         self.by_name.insert(canonical, id);
@@ -1043,7 +1044,7 @@ mod tests {
     /// The type `Sign = Neg {} | Pos {}`, as a registry lowers it.
     fn sign() -> DataType {
         let variant_names = vec!["Neg".to_string(), "Pos".to_string()];
-        DataType::Adt(Box::new(AdtType::new("Sign".to_string(), variant_names)))
+        DataType::Adt(Arc::new(AdtType::new("Sign".to_string(), variant_names)))
     }
 
     /// The type is found by its name in any case, and keeps the spelling

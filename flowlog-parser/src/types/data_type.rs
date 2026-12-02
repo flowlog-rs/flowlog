@@ -8,6 +8,7 @@
 
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
 
 // =============================================================================
 // DataType
@@ -52,10 +53,14 @@ pub enum DataType {
     /// An algebraic data type, whose values are its variants. Two such
     /// types are equal when they are one declaration; `<` does not order
     /// a type's values.
-    // Boxed so that a `DataType` stays three words: `ParseError` holds
-    // two by value, and unboxed they push it past the size clippy's
-    // `result_large_err` allows, at the cost of one allocation per clone.
-    Adt(Box<AdtType>),
+    // Shared, where every other type owns what it holds. Each constant
+    // and each column of the type carries it, and each stage clones them,
+    // so an owned copy of the variant list per clone would grow with the
+    // type's variants times its uses. The registry makes one, and a clone
+    // counts a reference. It also keeps a `DataType` to three words,
+    // which `ParseError`, holding two by value, needs to stay under the
+    // size clippy's `result_large_err` allows.
+    Adt(Arc<AdtType>),
 }
 
 /// Surface spellings for each primitive, the single source of truth for
@@ -278,6 +283,7 @@ impl fmt::Debug for AdtType {
 #[cfg(test)]
 mod tests {
     use std::str::FromStr;
+    use std::sync::Arc;
 
     use rstest::rstest;
 
@@ -351,7 +357,7 @@ mod tests {
     #[case(DataType::Bool, (false, false, false, false, false, false))]
     #[case(DataType::FixedTuple(vec![DataType::Int32]), (false, false, false, false, true, false))]
     #[case(
-        DataType::Adt(Box::new(AdtType::new("Sign".to_string(), vec!["Neg".to_string()]))),
+        DataType::Adt(Arc::new(AdtType::new("Sign".to_string(), vec!["Neg".to_string()]))),
         (false, false, false, false, false, false)
     )]
     // The public predicates answer for concrete types only; the lit
@@ -374,7 +380,7 @@ mod tests {
     #[test]
     fn an_adt_is_printed_by_its_name_as_written() {
         let variants = vec!["Neg".to_string(), "Pos".to_string()];
-        let sign = DataType::Adt(Box::new(AdtType::new("Sign".to_string(), variants)));
+        let sign = DataType::Adt(Arc::new(AdtType::new("Sign".to_string(), variants)));
         assert_eq!(sign.to_string(), "Sign");
         assert_eq!(format!("{sign:?}"), "Adt(Sign)");
     }
