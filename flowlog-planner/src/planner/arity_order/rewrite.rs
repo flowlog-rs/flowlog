@@ -442,12 +442,12 @@ mod tests {
     }
 
     #[test]
-    fn layouts_that_converge_to_one_content_fingerprint_emit_one_step() {
+    fn shared_producers_keep_independent_binding_input_layouts() {
         let source = "\
             .decl E(a: int32, b: int32)\n.input E\n\
             .decl A(a: int32, b: int32)\n.output A\n\
             .decl B(a: int32, b: int32)\n.output B\n\
-            A(x, y) :- E(x, y).\nB(y, x) :- E(x, y).\n";
+            A(x, y) :- E(x, y).\nB(x, y) :- E(x, y).\n";
         let mut plan = program_planner(source).into_strata();
         let [stratum] = plan.as_mut_slice() else {
             panic!("independent nonrecursive rules share a stratum");
@@ -483,9 +483,46 @@ mod tests {
             }
         }
         rewrite_stratum(stratum, 0, &assignment, &mut initial_inputs(source)).unwrap();
-        assert_eq!(stratum.non_recursive_static_transformations().len(), 1);
+        let steps = stratum.non_recursive_static_transformations();
+        assert_eq!(steps.len(), 3);
         let a = &stratum.relation_bindings()[&compute_fp("a")];
         let b = &stratum.relation_bindings()[&relation];
-        assert_eq!(a.input_contributors(), b.input_contributors());
+        let [a_input] = a.input_contributors() else {
+            panic!("A has one rule result");
+        };
+        let [b_input] = b.input_contributors() else {
+            panic!("B has one rule result");
+        };
+        assert_ne!(a_input.fingerprint(), b_input.fingerprint());
+        let adapters = [a_input, b_input].map(|input| {
+            steps
+                .iter()
+                .find(|step| step.output().fingerprint() == input.fingerprint())
+                .unwrap()
+        });
+        assert_eq!(
+            adapters[0].unary_input().fingerprint(),
+            adapters[1].unary_input().fingerprint(),
+        );
+        let expectations = [
+            (adapters[0], a, ["V0", "V1"], [0, 1]),
+            (adapters[1], b, ["V1", "V0"], [1, 0]),
+        ];
+        for (adapter, binding, expressions, slots) in expectations {
+            assert!(adapter.is_binding_input());
+            assert_eq!(
+                adapter
+                    .flow()
+                    .value()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>(),
+                expressions,
+            );
+            assert_eq!(
+                binding.collapse().relation_layout(2).unwrap(),
+                slots.map(|index| TransformationArgument::KV((false, index))),
+            );
+        }
     }
 }

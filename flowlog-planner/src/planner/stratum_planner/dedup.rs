@@ -217,12 +217,18 @@ impl StratumPlanner {
     ) {
         let mut first: HashMap<(&CanonicalForm, bool), &Arc<Collection>> = HashMap::new();
         for tx in preludes {
+            if tx.is_private_input() {
+                continue;
+            }
             first
                 .entry((tx.output().canonical(), tx.need_arrange()))
                 .or_insert_with(|| tx.output());
         }
         let mut merges: Vec<(usize, Arc<Collection>)> = Vec::new();
         for (index, tx) in self.transformations.iter().enumerate() {
+            if tx.is_private_input() {
+                continue;
+            }
             match first.entry((tx.output().canonical(), tx.need_arrange())) {
                 Entry::Occupied(earlier) => merges.push((index, Arc::clone(earlier.get()))),
                 Entry::Vacant(slot) => {
@@ -468,7 +474,11 @@ impl StratumPlanner {
         let count = preludes.len() + self.transformations.len();
         let mut by_hash: HashMap<u64, Vec<Vec<usize>>> = HashMap::new();
         for index in 0..count {
-            let form = self.member(preludes, index).output().canonical();
+            let member = self.member(preludes, index);
+            if member.is_private_input() {
+                continue;
+            }
+            let form = member.output().canonical();
             let bucket = by_hash.entry(form.body_hash()).or_default();
             match bucket
                 .iter_mut()
@@ -842,6 +852,7 @@ mod tests {
     use flowlog_profiler::PlanGraph;
 
     use crate::planner::ArithmeticArgument;
+    use crate::planner::Collection;
     use crate::planner::FactorArgument;
     use crate::planner::Operation;
     use crate::planner::ProgramPlanner;
@@ -871,6 +882,40 @@ mod tests {
         }
     }
 
+    /// The shared rule result before its binding-private input adapter.
+    fn rule_result<'plan>(
+        stratum: &'plan StratumPlanner,
+        relation: &str,
+    ) -> &'plan Arc<Collection> {
+        let [contributor] = stratum.relation_bindings()[&compute_fp(relation)].input_contributors()
+        else {
+            panic!("{relation} has one rule result after sharing");
+        };
+        stratum
+            .non_recursive_transformations()
+            .chain(stratum.recursive_transformations())
+            .find(|step| step.output().fingerprint() == contributor.fingerprint())
+            .expect("the binding input adapter is produced in this stratum")
+            .unary_input()
+    }
+
+    /// The shared arrangement behind a consumer's private input, or the
+    /// collection itself when it is not a private operator input.
+    fn arrangement_source<'plan>(
+        stratum: &'plan StratumPlanner,
+        input: &'plan Arc<Collection>,
+    ) -> &'plan Arc<Collection> {
+        stratum
+            .non_recursive_transformations()
+            .chain(stratum.recursive_transformations())
+            .find(|step| {
+                step.is_private_input()
+                    && !step.is_binding_input()
+                    && step.output().fingerprint() == input.fingerprint()
+            })
+            .map_or(input, Transformation::unary_input)
+    }
+
     /// Returns `true` if every input of a stratum's transformation is
     /// produced earlier in the list or read directly from a relation.
     fn producers_precede_readers(stratum: &StratumPlanner) -> bool {
@@ -897,12 +942,12 @@ mod tests {
     fn a_join_covered_by_a_wider_join_becomes_a_map_over_it() {
         let pp = program_planner(WIDE_NARROW);
         let stratum = &pp.strata()[0];
-        let txs: Vec<&Transformation> = stratum.non_recursive_transformations().collect();
-        let wide_head =
-            stratum.relation_bindings()[&compute_fp("wide")].input_contributors()[0].fingerprint();
-        let narrow_head = stratum.relation_bindings()[&compute_fp("narrow")].input_contributors()
-            [0]
-        .fingerprint();
+        let txs: Vec<&Transformation> = stratum
+            .non_recursive_transformations()
+            .filter(|step| !step.is_private_input())
+            .collect();
+        let wide_head = rule_result(stratum, "wide").fingerprint();
+        let narrow_head = rule_result(stratum, "narrow").fingerprint();
 
         let binary: Vec<_> = txs.iter().filter(|tx| !tx.is_unary()).collect();
         assert_eq!(binary.len(), 1);
@@ -947,12 +992,12 @@ mod tests {
             Wide(a, b, c) :- R(k, a), S(k, b, c).\n",
         );
         let stratum = &pp.strata()[0];
-        let txs: Vec<&Transformation> = stratum.non_recursive_transformations().collect();
-        let wide_head =
-            stratum.relation_bindings()[&compute_fp("wide")].input_contributors()[0].fingerprint();
-        let narrow_head = stratum.relation_bindings()[&compute_fp("narrow")].input_contributors()
-            [0]
-        .fingerprint();
+        let txs: Vec<&Transformation> = stratum
+            .non_recursive_transformations()
+            .filter(|step| !step.is_private_input())
+            .collect();
+        let wide_head = rule_result(stratum, "wide").fingerprint();
+        let narrow_head = rule_result(stratum, "narrow").fingerprint();
 
         let binary: Vec<_> = txs.iter().filter(|tx| !tx.is_unary()).collect();
         assert_eq!(binary.len(), 1);
@@ -970,7 +1015,7 @@ mod tests {
     /// `P` and `Q` join the same two relations with the body written in
     /// either order. Their joins have different fingerprints, since the
     /// plan puts a different relation on the left, but equal forms, so
-    /// `Q`'s join is dropped, its head is `P`'s head, and no map is added.
+    /// `Q`'s join is dropped; the independent binding adapters read one join.
     #[test]
     fn a_commuted_join_is_the_same_collection() {
         let pp = program_planner(
@@ -987,7 +1032,10 @@ mod tests {
             Q(x, z) :- F(y, z), E(x, y).\n",
         );
         let stratum = &pp.strata()[0];
-        let txs: Vec<&Transformation> = stratum.non_recursive_transformations().collect();
+        let txs: Vec<&Transformation> = stratum
+            .non_recursive_transformations()
+            .filter(|step| !step.is_private_input())
+            .collect();
 
         let q_inputs: Vec<u64> = stratum.relation_bindings()[&compute_fp("q")]
             .input_contributor_fingerprints()
@@ -995,9 +1043,12 @@ mod tests {
         let p_inputs: Vec<u64> = stratum.relation_bindings()[&compute_fp("p")]
             .input_contributor_fingerprints()
             .collect();
-        assert_eq!(q_inputs, p_inputs);
+        assert_ne!(q_inputs, p_inputs);
+        assert!(Arc::ptr_eq(
+            rule_result(stratum, "q"),
+            rule_result(stratum, "p")
+        ));
         assert_eq!(txs.iter().filter(|tx| !tx.is_unary()).count(), 1);
-        // Two arrangements and one join: nothing of Q's own plan remains.
         assert_eq!(txs.len(), 3);
         assert!(producers_precede_readers(stratum));
     }
@@ -1015,8 +1066,8 @@ mod tests {
         Out(x, z) :- R(x, y), S(y, z).\n\
         Again(x, z) :- R(x, y), S(y, z).\n";
 
-    /// Two rules with identical pipelines end in one head that both
-    /// relations union, as fingerprint dedup used to arrange.
+    /// Identical rule results share a producer behind independent binding
+    /// adapters.
     #[test]
     fn identical_rules_share_one_head() {
         let pp = program_planner(IDENTICAL_RULES);
@@ -1028,8 +1079,18 @@ mod tests {
         let out_inputs: Vec<u64> = stratum.relation_bindings()[&compute_fp("out")]
             .input_contributor_fingerprints()
             .collect();
-        assert_eq!(again_inputs, out_inputs);
-        assert_eq!(stratum.non_recursive_transformations().count(), 3);
+        assert_ne!(again_inputs, out_inputs);
+        assert!(Arc::ptr_eq(
+            rule_result(stratum, "again"),
+            rule_result(stratum, "out"),
+        ));
+        assert_eq!(
+            stratum
+                .non_recursive_transformations()
+                .filter(|step| !step.is_private_input())
+                .count(),
+            3,
+        );
     }
 
     /// Commuted joins have different fingerprints before sharing, so recording
@@ -1048,8 +1109,12 @@ mod tests {
             .output Again\n\
             Out(x, z) :- R(x, y), S(y, z).\n\
             Again(x, z) :- S(y, z), R(x, y).\n";
-        ProgramPlanner::from_program_with_original_layouts(&program(source), &mut plan_graph)
-            .expect("plans");
+        let pp =
+            ProgramPlanner::from_program_with_original_layouts(&program(source), &mut plan_graph)
+                .expect("plans");
+        let bindings = pp.strata()[0].relation_bindings();
+        let out_adapter = bindings[&compute_fp("out")].input_contributors()[0].fingerprint();
+        let again_adapter = bindings[&compute_fp("again")].input_contributors()[0].fingerprint();
         let plan_graph = plan_graph.expect("set above");
         let [out, again] = plan_graph.rules() else {
             panic!("two rules recorded");
@@ -1064,9 +1129,14 @@ mod tests {
             .iter()
             .map(|node| node.fingerprint.as_str())
             .collect();
-        // Two arrangements and the join.
-        assert_eq!(out_tree.len(), 3);
-        assert_eq!(again_tree, out_tree);
+        assert_eq!(out_tree.len(), 6);
+        assert_eq!(again_tree.len(), 6);
+        assert_eq!(again_tree[..5], out_tree[..5]);
+        assert_eq!(out_tree[5], format!("0x{out_adapter:016x}"));
+        assert_eq!(again_tree[5], format!("0x{again_adapter:016x}"));
+        assert_ne!(out_tree[5], again_tree[5]);
+        assert_eq!(out.plan_tree[5].parents, [out_tree[4]]);
+        assert_eq!(again.plan_tree[5].parents, [again_tree[4]]);
     }
 
     #[test]
@@ -1077,15 +1147,17 @@ mod tests {
             &mut plan_graph,
         )
         .expect("plans");
-        let bindings = pp.strata()[0].relation_bindings();
         let wide_head = format!(
             "0x{:016x}",
-            bindings[&compute_fp("wide")].input_contributors()[0].fingerprint()
+            rule_result(&pp.strata()[0], "wide").fingerprint()
         );
         let narrow_head = format!(
             "0x{:016x}",
-            bindings[&compute_fp("narrow")].input_contributors()[0].fingerprint()
+            rule_result(&pp.strata()[0], "narrow").fingerprint()
         );
+        let bindings = pp.strata()[0].relation_bindings();
+        let wide_adapter = bindings[&compute_fp("wide")].input_contributors()[0].fingerprint();
+        let narrow_adapter = bindings[&compute_fp("narrow")].input_contributors()[0].fingerprint();
         let plan_graph = plan_graph.expect("set above");
         let [wide, narrow] = plan_graph.rules() else {
             panic!("two rules recorded");
@@ -1101,12 +1173,25 @@ mod tests {
             .map(|node| (&node.fingerprint, &node.parents))
             .collect();
 
-        assert_eq!(wide_tree.len(), 3);
-        assert_eq!(narrow_tree.len(), 4);
-        assert_eq!(narrow_tree[..3], wide_tree);
-        assert_eq!(wide.plan_tree[2].fingerprint, wide_head);
-        assert_eq!(narrow.plan_tree[3].fingerprint, narrow_head);
-        assert_eq!(narrow.plan_tree[3].parents, [wide_head]);
+        assert_eq!(wide_tree.len(), 6);
+        assert_eq!(narrow_tree.len(), 7);
+        assert_eq!(narrow_tree[..5], wide_tree[..5]);
+        assert_eq!(wide.plan_tree[4].fingerprint, wide_head);
+        assert_eq!(narrow.plan_tree[5].fingerprint, narrow_head);
+        assert_eq!(
+            narrow.plan_tree[5].parents.as_slice(),
+            std::slice::from_ref(&wide_head)
+        );
+        assert_eq!(
+            wide.plan_tree[5].fingerprint,
+            format!("0x{wide_adapter:016x}")
+        );
+        assert_eq!(wide.plan_tree[5].parents, [wide_head]);
+        assert_eq!(
+            narrow.plan_tree[6].fingerprint,
+            format!("0x{narrow_adapter:016x}")
+        );
+        assert_eq!(narrow.plan_tree[6].parents, [narrow_head]);
     }
 
     #[test]
@@ -1129,8 +1214,12 @@ mod tests {
         let [first, second] = pp.strata() else {
             panic!("Q reads P in a later stratum");
         };
-        let p_head =
+        let p_head = rule_result(first, "p").fingerprint();
+        let p_adapter =
             first.relation_bindings()[&compute_fp("p")].input_contributors()[0].fingerprint();
+        let q_adapter =
+            second.relation_bindings()[&compute_fp("q")].input_contributors()[0].fingerprint();
+        let q_head = rule_result(second, "q").fingerprint();
         let arrangement = second
             .non_recursive_transformations()
             .find(|tx| tx.is_unary() && tx.unary_input().fingerprint() == p_head)
@@ -1150,10 +1239,14 @@ mod tests {
             .map(|node| (&node.fingerprint, &node.parents))
             .collect();
 
-        assert_eq!(p_tree.len(), 3);
-        assert_eq!(q_tree.len(), 6);
-        assert_eq!(q_tree[..3], p_tree);
-        assert_eq!(p.plan_tree[2].fingerprint, format!("0x{p_head:016x}"));
+        assert_eq!(p_tree.len(), 6);
+        assert_eq!(q_tree.len(), 11, "P: {p_tree:?}; Q: {q_tree:?}");
+        assert_eq!(q_tree[..5], p_tree[..5]);
+        assert_eq!(p.plan_tree[4].fingerprint, format!("0x{p_head:016x}"));
+        assert_eq!(p.plan_tree[5].fingerprint, format!("0x{p_adapter:016x}"));
+        assert_eq!(p.plan_tree[5].parents, [format!("0x{p_head:016x}")]);
+        assert_eq!(q.plan_tree[10].fingerprint, format!("0x{q_adapter:016x}"));
+        assert_eq!(q.plan_tree[10].parents, [format!("0x{q_head:016x}")]);
         let arrangement_fp = format!("0x{:016x}", arrangement.output().fingerprint());
         let recorded_arrangement = q
             .plan_tree
@@ -1165,8 +1258,8 @@ mod tests {
 
     /// A lattice relation's rule plans as a plain rule: the merge belongs
     /// to the relation, applied once over its heads by codegen, so the
-    /// rows the rule derives are shared like any other. Deg's head is the
-    /// very join Pair's head is.
+    /// rows the rule derives are shared like any other. Deg and Pair have
+    /// independent input adapters over the same join.
     #[test]
     fn a_lattice_relations_rule_plans_as_a_plain_rule() {
         let pp = program_planner(
@@ -1191,8 +1284,15 @@ mod tests {
         else {
             panic!("Pair has one head");
         };
-        assert!(Arc::ptr_eq(deg_head, pair_head));
-        let txs: Vec<&Transformation> = stratum.non_recursive_transformations().collect();
+        assert!(!Arc::ptr_eq(deg_head, pair_head));
+        assert!(Arc::ptr_eq(
+            rule_result(stratum, "deg"),
+            rule_result(stratum, "pair"),
+        ));
+        let txs: Vec<&Transformation> = stratum
+            .non_recursive_transformations()
+            .filter(|step| !step.is_private_input())
+            .collect();
         assert_eq!(txs.iter().filter(|tx| !tx.is_unary()).count(), 1);
         assert!(producers_precede_readers(stratum));
     }
@@ -1255,11 +1355,12 @@ mod tests {
             Full(cat(a, b)) :- R(k, a), S(k, b).\n",
         );
         let stratum = &pp.strata()[0];
-        let txs: Vec<&Transformation> = stratum.non_recursive_transformations().collect();
-        let label_head =
-            stratum.relation_bindings()[&compute_fp("label")].input_contributors()[0].fingerprint();
-        let full_head =
-            stratum.relation_bindings()[&compute_fp("full")].input_contributors()[0].fingerprint();
+        let txs: Vec<&Transformation> = stratum
+            .non_recursive_transformations()
+            .filter(|step| !step.is_private_input())
+            .collect();
+        let label_head = rule_result(stratum, "label").fingerprint();
+        let full_head = rule_result(stratum, "full").fingerprint();
 
         assert_eq!(txs.iter().filter(|tx| !tx.is_unary()).count(), 1);
         let full = txs
@@ -1292,15 +1393,18 @@ mod tests {
             Product(x, y) :- A(x), B(y).\n",
         );
         let stratum = &pp.strata()[0];
-        let txs: Vec<&Transformation> = stratum.non_recursive_transformations().collect();
-        let copy_head =
-            stratum.relation_bindings()[&compute_fp("copy")].input_contributors()[0].fingerprint();
+        let txs: Vec<&Transformation> = stratum
+            .non_recursive_transformations()
+            .filter(|step| !step.is_private_input())
+            .collect();
+        let copy_head = rule_result(stratum, "copy").fingerprint();
 
         let [product] = txs.iter().filter(|tx| !tx.is_unary()).collect::<Vec<_>>()[..] else {
             panic!("the product is the only join");
         };
         let (left, right) = product.binary_input();
         for input in [left, right] {
+            let input = arrangement_source(stratum, input);
             let producer = txs
                 .iter()
                 .find(|tx| tx.output().fingerprint() == input.fingerprint())
@@ -1337,9 +1441,11 @@ mod tests {
             Same(k) :- R(k), S(k).\n",
         );
         let stratum = &pp.strata()[0];
-        let txs: Vec<&Transformation> = stratum.non_recursive_transformations().collect();
-        let same_head =
-            stratum.relation_bindings()[&compute_fp("same")].input_contributors()[0].fingerprint();
+        let txs: Vec<&Transformation> = stratum
+            .non_recursive_transformations()
+            .filter(|step| !step.is_private_input())
+            .collect();
+        let same_head = rule_result(stratum, "same").fingerprint();
 
         assert_eq!(txs.iter().filter(|tx| !tx.is_unary()).count(), 2);
         let same = txs
@@ -1382,13 +1488,14 @@ mod tests {
             Wide(a, b, c) :- R(k, a), S(k, b, c).\n",
         );
         let stratum = &pp.strata()[0];
-        let txs: Vec<&Transformation> = stratum.non_recursive_transformations().collect();
-        let wide_head =
-            stratum.relation_bindings()[&compute_fp("wide")].input_contributors()[0].fingerprint();
+        let txs: Vec<&Transformation> = stratum
+            .non_recursive_transformations()
+            .filter(|step| !step.is_private_input())
+            .collect();
+        let wide_head = rule_result(stratum, "wide").fingerprint();
         assert_eq!(txs.iter().filter(|tx| !tx.is_unary()).count(), 1);
         for name in ["left", "right"] {
-            let head = stratum.relation_bindings()[&compute_fp(name)].input_contributors()[0]
-                .fingerprint();
+            let head = rule_result(stratum, name).fingerprint();
             let tx = txs
                 .iter()
                 .find(|tx| tx.output().fingerprint() == head)
@@ -1422,9 +1529,11 @@ mod tests {
             Same(k, a, b) :- R(k, a), S(k, b).\n",
         );
         let stratum = &pp.strata()[0];
-        let txs: Vec<&Transformation> = stratum.non_recursive_transformations().collect();
-        let same_head =
-            stratum.relation_bindings()[&compute_fp("same")].input_contributors()[0].fingerprint();
+        let txs: Vec<&Transformation> = stratum
+            .non_recursive_transformations()
+            .filter(|step| !step.is_private_input())
+            .collect();
+        let same_head = rule_result(stratum, "same").fingerprint();
         let joins: Vec<_> = txs.iter().filter(|tx| !tx.is_unary()).collect();
         assert_eq!(joins.len(), 2);
         assert!(
@@ -1437,6 +1546,8 @@ mod tests {
             .find(|tx| tx.output().fingerprint() != same_head)
             .expect("Both's join with T stays");
         let (left, right) = both_join.binary_input();
+        let left = arrangement_source(stratum, left);
+        let right = arrangement_source(stratum, right);
         let served = txs.iter().find(|tx| {
             [left.fingerprint(), right.fingerprint()].contains(&tx.output().fingerprint())
                 && tx.is_unary()
@@ -1466,7 +1577,10 @@ mod tests {
             Wide(k, b, c) :- S(k, b, c).\n\
             Narrow(k, b) :- S(k, b, _).\n",
         );
-        let txs: Vec<&Transformation> = pp.strata()[0].non_recursive_transformations().collect();
+        let txs: Vec<&Transformation> = pp.strata()[0]
+            .non_recursive_transformations()
+            .filter(|step| !step.is_private_input())
+            .collect();
 
         assert_eq!(txs.len(), 2);
         assert!(
@@ -1520,12 +1634,12 @@ mod tests {
             Swapped(z, x) :- R(x, y), S(y, z).\n",
         );
         let stratum = &pp.strata()[0];
-        let txs: Vec<&Transformation> = stratum.non_recursive_transformations().collect();
-        let out_head =
-            stratum.relation_bindings()[&compute_fp("out")].input_contributors()[0].fingerprint();
-        let swapped_head = stratum.relation_bindings()[&compute_fp("swapped")].input_contributors()
-            [0]
-        .fingerprint();
+        let txs: Vec<&Transformation> = stratum
+            .non_recursive_transformations()
+            .filter(|step| !step.is_private_input())
+            .collect();
+        let out_head = rule_result(stratum, "out").fingerprint();
+        let swapped_head = rule_result(stratum, "swapped").fingerprint();
 
         let binary: Vec<_> = txs.iter().filter(|tx| !tx.is_unary()).collect();
         assert_eq!(binary.len(), 1);
@@ -1560,9 +1674,11 @@ mod tests {
             V(x) :- A(x), B(x), A(x).\n",
         );
         let stratum = &pp.strata()[0];
-        let txs: Vec<&Transformation> = stratum.non_recursive_transformations().collect();
-        let head =
-            stratum.relation_bindings()[&compute_fp("v")].input_contributors()[0].fingerprint();
+        let txs: Vec<&Transformation> = stratum
+            .non_recursive_transformations()
+            .filter(|step| !step.is_private_input())
+            .collect();
+        let head = rule_result(stratum, "v").fingerprint();
 
         let [semijoin] = txs.iter().filter(|tx| !tx.is_unary()).collect::<Vec<_>>()[..] else {
             panic!("one semijoin of A and B");
@@ -1586,9 +1702,9 @@ mod tests {
         assert!(producers_precede_readers(stratum));
     }
 
-    /// The identity map over the unkeyed semijoin has the semijoin's form
-    /// and shape, so the rule's tree must end at the map its relation
-    /// unions, not at the first collection of that form.
+    /// The shared semijoin, its identity map, and the binding adapter have
+    /// the same form and shape; profiling must retain the full path to the
+    /// collection the relation unions.
     #[test]
     fn a_rules_tree_ends_at_the_identity_map_its_relation_unions() {
         let mut plan_graph = Some(PlanGraph::new(false));
@@ -1607,7 +1723,8 @@ mod tests {
         )
         .expect("plans");
         let stratum = &pp.strata()[0];
-        let head =
+        let head = rule_result(stratum, "v").fingerprint();
+        let adapter =
             stratum.relation_bindings()[&compute_fp("v")].input_contributors()[0].fingerprint();
         let semijoin = stratum
             .non_recursive_transformations()
@@ -1619,9 +1736,11 @@ mod tests {
         let [rule] = plan_graph.rules() else {
             panic!("one rule recorded");
         };
-        let last = rule.plan_tree.last().expect("the tree has the head");
-        assert_eq!(last.fingerprint, format!("0x{head:016x}"));
-        assert_eq!(last.parents, [format!("0x{semijoin:016x}")]);
+        assert_eq!(rule.plan_tree.len(), 7);
+        assert_eq!(rule.plan_tree[5].fingerprint, format!("0x{head:016x}"));
+        assert_eq!(rule.plan_tree[5].parents, [format!("0x{semijoin:016x}")]);
+        assert_eq!(rule.plan_tree[6].fingerprint, format!("0x{adapter:016x}"));
+        assert_eq!(rule.plan_tree[6].parents, [format!("0x{head:016x}")]);
     }
 
     /// `CountB` counts the `b` column of the join `CountAB` counts, so
@@ -1645,14 +1764,19 @@ mod tests {
             CountAB(n) :- n = count : { T(a, b), U(b) }.\n",
         );
         let stratum = &pp.strata()[0];
-        let txs: Vec<&Transformation> = stratum.non_recursive_transformations().collect();
+        let txs: Vec<&Transformation> = stratum
+            .non_recursive_transformations()
+            .filter(|step| !step.is_private_input())
+            .collect();
 
         let [join] = txs.iter().filter(|tx| !tx.is_unary()).collect::<Vec<_>>()[..] else {
             panic!("one join of T and U");
         };
         assert_eq!(join.operation(), Operation::JoinToKv);
         let reads_join = |tx: &Transformation| {
-            tx.is_unary() && tx.unary_input().fingerprint() == join.output().fingerprint()
+            tx.is_unary()
+                && arrangement_source(stratum, tx.unary_input()).fingerprint()
+                    == join.output().fingerprint()
         };
         assert!(
             txs.iter()
@@ -1683,7 +1807,10 @@ mod tests {
              W(s) :- s = sum x : {{ K(x) }}.\n"
         ));
         let stratum = &pp.strata()[0];
-        let txs: Vec<&Transformation> = stratum.non_recursive_transformations().collect();
+        let txs: Vec<&Transformation> = stratum
+            .non_recursive_transformations()
+            .filter(|step| !step.is_private_input())
+            .collect();
 
         let [aggregate] = txs
             .iter()
@@ -1692,12 +1819,154 @@ mod tests {
         else {
             panic!("one sum");
         };
-        let matches = aggregate.unary_input().fingerprint();
+        let matches = arrangement_source(stratum, aggregate.unary_input()).fingerprint();
         let producer = txs
             .iter()
             .find(|tx| tx.output().fingerprint() == matches)
             .expect("the sum's matches are built in this stratum");
         assert!(producer.need_arrange(), "the sum's matches stay keyed");
         assert!(producers_precede_readers(stratum));
+    }
+
+    #[test]
+    fn two_joins_read_private_adapters_over_one_shared_arrangement() {
+        let pp = program_planner(
+            "\
+            .decl A(k: int32, l: int32, a: int32)\n\
+            .decl B(k: int32, l: int32, b: int32)\n\
+            .decl C(k: int32, l: int32, c: int32)\n\
+            .decl AB(k: int32, l: int32, a: int32, b: int32)\n\
+            .decl AC(k: int32, l: int32, a: int32, c: int32)\n\
+            .input A(IO=\"file\", filename=\"A.csv\", delimiter=\",\")\n\
+            .input B(IO=\"file\", filename=\"B.csv\", delimiter=\",\")\n\
+            .input C(IO=\"file\", filename=\"C.csv\", delimiter=\",\")\n\
+            .output AB\n\
+            .output AC\n\
+            AB(k, l, a, b) :- A(k, l, a), B(k, l, b).\n\
+            AC(k, l, a, c) :- A(k, l, a), C(k, l, c).\n",
+        );
+        let stratum = &pp.strata()[0];
+        let steps: Vec<_> = stratum.non_recursive_transformations().collect();
+        let joins: Vec<_> = steps.iter().filter(|step| !step.is_unary()).collect();
+        assert_eq!(joins.len(), 2);
+        let mut a_inputs = Vec::new();
+        let mut a_sources = Vec::new();
+        for join in joins {
+            let (left, right) = join.binary_input();
+            for input in [left, right] {
+                let adapter = steps
+                    .iter()
+                    .find(|step| step.output().fingerprint() == input.fingerprint())
+                    .unwrap();
+                assert!(adapter.is_private_input());
+                assert!(!adapter.is_binding_input());
+                assert_eq!(adapter.operation(), Operation::KvToKv);
+                assert_eq!(
+                    adapter.output().kv_layout(),
+                    adapter.unary_input().kv_layout()
+                );
+                assert_eq!(
+                    adapter.output().canonical(),
+                    adapter.unary_input().canonical()
+                );
+                assert_eq!(
+                    adapter.flow().key().as_slice(),
+                    [slot(true, 0), slot(true, 1)]
+                );
+                assert_eq!(adapter.flow().value().as_slice(), [slot(false, 0)]);
+                let source = steps
+                    .iter()
+                    .find(|step| step.output().fingerprint() == adapter.unary_input().fingerprint())
+                    .unwrap();
+                assert_eq!(source.operation(), Operation::RowToKv);
+                assert_eq!(
+                    source.flow().key().as_slice(),
+                    [slot(false, 0), slot(false, 1)]
+                );
+                if source.unary_input().fingerprint() == compute_fp("a") {
+                    a_inputs.push(adapter.output());
+                    a_sources.push(adapter.unary_input());
+                }
+            }
+        }
+        assert_eq!(a_inputs.len(), 2);
+        assert_ne!(a_inputs[0].fingerprint(), a_inputs[1].fingerprint());
+        assert_eq!(a_sources[0].fingerprint(), a_sources[1].fingerprint());
+        assert!(producers_precede_readers(stratum));
+    }
+
+    #[test]
+    fn exact_duplicate_rules_keep_one_producer_and_private_binding_inputs() {
+        let pp = program_planner(IDENTICAL_RULES);
+        let stratum = &pp.strata()[0];
+        let steps: Vec<_> = stratum.non_recursive_transformations().collect();
+        let mut produced = HashSet::new();
+        for step in &steps {
+            assert!(produced.insert(step.output().fingerprint()), "{step:?}");
+        }
+        assert_eq!(steps.iter().filter(|step| !step.is_unary()).count(), 1);
+        assert!(producers_precede_readers(stratum));
+
+        let out = &stratum.relation_bindings()[&compute_fp("out")].input_contributors()[0];
+        let again = &stratum.relation_bindings()[&compute_fp("again")].input_contributors()[0];
+        assert_ne!(out.fingerprint(), again.fingerprint());
+        for contributor in [out, again] {
+            let adapter = steps
+                .iter()
+                .find(|step| step.output().fingerprint() == contributor.fingerprint())
+                .unwrap();
+            assert!(adapter.is_binding_input());
+            assert!(adapter.is_private_input());
+            assert!(Arc::ptr_eq(
+                adapter.unary_input(),
+                rule_result(stratum, "out")
+            ));
+        }
+    }
+
+    #[test]
+    fn antijoins_and_unary_aggregates_read_private_keyed_inputs() {
+        let pp = program_planner(
+            "\
+            .decl A(k: int32)\n\
+            .decl B(k: int32)\n\
+            .decl Missing(k: int32)\n\
+            .decl Total(n: int32)\n\
+            .input A(IO=\"file\", filename=\"A.csv\", delimiter=\",\")\n\
+            .input B(IO=\"file\", filename=\"B.csv\", delimiter=\",\")\n\
+            .output Missing\n\
+            .output Total\n\
+            Missing(k) :- A(k), !B(k).\n\
+            Total(n) :- n = count : { A(k) }.\n",
+        );
+        let steps: Vec<_> = pp
+            .strata()
+            .iter()
+            .flat_map(StratumPlanner::non_recursive_transformations)
+            .collect();
+        let antijoin = steps
+            .iter()
+            .find(|step| step.operation() == Operation::AntiJoinToRow)
+            .unwrap();
+        let aggregate = steps
+            .iter()
+            .find(|step| step.operation() == Operation::AggregateToRow)
+            .unwrap();
+        assert!(aggregate.is_unary());
+        let (absent, present) = antijoin.binary_input();
+        let mut private_inputs = HashSet::new();
+        for input in [absent, present, aggregate.unary_input()] {
+            let adapter = steps
+                .iter()
+                .find(|step| step.output().fingerprint() == input.fingerprint())
+                .unwrap();
+            assert!(adapter.is_private_input());
+            assert!(!adapter.is_binding_input());
+            assert_eq!(adapter.operation(), Operation::KvToKv);
+            assert!(private_inputs.insert(input.fingerprint()));
+        }
+        assert_eq!(absent.arity(), (1, 0));
+        assert_eq!(present.arity(), (1, 0));
+        assert_eq!(aggregate.unary_input().arity(), (0, 1));
     }
 }

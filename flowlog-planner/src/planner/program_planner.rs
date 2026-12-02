@@ -99,7 +99,12 @@ impl ProgramPlanner {
                 })?;
                 bound_relations.insert(relation, mutability);
             }
-            preludes.extend(planned.non_recursive_transformations().cloned());
+            preludes.extend(
+                planned
+                    .non_recursive_transformations()
+                    .filter(|step| !step.is_binding_input())
+                    .cloned(),
+            );
             strata.push(planned);
         }
 
@@ -279,7 +284,10 @@ mod tests {
         // No prelude collection is computed by two strata.
         let mut owner: HashMap<u64, usize> = HashMap::new();
         for (idx, stratum) in pp.strata().iter().enumerate() {
-            for t in stratum.non_recursive_transformations() {
+            let shared = stratum
+                .non_recursive_transformations()
+                .filter(|step| !step.is_private_input());
+            for t in shared {
                 let fp = t.output().fingerprint();
                 if let Some(prev) = owner.insert(fp, idx) {
                     panic!("fp 0x{fp:016x} survives in both stratum {prev} and stratum {idx}");
@@ -388,7 +396,7 @@ mod tests {
         assert!(!tail.is_recursive());
         let arrangements = tail
             .non_recursive_transformations()
-            .filter(|tx| tx.is_unary())
+            .filter(|tx| tx.need_arrange() && !tx.is_private_input())
             .count();
         assert_eq!(
             arrangements, 2,
@@ -430,8 +438,16 @@ mod tests {
             "both rules key B on its first column; the arrangement must be shared"
         );
 
-        // Sharing must be wired in: both joins consume the shared output.
+        // Each join has its own view over the one shared arrangement.
         let shared_fp = b_arrangements[0].output().fingerprint();
+        let views: HashSet<_> = pp
+            .strata()
+            .iter()
+            .flat_map(|stratum| stratum.non_recursive_transformations())
+            .filter(|step| step.is_private_input() && step.unary_input().fingerprint() == shared_fp)
+            .map(|step| step.output().fingerprint())
+            .collect();
+        assert_eq!(views.len(), 2);
         let consumers = pp
             .strata()
             .iter()
@@ -439,7 +455,7 @@ mod tests {
             .filter(|t| !t.is_unary())
             .filter(|t| {
                 let (left, right) = t.binary_input();
-                left.fingerprint() == shared_fp || right.fingerprint() == shared_fp
+                views.contains(&left.fingerprint()) || views.contains(&right.fingerprint())
             })
             .count();
         assert_eq!(
@@ -470,10 +486,19 @@ mod tests {
         let heads: Vec<u64> = pp
             .strata()
             .iter()
-            .flat_map(|s| {
-                s.relation_bindings()
+            .flat_map(|stratum| {
+                stratum
+                    .relation_bindings()
                     .values()
                     .flat_map(|binding| binding.input_contributor_fingerprints())
+                    .map(|fingerprint| {
+                        stratum
+                            .non_recursive_transformations()
+                            .find(|step| step.output().fingerprint() == fingerprint)
+                            .expect("each binding contributor has an input adapter")
+                            .unary_input()
+                            .fingerprint()
+                    })
             })
             .collect();
         assert_eq!(heads.len(), 2, "P and Q must each keep their own head");
