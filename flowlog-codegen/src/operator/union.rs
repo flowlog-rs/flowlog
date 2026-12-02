@@ -183,10 +183,10 @@ impl Codegen {
         let operator = Operator {
             literal: LitStr::new(&label, Span::call_site()),
             keyed: keys > 0,
-            arrange: (keys > 0).then(|| format!("Arrange: {output}")),
+            arrange: (keys > 0 && self.arranged_inputs.contains(&output.fingerprint()))
+                .then(|| format!("Arrange: {output}")),
             name: label,
             recursive: false,
-            private_input: false,
             si: self.config.str_intern_enabled(),
             local_fp_to_ident: &local_fp_to_ident,
         };
@@ -610,7 +610,7 @@ mod tests {
         let stmts = codegen.gen_binding_export(&binding, &mut None).unwrap();
         let expected = quote! {
             let rel_1_s = ::flowlog_runtime::operators::map(
-                t_6007469806950896257.clone(),
+                t_6418852543848822435.clone(),
                 "Map: S",
                 |(x0, x1): (i32, i64), t, d| { std::iter::once(((x1, x0), t, d)) },
             );
@@ -652,10 +652,11 @@ mod tests {
             .expect("R is arranged by its first column for the join");
         let key_first = projection(vec![column(0)], vec![column(1)]);
         let binding = s_binding_with(&mut codegen, &plan, Some(Arc::clone(&keyed)), key_first);
+        codegen.arranged_inputs.insert(keyed.fingerprint());
         let stmts = codegen.gen_binding_export(&binding, &mut None).unwrap();
         let expected = quote! {
             let t_5630250810448206133 = ::flowlog_runtime::operators::map(
-                t_7166788464240105062.clone(),
+                t_7302686537893854793.clone(),
                 "Map: t_5630250810448206133",
                 |(x0, x1): (i32, i64), t, d| { std::iter::once((((x0,), (x1,)), t, d)) },
             );
