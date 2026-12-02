@@ -75,20 +75,10 @@ relation_ref = @{ identifier ~ ("." ~ identifier)* }
 // data_type before alias_name so primitives win over the catch-all identifier.
 // A name that only begins as a primitive is spelled, `numberTag` or
 // `symbol.Kind`, is an alias_name: data_type would match its start and
-// leave the rest unparsed. A `.` that begins the next item continues no
-// name: `number.output R` is the primitive and an `.output` after it.
+// leave the rest unparsed.
 // (`[ ... ]` is reserved for a future array type.)
 type_ref = { tuple_type | !primitive_prefixed_name ~ data_type | alias_name }
-primitive_prefixed_name = @{
-    data_type ~ (ASCII_ALPHANUMERIC | "_" | "." ~ !directive_word)
-}
-
-// The word after the `.` of each item that begins with one, here and in a
-// `.comp` body.
-directive_word = @{
-    ("decl" | "type" | "input" | "output" | "printsize" | "include" | "extern"
-        | "comp" | "init" | "override") ~ word_boundary
-}
+primitive_prefixed_name = @{ data_type ~ (ASCII_ALPHANUMERIC | "_" | ".") }
 
 // A fixed tuple type, e.g. `(a: symbol, b: number)`: one or more fields, each a
 // `type_ref` (so tuples nest). Recursion is rejected by the type registry.
@@ -582,7 +572,23 @@ disjunction_group = { paren_factor }
 // adt_type and union_type come first: type_ref would match the first
 // variant's name or the first member and leave the rest unparsed.
 type_alias_decl = {
-    ".type" ~ identifier ~ type_decl_op ~ (adt_type | union_type | type_ref)
+    ".type" ~ identifier ~ type_decl_op
+        ~ (adt_type | union_type | primitive_before_item | type_ref)
+}
+
+// A primitive with the `.` of the next item right after it, as in
+// `.type N = number.output R`. Nothing closes a `.type`'s right side, so
+// only here can an item follow a type with no space between: a type in
+// parentheses or angle brackets takes `symbol.output` as one name, a
+// component's member type. Silent, so that the `data_type` stands where a
+// `type_ref` would.
+primitive_before_item = _{ data_type ~ &("." ~ directive_word) }
+
+// The word after the `.` of each item that begins with one, here and in a
+// `.comp` body.
+directive_word = @{
+    ("decl" | "type" | "input" | "output" | "printsize" | "include" | "extern"
+        | "comp" | "init" | "override") ~ word_boundary
 }
 
 // One or more variants in Souffle's syntax, which calls them branches,

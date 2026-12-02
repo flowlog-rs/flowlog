@@ -427,6 +427,20 @@ mod tests {
         );
     }
 
+    /// No item begins inside parentheses or angle brackets, so a `.` there
+    /// continues the name, whatever word follows it: `symbol.output` is
+    /// the member type `output` of an instance called `symbol`.
+    // Cases: an item holding the type `symbol.output`.
+    #[rstest]
+    #[case::column(".decl R(x: symbol.output)")]
+    #[case::lattice_column(".decl R(x: number, m: min<symbol.output>)")]
+    #[case::tuple_field(".type P = (a: symbol.output, b: number)")]
+    #[case::cast("R(as(x, symbol.output)) :- K(x).")]
+    #[case::component_argument(".init c = C<symbol.output>")]
+    fn a_qualified_name_ending_as_a_directive_is_one_name_where_delimited(#[case] item: &str) {
+        FlowLogParser::parse(Rule::main_grammar, item).unwrap();
+    }
+
     /// A union's members are type names. An inline tuple is no member, so
     /// the declaration ends at the tuple and the `|` after it does not
     /// parse.
