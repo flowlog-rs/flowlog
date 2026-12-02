@@ -390,6 +390,43 @@ mod tests {
         );
     }
 
+    /// A primitive ends where the next item's `.` begins, with no space
+    /// between them, as it did before a `.` could continue a name that
+    /// begins as a primitive is spelled.
+    // Cases: the item written right after `.type N = number`.
+    #[rstest]
+    #[case::decl(".decl S(x: number)")]
+    #[case::type_decl(".type M = number")]
+    #[case::input(".input R")]
+    #[case::output(".output R")]
+    #[case::printsize(".printsize R")]
+    #[case::include(".include \"lib.dl\"")]
+    #[case::extern_fn(".extern fn f(a: number) -> number")]
+    #[case::comp(".comp C {}")]
+    #[case::init(".init c = C")]
+    fn a_primitive_ends_at_the_dot_of_the_next_item(#[case] next: &str) {
+        let source = format!(".type N = number{next}");
+        FlowLogParser::parse(Rule::main_grammar, &source).unwrap();
+    }
+
+    /// `.override` begins an item of a component's body alone.
+    #[test]
+    fn a_primitive_ends_at_the_dot_of_an_override() {
+        let source = ".comp C { .type N = number.override R }";
+        FlowLogParser::parse(Rule::main_grammar, source).unwrap();
+    }
+
+    /// A dotted name stays one name when its second part only begins as a
+    /// directive is spelled.
+    #[test]
+    fn a_dot_before_a_word_that_begins_as_a_directive_continues_the_name() {
+        let decl = type_decl(".type A <: symbol.outputs").unwrap();
+        assert_eq!(
+            decl.kind(),
+            &TypeDeclKind::Subtype("symbol.outputs".to_string())
+        );
+    }
+
     /// A union's members are type names. An inline tuple is no member, so
     /// the declaration ends at the tuple and the `|` after it does not
     /// parse.
