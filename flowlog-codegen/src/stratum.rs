@@ -30,6 +30,7 @@ impl Codegen {
         let mut flows = Vec::with_capacity(strata.len());
         let evaluation_order = strata.iter().enumerate();
         for (idx, stratum) in evaluation_order {
+            self.current_stratum_index = idx;
             with_plan_graph(plan_graph, |plan_graph| {
                 plan_graph.update_stratum_block(idx);
             });

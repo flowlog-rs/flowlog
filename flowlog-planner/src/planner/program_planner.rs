@@ -10,6 +10,7 @@ use flowlog_parser::Relation;
 use flowlog_profiler::PlanGraph;
 
 use crate::optimizer::Optimizer;
+use crate::planner::PartitionPlan;
 use crate::planner::PlanError;
 use crate::planner::StratumPlanner;
 use crate::planner::Transformation;
@@ -23,6 +24,7 @@ pub struct ProgramPlanner {
     /// Declaration-column indices in each input dedup's physical tuple order.
     /// Inputs absent from the map keep declaration order.
     input_orders: HashMap<u64, Vec<usize>>,
+    partition_plan: PartitionPlan,
 }
 
 impl ProgramPlanner {
@@ -76,14 +78,23 @@ impl ProgramPlanner {
             strata.push(planned);
         }
         let input_orders = arity_order::optimize(&mut strata, program).map_err(BoxError::from)?;
+        let partition_plan =
+            arity_order::partition_plan(&strata, program, &input_orders).map_err(BoxError::from)?;
         Ok(Self {
             strata,
             input_orders,
+            partition_plan,
         })
     }
 
     pub fn strata(&self) -> &[StratumPlanner] {
         &self.strata
+    }
+
+    /// Returns worker-routing choices computed after attribute ordering.
+    #[must_use]
+    pub fn partition_plan(&self) -> &PartitionPlan {
+        &self.partition_plan
     }
 
     /// Returns input dedup orders by relation fingerprint. Columns use

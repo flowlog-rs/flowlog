@@ -12,12 +12,16 @@
 mod arrangement_graph;
 mod initialization;
 mod layout_optimizer;
+mod partition;
 mod rewrite;
 
 use std::collections::HashMap;
 
 use flowlog_parser::Program;
 use initialization::build_graph;
+pub use partition::PartitionPlan;
+pub use partition::Partitioning;
+pub(super) use partition::plan as partition_plan;
 use rewrite::LayoutAssignment;
 use tracing::trace;
 

@@ -43,6 +43,7 @@ impl Codegen {
             name,
             literal,
             arrange,
+            partition,
             si,
             ..
         } = operator;
@@ -71,7 +72,13 @@ impl Codegen {
         let pred = self.join_compare_predicate(flow.compares(), si, &left_type, &right_type)?;
         let body = join_body_tokens(pred, out_expr);
 
-        let arrange_stmt = register_arrangement(arranged_map, output, &out, arrange.as_deref());
+        let arrange_stmt = register_arrangement(
+            arranged_map,
+            output,
+            &out,
+            arrange.as_deref(),
+            partition.as_ref(),
+        );
         Ok(quote! {
             let #out = ::flowlog_runtime::operators::flowlog_join(
                 #l.clone(),
@@ -102,6 +109,7 @@ impl Codegen {
             name,
             literal,
             arrange,
+            partition,
             recursive,
             si,
             ..
@@ -136,7 +144,13 @@ impl Codegen {
             value
         };
 
-        let arrange_stmt = register_arrangement(arranged_map, output, &out, arrange.as_deref());
+        let arrange_stmt = register_arrangement(
+            arranged_map,
+            output,
+            &out,
+            arrange.as_deref(),
+            partition.as_ref(),
+        );
         Ok(quote! {
             let #out = ::flowlog_runtime::operators::flowlog_antijoin(
                 #l.clone(),

@@ -50,10 +50,14 @@ impl TransformationLocation {
         self.stratum_index
     }
 
-    #[cfg(test)]
     #[must_use]
     pub(super) fn scope(self) -> Scope {
         self.scope
+    }
+
+    #[must_use]
+    pub(super) fn transformation_index(self) -> usize {
+        self.transformation_index
     }
 }
 

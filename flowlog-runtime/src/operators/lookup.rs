@@ -20,6 +20,7 @@ use timely::progress::frontier::AntichainRef;
 
 pub(crate) use self::absent::lookup_absent;
 pub use self::found::flowlog_lookup;
+pub use self::found::flowlog_lookup_partitioned;
 use crate::time::TotalClock;
 
 // =============================================================================

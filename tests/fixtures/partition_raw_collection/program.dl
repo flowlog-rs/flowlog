@@ -1,0 +1,20 @@
+.decl Used(callee: int32, reg: int32, ea: int32, index: int32)
+.input Used(IO="file", filename="Used.csv", delimiter=",")
+.decl End(callee: int32, ret: int32, blockend: int32)
+.input End(IO="file", filename="End.csv", delimiter=",")
+.decl Def(blockend: int32, reg: int32, definition: int32)
+.input Def(IO="file", filename="Def.csv", delimiter=",")
+
+.decl Wide(ret: int32, reg: int32, ea: int32, index: int32)
+.output Wide
+Wide(ret,reg,ea,index) :-
+    End(callee,ret,blockend),
+    !Def(blockend,reg,_),
+    Used(callee,reg,ea,index).
+
+.decl Narrow(definition: int32, reg: int32, ea: int32, index: int32)
+.output Narrow
+Narrow(definition,reg,ea,index) :-
+    Used(callee,reg,ea,index),
+    End(callee,_,blockend),
+    Def(blockend,reg,definition).

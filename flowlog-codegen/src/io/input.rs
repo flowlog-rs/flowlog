@@ -18,6 +18,7 @@ use crate::Codegen;
 use crate::ident::unit_ident;
 use crate::input_field_ident;
 use crate::input_handle_ident;
+use crate::partition::partition_tokens;
 use crate::relation_marker_ident;
 use crate::tuple_tokens;
 use crate::ty::data::internal_tuple_tokens;
@@ -187,10 +188,22 @@ impl Codegen {
                 );
             });
 
+            let dedup = match self.partition_plan.as_ref() {
+                Some(plan) => {
+                    let partition = partition_tokens(plan.input(rel.fingerprint()));
+                    let name = format!("Input dedup: {}", rel.raw_name());
+                    quote! {
+                        ::flowlog_runtime::operators::flowlog_input_dedup_partitioned(
+                            #coll, #name, #partition,
+                        )
+                    }
+                }
+                None => quote! { ::flowlog_runtime::operators::flowlog_input_dedup(#coll) },
+            };
             quote! {
                 let (#handle, #coll) = scope.new_collection::<#ty, #weight>();
                 #permutation
-                let #coll = ::flowlog_runtime::operators::flowlog_input_dedup(#coll);
+                let #coll = #dedup;
             }
         });
         let declarations = quote! {

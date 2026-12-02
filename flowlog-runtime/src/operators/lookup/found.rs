@@ -32,6 +32,8 @@ use super::Version;
 use crate::diff;
 use crate::diff::Max;
 use crate::diff::Weight;
+use crate::operators::partition_hash;
+use crate::operators::partition_hash::Partition;
 
 // =============================================================================
 // Lookup
@@ -129,6 +131,51 @@ pub fn flowlog_lookup<'scope, Tr, K, D, R, V, I, L>(
     arranged: Arranged<'scope, Tr>,
     name: &str,
     version: V,
+    logic: L,
+) -> VecCollection<'scope, Tr::Time, I::Item, R>
+where
+    Tr: TraceReader<Batch: Navigable> + 'static,
+    BatchCursor<Tr>: Cursor<Time = Tr::Time, KeyContainer: BatchContainer<Owned = K>>,
+    K: ExchangeData + Hashable,
+    D: ExchangeData,
+    R: Max<BatchDiff<Tr>, Output = R>,
+    BatchDiff<Tr>: Weight,
+    V: Version<Tr::Time>,
+    I: IntoIterator<Item: Data>,
+    L: FnMut(&K, &D, BatchVal<'_, Tr>) -> I + 'static,
+{
+    lookup_routed(rows, arranged, name, Partition::full(), version, logic)
+}
+
+/// Probes complete keys under the arrangement's explicit partition policy.
+pub fn flowlog_lookup_partitioned<'scope, Tr, K, D, R, V, I, L>(
+    rows: VecCollection<'scope, Tr::Time, (K, D), R>,
+    arranged: Arranged<'scope, Tr>,
+    name: &str,
+    partition: Partition<K>,
+    version: V,
+    logic: L,
+) -> VecCollection<'scope, Tr::Time, I::Item, R>
+where
+    Tr: TraceReader<Batch: Navigable> + 'static,
+    BatchCursor<Tr>: Cursor<Time = Tr::Time, KeyContainer: BatchContainer<Owned = K>>,
+    K: ExchangeData + Hashable,
+    D: ExchangeData,
+    R: Max<BatchDiff<Tr>, Output = R>,
+    BatchDiff<Tr>: Weight,
+    V: Version<Tr::Time>,
+    I: IntoIterator<Item: Data>,
+    L: FnMut(&K, &D, BatchVal<'_, Tr>) -> I + 'static,
+{
+    lookup_routed(rows, arranged, name, partition.enabled(), version, logic)
+}
+
+fn lookup_routed<'scope, Tr, K, D, R, V, I, L>(
+    rows: VecCollection<'scope, Tr::Time, (K, D), R>,
+    arranged: Arranged<'scope, Tr>,
+    name: &str,
+    partition: Partition<K>,
+    version: V,
     mut logic: L,
 ) -> VecCollection<'scope, Tr::Time, I::Item, R>
 where
@@ -144,80 +191,93 @@ where
 {
     let Arranged { stream, trace } = arranged;
     let mut reader = Reader::new(trace);
-    let exchange = Exchange::new(|((key, _), ..): &((K, D), Tr::Time, R)| key.hashed().into());
+    let hash = partition.hash;
+    let rows =
+        partition_hash::validate_partition(rows, name, partition.local, move |row| hash(&row.0));
+    let exchange = Exchange::new(move |((key, _), ..): &((K, D), Tr::Time, R)| hash(key));
     let scope = rows.scope();
     rows.inner
-        .binary_frontier(stream, exchange, Pipeline, name, move |_, info| {
-            let activator = scope.activator_for(info.address);
-            let mut pending = Pending {
-                waiting: Vec::new(),
-                ready: VecDeque::new(),
-            };
-            move |(input, input_frontier), (batches, batch_frontier), output| {
-                input.for_each(|capability, data| pending.insert(&capability, data));
-                // The batches are read through the trace; their stream only
-                // tells which updates may still arrive.
-                batches.for_each(|_, _| {});
-                let frontier = batch_frontier.frontier();
-                pending.release(|time| version.ready(frontier, time));
+        .binary_frontier(
+            stream,
+            partition_hash::StatsPact::new_routed(
+                partition_hash::RoutePact::new(partition.local, exchange),
+                name,
+                partition.local,
+            ),
+            Pipeline,
+            name,
+            move |_, info| {
+                let activator = scope.activator_for(info.address);
+                let mut pending = Pending {
+                    waiting: Vec::new(),
+                    ready: VecDeque::new(),
+                };
+                move |(input, input_frontier), (batches, batch_frontier), output| {
+                    input.for_each(|capability, data| pending.insert(&capability, data));
+                    // The batches are read through the trace; their stream only
+                    // tells which updates may still arrive.
+                    batches.for_each(|_, _| {});
+                    let frontier = batch_frontier.frontier();
+                    pending.release(|time| version.ready(frontier, time));
 
-                if !pending.ready.is_empty() {
-                    let (mut cursor, storage) = reader.cursor();
-                    // The cursor seeks a key as the batches lend it, which
-                    // only a container of their keys can build.
-                    let mut seek = <BatchCursor<Tr> as Cursor>::KeyContainer::with_capacity(1);
-                    let mut matches = Vec::new();
-                    let mut fuel = FUEL;
-                    'answer: while let Some(group) = pending.ready.front_mut() {
-                        let time = group.capability.time();
-                        let mut session = output.session(&group.capability);
-                        cursor.rewind_keys(&storage);
-                        let unanswered = &group.rows[group.answered..];
-                        let runs =
-                            unanswered.chunk_by(|((left, _), _), ((right, _), _)| left == right);
-                        for run in runs {
-                            if fuel == 0 {
-                                break 'answer;
-                            }
-                            let ((key, _), _) = &run[0];
-                            seek.clear();
-                            seek.push_own(key);
-                            read_values(
-                                &mut cursor,
-                                &storage,
-                                seek.index(0),
-                                version,
-                                time,
-                                &mut matches,
-                            );
-                            for ((_, data), weight) in run {
+                    if !pending.ready.is_empty() {
+                        let (mut cursor, storage) = reader.cursor();
+                        // The cursor seeks a key as the batches lend it, which
+                        // only a container of their keys can build.
+                        let mut seek = <BatchCursor<Tr> as Cursor>::KeyContainer::with_capacity(1);
+                        let mut matches = Vec::new();
+                        let mut fuel = FUEL;
+                        'answer: while let Some(group) = pending.ready.front_mut() {
+                            let time = group.capability.time();
+                            let mut session = output.session(&group.capability);
+                            cursor.rewind_keys(&storage);
+                            let unanswered = &group.rows[group.answered..];
+                            let runs = unanswered
+                                .chunk_by(|((left, _), _), ((right, _), _)| left == right);
+                            for run in runs {
                                 if fuel == 0 {
                                     break 'answer;
                                 }
-                                for &(value, sum) in &matches {
-                                    let weight = diff::product(*weight, sum);
-                                    let items = logic(key, data, value).into_iter();
-                                    session.give_iterator(
-                                        items.map(|item| (item, time.clone(), weight)),
-                                    );
+                                let ((key, _), _) = &run[0];
+                                seek.clear();
+                                seek.push_own(key);
+                                read_values(
+                                    &mut cursor,
+                                    &storage,
+                                    seek.index(0),
+                                    version,
+                                    time,
+                                    &mut matches,
+                                );
+                                for ((_, data), weight) in run {
+                                    if fuel == 0 {
+                                        break 'answer;
+                                    }
+                                    for &(value, sum) in &matches {
+                                        let weight = diff::product(*weight, sum);
+                                        let items = logic(key, data, value).into_iter();
+                                        session.give_iterator(
+                                            items.map(|item| (item, time.clone(), weight)),
+                                        );
+                                    }
+                                    group.answered += 1;
+                                    fuel = fuel.saturating_sub(1 + matches.len());
                                 }
-                                group.answered += 1;
-                                fuel = fuel.saturating_sub(1 + matches.len());
                             }
+                            drop(session);
+                            pending.ready.pop_front();
                         }
-                        drop(session);
-                        pending.ready.pop_front();
+                        if !pending.ready.is_empty() {
+                            activator.activate();
+                        }
                     }
-                    if !pending.ready.is_empty() {
-                        activator.activate();
-                    }
-                }
 
-                // Rows still to come arrive at or after the input frontier.
-                let to_come = input_frontier.frontier();
-                reader.advance(version, to_come.iter().chain(pending.times()));
-            }
-        })
+                    // Rows still to come arrive at or after the input frontier.
+                    let to_come = input_frontier.frontier();
+                    reader.advance(version, to_come.iter().chain(pending.times()));
+                }
+            },
+        )
         .as_collection()
 }
 

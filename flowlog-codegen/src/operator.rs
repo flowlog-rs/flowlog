@@ -22,6 +22,7 @@ use crate::Codegen;
 use crate::CodegenError;
 use crate::ident::arrangement_ident;
 use crate::ident::find_local_ident;
+use crate::partition::partition_tokens;
 
 mod aggregate;
 mod join;
@@ -40,6 +41,7 @@ struct Operator<'a> {
     /// `None` when it is rows. The name is the collection's, which other
     /// steps share by fingerprint, not the step's.
     arrange: Option<String>,
+    partition: Option<TokenStream>,
     /// Whether the step sits inside a loop.
     recursive: bool,
     /// Whether string columns are interned.
@@ -100,6 +102,13 @@ impl Codegen {
         let operator = Operator {
             literal: LitStr::new(&name, Span::call_site()),
             arrange: keyed.then(|| format!("Arrange: {}", transformation.output())),
+            partition: self.partition_plan.as_ref().map(|plan| {
+                partition_tokens(plan.transformation(
+                    self.current_stratum_index,
+                    recursive,
+                    transformation.output().fingerprint(),
+                ))
+            }),
             name,
             recursive,
             si: self.config.str_intern_enabled(),
@@ -209,19 +218,24 @@ fn register_arrangement(
     output: &Collection,
     collection: &Ident,
     name: Option<&str>,
+    partition: Option<&TokenStream>,
 ) -> TokenStream {
     let Some(name) = name else {
         return quote! {};
     };
     let arrangement = arrangement_ident(collection);
     arranged_map.insert(output.fingerprint(), arrangement.clone());
-    let arrange = if output.is_k_only() {
-        quote! { flowlog_arrange_self }
-    } else {
-        quote! { flowlog_arrange }
+    let arrange = match (output.is_k_only(), partition.is_some()) {
+        (true, true) => quote! { flowlog_arrange_self_partitioned },
+        (false, true) => quote! { flowlog_arrange_partitioned },
+        (true, false) => quote! { flowlog_arrange_self },
+        (false, false) => quote! { flowlog_arrange },
     };
+    let partition_argument = partition.map(|partition| quote! { , #partition });
     quote! {
-        let #arrangement = ::flowlog_runtime::operators::#arrange(#collection.clone(), #name);
+        let #arrangement = ::flowlog_runtime::operators::#arrange(
+            #collection.clone(), #name #partition_argument
+        );
     }
 }
 

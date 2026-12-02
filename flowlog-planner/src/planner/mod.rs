@@ -16,6 +16,8 @@ mod transformation;
 pub use argument::TransformationArgument;
 pub use arithmetic::ArithmeticArgument;
 pub use arithmetic::FactorArgument;
+pub use arity_order::PartitionPlan;
+pub use arity_order::Partitioning;
 pub(crate) use canonical::CanonicalForm;
 pub use collection::Collection;
 pub use compare::ComparisonExprArgument;

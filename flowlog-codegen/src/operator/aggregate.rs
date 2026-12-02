@@ -80,6 +80,7 @@ impl Codegen {
             name,
             literal,
             arrange,
+            partition,
             recursive,
             si,
             ..
@@ -165,7 +166,13 @@ impl Codegen {
         // The merge sees the answer as a scalar; the projection reads it
         // as the answer row's one value column.
         let rebind = (v.to_string() == "v").then(|| quote! { let v = (v,); });
-        let arrange_stmt = register_arrangement(arranged_map, output, &out, arrange.as_deref());
+        let arrange_stmt = register_arrangement(
+            arranged_map,
+            output,
+            &out,
+            arrange.as_deref(),
+            partition.as_ref(),
+        );
         let step = match pred {
             None => quote! {
                 let #out = ::flowlog_runtime::operators::flowlog_aggregate(

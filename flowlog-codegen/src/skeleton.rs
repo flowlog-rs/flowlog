@@ -190,8 +190,9 @@ mod tests {
             .dataflow
             .to_string();
         for expected in [
-            ":: flowlog_runtime :: operators :: flowlog_arrange (",
-            ":: flowlog_runtime :: operators :: flowlog_arrange_self (",
+            ":: flowlog_runtime :: operators :: flowlog_arrange_partitioned (",
+            ":: flowlog_runtime :: operators :: flowlog_arrange_self_partitioned (",
+            ":: flowlog_runtime :: operators :: flowlog_antijoin (",
             ":: flowlog_runtime :: time :: LexLoop",
             "Vec < ((i32 , i32) , _ , :: flowlog_runtime :: diff :: Append)",
         ] {

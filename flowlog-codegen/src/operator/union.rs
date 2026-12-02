@@ -11,6 +11,7 @@ use quote::quote;
 
 use crate::Codegen;
 use crate::CodegenError;
+use crate::partition::partition_tokens;
 use crate::ty::diff::weight_tokens;
 
 impl Codegen {
@@ -71,7 +72,22 @@ impl Codegen {
             quote! { #first_rows.concatenate([ #( #tail ),* ]) }
         };
         let rows = if dedup {
-            quote! { ::flowlog_runtime::operators::flowlog_dedup(#union) }
+            match self.partition_plan.as_ref() {
+                Some(plan) => {
+                    let partition = partition_tokens(plan.binding(
+                        self.current_stratum_index,
+                        recursive,
+                        idb_fp,
+                    ));
+                    let dedup_name = format!("Dedup: {name}");
+                    quote! {
+                        ::flowlog_runtime::operators::flowlog_dedup_partitioned(
+                            #union, #dedup_name, #partition,
+                        )
+                    }
+                }
+                None => quote! { ::flowlog_runtime::operators::flowlog_dedup(#union) },
+            }
         } else {
             union
         };

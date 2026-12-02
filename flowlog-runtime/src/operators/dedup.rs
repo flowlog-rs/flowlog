@@ -34,6 +34,8 @@ use timely::dataflow::operators::generic::Operator;
 use timely::order::Product;
 use timely::progress::Timestamp;
 
+use super::partition_hash;
+use super::partition_hash::Partition;
 use crate::diff;
 use crate::diff::Presence;
 use crate::operators::arrange::flowlog_arrange_set;
@@ -69,14 +71,37 @@ pub fn flowlog_input_dedup<C: FlowlogInputDedup>(collection: C) -> C {
     collection.input_dedup()
 }
 
+/// Deduplicates complete rows while using an explicit partition policy.
+pub fn flowlog_dedup_partitioned<C: FlowlogDedup>(
+    collection: C,
+    name: &str,
+    partition: Partition<C::Row>,
+) -> C {
+    collection.dedup_partitioned(name, partition.enabled())
+}
+
+/// Deduplicates input rows while using an explicit partition policy.
+pub fn flowlog_input_dedup_partitioned<C: FlowlogInputDedup>(
+    collection: C,
+    name: &str,
+    partition: Partition<C::Row>,
+) -> C {
+    collection.input_dedup_partitioned(name, partition.enabled())
+}
+
 // =============================================================================
 // FlowlogDedup
 // =============================================================================
 
 /// Compile-time dispatch behind [`flowlog_dedup`].
 pub trait FlowlogDedup: Sized {
+    type Row: Hashable;
     /// See [`flowlog_dedup`].
-    fn dedup(self) -> Self;
+    fn dedup(self) -> Self {
+        self.dedup_partitioned("", Partition::full())
+    }
+
+    fn dedup_partitioned(self, name: &str, partition: Partition<Self::Row>) -> Self;
 }
 
 impl<'scope, D, R> FlowlogDedup for VecCollection<'scope, (), D, R>
@@ -84,10 +109,17 @@ where
     D: ExchangeData + Hashable,
     R: Presence,
 {
-    fn dedup(self) -> Self {
+    type Row = D;
+
+    fn dedup_partitioned(self, name: &str, partition: Partition<D>) -> Self {
         // Every update has the same time, and presence is idempotent.
         // Consolidation suffices without retaining a history trace.
-        self.consolidate()
+        partition_hash::arrange_self_partitioned(
+            self,
+            partition_hash::operator_name(name, "Consolidate"),
+            partition,
+        )
+        .as_collection(|key, &()| key.clone())
     }
 }
 
@@ -96,9 +128,16 @@ where
     D: ExchangeData + Hashable,
     R: Presence,
 {
-    fn dedup(self) -> Self {
+    type Row = D;
+
+    fn dedup_partitioned(self, name: &str, partition: Partition<D>) -> Self {
         // In a total order, the first occurrence covers all later ones.
-        self.threshold_semigroup(|_, _, prior| prior.is_none().then_some(R::one()))
+        partition_hash::arrange_self_partitioned(
+            self,
+            partition_hash::operator_name(name, "Arrange: ThresholdTotal"),
+            partition,
+        )
+        .threshold_semigroup(|_, _, prior| prior.is_none().then_some(R::one()))
     }
 }
 
@@ -108,8 +147,10 @@ where
     D: ExchangeData + Hashable,
     R: Presence,
 {
-    fn dedup(self) -> Self {
-        first_occurrences(self)
+    type Row = D;
+
+    fn dedup_partitioned(self, name: &str, partition: Partition<D>) -> Self {
+        first_occurrences(self, name, partition)
     }
 }
 
@@ -117,30 +158,36 @@ impl<'scope, D> FlowlogDedup for VecCollection<'scope, (), D, diff::Mutable>
 where
     D: ExchangeData + Hashable,
 {
-    fn dedup(self) -> Self {
+    type Row = D;
+
+    fn dedup_partitioned(self, name: &str, partition: Partition<D>) -> Self {
         // At the single timestamp, arranged batches contain final counts.
         // Clamp while reading them, without retaining a history trace.
-        self.arrange_by_self()
-            .stream
-            .unary(Pipeline, "Dedup", |_, _| {
-                move |input, output| {
-                    input.for_each(|capability, spans| {
-                        let mut session = output.session(&capability);
-                        for batch in spans.drain(..).filter_map(|span| span.inner) {
-                            let mut cursor = batch.cursor();
-                            while let Some(key) = cursor.get_key(&batch) {
-                                cursor.map_times(&batch, |&time, &count| {
-                                    if count > 0 {
-                                        session.give((key.clone(), time, 1));
-                                    }
-                                });
-                                cursor.step_key(&batch);
-                            }
+        partition_hash::arrange_self_partitioned(
+            self,
+            partition_hash::operator_name(name, "ArrangeBySelf"),
+            partition,
+        )
+        .stream
+        .unary(Pipeline, "Dedup", |_, _| {
+            move |input, output| {
+                input.for_each(|capability, spans| {
+                    let mut session = output.session(&capability);
+                    for batch in spans.drain(..).filter_map(|span| span.inner) {
+                        let mut cursor = batch.cursor();
+                        while let Some(key) = cursor.get_key(&batch) {
+                            cursor.map_times(&batch, |&time, &count| {
+                                if count > 0 {
+                                    session.give((key.clone(), time, 1));
+                                }
+                            });
+                            cursor.step_key(&batch);
                         }
-                    });
-                }
-            })
-            .as_collection()
+                    }
+                });
+            }
+        })
+        .as_collection()
     }
 }
 
@@ -148,8 +195,15 @@ impl<'scope, T: TotalClock, D> FlowlogDedup for VecCollection<'scope, T, D, diff
 where
     D: ExchangeData + Hashable,
 {
-    fn dedup(self) -> Self {
-        self.threshold_total(|_, &count| if count > 0 { 1 } else { 0 })
+    type Row = D;
+
+    fn dedup_partitioned(self, name: &str, partition: Partition<D>) -> Self {
+        partition_hash::arrange_self_partitioned(
+            self,
+            partition_hash::operator_name(name, "Arrange: ThresholdTotal"),
+            partition,
+        )
+        .threshold_total(|_, &count| if count > 0 { 1 } else { 0 })
     }
 }
 
@@ -158,10 +212,21 @@ impl<'scope, E: Counter, I: Counter, D> FlowlogDedup
 where
     D: ExchangeData + Hashable,
 {
-    fn dedup(self) -> Self {
+    type Row = D;
+
+    fn dedup_partitioned(self, name: &str, partition: Partition<D>) -> Self {
         // Incomparable derivations can overlap at a later time. Signed
         // output must correct that overlap as well as propagate deletions.
-        self.threshold(|_, &count| if count > 0 { 1 } else { 0 })
+        partition_hash::arrange_self_partitioned(self, partition_hash::operator_name(name, "Arrange: Threshold"), partition)
+            .reduce_abelian::<_, KeyBuilder<D, Product<E, I>, diff::Mutable>, KeySpine<D, Product<E, I>, diff::Mutable>, _, _>(
+                "Threshold",
+                |_, input, output| output.push(((), if input[0].1 > 0 { 1 } else { 0 })),
+                |buffer, key, updates| {
+                    buffer.clear();
+                    buffer.extend(updates.drain(..).map(|(value, time, diff)| ((key.clone(), value), time, diff)));
+                },
+            )
+            .as_collection(|key, _| key.clone())
     }
 }
 
@@ -173,6 +238,8 @@ where
 /// contract.
 fn first_occurrences<'scope, E, I, D, R1, R>(
     collection: VecCollection<'scope, Product<E, I>, D, R1>,
+    name: &str,
+    partition: Partition<D>,
 ) -> VecCollection<'scope, Product<E, I>, D, R>
 where
     E: Counter,
@@ -184,7 +251,11 @@ where
     // Monotone membership needs only the input trace. This avoids an output
     // trace and overlap corrections, at the cost of scanning and sorting
     // each touched row's retained occurrence times.
-    let arranged = collection.arrange_by_self_named("Arrange: Dedup");
+    let arranged = partition_hash::arrange_self_partitioned(
+        collection,
+        partition_hash::operator_name(name, "Arrange: Dedup"),
+        partition,
+    );
     let mut trace = arranged.trace;
     arranged
         .stream
@@ -249,8 +320,13 @@ where
 
 /// Compile-time dispatch behind [`flowlog_input_dedup`].
 pub trait FlowlogInputDedup: Sized {
+    type Row: Hashable;
     /// See [`flowlog_input_dedup`].
-    fn input_dedup(self) -> Self;
+    fn input_dedup(self) -> Self {
+        self.input_dedup_partitioned("", Partition::full())
+    }
+
+    fn input_dedup_partitioned(self, name: &str, partition: Partition<Self::Row>) -> Self;
 }
 
 impl<'scope, T, D, R> FlowlogInputDedup for VecCollection<'scope, T, D, R>
@@ -259,8 +335,10 @@ where
     R: Presence,
     Self: FlowlogDedup,
 {
-    fn input_dedup(self) -> Self {
-        flowlog_dedup(self)
+    type Row = <Self as FlowlogDedup>::Row;
+
+    fn input_dedup_partitioned(self, name: &str, partition: Partition<Self::Row>) -> Self {
+        self.dedup_partitioned(name, partition)
     }
 }
 
@@ -268,7 +346,9 @@ impl<'scope, E: Counter, D> FlowlogInputDedup for VecCollection<'scope, E, D, di
 where
     D: ExchangeData + Hashable,
 {
-    fn input_dedup(self) -> Self {
+    type Row = D;
+
+    fn input_dedup_partitioned(self, name: &str, partition: Partition<D>) -> Self {
         flowlog_arrange_set::<
             D,
             (),
@@ -276,7 +356,11 @@ where
             diff::Mutable,
             KeyBuilder<D, E, diff::Mutable>,
             KeySpine<D, E, diff::Mutable>,
-        >(self.map(|row| (row, ())).inner, "InputDedup")
+        >(
+            self.map(|row| (row, ())).inner,
+            partition_hash::operator_name(name, "InputDedup"),
+            partition,
+        )
         .as_collection(|row, ()| row.clone())
     }
 }

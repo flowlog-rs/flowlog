@@ -51,6 +51,8 @@ use timely::progress::Antichain;
 use timely::progress::Timestamp;
 use timely::progress::frontier::AntichainRef;
 
+use super::partition_hash;
+use super::partition_hash::Partition;
 use crate::diff;
 
 /// Arranges a `(key, value)` collection by key, under the name FlowLog
@@ -65,26 +67,58 @@ pub fn flowlog_arrange_self<C: FlowlogArrangeSelf>(collection: C, name: &str) ->
     collection.arrange_self(name)
 }
 
+/// Arranges with an explicit partition policy; complete keys stay unchanged.
+pub fn flowlog_arrange_partitioned<C: FlowlogArrange>(
+    collection: C,
+    name: &str,
+    partition: Partition<C::Key>,
+) -> C::Arranged {
+    collection.arrange_partitioned(name, partition.enabled())
+}
+
+/// Arranges complete rows under an explicit partition policy.
+pub fn flowlog_arrange_self_partitioned<C: FlowlogArrangeSelf>(
+    collection: C,
+    name: &str,
+    partition: Partition<C::Key>,
+) -> C::Arranged {
+    collection.arrange_self_partitioned(name, partition.enabled())
+}
+
 // =============================================================================
 // FlowlogArrange
 // =============================================================================
 
 /// Compile-time dispatch behind [`flowlog_arrange`].
 pub trait FlowlogArrange: Sized {
+    type Key: Hashable;
     /// The arrangement, the same type whichever weight selects it.
     type Arranged;
 
     /// See [`flowlog_arrange`].
-    fn arrange(self, name: &str) -> Self::Arranged;
+    fn arrange(self, name: &str) -> Self::Arranged {
+        self.arrange_partitioned(name, Partition::full())
+    }
+
+    fn arrange_partitioned(self, name: &str, partition: Partition<Self::Key>) -> Self::Arranged;
 }
 
 /// Compile-time dispatch behind [`flowlog_arrange_self`].
 pub trait FlowlogArrangeSelf: Sized {
+    type Key: Hashable;
     /// The arrangement, the same type whichever weight selects it.
     type Arranged;
 
     /// See [`flowlog_arrange_self`].
-    fn arrange_self(self, name: &str) -> Self::Arranged;
+    fn arrange_self(self, name: &str) -> Self::Arranged {
+        self.arrange_self_partitioned(name, Partition::full())
+    }
+
+    fn arrange_self_partitioned(
+        self,
+        name: &str,
+        partition: Partition<Self::Key>,
+    ) -> Self::Arranged;
 }
 
 /// Arranges a weight as differential does, with no rewrite.
@@ -96,10 +130,11 @@ macro_rules! flowlog_arrange {
             K: ExchangeData + Hashable,
             V: ExchangeData,
         {
+            type Key = K;
             type Arranged = Arranged<'scope, TraceAgent<ValSpine<K, V, T, $weight>>>;
 
-            fn arrange(self, name: &str) -> Self::Arranged {
-                self.arrange_by_key_named(name)
+            fn arrange_partitioned(self, name: &str, partition: Partition<K>) -> Self::Arranged {
+                partition_hash::arrange_key_partitioned(self, name, partition)
             }
         }
 
@@ -108,10 +143,15 @@ macro_rules! flowlog_arrange {
             T: Timestamp + Lattice + Ord,
             K: ExchangeData + Hashable,
         {
+            type Key = K;
             type Arranged = Arranged<'scope, TraceAgent<KeySpine<K, T, $weight>>>;
 
-            fn arrange_self(self, name: &str) -> Self::Arranged {
-                self.arrange_by_self_named(name)
+            fn arrange_self_partitioned(
+                self,
+                name: &str,
+                partition: Partition<K>,
+            ) -> Self::Arranged {
+                partition_hash::arrange_self_partitioned(self, name, partition)
             }
         }
     };
@@ -129,9 +169,10 @@ where
     K: ExchangeData + Hashable,
     V: ExchangeData,
 {
+    type Key = K;
     type Arranged = Arranged<'scope, TraceAgent<ValSpine<K, V, T, diff::Append>>>;
 
-    fn arrange(self, name: &str) -> Self::Arranged {
+    fn arrange_partitioned(self, name: &str, partition: Partition<K>) -> Self::Arranged {
         flowlog_arrange_set::<
             K,
             V,
@@ -139,7 +180,7 @@ where
             diff::Append,
             ValBuilder<K, V, T, diff::Append>,
             ValSpine<K, V, T, diff::Append>,
-        >(self.inner, name)
+        >(self.inner, name, partition)
     }
 }
 
@@ -148,9 +189,10 @@ where
     T: Timestamp + Lattice + TotalOrder,
     K: ExchangeData + Hashable,
 {
+    type Key = K;
     type Arranged = Arranged<'scope, TraceAgent<KeySpine<K, T, diff::Append>>>;
 
-    fn arrange_self(self, name: &str) -> Self::Arranged {
+    fn arrange_self_partitioned(self, name: &str, partition: Partition<K>) -> Self::Arranged {
         flowlog_arrange_set::<
             K,
             (),
@@ -158,7 +200,7 @@ where
             diff::Append,
             KeyBuilder<K, T, diff::Append>,
             KeySpine<K, T, diff::Append>,
-        >(self.map(|key| (key, ())).inner, name)
+        >(self.map(|key| (key, ())).inner, name, partition)
     }
 }
 
@@ -177,12 +219,12 @@ type Chunk<K, V, T, R> = Vec<Update<K, V, T, R>>;
 type ChainBatcher<K, V, T, R> =
     MergeBatcher<ContainerChunker<Chunk<K, V, T, R>>, VecMerger<(K, V), T, R>, Unsealed>;
 
-/// Arranges `stream` by key, exchanging updates by the key's hash, as a
-/// set: each extracted chain passes through `R`'s [`SetRewrite`] before
-/// `Bu` builds it into a batch.
+/// Arranges complete keys under `partition` as a set. Each extracted
+/// chain passes through `R`'s [`SetRewrite`] before `Bu` builds its batch.
 pub(super) fn flowlog_arrange_set<'scope, K, V, T, R, Bu, Tr>(
     stream: Stream<'scope, T, Vec<Update<K, V, T, R>>>,
     name: &str,
+    partition: Partition<K>,
 ) -> Arranged<'scope, TraceAgent<Tr>>
 where
     K: ExchangeData + Hashable,
@@ -192,19 +234,34 @@ where
     Bu: Sealer<Chunk<K, V, T, R>, Output: Into<Tr::Batch>> + 'static,
     Tr: Trace<Time = T> + 'static,
 {
-    let exchange = Exchange::new(move |update: &Update<K, V, T, R>| (update.0).0.hashed().into());
+    let hash = partition.hash;
+    let stream = partition_hash::validate_partition(
+        VecCollection::new(stream),
+        name,
+        partition.local,
+        move |row| hash(&row.0),
+    )
+    .inner;
+    let exchange = Exchange::new(move |update: &Update<K, V, T, R>| hash(&(update.0).0));
     // `arrange_core` builds the batcher before the trace it feeds, so the
     // batcher reaches that trace through a cell filled here, once both
     // exist and before the dataflow runs.
     let lookup = Rc::new(RefCell::new(None));
     let batcher_lookup = Rc::clone(&lookup);
-    let arranged = arrange_core(stream, exchange, name, move |logger, operator_id| {
-        SetBatcher::<K, V, T, R, Bu, Tr> {
+    let arranged = arrange_core(
+        stream,
+        partition_hash::StatsPact::new_routed(
+            partition_hash::RoutePact::new(partition.local, exchange),
+            name,
+            partition.local,
+        ),
+        name,
+        move |logger, operator_id| SetBatcher::<K, V, T, R, Bu, Tr> {
             batcher: MergeBatcher::new(logger, operator_id),
             lookup: batcher_lookup,
             builder: PhantomData,
-        }
-    });
+        },
+    );
     let mut handle = arranged.trace.clone();
     // The rewrite reads whole spans, never a cut through the trace, so this
     // handle leaves merging to the trace's other readers.

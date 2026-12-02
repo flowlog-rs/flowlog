@@ -22,6 +22,7 @@ mod expr;
 mod ident;
 mod io;
 mod operator;
+mod partition;
 mod profiling;
 mod skeleton;
 mod stratum;
@@ -38,6 +39,7 @@ use flowlog_parser::DataType;
 use flowlog_parser::Mutability;
 use flowlog_parser::Program;
 use flowlog_planner::planner::BindingOperation;
+use flowlog_planner::planner::PartitionPlan;
 use flowlog_planner::planner::ProgramPlanner;
 use flowlog_profiler::PlanGraph;
 pub use ident::input_field_ident;
@@ -57,6 +59,8 @@ pub use ty::diff::weight_tokens;
 pub struct Codegen {
     pub(crate) config: Config,
     pub(crate) program: Program,
+    pub(crate) partition_plan: Option<PartitionPlan>,
+    pub(crate) current_stratum_index: usize,
 
     /// Fingerprint -> binding-ident map, stable across strata: local
     /// recursion strata may introduce new identifiers that refer back to
@@ -91,6 +95,8 @@ impl Codegen {
         Self {
             config,
             program,
+            partition_plan: None,
+            current_stratum_index: 0,
             global_fp_to_ident: HashMap::new(),
             global_fp_to_type: HashMap::new(),
             reordered_relations: HashMap::new(),
@@ -108,6 +114,8 @@ impl Codegen {
         program_planner: &ProgramPlanner,
         plan_graph: &mut Option<PlanGraph>,
     ) -> Result<Skeleton, CodegenError> {
+        self.partition_plan = Some(program_planner.partition_plan().clone());
+        self.current_stratum_index = 0;
         self.seed_global_types();
         self.seed_global_idents();
         self.reordered_relations.clear();

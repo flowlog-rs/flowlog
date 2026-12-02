@@ -164,6 +164,7 @@ impl Codegen {
             name,
             literal,
             arrange,
+            partition,
             si,
             ..
         } = operator;
@@ -222,7 +223,13 @@ impl Codegen {
                 );
             }
         };
-        let arrange_stmt = register_arrangement(arranged_map, output, &out, arrange.as_deref());
+        let arrange_stmt = register_arrangement(
+            arranged_map,
+            output,
+            &out,
+            arrange.as_deref(),
+            partition.as_ref(),
+        );
         Ok(quote! {
             #map_stmt
             #arrange_stmt
@@ -247,6 +254,7 @@ impl Codegen {
             name,
             literal,
             arrange,
+            partition,
             si,
             ..
         } = operator;
@@ -277,7 +285,13 @@ impl Codegen {
 
         let closure_param = kv_closure_param(input, flow);
         let body = flat_map_body_tokens(pred, out_expr);
-        let arrange_stmt = register_arrangement(arranged_map, output, &out, arrange.as_deref());
+        let arrange_stmt = register_arrangement(
+            arranged_map,
+            output,
+            &out,
+            arrange.as_deref(),
+            partition.as_ref(),
+        );
         Ok(quote! {
             let #out = ::flowlog_runtime::operators::flowlog_map(
                 #inp.clone(),
