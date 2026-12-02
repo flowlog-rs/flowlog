@@ -1430,8 +1430,8 @@ mod tests {
     /// alias, not the parent.
     // Cases: declarations, of which the second repeats the first.
     #[rstest]
-    #[case::parent_written_first(&[".type A = B", ".type A <: number", ".type B <: number"])]
-    #[case::parent_written_last(&[".type B <: number", ".type A = B", ".type A <: number"])]
+    #[case::parent_written_last(&[".type A = B", ".type A <: number", ".type B <: number"])]
+    #[case::parent_written_first(&[".type B <: number", ".type A = B", ".type A <: number"])]
     #[case::alias_of_a_built_in_type(&[".type A = number", ".type A = symbol"])]
     fn register_all_reports_a_repeated_alias_as_repeating_the_alias(#[case] sources: &[&str]) {
         let decls = decls(sources);
