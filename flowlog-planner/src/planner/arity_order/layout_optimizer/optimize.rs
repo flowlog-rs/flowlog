@@ -321,6 +321,7 @@ impl PhaseSearch<'_, '_> {
         Some(())
     }
 
+    /// Returns `None` when a score cannot be completed.
     fn visit(
         &mut self,
         visit: &Visit,
@@ -328,13 +329,13 @@ impl PhaseSearch<'_, '_> {
         choice: &mut LayoutAssignment,
         evaluator: &mut CostEvaluator,
         random: &mut SmallRng,
-    ) -> Result<(), PlanError> {
+    ) -> Result<Option<()>, PlanError> {
         let cost = visit.neighbors[random.gen_range(0..visit.neighbors.len())];
         let Some(current) = self.evaluate(cost, choice.clone(), evaluator) else {
-            return Ok(());
+            return Ok(None);
         };
         if self.observe(&current.choice, evaluator).is_none() {
-            return Ok(());
+            return Ok(None);
         }
         *choice = current.choice;
         let mut aligned = choice.clone();
@@ -343,23 +344,23 @@ impl PhaseSearch<'_, '_> {
             Target::Layout(target) => {
                 let Some(requested) = neighbor.requested_columns(&self.costs[cost], &aligned)
                 else {
-                    return Ok(());
+                    return Ok(Some(()));
                 };
                 target.align(&mut aligned, self.sources, self.coupled, &requested)?;
             }
         }
         let Some(candidate) = self.evaluate(cost, aligned, evaluator) else {
-            return Ok(());
+            return Ok(None);
         };
         let accept = candidate.cost < current.cost
             || (neighbor == Neighbor::Downstream && candidate.cost == current.cost);
         if accept && candidate.choice != *choice {
             if self.observe(&candidate.choice, evaluator).is_none() {
-                return Ok(());
+                return Ok(None);
             }
             *choice = candidate.choice;
         }
-        Ok(())
+        Ok(Some(()))
     }
 
     fn run(
@@ -376,7 +377,12 @@ impl PhaseSearch<'_, '_> {
                 if !evaluator.has_budget() {
                     return Ok(None);
                 }
-                self.visit(visit, neighbor, &mut choice, evaluator, random)?;
+                if self
+                    .visit(visit, neighbor, &mut choice, evaluator, random)?
+                    .is_none()
+                {
+                    return Ok(None);
+                }
             }
         }
         debug!(
@@ -514,6 +520,77 @@ mod tests {
         let choice = optimize(plan.strata(), &costs).unwrap();
 
         assert_eq!(choice, LayoutAssignment::default());
+    }
+
+    /// Exercises the final visit directly because the full search has a
+    /// fixed budget rather than a caller-selected one.
+    // Cases: number of complete scores the budget permits, phase completed.
+    #[rstest]
+    #[case::before_visit(0, false)]
+    #[case::before_observation(1, false)]
+    #[case::before_candidate_score(2, false)]
+    #[case::exact_budget(3, true)]
+    #[case::spare_budget(4, true)]
+    fn a_phase_finishes_only_when_its_final_visit_is_fully_scored(
+        #[case] scores: usize,
+        #[case] completed: bool,
+    ) {
+        let plan = program_planner(
+            ".decl Edge(a:int32,b:int32)\n.input Edge\n\
+             .decl Out(a:int32,b:int32)\n.printsize Out\n\
+             Out(a,b) :- Edge(a,b).",
+        );
+        let edge = compute_fp("edge");
+        let inputs = BTreeMap::from([(edge, plan.input_layout(edge).unwrap().to_vec())]);
+        let prepared = prepare_costs(plan.strata(), &inputs).unwrap();
+        let costs = &prepared[..1];
+        let sources: BTreeMap<_, _> = costs[0]
+            .inputs
+            .iter()
+            .copied()
+            .chain(std::iter::once(costs[0].output))
+            .map(|source| (source.layout().unwrap(), source))
+            .collect();
+        let coupled = coupled_targets(costs);
+        let mappings = [Mapping::new(&costs[0], &coupled)];
+        let phase = Phase {
+            stratum: 0,
+            recursive: false,
+            costs: costs.to_vec(),
+            frozen: BTreeSet::new(),
+            visits: [
+                Vec::new(),
+                vec![Visit {
+                    target: Target::Layout(LayoutTarget {
+                        output: costs[0].output.layout().unwrap(),
+                        part: LayoutPart::Value,
+                    }),
+                    neighbors: vec![0],
+                }],
+            ],
+        };
+        let search = PhaseSearch {
+            sources: &sources,
+            coupled: &coupled,
+            costs,
+            mappings: &mappings,
+            phase: &phase,
+            best: Candidate {
+                choice: LayoutAssignment::default(),
+                cost: 0,
+            },
+        };
+        let mut evaluator = CostEvaluator::new(costs[0].work * scores);
+
+        let candidate = search
+            .run(
+                LayoutAssignment::default(),
+                &mut evaluator,
+                &mut SmallRng::seed_from_u64(0),
+            )
+            .unwrap();
+
+        assert_eq!(candidate.is_some(), completed);
     }
 
     #[test]

@@ -259,6 +259,52 @@ mod tests {
     use super::*;
     use crate::test_harness::program_planner;
 
+    // Cases: initial order, requested relation, requested fields, aligned order.
+    #[rstest]
+    #[case::projection(&[0, 1, 2], 1, &[2, 0], &[2, 0, 1])]
+    #[case::unrelated_owner(&[2, 0, 1], 2, &[1, 0], &[2, 0, 1])]
+    #[case::nonidentity_remainder(&[2, 1, 0], 1, &[2], &[2, 1, 0])]
+    #[case::empty_request(&[1, 2, 0], 1, &[], &[1, 2, 0])]
+    fn alignment_preserves_columns_missing_from_the_request(
+        #[case] initial: &[usize],
+        #[case] requested_relation: u64,
+        #[case] requested_fields: &[usize],
+        #[case] expected: &[usize],
+    ) {
+        let output = LayoutLocation::Input(1);
+        let target = LayoutTarget {
+            output,
+            part: LayoutPart::Value,
+        };
+        let sources: BTreeMap<_, _> = [1, 2]
+            .map(|relation| {
+                (
+                    LayoutLocation::Input(relation),
+                    Source::Input { relation, width: 3 },
+                )
+            })
+            .into_iter()
+            .collect();
+        let requests: Vec<_> = requested_fields
+            .iter()
+            .map(|&field| Column {
+                output: LayoutLocation::Input(requested_relation),
+                field,
+            })
+            .collect();
+        let mut choice = LayoutAssignment::default();
+        choice.layouts.insert(
+            output,
+            LayoutPermutation::try_new(Vec::new(), initial.to_vec()).unwrap(),
+        );
+
+        target
+            .align(&mut choice, &sources, &BTreeMap::new(), &requests)
+            .unwrap();
+
+        assert_eq!(choice.layout(output, (0, 3)).value(), expected);
+    }
+
     #[test]
     fn a_join_direction_is_only_a_dependency_of_its_own_conversion() {
         let plan = program_planner(
