@@ -304,17 +304,17 @@ impl PhaseSearch<'_, '_> {
     /// Normalizes the relevant unfrozen join directions for one contribution.
     /// Join ties retain their current direction.
     #[must_use]
-    fn evaluate(
+    fn normalize_join(
         &self,
         cost: usize,
         mut choice: LayoutAssignment,
         evaluator: &mut CostEvaluator,
     ) -> Option<LayoutAssignment> {
-        let objective = std::slice::from_ref(&self.costs[cost]);
-        let score = evaluator.score(objective, &choice)?;
         if let Some(join) = self.mappings[cost].join
             && !self.phase.frozen.contains(&Target::Join(join))
         {
+            let objective = std::slice::from_ref(&self.costs[cost]);
+            let score = evaluator.score(objective, &choice)?;
             flip_join(&mut choice, join);
             let flipped = evaluator.score(objective, &choice)?;
             if flipped >= score {
@@ -357,13 +357,15 @@ impl PhaseSearch<'_, '_> {
         }
         neighbors.sort_by_key(|&(score, _)| score);
         for (_, cost) in neighbors {
-            let Some(current) = self.evaluate(cost, choice.clone(), evaluator) else {
+            let Some(current) = self.normalize_join(cost, choice.clone(), evaluator) else {
                 return Ok(None);
             };
-            if self.observe(&current, evaluator).is_none() {
-                return Ok(None);
+            if current != *choice {
+                if self.observe(&current, evaluator).is_none() {
+                    return Ok(None);
+                }
+                *choice = current;
             }
-            *choice = current;
             let mut aligned = choice.clone();
             match visit.target {
                 VisitTarget::Join(location) => flip_join(&mut aligned, location),
@@ -383,7 +385,10 @@ impl PhaseSearch<'_, '_> {
                     }
                 }
             }
-            let Some(candidate) = self.evaluate(cost, aligned, evaluator) else {
+            if aligned == *choice {
+                continue;
+            }
+            let Some(candidate) = self.normalize_join(cost, aligned, evaluator) else {
                 return Ok(None);
             };
             if candidate != *choice {
@@ -757,18 +762,20 @@ mod tests {
 
     /// Exercises the final visit directly because the full search has a
     /// fixed budget rather than a caller-selected one.
-    // Cases: number of complete scores the budget permits, phase completed.
+    // Cases: alignment required, complete score budget, phase completed.
     #[rstest]
-    #[case::before_ordering(0, false)]
-    #[case::before_visit(1, false)]
-    #[case::before_observation(2, false)]
-    #[case::before_candidate_score(3, false)]
-    #[case::exact_budget(4, true)]
-    #[case::spare_budget(5, true)]
+    #[case::before_ordering(false, 0, false)]
+    #[case::identity_exact(false, 1, true)]
+    #[case::identity_spare(false, 2, true)]
+    #[case::before_alignment_observation(true, 1, false)]
+    #[case::alignment_exact(true, 2, true)]
     fn a_phase_finishes_only_when_its_final_visit_is_fully_scored(
+        #[case] align_required: bool,
         #[case] scores: usize,
         #[case] completed: bool,
     ) {
+        use crate::planner::arity_order::rewrite::LayoutPermutation;
+
         let plan = program_planner(
             ".decl Edge(a:int32,b:int32)\n.input Edge\n\
              .decl Out(a:int32,b:int32)\n.printsize Out\n\
@@ -800,6 +807,16 @@ mod tests {
                 }],
             ],
         };
+        let mut choice = LayoutAssignment::default();
+        if align_required {
+            choice.layouts.insert(
+                costs[0].output.layout().unwrap(),
+                LayoutPermutation::try_new(Vec::new(), vec![1, 0]).unwrap(),
+            );
+        }
+        let initial_cost = CostEvaluator::new(usize::MAX)
+            .score(costs, &choice)
+            .unwrap();
         let search = PhaseSearch {
             sources: &sources,
             coupled: &coupled,
@@ -807,17 +824,19 @@ mod tests {
             mappings: &mappings,
             phase: &phase,
             best: Candidate {
-                choice: LayoutAssignment::default(),
-                cost: 0,
+                choice: choice.clone(),
+                cost: initial_cost,
             },
         };
         let mut evaluator = CostEvaluator::new(costs[0].work * scores);
 
-        let candidate = search
-            .run(LayoutAssignment::default(), &mut evaluator)
-            .unwrap();
+        let candidate = search.run(choice, &mut evaluator).unwrap();
 
         assert_eq!(candidate.is_some(), completed);
+        if let Some(candidate) = candidate {
+            assert_eq!(candidate.cost, 0);
+            assert_eq!(candidate.choice, LayoutAssignment::default());
+        }
     }
 
     #[test]
