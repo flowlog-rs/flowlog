@@ -555,6 +555,37 @@ impl StratumPlanner {
     pub(crate) fn rule_planners(&self) -> &[RulePlanner] {
         &self.rule_planners
     }
+
+    #[must_use]
+    pub(super) fn rule_count(&self) -> usize {
+        self.rule_planners.len()
+    }
+
+    pub(super) fn non_recursive_static_transformations_mut(&mut self) -> &mut Vec<Transformation> {
+        &mut self.non_recursive_static_transformations
+    }
+
+    pub(super) fn non_recursive_non_static_transformations_mut(
+        &mut self,
+    ) -> &mut Vec<Transformation> {
+        &mut self.non_recursive_non_static_transformations
+    }
+
+    pub(super) fn recursive_transformations_mut(&mut self) -> &mut Vec<Transformation> {
+        &mut self.recursive_transformations
+    }
+
+    pub(super) fn relation_bindings_mut(&mut self) -> &mut BTreeMap<u64, RelationBinding> {
+        &mut self.relation_bindings
+    }
+
+    pub(super) fn recursion_enter_collections_mut(&mut self) -> &mut Vec<Arc<Collection>> {
+        &mut self.recursion_enter_collections
+    }
+
+    pub(super) fn recursion_feedback_collections_mut(&mut self) -> &mut Vec<Arc<Collection>> {
+        &mut self.recursion_feedback_collections
+    }
 }
 
 impl fmt::Display for StratumPlanner {
@@ -676,7 +707,7 @@ impl StratumPlanner {
     /// Builds the static collections that the non-static part reads, from
     /// the classified transformations, the relation bindings and the
     /// recursion's entering collections, all built before it.
-    fn build_non_static_enter_collections(&mut self) {
+    pub(super) fn build_non_static_enter_collections(&mut self) {
         let epoch_outputs: HashSet<u64> = self
             .non_recursive_non_static_transformations
             .iter()
