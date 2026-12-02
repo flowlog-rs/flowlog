@@ -3,6 +3,11 @@
 //! `rewrite` keeps expressions and collection metadata consistent when an
 //! operator's inputs, output columns, or join direction change.
 
+#[expect(
+    dead_code,
+    reason = "Later stack layers select and apply native layouts."
+)]
+mod layout_optimizer;
 mod layout_plan;
 #[expect(
     dead_code,
