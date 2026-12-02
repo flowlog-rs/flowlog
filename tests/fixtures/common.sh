@@ -248,20 +248,22 @@ print_summary() {
 compare_expected_outputs() {
     local test_dir="$1" output_dir="$2" use_sort="${3:-0}" skip_names="${4:-}"
 
-    # Physical layouts can change unordered output arrival order. Automatically
-    # sort compiler outputs unless the program declares order_by. Library mode
-    # retains its explicit use_sort setting; printsize transcripts stay strict.
-    local unordered_outputs=0
-    if ! grep -Eq 'order_by[[:space:]]*=' "$test_dir/program.dl"; then
-        unordered_outputs=1
-    fi
+    # Only explicitly ordered outputs pin row order. Other relations in the
+    # same fixture may change arrival order when physical layouts change.
+    local ordered_outputs
+    ordered_outputs=$(find "$test_dir" -name '*.dl' -exec sed -nE \
+        's/^[[:space:]]*\.output[[:space:]]+([A-Za-z_][A-Za-z0-9_.]*)[[:space:]]*\([^)]*order_by[[:space:]]*=.*/\1.csv/p' {} +)
 
     local all_match=1 diff_detail=""
-    local expected_file rel_name actual_file diff_out
+    local expected_file rel_name actual_file diff_out declared_file
     for expected_file in "$test_dir"/expected/*; do
         rel_name="$(basename "$expected_file")"
         [[ " $skip_names " == *" $rel_name "* ]] && continue
         actual_file="${output_dir}/${rel_name}"
+        declared_file="$rel_name"
+        if [[ -f "$test_dir/commands.txt" && "$rel_name" =~ ^(.*)_t[0-9]+\.csv$ ]]; then
+            declared_file="${BASH_REMATCH[1]}.csv"
+        fi
 
         if [[ ! -f "$actual_file" ]]; then
             all_match=0
@@ -269,7 +271,9 @@ compare_expected_outputs() {
             continue
         fi
 
-        if (( use_sort || unordered_outputs )) && [[ "$rel_name" != printsize ]]; then
+        if [[ "$rel_name" != printsize ]] && {
+            (( use_sort )) || ! grep -Fxq -- "$declared_file" <<< "$ordered_outputs"
+        }; then
             diff_out=$(diff \
                 --label "expected/${rel_name}" <(sort "$expected_file") \
                 --label "actual/${rel_name}"   <(sort "$actual_file") 2>&1) || true
