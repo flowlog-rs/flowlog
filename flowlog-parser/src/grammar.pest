@@ -555,8 +555,9 @@ disjunction_group = { paren_factor }
 //   .type Place   = City | Town    union (every member widens to it)
 //   .type Pair    = (a: T, b: U)   tuple (see `tuple_type`)
 //
-// A `.type` is global, and names only types declared before it. Subtypes
-// and unions are zero-cost: only the type-checker distinguishes them.
+// A `.type` is global, and names any other, wherever the two are written.
+// Subtypes and unions are zero-cost: only the type-checker distinguishes
+// them.
 
 // union_type comes first: type_ref would match a union's first member and
 // leave the `|` unparsed.
