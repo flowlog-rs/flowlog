@@ -1,6 +1,6 @@
 //! Random key/value restarts and two alignment sweeps per phase. Each visit
-//! applies neighbor requests from lowest to highest cost; recording retains
-//! the best whole-phase state rather than only the final alignment.
+//! applies neighbor requests from lowest to highest cost. Epoch selection
+//! considers only the state after the complete forward sweep of each phase.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -436,13 +436,17 @@ impl PhaseSearch<'_, '_> {
                 }
             }
         }
+        let Some(cost) = evaluator.score(&self.phase.costs, &choice) else {
+            return Ok(None);
+        };
         debug!(
             stratum = self.phase.stratum,
             recursive = self.phase.recursive,
-            selected_cost = self.best.cost,
-            "finished randomized layout sweeps"
+            selected_cost = cost,
+            intermediate_best_cost = self.best.cost,
+            "finished forward-final layout sweeps"
         );
-        Ok(Some(self.best))
+        Ok(Some(Candidate { choice, cost }))
     }
 }
 
@@ -597,15 +601,16 @@ mod tests {
         assert_eq!(choice, LayoutAssignment::default());
     }
 
-    /// A single visit exposes its final walk state and the intermediate best,
-    /// while the full optimizer returns only the retained best.
+    /// A conflicting visit isolates phase-result selection from later
+    /// alignment sweeps.
     #[test]
-    fn a_visit_applies_lower_cost_neighbors_first_and_retains_the_intermediate_best() {
+    fn a_phase_keeps_the_final_walk_even_when_an_intermediate_state_costs_less() {
         let plan = program_planner(
             ".decl R(a:int32,b:int32,c:int32)\n.input R\n\
              .decl P(a:int32,c:int32)\n.printsize P\n\
              .decl Q(c:int32,b:int32)\n.printsize Q\n\
-             P(a,c) :- R(a,_,c).\nQ(c,b) :- R(_,b,c).",
+             .decl S(a:int32,b:int32)\n.printsize S\n\
+             P(a,c) :- R(a,_,c).\nQ(c,b) :- R(_,b,c).\nS(a,b) :- R(a,b,_).",
         );
         let relation = compute_fp("r");
         let input = LayoutLocation::Input(relation);
@@ -619,7 +624,7 @@ mod tests {
                     && cost.output.arity() == (0, 2)
             })
             .collect();
-        assert_eq!(costs.len(), 2);
+        assert_eq!(costs.len(), 3);
         let sources: BTreeMap<_, _> = costs
             .iter()
             .flat_map(|cost| {
@@ -652,6 +657,10 @@ mod tests {
                     .unwrap()
             })
             .collect();
+        let zero = neighbor_scores
+            .iter()
+            .position(|&score| score == 0)
+            .unwrap();
         let low = neighbor_scores
             .iter()
             .position(|&score| score == 2)
@@ -675,7 +684,7 @@ mod tests {
         };
         let visit = Visit {
             target: VisitTarget::Layout(input),
-            neighbors: vec![high, low],
+            neighbors: vec![high, low, zero],
         };
 
         let completed = search
@@ -683,10 +692,15 @@ mod tests {
             .unwrap();
 
         assert_eq!(completed, Some(()));
-        assert_eq!(search.best.cost, 6);
-        assert_eq!(evaluator.score(&phase.costs, &choice), Some(6));
+        assert_eq!(search.best.cost, 8);
+        assert_eq!(evaluator.score(&phase.costs, &choice), Some(14));
         assert_eq!(search.best.choice.layout(input, (0, 3)).value(), [0, 2, 1]);
         assert_eq!(choice.layout(input, (0, 3)).value(), [2, 1, 0]);
+
+        let candidate = search.run(choice, &mut evaluator).unwrap().unwrap();
+
+        assert_eq!(candidate.choice.layout(input, (0, 3)).value(), [2, 1, 0]);
+        assert_eq!(candidate.cost, 14);
     }
 
     /// A single visit isolates the shared request from any later sweep that
@@ -783,16 +797,17 @@ mod tests {
         assert_eq!(search.best.choice.layout(output, (2, 2)), aligned);
     }
 
-    /// Exercises the final visit directly because the full search has a
+    /// Exercises phase completion directly because the full search has a
     /// fixed budget rather than a caller-selected one.
     // Cases: alignment required, complete score budget, phase completed.
     #[rstest]
     #[case::before_ordering(false, 0, false)]
-    #[case::identity_exact(false, 1, true)]
-    #[case::identity_spare(false, 2, true)]
+    #[case::before_identity_final_score(false, 1, false)]
+    #[case::identity_exact(false, 2, true)]
     #[case::before_alignment_observation(true, 1, false)]
-    #[case::alignment_exact(true, 2, true)]
-    fn a_phase_finishes_only_when_its_final_visit_is_fully_scored(
+    #[case::before_aligned_final_score(true, 2, false)]
+    #[case::alignment_exact(true, 3, true)]
+    fn a_phase_finishes_only_when_its_forward_state_is_fully_scored(
         #[case] align_required: bool,
         #[case] scores: usize,
         #[case] completed: bool,
