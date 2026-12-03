@@ -1,22 +1,25 @@
 //! The per-program table of named types.
 //!
 //! - [`TypeRegistry`]: interns every named type (primitives plus user
-//!   `.type` aliases, subtypes, unions, and tuples) under a [`TypeId`].
-//!   Subtype and union identity exists only here; downstream stages see
-//!   only root [`DataType`]s, so both are zero-cost compile-time phantom
-//!   types.
+//!   `.type` aliases, subtypes, unions, tuples, and algebraic data types)
+//!   under a [`TypeId`]. Subtype and union identity exists only here;
+//!   downstream stages see only root [`DataType`]s, so both are zero-cost
+//!   compile-time phantom types.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::iter;
+use std::sync::Arc;
 
 use flowlog_common::MAX_ROW_WIDTH;
 use flowlog_common::Span;
 
+use super::AdtType;
 use super::DataType;
 use super::data_type::PRIM_NAMES;
+use crate::declaration::AdtVariant;
 use crate::declaration::TypeDecl;
 use crate::declaration::TypeDeclKind;
 use crate::error::ParseError;
@@ -31,7 +34,8 @@ use crate::error::grammar_bug;
 pub(crate) struct TypeId(usize);
 
 /// One row in the registry: a distinct type identity (primitive,
-/// subtype, union, or tuple). Aliases add no row (see `by_name`).
+/// subtype, union, tuple, or algebraic data type). Aliases add no row
+/// (see `by_name`).
 #[derive(Debug, Clone)]
 struct TypeDef {
     name: String,
@@ -48,6 +52,13 @@ struct TypeDef {
 #[derive(Debug, Clone)]
 struct TupleDef {
     fields: Vec<TypeId>,
+}
+
+/// Where a variant was declared and the type it is a variant of.
+#[derive(Debug, Clone)]
+struct VariantDef {
+    adt: TypeId,
+    span: Span,
 }
 
 /// Interned table of every type the program can refer to.
@@ -74,6 +85,10 @@ pub(crate) struct TypeRegistry {
     /// replaced by the types that one holds, none listed twice, and none
     /// that refines another of them.
     unions: HashMap<TypeId, Vec<TypeId>>,
+    /// Each variant of every algebraic data type, by its name as written.
+    /// A variant constant names only its variant, so one name is one
+    /// variant across the whole program, as in Souffle.
+    variants: HashMap<String, VariantDef>,
 }
 
 impl TypeRegistry {
@@ -86,6 +101,7 @@ impl TypeRegistry {
             aliases: HashMap::new(),
             tuples: HashMap::new(),
             unions: HashMap::new(),
+            variants: HashMap::new(),
         };
         for (i, (prim, names)) in PRIM_NAMES.iter().enumerate() {
             reg.types.push(TypeDef {
@@ -110,7 +126,8 @@ impl TypeRegistry {
 
     /// The erased [`DataType`] this type lowers to: a primitive returns
     /// itself, a subtype its ancestor primitive, a union the primitive its
-    /// members share, a tuple its fixed-tuple shape.
+    /// members share, a tuple its fixed-tuple shape, an algebraic data
+    /// type itself.
     #[must_use]
     #[inline]
     pub(crate) fn root_primitive(&self, id: TypeId) -> DataType {
@@ -202,6 +219,7 @@ impl TypeRegistry {
             TypeDeclKind::Subtype(parent) => self.register_subtype(name, parent, span)?,
             TypeDeclKind::Tuple(fields) => self.register_tuple(name, fields, span)?,
             TypeDeclKind::Union(members) => self.register_union(name, members, span)?,
+            TypeDeclKind::Adt(variants) => self.register_adt(name, variants, span)?,
         };
         Ok(())
     }
@@ -248,6 +266,13 @@ impl TypeRegistry {
             });
         }
         let root = self.types[parent_id.0].root_primitive.clone();
+        if matches!(root, DataType::Adt(_)) {
+            return Err(ParseError::SubtypeOfAdt {
+                span,
+                name: name.to_string(),
+                parent: parent_name.to_string(),
+            });
+        }
         let id = TypeId(self.types.len());
         self.types.push(TypeDef {
             name: canonical.clone(),
@@ -276,6 +301,13 @@ impl TypeRegistry {
             let member_id = self.resolve_parent(name, member, span)?;
             if self.tuples.contains_key(&member_id) {
                 return Err(ParseError::UnionOfTuple {
+                    span,
+                    name: name.to_string(),
+                    member: member.clone(),
+                });
+            }
+            if matches!(self.types[member_id.0].root_primitive, DataType::Adt(_)) {
+                return Err(ParseError::UnionOfAdt {
                     span,
                     name: name.to_string(),
                     member: member.clone(),
@@ -325,6 +357,71 @@ impl TypeRegistry {
         let held = self.uncovered(&held);
         self.unions.insert(id, held);
         Ok(id)
+    }
+
+    /// Registers `.type X = A {} | B {} | ...`: `X` gets a fresh `TypeId`
+    /// that lowers to a [`DataType::Adt`] of its own, and each variant
+    /// becomes a name [`Self::variant_type`] resolves. `variants` holds
+    /// the variants in source order.
+    ///
+    /// Errors with [`ParseError::DuplicateVariant`] if a variant has the
+    /// name of one registered before it, of this type or another.
+    fn register_adt(
+        &mut self,
+        name: &str,
+        variants: &[AdtVariant],
+        span: Span,
+    ) -> Result<TypeId, ParseError> {
+        let canonical = self.reject_duplicate(name, span)?;
+        let id = TypeId(self.types.len());
+        for variant in variants {
+            if let Some(prior) = self.variants.get(&variant.name) {
+                return Err(ParseError::DuplicateVariant {
+                    span: variant.span,
+                    prior: prior.span,
+                    variant: variant.name.clone(),
+                });
+            }
+            let def = VariantDef {
+                adt: id,
+                span: variant.span,
+            };
+            self.variants.insert(variant.name.clone(), def);
+        }
+        let variant_names: Vec<String> = variants
+            .iter()
+            .map(|variant| variant.name.clone())
+            .collect();
+        self.types.push(TypeDef {
+            name: canonical.clone(),
+            parent: None,
+            // As written, where the row's own name is lowercased: this is
+            // the name the type is printed by.
+            root_primitive: DataType::Adt(Arc::new(AdtType::new(name.to_string(), variant_names))),
+            span,
+        });
+        self.by_name.insert(canonical, id);
+        Ok(id)
+    }
+
+    /// The name as written and the declaration of the first algebraic
+    /// data type registered; `None` when the program declares none.
+    #[must_use]
+    pub(crate) fn first_adt(&self) -> Option<(&str, Span)> {
+        self.types.iter().find_map(|def| {
+            let DataType::Adt(adt) = &def.root_primitive else {
+                return None;
+            };
+            Some((adt.name(), def.span))
+        })
+    }
+
+    /// The algebraic data type `variant` is a variant of; `None` when no
+    /// registered type declares a variant of that exact spelling.
+    #[must_use]
+    pub(crate) fn variant_type(&self, variant: &str) -> Option<DataType> {
+        let def = self.variants.get(variant)?;
+        Some(self.root_primitive(def.adt))
     }
 
     /// Registers a fixed tuple type `.type T = (f0: T0, ..., fk: Tk)`.
@@ -611,10 +708,17 @@ fn circular_type_decl(
 
 impl PartialEq for TypeRegistry {
     /// Structural equality on the type list: same length, each row
-    /// agreeing on name and parent, and each union on the types it holds.
-    /// Spans and cached erasures are identity-irrelevant.
+    /// agreeing on name and parent, each union on the types it holds, and
+    /// each variant on its type. Spans and cached erasures are
+    /// identity-irrelevant.
     fn eq(&self, other: &Self) -> bool {
-        self.unions == other.unions
+        let same_variants = self.variants.len() == other.variants.len()
+            && self.variants.iter().all(|(name, def)| {
+                let theirs = other.variants.get(name);
+                theirs.is_some_and(|theirs| theirs.adt == def.adt)
+            });
+        same_variants
+            && self.unions == other.unions
             && self.types.len() == other.types.len()
             && self
                 .types
@@ -1031,6 +1135,93 @@ mod tests {
         assert_err!(
             r.register_union("U", &["B".into(), tuple.into()], Span::DUMMY),
             ParseError::UnionOfTuple { name, member, .. } if name == "U" && member == tuple
+        );
+    }
+
+    /// The variants `names`, each at no source location.
+    fn variants(names: &[&str]) -> Vec<AdtVariant> {
+        let variant = |name: &&str| AdtVariant {
+            name: name.to_string(),
+            span: Span::DUMMY,
+        };
+        names.iter().map(variant).collect()
+    }
+
+    /// The type `Sign = Neg {} | Pos {}`, as a registry lowers it.
+    fn sign() -> DataType {
+        let variant_names = vec!["Neg".to_string(), "Pos".to_string()];
+        DataType::Adt(Arc::new(AdtType::new("Sign".to_string(), variant_names)))
+    }
+
+    /// The type is found by its name in any case, and keeps the spelling
+    /// it was declared with.
+    #[test]
+    fn an_adt_lowers_to_itself_under_its_name_as_written() {
+        let mut r = TypeRegistry::new();
+        let id = r
+            .register_adt("Sign", &variants(&["Neg", "Pos"]), Span::DUMMY)
+            .unwrap();
+        assert_eq!(r.lookup("sign"), Some(id));
+        assert_eq!(r.root_primitive(id), sign());
+    }
+
+    #[test]
+    fn each_variant_resolves_to_the_adt_that_declares_it() {
+        let mut r = TypeRegistry::new();
+        r.register_adt("Sign", &variants(&["Neg", "Pos"]), Span::DUMMY)
+            .unwrap();
+        assert_eq!(r.variant_type("Neg"), Some(sign()));
+        assert_eq!(r.variant_type("Pos"), Some(sign()));
+    }
+
+    /// A variant is spelled exactly as declared, unlike a type's name.
+    #[rstest]
+    #[case::undeclared("Zer")]
+    #[case::other_case("neg")]
+    #[case::the_types_name("Sign")]
+    fn a_name_no_adt_declares_is_no_variant(#[case] name: &str) {
+        let mut r = TypeRegistry::new();
+        r.register_adt("Sign", &variants(&["Neg", "Pos"]), Span::DUMMY)
+            .unwrap();
+        assert_eq!(r.variant_type(name), None);
+    }
+
+    // Cases: variants of a type registered after `Sign = Neg {} | Pos {}`,
+    // the variant that repeats.
+    #[rstest]
+    #[case::in_another_type(&["Even", "Pos"], "Pos")]
+    #[case::in_one_type(&["Even", "Even"], "Even")]
+    fn a_variant_declared_twice_is_rejected(#[case] later: &[&str], #[case] repeated: &str) {
+        let mut r = TypeRegistry::new();
+        r.register_adt("Sign", &variants(&["Neg", "Pos"]), Span::DUMMY)
+            .unwrap();
+        assert_err!(
+            r.register_adt("Parity", &variants(later), Span::DUMMY),
+            ParseError::DuplicateVariant { variant, .. } if variant == repeated
+        );
+    }
+
+    #[test]
+    fn a_subtype_of_an_adt_is_rejected() {
+        let mut r = TypeRegistry::new();
+        r.register_adt("Sign", &variants(&["Neg", "Pos"]), Span::DUMMY)
+            .unwrap();
+        assert_err!(
+            r.register_subtype("Strict", "Sign", Span::DUMMY),
+            ParseError::SubtypeOfAdt { name, parent, .. } if name == "Strict" && parent == "Sign"
+        );
+    }
+
+    #[test]
+    fn a_union_over_an_adt_is_rejected() {
+        let mut r = TypeRegistry::new();
+        r.register_adt("Sign", &variants(&["Neg", "Pos"]), Span::DUMMY)
+            .unwrap();
+        r.register_adt("Parity", &variants(&["Even", "Odd"]), Span::DUMMY)
+            .unwrap();
+        assert_err!(
+            r.register_union("U", &["Sign".into(), "Parity".into()], Span::DUMMY),
+            ParseError::UnionOfAdt { name, member, .. } if name == "U" && member == "Sign"
         );
     }
 

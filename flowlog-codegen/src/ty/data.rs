@@ -235,7 +235,8 @@ pub(crate) fn slot_type(
 ///
 /// # Panics
 ///
-/// Panics on an unpinned literal type; see `user_column_tokens`.
+/// Panics on an unpinned literal type or an algebraic data type; see
+/// `user_column_tokens`.
 pub(crate) fn internal_tuple_tokens(input_types: &[DataType], string_intern: bool) -> TokenStream {
     row_type_tokens(
         input_types
@@ -266,7 +267,8 @@ pub(crate) fn internal_kv_tokens(types: &KvTypes, string_intern: bool) -> TokenS
 ///
 /// # Panics
 ///
-/// Panics on an unpinned literal type; see `user_column_tokens`.
+/// Panics on an unpinned literal type or an algebraic data type; see
+/// `user_column_tokens`.
 pub fn user_tuple_tokens(input_types: &[DataType]) -> TokenStream {
     row_type_tokens(input_types.iter().map(user_column_tokens))
 }
@@ -276,8 +278,9 @@ pub fn user_tuple_tokens(input_types: &[DataType]) -> TokenStream {
 ///
 /// # Panics
 ///
-/// Panics on `IntLit` or `FloatLit`: the typechecker pins every literal
-/// before codegen.
+/// Panics on `IntLit`, `FloatLit`, or `VariantLit`: the typechecker pins
+/// every literal before codegen. Panics on an algebraic data type: the
+/// parser refuses a program that declares one.
 pub(crate) fn user_column_tokens(dt: &DataType) -> TokenStream {
     match dt {
         DataType::Int8 => quote! { i8 },
@@ -293,9 +296,13 @@ pub(crate) fn user_column_tokens(dt: &DataType) -> TokenStream {
         DataType::String => quote! { String },
         DataType::Bool => quote! { bool },
         DataType::FixedTuple(fields) => user_tuple_tokens(fields),
-        DataType::IntLit | DataType::FloatLit => {
+        DataType::IntLit | DataType::FloatLit | DataType::VariantLit => {
             unreachable!("unpinned literal type reached codegen; the typechecker pins all literals")
         }
+        DataType::Adt(adt) => unreachable!(
+            "algebraic data type `{}` reached codegen; the parser refuses a program that declares one",
+            adt.name()
+        ),
     }
 }
 
@@ -317,7 +324,8 @@ pub(crate) fn row_is_copy(types: &[DataType], string_intern: bool) -> bool {
 ///
 /// # Panics
 ///
-/// Panics on an unpinned literal type; see [`user_column_tokens`].
+/// Panics on an unpinned literal type or an algebraic data type; see
+/// [`user_column_tokens`].
 pub(crate) fn internal_column_tokens(dt: &DataType, string_intern: bool) -> TokenStream {
     match dt {
         DataType::Float32 => quote! { ::flowlog_runtime::ordered_float::OrderedFloat<f32> },
@@ -335,7 +343,9 @@ pub(crate) fn internal_column_tokens(dt: &DataType, string_intern: bool) -> Toke
         | DataType::UInt64
         | DataType::Bool
         | DataType::IntLit
-        | DataType::FloatLit => user_column_tokens(dt),
+        | DataType::FloatLit
+        | DataType::VariantLit
+        | DataType::Adt(_) => user_column_tokens(dt),
     }
 }
 

@@ -24,6 +24,7 @@ use self::scope::rewrite_rule;
 use crate::Item;
 use crate::declaration::CompDecl;
 use crate::declaration::InitDecl;
+use crate::declaration::TypeDeclKind;
 use crate::error::ParseError;
 
 // =============================================================================
@@ -119,6 +120,16 @@ fn expand_instance(
                 local_decls.insert(relation.name().to_string());
             }
             Item::Type(decl) => {
+                // A variant is named without its type, so each instance
+                // would declare the same variants again. Qualifying a
+                // variant by its instance, as Souffle's `$c.Variant()`
+                // does, is not built yet.
+                if matches!(decl.kind(), TypeDeclKind::Adt(_)) {
+                    return Err(ParseError::AdtInComponent {
+                        span: decl.span(),
+                        name: decl.name().to_string(),
+                    });
+                }
                 local_types.insert(decl.name().to_lowercase());
             }
             Item::Init(nested) => {
@@ -463,6 +474,37 @@ mod tests {
         let program = assembled(src).expect("assembles");
         let r = find_relation(&program, "c\u{b7}r");
         assert_eq!(r.data_type(), vec![DataType::String, DataType::Int32]);
+    }
+
+    /// Each instance would declare the type's variants again, and a
+    /// variant is named without its type.
+    #[test]
+    fn an_adt_declared_in_an_instantiated_component_is_rejected() {
+        let src = "
+            .comp C {
+              .type Sign = Neg {} | Pos {}
+              .decl R(s: Sign)
+              .output R
+            }
+            .init c = C
+        ";
+        assert_err!(
+            assembled(src),
+            ParseError::AdtInComponent { name, .. } if name == "Sign"
+        );
+    }
+
+    /// A component no `.init` names is not expanded, so its body declares
+    /// nothing, whatever it holds.
+    #[test]
+    fn an_adt_declared_in_a_component_never_instantiated_is_not_reached() {
+        let src = "
+            .comp C { .type Sign = Neg {} | Pos {} }
+            .decl R(x: number)
+            .output R
+        ";
+        let program = assembled(src).expect("assembles");
+        assert_eq!(program.type_registry.variant_type("Neg"), None);
     }
 
     /// A *bare* member type declared by a concrete subtype resolves in an

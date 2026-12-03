@@ -10,6 +10,8 @@
 //! - every variable of a negated atom or a comparison is bound (range
 //!   restriction);
 //! - only an EDB declares a mutability;
+//! - the program declares no algebraic data type, which later stages
+//!   cannot compile yet;
 //! - no two SQLite outputs of one database are named `X` and `_X`, and
 //!   none is named `_SymbolTable`.
 //!
@@ -50,6 +52,7 @@ pub(crate) fn validate(program: &Program) -> Result<(), ParseError> {
         check_body_vars_bound(rule, &body_bound)?;
     }
     check_mutability_on_edbs_only(program)?;
+    check_no_adts(program)?;
     check_sqlite_outputs_distinct(program)?;
     Ok(())
 }
@@ -228,6 +231,23 @@ fn check_mutability_on_edbs_only(program: &Program) -> Result<(), ParseError> {
     Ok(())
 }
 
+/// Rejects a program that declares an algebraic data type. A value of
+/// one reaches later stages through a column, and also without any: two
+/// tuples compared in a rule's body may each hold a variant constant. So
+/// the declaration is refused, not the uses.
+// TODO: remove with `ParseError::AdtUnsupported` once flowlog-codegen
+// emits a Rust enum for an algebraic data type and flowlog-runtime writes
+// one.
+fn check_no_adts(program: &Program) -> Result<(), ParseError> {
+    match program.type_registry.first_adt() {
+        Some((name, span)) => Err(ParseError::AdtUnsupported {
+            span,
+            name: name.to_string(),
+        }),
+        None => Ok(()),
+    }
+}
+
 /// Rejects SQLite outputs whose dictionary-layout table would replace
 /// another object: `X` and `_X` to one database, as `X` is stored in a table
 /// named `_X`, which `_X`'s view would replace; and `_SymbolTable`, stored
@@ -283,6 +303,31 @@ mod tests {
     /// Drive `validate` on the pruned program, the rung below this stage.
     fn validated(src: &str) -> Result<(), ParseError> {
         validate(&pruned(src).expect("earlier stages should accept"))
+    }
+
+    // --- Algebraic data types ---
+
+    /// A value of the type need not pass through a column to reach the
+    /// stages that cannot compile it, so the declaration alone is refused.
+    // Cases: the type of `R`'s column, `R`'s rule.
+    #[rstest]
+    #[case::held_by_a_column("Sign", "R($Pos()) :- K(_).")]
+    #[case::only_in_a_tuple_comparison("int32", "R(x) :- K(x), ($Pos(), x) != ($Neg(), x).")]
+    #[case::only_in_an_aggregate("int32", "R(c) :- K(_), c = count : { K(y), $Pos() != $Neg() }.")]
+    #[case::unused("int32", "R(x) :- K(x).")]
+    fn a_program_declaring_an_adt_is_rejected(#[case] column_type: &str, #[case] rule: &str) {
+        let src = format!(
+            ".type Sign = Neg {{}} | Pos {{}}\n\
+             .decl K(x: int32)\n\
+             .decl R(c: {column_type})\n\
+             .input K(IO=\"file\", filename=\"K.csv\", delimiter=\",\")\n\
+             .output R\n\
+             {rule}\n"
+        );
+        assert_err!(
+            validated(&src),
+            ParseError::AdtUnsupported { name, .. } if name == "Sign"
+        );
     }
 
     // --- Aggregate variables ---
