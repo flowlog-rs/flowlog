@@ -28,10 +28,10 @@ pub(crate) fn assemble(pipeline: &Pipeline) -> io::Result<String> {
     let declarations = &pipeline.skeleton.declarations;
     let rel_module = gen_public_rel_module(&pipeline.program);
     // Public, so that the host can name the type of a row's column.
-    let types_module = gen_adt_types(&pipeline.program).map(|types| {
+    let adt_module = gen_adt_types(&pipeline.program).map(|adts| {
         quote! {
-            pub mod types {
-                #types
+            pub mod adt {
+                #adts
             }
         }
     });
@@ -81,7 +81,7 @@ pub(crate) fn assemble(pipeline: &Pipeline) -> io::Result<String> {
         mod __flowlog_gen {
             #lib_imports
             #declarations
-            #types_module
+            #adt_module
             #rel_module
             #results_struct
             #udf_mod

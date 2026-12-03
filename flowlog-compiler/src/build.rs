@@ -39,7 +39,7 @@ impl Compiler {
             quote! {}
         };
         let adt_types = flowlog_codegen::gen_adt_types(&self.program);
-        let types_rs = adt_types.map(|types| {
+        let adt_rs = adt_types.map(|types| {
             flowlog_common::pretty_print(quote! {
                 // A type and its variants keep the names the program gives
                 // them.
@@ -65,7 +65,7 @@ impl Compiler {
         self.write_project(
             &main_rs,
             &relation_rs,
-            types_rs.as_deref(),
+            adt_rs.as_deref(),
             &cargo_toml,
             &cargo_config,
         )

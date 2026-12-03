@@ -24,7 +24,7 @@ use crate::io::relation::gen_relation_declaration;
 /// container of the inputs' loaders.
 ///
 /// The generated code names one thing from its parent module, and only
-/// when a declared relation holds an algebraic data type: `types`, the
+/// when a declared relation holds an algebraic data type: `adt`, the
 /// module of [`gen_adt_types`](crate::gen_adt_types). Each loader spells
 /// the time of its own scope, and interned facts use the runtime's string
 /// pool.
@@ -46,8 +46,8 @@ pub fn gen_relations(
     let declared: Vec<&Relation> = declared.collect();
     // Imported only where a declaration names it: the generated crate
     // denies an unused import.
-    let names_types = declared.iter().any(|relation| relation.holds_adt());
-    let types_import = names_types.then(|| quote! { use super::types; });
+    let names_adt = declared.iter().any(|relation| relation.holds_adt());
+    let adt_import = names_adt.then(|| quote! { use super::adt; });
     let declarations = declared
         .into_iter()
         .map(|relation| {
@@ -60,7 +60,7 @@ pub fn gen_relations(
         .collect::<Result<Vec<_>, _>>()?;
     let inputs = gen_inputs_container(program);
     Ok(quote! {
-        #types_import
+        #adt_import
         #(#declarations)*
         #inputs
     })

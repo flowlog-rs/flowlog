@@ -75,15 +75,15 @@ pub(super) fn gen_public_rel_module(program: &Program) -> TokenStream {
         quote! { pub type #ident = #tuple_ty; }
     });
 
-    // An alias names a column of an algebraic data type through `types`.
+    // An alias names a column of an algebraic data type through `adt`.
     // Only where one does: the import would otherwise be unused.
-    let names_types = collect_user_rels(program)
+    let names_adt = collect_user_rels(program)
         .into_iter()
         .any(Relation::holds_adt);
-    let types_import = names_types.then(|| quote! { use super::types; });
+    let adt_import = names_adt.then(|| quote! { use super::adt; });
     quote! {
         pub mod rel {
-            #types_import
+            #adt_import
             #(#aliases)*
         }
     }
@@ -282,7 +282,7 @@ mod tests {
     #[case(
         ".type Sign = Neg {} | Pos {}\n\
          .decl Signs(id: int32, s: Sign)\nSigns(1, $Pos()).\n.output Signs\n",
-        quote! { pub mod rel { use super::types; pub type Signs = (i32, types::Sign); } }
+        quote! { pub mod rel { use super::adt; pub type Signs = (i32, adt::Sign); } }
     )]
     #[case(
         ".decl Seed(id: int32)\n.input Seed\n\

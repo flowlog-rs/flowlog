@@ -20,8 +20,8 @@ use quote::quote;
 
 use crate::Codegen;
 use crate::CodegenError;
+use crate::adt::adt_type_tokens;
 use crate::io::relation::loaded_types;
-use crate::ty::adt::adt_type_tokens;
 
 /// `(key_types, value_types)`: a relation's shape in key++value form.
 pub(crate) type KvTypes = (Vec<DataType>, Vec<DataType>);
@@ -559,7 +559,7 @@ mod tests {
 
     /// The enum is its own internal and user type, alone and in a tuple.
     #[test]
-    fn an_adt_column_lowers_to_its_enum_in_the_types_module() {
+    fn an_adt_column_lowers_to_its_enum_in_the_adt_module() {
         let source = ".type Sign = Neg {} | Pos {}\n.type Tagged = (s: Sign, n: int32)\n\
                       .decl K(x: int32)\nK(1).\n\
                       .decl R(s: Sign, t: Tagged)\nR($Pos(), t) :- K(x), t = ($Neg(), x).\n\
@@ -568,7 +568,7 @@ mod tests {
         let relations = program.relations();
         let r = relations.iter().find(|relation| relation.name() == "r");
         let columns = r.expect("`R` is declared").data_type();
-        let expected = quote! { (types::Sign, (types::Sign, i32)) }.to_string();
+        let expected = quote! { (adt::Sign, (adt::Sign, i32)) }.to_string();
         assert_eq!(internal_tuple_tokens(&columns, true).to_string(), expected);
         assert_eq!(user_tuple_tokens(&columns).to_string(), expected);
     }

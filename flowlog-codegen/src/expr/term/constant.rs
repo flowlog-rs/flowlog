@@ -12,7 +12,7 @@ use quote::ToTokens;
 use quote::quote;
 
 use crate::CodegenError;
-use crate::ty::adt::adt_variant_tokens;
+use crate::adt::adt_variant_tokens;
 
 /// Returns the Rust expression for one constant, parsed from its spelling
 /// at its pinned type. A number carries its type's suffix, so it keeps its
@@ -20,7 +20,7 @@ use crate::ty::adt::adt_variant_tokens;
 /// in `i32`); a float is wrapped in `OrderedFloat`; a string is interned
 /// when `string_intern` is set.
 ///
-/// A variant constant is its type's enum value in the generated `types`
+/// A variant constant is its type's enum value in the generated `adt`
 /// module.
 ///
 /// Returns an internal error for an unpinned literal family, a tuple, or a
@@ -144,6 +144,6 @@ mod tests {
         let source = ".type Sign = Neg {} | Pos {}\n.decl R(s: Sign)\nR($Pos()).\n.output R\n";
         let sign = codegen(source).program.relations()[0].data_type().remove(0);
         let token = const_to_token(&Constant::new(sign, "Pos"), false).expect("typed");
-        assert_eq!(token.to_string(), quote! { types::Sign::Pos }.to_string());
+        assert_eq!(token.to_string(), quote! { adt::Sign::Pos }.to_string());
     }
 }

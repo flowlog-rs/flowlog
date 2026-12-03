@@ -1,12 +1,12 @@
 //! Algebraic data types as Rust enums.
 //!
-//! Each `.type` with variants becomes one enum of the generated `types`
+//! Each `.type` with variants becomes one enum of the generated `adt`
 //! module, the type and its variants named as the program names them, so
 //! that code outside the generated crate can name them too. The parser
 //! refuses a name Rust reserves, so every name is an identifier as it
 //! stands. [`gen_adt_types`] emits the module's items; [`adt_type_tokens`]
 //! and [`adt_variant_tokens`] name a type and one of its values from any
-//! module that has `types` in scope.
+//! module that has `adt` in scope.
 
 use flowlog_parser::AdtType;
 use flowlog_parser::Program;
@@ -15,8 +15,8 @@ use proc_macro2::TokenStream;
 use quote::format_ident;
 use quote::quote;
 
-/// Returns the items of the `types` module: one enum per algebraic data
-/// type `program` declares, in declaration order, each with its
+/// Returns the items of the generated `adt` module: one enum per algebraic
+/// data type `program` declares, in declaration order, each with its
 /// `::flowlog_runtime::adt::Adt` impl and a `Display` that prints a value
 /// as output writes it. `None` when the program declares none, so that no
 /// empty module is emitted.
@@ -72,18 +72,19 @@ fn gen_adt(adt: &AdtType) -> TokenStream {
     }
 }
 
-/// Returns the path of `adt`'s enum, from a module with `types` in scope.
+/// Returns the path of `adt`'s enum, from a module with the generated
+/// `adt` module in scope.
 pub(crate) fn adt_type_tokens(adt: &AdtType) -> TokenStream {
     let name = format_ident!("{}", adt.name());
-    quote! { types::#name }
+    quote! { adt::#name }
 }
 
 /// Returns the path of the value of `adt` whose variant is spelled
-/// `variant`, from a module with `types` in scope.
+/// `variant`, from a module with the generated `adt` module in scope.
 pub(crate) fn adt_variant_tokens(adt: &AdtType, variant: &str) -> TokenStream {
     let name = format_ident!("{}", adt.name());
     let variant = format_ident!("{variant}");
-    quote! { types::#name::#variant }
+    quote! { adt::#name::#variant }
 }
 
 // =============================================================================
@@ -152,16 +153,16 @@ mod tests {
     }
 
     #[test]
-    fn a_type_and_its_value_are_named_through_the_types_module() {
+    fn a_type_and_its_value_are_named_through_the_adt_module() {
         let program = program(".type Sign = Neg {} | Pos {}");
         let adt = program.adts()[0];
         assert_eq!(
             adt_type_tokens(adt).to_string(),
-            quote! { types::Sign }.to_string()
+            quote! { adt::Sign }.to_string()
         );
         assert_eq!(
             adt_variant_tokens(adt, "Pos").to_string(),
-            quote! { types::Sign::Pos }.to_string()
+            quote! { adt::Sign::Pos }.to_string()
         );
     }
 }

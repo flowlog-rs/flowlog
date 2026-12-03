@@ -64,7 +64,7 @@ pub(crate) fn gen_imports(config: &Config, program: &Program) -> TokenStream {
     });
 
     if !program.adts().is_empty() {
-        out.push(quote! { mod types; });
+        out.push(quote! { mod adt; });
     }
 
     if !program.udfs().is_empty() {
