@@ -221,16 +221,29 @@ tuple_field_types() {
     return 1
 }
 
-# Return 0 if `typename` names an algebraic data type
-# (`.type T = A {} | B {}`), which the engine declares as the enum `adt::T`.
-is_adt_type() {
+# If `typename` names an algebraic data type (`.type T = A {} | B {}`), echo
+# its name as declared, which the engine's enum `adt::T` takes, and return 0.
+# Otherwise return 1. As in `tuple_field_types`, the name matches in any case
+# and a bare `=` alias (`.type U = T`) is followed transitively.
+adt_type_name() {
     local dl_file="$1"
     local typename="$2"
-    local f
+    local f line
     while IFS= read -r f; do
         [[ -f "$f" ]] || continue
-        grep -qE "^[[:space:]]*\.type[[:space:]]+${typename}[[:space:]]*=[^(]*\{" "$f" 2>/dev/null \
-            && return 0
+        line=$(grep -iE "^[[:space:]]*\.type[[:space:]]+${typename}[[:space:]]*=" "$f" 2>/dev/null | head -1 || true)
+        [[ -n "$line" ]] || continue
+        if [[ "$line" == *'{'* ]]; then
+            echo "$line" | sed -E 's/^[[:space:]]*\.type[[:space:]]+([^[:space:]=]+).*$/\1/'
+            return 0
+        fi
+        [[ "$line" == *'('* ]] && return 1
+        # Bare alias RHS; follow it.
+        local rhs
+        rhs=$(echo "$line" | sed -E 's/^[^=]*=[[:space:]]*//; s/[[:space:]]+$//')
+        [[ -z "$rhs" ]] && return 1
+        adt_type_name "$dl_file" "$rhs"
+        return $?
     done < <(all_dl_files "$dl_file")
     return 1
 }
@@ -294,7 +307,7 @@ _row_ctor() {
 # fall back to `dl_to_rust_type`.
 dl_to_rust_type_deep() {
     local dl_file="$1" dltype="$2"
-    local field_types
+    local field_types adt_name
     if field_types=$(tuple_field_types "$dl_file" "$dltype") && [[ -n "$field_types" ]]; then
         local tys="" first=1 ft sub n=0
         for ft in $field_types; do
@@ -303,8 +316,8 @@ dl_to_rust_type_deep() {
             n=$((n + 1))
         done
         _row_ty "$n" "$tys"
-    elif is_adt_type "$dl_file" "$dltype"; then
-        printf 'prog::adt::%s' "$dltype"
+    elif adt_name=$(adt_type_name "$dl_file" "$dltype"); then
+        printf 'prog::adt::%s' "$adt_name"
     else
         dl_to_rust_type "$dltype"
     fi
@@ -321,7 +334,7 @@ parse_col_expr() {
     rust_ty=$(dl_to_rust_type_deep "$dl_file" "$dltype")
     if [[ "$rust_ty" == "String" ]]; then
         printf '%s.to_string()' "$cell"
-    elif is_adt_type "$dl_file" "$dltype"; then
+    elif [[ "$rust_ty" == prog::adt::* ]]; then
         printf '<%s as ::flowlog_runtime::adt::Adt>::from_variant(%s.strip_prefix(%s).expect("bad col")).expect("bad col")' \
             "$rust_ty" "$cell" "'\$'"
     else
