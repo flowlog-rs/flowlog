@@ -366,10 +366,10 @@ impl TypeRegistry {
     /// becomes a name [`Self::variant_type`] resolves. `variants` holds
     /// the variants in source order.
     ///
-    /// Errors with [`ParseError::ReservedAdtName`] if the type or a variant
-    /// is named after a Rust keyword or primitive type, and with
-    /// [`ParseError::DuplicateVariant`] if a variant has the name of one
-    /// registered before it, of this type or another.
+    /// Errors with [`ParseError::ReservedAdtName`] if the name of the type
+    /// or of a variant begins with `_` or is a Rust keyword's or primitive
+    /// type's, and with [`ParseError::DuplicateVariant`] if a variant has
+    /// the name of one registered before it, of this type or another.
     fn register_adt(
         &mut self,
         name: &str,
@@ -380,13 +380,18 @@ impl TypeRegistry {
         // with the variants' names, for code outside it to name. A keyword
         // cannot be such a name, and a primitive type's would change what
         // the code beside the enum means by the word. Another case of
-        // either is free: `Type`, `Str`.
+        // either is free: `Type`, `Str`. A name that begins with `_` is
+        // left to that code: serde's derive imports serde as `_serde`,
+        // which hides a type of that name inside the impls it writes.
         let variant_names = variants
             .iter()
             .map(|variant| (variant.name.as_str(), variant.span));
         let declared = iter::once((name, span)).chain(variant_names);
         for (declared_name, declared_at) in declared {
-            if !is_plain_rust_ident(declared_name) || is_rust_primitive_type(declared_name) {
+            if declared_name.starts_with('_')
+                || !is_plain_rust_ident(declared_name)
+                || is_rust_primitive_type(declared_name)
+            {
                 return Err(ParseError::ReservedAdtName {
                     span: declared_at,
                     name: declared_name.to_string(),
@@ -1250,7 +1255,8 @@ mod tests {
     #[case::capitalized_keyword("Self")]
     #[case::keyword_of_the_2024_edition("gen")]
     #[case::primitive_type("str")]
-    fn a_name_rust_reserves_names_no_type_and_no_variant(#[case] reserved: &str) {
+    #[case::leading_underscore("_serde")]
+    fn a_reserved_name_names_no_type_and_no_variant(#[case] reserved: &str) {
         let mut r = TypeRegistry::new();
         assert_err!(
             r.register_adt(reserved, &variants(&["Only"]), Span::DUMMY),
@@ -1263,13 +1269,14 @@ mod tests {
     }
 
     /// Only the exact word is reserved, and a word Rust reads as a keyword
-    /// in some positions alone is free.
+    /// in some positions alone is free, as is a `_` past the first letter.
     #[rstest]
     #[case::another_case_of_a_keyword("Type")]
     #[case::another_case_of_a_primitive("Str")]
     #[case::keyword_as_a_prefix("selfish")]
     #[case::contextual_keyword("union")]
-    fn a_name_rust_does_not_reserve_is_free(#[case] name: &str) {
+    #[case::underscore_past_the_first_letter("a_serde")]
+    fn a_name_close_to_a_reserved_one_is_free(#[case] name: &str) {
         with_variant(name).unwrap();
     }
 

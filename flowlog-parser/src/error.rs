@@ -1138,12 +1138,19 @@ impl Diagnostic for ParseError {
                     "a variant is named without its type, so no two types may share one".into(),
                 ]),
 
-            ParseError::ReservedAdtName { span, .. } => base
-                .with_labels(primary_only(*span))
-                .with_notes(vec![
-                    "the type becomes a Rust type of this name, and the word is a Rust keyword or built-in type".into(),
-                    "another case of the word is free, as `Type` is".into(),
-                ]),
+            ParseError::ReservedAdtName { span, name } => {
+                let notes: Vec<String> = if name.starts_with('_') {
+                    vec![
+                        "the generated code declares this name in Rust, and keeps the names that begin with `_` for itself".into(),
+                    ]
+                } else {
+                    vec![
+                        "the generated code declares this name in Rust, and the word is a Rust keyword or built-in type".into(),
+                        "another case of the word is free, as `Type` is".into(),
+                    ]
+                };
+                base.with_labels(primary_only(*span)).with_notes(notes)
+            }
 
             ParseError::SubtypeOfAdt { span, parent, .. } => base
                 .with_labels(primary_only(*span))
@@ -1870,6 +1877,32 @@ mod tests {
             "got: {out}"
         );
         assert!(!out.contains("min<T>"), "got: {out}");
+    }
+
+    /// The notes give the reason that reserves the name, not the other.
+    #[test]
+    fn reserved_adt_name_notes_say_why_the_name_is_reserved() {
+        let (sm, f) = make_sm_with(".type _serde = Only {}\n");
+        let underscore = render(
+            ParseError::ReservedAdtName {
+                span: Span::new(f, 6, 12),
+                name: "_serde".into(),
+            },
+            &sm,
+        );
+        assert!(underscore.contains("begin with `_`"), "got: {underscore}");
+        assert!(!underscore.contains("Rust keyword"), "got: {underscore}");
+
+        let (sm, f) = make_sm_with(".type type = Only {}\n");
+        let keyword = render(
+            ParseError::ReservedAdtName {
+                span: Span::new(f, 6, 10),
+                name: "type".into(),
+            },
+            &sm,
+        );
+        assert!(keyword.contains("Rust keyword"), "got: {keyword}");
+        assert!(!keyword.contains("begin with `_`"), "got: {keyword}");
     }
 
     #[test]
