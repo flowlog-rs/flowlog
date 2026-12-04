@@ -1,16 +1,20 @@
 //! Subtype enforcement and `as()` validation. The primitive check works in
 //! [`DataType`]s, so `UserId <: number` and `ProductId <: number` are
 //! indistinguishable to it; this pass catches the subtype mismatches it
-//! misses, then strips every `Factor::Cast` so downstream stages see none.
+//! misses.
 //!
 //! It rejects, following Souffle 2.x:
 //!
 //! - a variable bound at two sibling subtypes,
 //! - a head column narrowed (parent to subtype) without an `as()`, and
 //! - an `as()` between types of different primitive roots.
+//!
+//! Function names read `<verb>_<node>`, with the verbs of the primitive
+//! pass ([`crate::pipeline::typecheck::primitive`]): **bind**, **infer**
+//! and **check**.
 
 use std::collections::HashMap;
-use std::mem;
+use std::collections::HashSet;
 
 use flowlog_common::Span;
 
@@ -19,73 +23,53 @@ use crate::Arithmetic;
 use crate::Atom;
 use crate::AtomArg;
 use crate::ComparisonExpr;
-use crate::Constant;
 use crate::DataType;
 use crate::Factor;
 use crate::FlowLogRule;
 use crate::HeadArg;
 use crate::ParseError;
 use crate::Predicate;
-use crate::Program;
 use crate::TypeId;
-use crate::TypeRegistry;
 use crate::Variable;
 use crate::error::grammar_bug;
+use crate::pipeline::typecheck::env::SubtypeEnv;
 
-type DeclIds = HashMap<String, Vec<TypeId>>;
+/// Variable -> (the scalar types it may be, the span of the site that gave
+/// it them). The types are those every binding site seen so far allows; a
+/// union's column allows each type the union holds.
+type Bindings = HashMap<Variable, (Vec<TypeId>, Span)>;
 
-/// Variable -> (inferred TypeId, first-seen span). The TypeId is the
-/// meet of all binding-site types seen so far.
-type Bindings = HashMap<Variable, (TypeId, Span)>;
-
-/// Checks the program's subtype rules and lowers every `as()` cast.
-pub(crate) fn check_and_lower(program: &mut Program) -> Result<(), ParseError> {
-    let decls: DeclIds = program
-        .relations()
-        .iter()
-        .map(|r| (r.name().to_string(), r.attribute_declared_ids()))
-        .collect();
-
-    let (registry, rules) = program.registry_and_rules_mut();
-    for rule in rules.iter_mut() {
-        check_and_lower_rule(rule, registry, &decls)?;
-    }
-    Ok(())
+/// Checks the subtype rules of every rule in `rules`.
+pub(super) fn check(rules: &[FlowLogRule], env: &SubtypeEnv) -> Result<(), ParseError> {
+    rules.iter().try_for_each(|rule| check_rule(rule, env))
 }
 
-/// Checks one rule's subtype rules and lowers its `as()` casts.
-fn check_and_lower_rule(
-    rule: &mut FlowLogRule,
-    reg: &TypeRegistry,
-    decls: &DeclIds,
-) -> Result<(), ParseError> {
+/// Checks one rule's subtype rules.
+fn check_rule(rule: &FlowLogRule, env: &SubtypeEnv) -> Result<(), ParseError> {
     let mut bindings: Bindings = HashMap::new();
 
     // Bind via positive atoms first, aggregate bodies included, then the
     // variables assignments define, so out-of-order body predicates can
     // resolve their variables.
-    bind_positive_atoms(rule.rhs(), decls, reg, &mut bindings)?;
-    bind_assigned_vars(rule, decls, reg, &mut bindings)?;
-    bind_aggregate_vars(rule.rhs(), reg, &mut bindings)?;
-    check_predicates(rule.rhs(), decls, reg, &mut bindings)?;
-    check_head(rule, decls, reg, &bindings)?;
-    lower_rule(rule);
-    Ok(())
+    bind_positive_atoms(rule.rhs(), env, &mut bindings)?;
+    bind_assigned_vars(rule, env, &mut bindings)?;
+    bind_aggregate_vars(rule.rhs(), env, &mut bindings)?;
+    check_predicates(rule.rhs(), env, &bindings)?;
+    check_head(rule, env, &bindings)
 }
 
 /// Binds the variables of every positive atom in `predicates`, those in
 /// aggregate bodies included.
 fn bind_positive_atoms(
     predicates: &[Predicate],
-    decls: &DeclIds,
-    reg: &TypeRegistry,
+    env: &SubtypeEnv,
     bindings: &mut Bindings,
 ) -> Result<(), ParseError> {
     for predicate in predicates {
         match predicate {
-            Predicate::PositiveAtom(atom) => check_atom(atom, decls, reg, bindings, |_| true)?,
+            Predicate::PositiveAtom(atom) => bind_atom(atom, env, bindings)?,
             Predicate::Aggregate(aggregate) => {
-                bind_positive_atoms(aggregate.body(), decls, reg, bindings)?;
+                bind_positive_atoms(aggregate.body(), env, bindings)?;
             }
             Predicate::NegativeAtom(_) | Predicate::Compare(_) => {}
         }
@@ -98,14 +82,13 @@ fn bind_positive_atoms(
 /// [`bind_positive_atoms`] binds an atom's variables.
 fn bind_assigned_vars(
     rule: &FlowLogRule,
-    decls: &DeclIds,
-    reg: &TypeRegistry,
+    env: &SubtypeEnv,
     bindings: &mut Bindings,
 ) -> Result<(), ParseError> {
     let assigned = rule.assigned_vars();
     for predicate in rule.rhs() {
         if let Predicate::NegativeAtom(atom) = predicate {
-            check_atom(atom, decls, reg, bindings, |v| assigned.contains(v))?;
+            bind_negated_atom(atom, &assigned, env, bindings)?;
         }
     }
     Ok(())
@@ -117,14 +100,14 @@ fn bind_assigned_vars(
 /// aggregates are bound first, since a target may read their variables.
 fn bind_aggregate_vars(
     predicates: &[Predicate],
-    reg: &TypeRegistry,
+    env: &SubtypeEnv,
     bindings: &mut Bindings,
 ) -> Result<(), ParseError> {
     for predicate in predicates {
         let Predicate::Aggregate(aggregate) = predicate else {
             continue;
         };
-        bind_aggregate_vars(aggregate.body(), reg, bindings)?;
+        bind_aggregate_vars(aggregate.body(), env, bindings)?;
         let keeps_identity = match aggregate.operator() {
             AggregationOperator::Min | AggregationOperator::Max => true,
             AggregationOperator::Count | AggregationOperator::Sum | AggregationOperator::Mean => {
@@ -134,9 +117,9 @@ fn bind_aggregate_vars(
         if keeps_identity
             && let Some(var) = aggregate.var()
             && let Some(target) = aggregate.target()
-            && let Some(id) = single_var_type(target, reg, bindings)?
+            && let Some(held) = infer_expr(target, env, bindings)?
         {
-            bindings.insert(var.clone(), (id, aggregate.span()));
+            bindings.insert(var.clone(), (held, aggregate.span()));
         }
     }
     Ok(())
@@ -145,155 +128,288 @@ fn bind_aggregate_vars(
 /// Checks every non-binding predicate in `predicates`, aggregates included.
 fn check_predicates(
     predicates: &[Predicate],
-    decls: &DeclIds,
-    reg: &TypeRegistry,
-    bindings: &mut Bindings,
+    env: &SubtypeEnv,
+    bindings: &Bindings,
 ) -> Result<(), ParseError> {
     for predicate in predicates {
         match predicate {
             Predicate::PositiveAtom(_) => {}
-            Predicate::NegativeAtom(atom) => {
-                check_atom(atom, decls, reg, bindings, |_| false)?;
-            }
-            Predicate::Compare(cmp) => {
-                check_arith_casts(cmp.left(), reg, bindings)?;
-                check_arith_casts(cmp.right(), reg, bindings)?;
-                check_comparison(cmp, reg, bindings)?;
+            Predicate::NegativeAtom(atom) => check_atom(atom, env, bindings)?,
+            Predicate::Compare(comparison) => {
+                check_expr_casts(comparison.left(), env, bindings)?;
+                check_expr_casts(comparison.right(), env, bindings)?;
+                check_comparison(comparison, env, bindings)?;
             }
             Predicate::Aggregate(aggregate) => {
                 if let Some(target) = aggregate.target() {
-                    check_arith_casts(target, reg, bindings)?;
+                    check_expr_casts(target, env, bindings)?;
                 }
-                check_predicates(aggregate.body(), decls, reg, bindings)?;
+                check_predicates(aggregate.body(), env, bindings)?;
             }
         }
     }
     Ok(())
 }
 
-/// Refines each variable in `atom` to the meet of its binding-site types,
-/// rejecting sibling mismatches. A variable `binds` accepts gets a new
-/// binding on first sight: every one for a positive atom, and for a
-/// negative atom one an assignment defines ([`bind_assigned_vars`]). Any
-/// other is only checked if already bound.
-fn check_atom(
-    atom: &Atom,
-    decls: &DeclIds,
-    reg: &TypeRegistry,
-    bindings: &mut Bindings,
-    binds: impl Fn(&Variable) -> bool,
-) -> Result<(), ParseError> {
-    let col_ids = decls
-        .get(atom.name())
-        .ok_or_else(|| grammar_bug(format!("subtype pass: atom `{}` not declared", atom.name())))?;
-    for (i, arg) in atom.arguments().iter().enumerate() {
-        let col_id = col_ids
-            .get(i)
-            .copied()
-            .ok_or_else(|| grammar_bug("subtype pass: atom arity mismatch"))?;
-        let AtomArg::Var(v) = arg else { continue };
-        let bind = binds(v);
-        match bindings.get(v).copied() {
-            None if bind => {
-                bindings.insert(v.clone(), (col_id, atom.span()));
-            }
-            None => {}
-            Some((existing_id, existing_span)) => {
-                let Some(meet) = reg.meet(existing_id, col_id) else {
-                    return Err(ParseError::SubtypeMismatch {
-                        var: v.clone(),
-                        first_ty: reg.name_of(existing_id).to_string(),
-                        first_span: existing_span,
-                        later_ty: reg.name_of(col_id).to_string(),
-                        later_span: atom.span(),
-                    });
-                };
-                if bind && meet != existing_id {
-                    bindings.insert(v.clone(), (meet, existing_span));
-                }
-            }
+// =============================================================================
+// Atoms
+// =============================================================================
+
+/// Binds the variables of a positive atom: each takes the types its column
+/// allows on first sight, and afterwards those of them it may already be.
+fn bind_atom(atom: &Atom, env: &SubtypeEnv, bindings: &mut Bindings) -> Result<(), ParseError> {
+    let typed_args = atom.arguments().iter().zip(declared_columns(atom, env)?);
+    for (arg, &col_id) in typed_args {
+        if let AtomArg::Var(var) = arg {
+            bind_var(var, col_id, atom.span(), env, bindings)?;
         }
     }
     Ok(())
 }
+
+/// Binds the variables of a negative atom that `assigned` holds, as
+/// [`bind_atom`] binds a positive atom's: no positive atom gives such a
+/// variable a type. Any other variable is only checked, as [`check_atom`]
+/// checks it.
+fn bind_negated_atom(
+    atom: &Atom,
+    assigned: &HashSet<&Variable>,
+    env: &SubtypeEnv,
+    bindings: &mut Bindings,
+) -> Result<(), ParseError> {
+    let typed_args = atom.arguments().iter().zip(declared_columns(atom, env)?);
+    for (arg, &col_id) in typed_args {
+        let AtomArg::Var(var) = arg else {
+            continue;
+        };
+        if assigned.contains(var) {
+            bind_var(var, col_id, atom.span(), env, bindings)?;
+        } else {
+            check_var(var, col_id, atom.span(), env, bindings)?;
+        }
+    }
+    Ok(())
+}
+
+/// Checks the variables of a negative atom, which binds nothing: one
+/// already bound must fit its column ([`check_var`]), and an unbound one
+/// is left for the range-restriction pass.
+fn check_atom(atom: &Atom, env: &SubtypeEnv, bindings: &Bindings) -> Result<(), ParseError> {
+    let typed_args = atom.arguments().iter().zip(declared_columns(atom, env)?);
+    for (arg, &col_id) in typed_args {
+        if let AtomArg::Var(var) = arg {
+            check_var(var, col_id, atom.span(), env, bindings)?;
+        }
+    }
+    Ok(())
+}
+
+/// The declared column types of `atom`'s relation, one per argument. An
+/// internal error if the relation is undeclared or its arity differs, both
+/// of which the primitive pass rules out.
+fn declared_columns<'a>(atom: &Atom, env: &'a SubtypeEnv) -> Result<&'a [TypeId], ParseError> {
+    let col_ids = env
+        .decls
+        .get(atom.name())
+        .ok_or_else(|| grammar_bug(format!("subtype pass: atom `{}` not declared", atom.name())))?;
+    if atom.arity() != col_ids.len() {
+        return Err(grammar_bug(format!(
+            "subtype pass: atom `{}` has {} arguments, its relation {} columns",
+            atom.name(),
+            atom.arity(),
+            col_ids.len()
+        )));
+    }
+    Ok(col_ids)
+}
+
+/// Binds `var` to the types `col_id` allows, the type of a column it fills
+/// at `span`, or, if it is bound already, to those of them it may already
+/// be ([`meet_var`]).
+fn bind_var(
+    var: &Variable,
+    col_id: TypeId,
+    span: Span,
+    env: &SubtypeEnv,
+    bindings: &mut Bindings,
+) -> Result<(), ParseError> {
+    match bindings.get_mut(var) {
+        Some((bound, bound_span)) => {
+            let met = meet_var(var, (bound.as_slice(), *bound_span), col_id, span, env)?;
+            // The span follows the types: the site that narrows them is
+            // where the variable took them, for a later mismatch to name.
+            if met != *bound {
+                *bound = met;
+                *bound_span = span;
+            }
+        }
+        None => {
+            bindings.insert(var.clone(), (env.registry.held(col_id), span));
+        }
+    }
+    Ok(())
+}
+
+/// Checks that `var`, if bound, may also be a `col_id`, the type of a
+/// column it fills at `span` ([`meet_var`]).
+fn check_var(
+    var: &Variable,
+    col_id: TypeId,
+    span: Span,
+    env: &SubtypeEnv,
+    bindings: &Bindings,
+) -> Result<(), ParseError> {
+    match bindings.get(var) {
+        Some((bound, bound_span)) => {
+            meet_var(var, (bound, *bound_span), col_id, span, env).map(drop)
+        }
+        None => Ok(()),
+    }
+}
+
+/// Returns the meet of the types `var` is bound at and `col_id`, the type
+/// of a column it fills at `span`: the scalar types both allow.
+///
+/// # Errors
+///
+/// Returns [`ParseError::SubtypeMismatch`] when they allow none in common.
+fn meet_var(
+    var: &Variable,
+    (bound, bound_span): (&[TypeId], Span),
+    col_id: TypeId,
+    span: Span,
+    env: &SubtypeEnv,
+) -> Result<Vec<TypeId>, ParseError> {
+    let reg = env.registry;
+    let met = reg.meet(bound, &reg.held(col_id));
+    if met.is_empty() {
+        return Err(ParseError::SubtypeMismatch {
+            var: var.clone(),
+            first_ty: reg.name_of_held(bound),
+            first_span: bound_span,
+            later_ty: reg.name_of(col_id).to_string(),
+            later_span: span,
+        });
+    }
+    Ok(met)
+}
+
+// =============================================================================
+// Head
+// =============================================================================
 
 /// Checks that each head argument's type widens into its declared column:
 /// narrowing (parent to subtype) needs an explicit `as()`, and every `as()`
 /// cast is validated.
-fn check_head(
-    rule: &FlowLogRule,
-    decls: &DeclIds,
-    reg: &TypeRegistry,
-    bindings: &Bindings,
-) -> Result<(), ParseError> {
+fn check_head(rule: &FlowLogRule, env: &SubtypeEnv, bindings: &Bindings) -> Result<(), ParseError> {
+    let reg = env.registry;
     let head = rule.head();
     let rel_name = head.name();
-    let rel_display = head.raw_name().to_string();
-    let col_ids = decls.get(rel_name).ok_or_else(|| {
+    let col_ids = env.decls.get(rel_name).ok_or_else(|| {
         grammar_bug(format!(
             "subtype pass: head relation `{rel_name}` not declared"
         ))
     })?;
-    for (col, (arg, &expected_id)) in head.head_arguments().iter().zip(col_ids.iter()).enumerate() {
-        match arg {
-            HeadArg::Var(v) => {
-                if let Some(&(found_id, _)) = bindings.get(v)
-                    && !reg.is_widening(found_id, expected_id)
-                {
-                    return Err(ParseError::HeadSubtypeMismatch {
-                        span: head.span(),
-                        rel: rel_display,
-                        col,
-                        expected: reg.name_of(expected_id).to_string(),
-                        found: reg.name_of(found_id).to_string(),
-                    });
-                }
-            }
-            HeadArg::Arith(a) => {
-                // Widening rule only applies when a single value flows
-                // through. Multi-factor arithmetic drops subtype identity.
-                // Tuple constructs descend field-wise (see `check_head_widen`).
-                if let Some((found_id, expected_field)) =
-                    check_head_widen(a, expected_id, reg, bindings)?
-                {
-                    return Err(ParseError::HeadSubtypeMismatch {
-                        span: head.span(),
-                        rel: rel_display,
-                        col,
-                        expected: reg.name_of(expected_field).to_string(),
-                        found: reg.name_of(found_id).to_string(),
-                    });
-                }
-                check_arith_casts(a, reg, bindings)?;
-            }
+    let typed_args = head.head_arguments().iter().zip(col_ids.iter()).enumerate();
+    for (col, (arg, &expected_id)) in typed_args {
+        let mismatch = match arg {
+            HeadArg::Var(var) => bindings
+                .get(var)
+                .filter(|(found, _)| !widens(found, expected_id, env))
+                .map(|(found, _)| (found.clone(), expected_id)),
+            // Widening rule only applies when a single value flows
+            // through. Multi-factor arithmetic drops subtype identity.
+            // Tuple constructs descend field-wise (see `head_mismatch`).
+            HeadArg::Arith(expr) => head_mismatch(expr, expected_id, env, bindings)?,
+        };
+        if let Some((found, expected_id)) = mismatch {
+            return Err(ParseError::HeadSubtypeMismatch {
+                span: head.span(),
+                rel: head.raw_name().to_string(),
+                col,
+                expected: reg.name_of(expected_id).to_string(),
+                found: reg.name_of_held(&found),
+            });
+        }
+        if let HeadArg::Arith(expr) = arg {
+            check_expr_casts(expr, env, bindings)?;
         }
     }
     Ok(())
 }
 
-/// If `a` is a single-factor expression that carries a determinate
-/// type identity (a bound variable, or an `as()` cast), returns its TypeId.
-/// Multi-factor arithmetic and unbound vars return `None`: arithmetic drops
-/// subtype identity, and the primitive pass already validated the underlying
-/// types.
-fn single_var_type(
-    a: &Arithmetic,
-    reg: &TypeRegistry,
+/// Returns the `(found, expected)` types of the first value of the head
+/// argument `expr` that does not widen into `expected_id`, its declared
+/// column or field type; `None` if every value widens. A tuple construct
+/// flowing into a tuple column descends field-wise, so nominal field
+/// identities (which the erased primitive pass collapses to bare roots) are
+/// still validated.
+fn head_mismatch(
+    expr: &Arithmetic,
+    expected_id: TypeId,
+    env: &SubtypeEnv,
     bindings: &Bindings,
-) -> Result<Option<TypeId>, ParseError> {
-    if !a.rest().is_empty() {
+) -> Result<Option<(Vec<TypeId>, TypeId)>, ParseError> {
+    if let Some(fields) = expr.as_tuple()
+        && let Some(field_ids) = env.registry.tuple_field_ids(expected_id)
+    {
+        let typed_fields = fields.iter().zip(field_ids);
+        for (field, &field_id) in typed_fields {
+            if let Some(mismatch) = head_mismatch(field, field_id, env, bindings)? {
+                return Ok(Some(mismatch));
+            }
+        }
         return Ok(None);
     }
-    Ok(match a.init() {
-        Factor::Var(v) => bindings.get(v).map(|&(id, _)| id),
-        Factor::Cast(c) => Some(c.target()?.id()),
+    if let Some(found) = infer_expr(expr, env, bindings)?
+        && !widens(&found, expected_id, env)
+    {
+        return Ok(Some((found, expected_id)));
+    }
+    Ok(None)
+}
+
+/// Returns `true` if a value of any type of `held`, the scalar types it
+/// may be, widens into `expected_id`.
+#[must_use]
+fn widens(held: &[TypeId], expected_id: TypeId, env: &SubtypeEnv) -> bool {
+    held.iter()
+        .all(|&id| env.registry.is_widening(id, expected_id))
+}
+
+// =============================================================================
+// Expressions
+// =============================================================================
+
+/// Infers the scalar types `expr` may be when it is a single factor that
+/// carries a type identity: a bound variable, an `as()` cast, or a field of
+/// a tuple. `None` for multi-factor arithmetic and unbound variables:
+/// arithmetic drops subtype identity, and the primitive pass already
+/// validated the underlying types.
+fn infer_expr(
+    expr: &Arithmetic,
+    env: &SubtypeEnv,
+    bindings: &Bindings,
+) -> Result<Option<Vec<TypeId>>, ParseError> {
+    if !expr.rest().is_empty() {
+        return Ok(None);
+    }
+    let reg = env.registry;
+    Ok(match expr.init() {
+        Factor::Var(var) => bindings.get(var).map(|(held, _)| held.clone()),
+        Factor::Cast(cast) => Some(reg.held(cast.target()?.id())),
         // A projection carries the declared identity of the indexed field:
-        // resolve the base tuple's type, then read its field's `TypeId`.
-        Factor::TupleProj { tuple, index } => single_var_type(tuple, reg, bindings)?
-            .and_then(|rec_id| reg.tuple_field_ids(rec_id))
-            .and_then(|field_ids| field_ids.get(*index).copied()),
+        // resolve the base tuple's type, which is no union and so the one
+        // type the tuple may be, then read its field's `TypeId`.
+        Factor::TupleProj { tuple, index } => match infer_expr(tuple, env, bindings)?.as_deref() {
+            Some([tuple_id]) => reg
+                .tuple_field_ids(*tuple_id)
+                .and_then(|field_ids| field_ids.get(*index))
+                .map(|&field_id| reg.held(field_id)),
+            Some(_) | None => None,
+        },
         // A tuple construct has no single identity (validated field-wise by
-        // `check_head_widen`); constants/arithmetic/calls carry none either.
+        // `head_mismatch`); constants/arithmetic/calls carry none either.
         Factor::Const(_)
         | Factor::FnCall(_)
         | Factor::Builtin(_)
@@ -304,124 +420,102 @@ fn single_var_type(
     })
 }
 
-/// Recursively checks that the value produced by head-arg `a` widens into the
-/// declared column/field type `expected_id`. A tuple construct flowing into a
-/// tuple column descends field-wise, so nominal field identities (which the
-/// erased primitive pass collapses to bare roots) are still validated.
-/// Returns the `(found, expected)` pair on the first mismatch, `None` if
-/// every value widens.
-fn check_head_widen(
-    a: &Arithmetic,
-    expected_id: TypeId,
-    reg: &TypeRegistry,
-    bindings: &Bindings,
-) -> Result<Option<(TypeId, TypeId)>, ParseError> {
-    if let Some(fields) = a.as_tuple()
-        && let Some(field_ids) = reg.tuple_field_ids(expected_id)
-    {
-        for (fa, &fid) in fields.iter().zip(field_ids) {
-            if let Some(mismatch) = check_head_widen(fa, fid, reg, bindings)? {
-                return Ok(Some(mismatch));
-            }
-        }
-        return Ok(None);
-    }
-    if let Some(found_id) = single_var_type(a, reg, bindings)?
-        && !reg.is_widening(found_id, expected_id)
-    {
-        return Ok(Some((found_id, expected_id)));
-    }
-    Ok(None)
-}
-
-/// Checks that comparison operands with determinate type identity have a
-/// meet. Skipped when either side is a constant, arithmetic expression, or
+/// Checks that the operands of `comparison`, when both carry a type
+/// identity, may hold one value: some type one may be widens to one the
+/// other may be.
+/// Skipped when either side is a constant, arithmetic expression, or
 /// UDF/builtin call (no subtype identity flows through those).
 fn check_comparison(
-    cmp: &ComparisonExpr,
-    reg: &TypeRegistry,
+    comparison: &ComparisonExpr,
+    env: &SubtypeEnv,
     bindings: &Bindings,
 ) -> Result<(), ParseError> {
-    let (Some(l), Some(r)) = (
-        single_var_type(cmp.left(), reg, bindings)?,
-        single_var_type(cmp.right(), reg, bindings)?,
+    let (Some(left), Some(right)) = (
+        infer_expr(comparison.left(), env, bindings)?,
+        infer_expr(comparison.right(), env, bindings)?,
     ) else {
         return Ok(());
     };
-    if reg.meet(l, r).is_none() {
+    let reg = env.registry;
+    if reg.meet(&left, &right).is_empty() {
         return Err(ParseError::ComparisonSubtypeMismatch {
-            span: cmp.span(),
-            left_ty: reg.name_of(l).to_string(),
-            right_ty: reg.name_of(r).to_string(),
+            span: comparison.span(),
+            left_ty: reg.name_of_held(&left),
+            right_ty: reg.name_of_held(&right),
         });
     }
     Ok(())
 }
 
-/// Validates every `as()` cast inside an arithmetic expression.
-fn check_arith_casts(
-    a: &Arithmetic,
-    reg: &TypeRegistry,
+/// Validates every `as()` cast inside an expression.
+fn check_expr_casts(
+    expr: &Arithmetic,
+    env: &SubtypeEnv,
     bindings: &Bindings,
 ) -> Result<(), ParseError> {
-    for f in a.factors() {
-        check_factor_casts(f, reg, bindings)?;
+    for factor in expr.factors() {
+        check_factor_casts(factor, env, bindings)?;
     }
     Ok(())
 }
 
 /// Validates every `as()` cast inside a factor.
 fn check_factor_casts(
-    f: &Factor,
-    reg: &TypeRegistry,
+    factor: &Factor,
+    env: &SubtypeEnv,
     bindings: &Bindings,
 ) -> Result<(), ParseError> {
-    match f {
+    match factor {
         Factor::Var(_) | Factor::Const(_) | Factor::Placeholder => Ok(()),
-        Factor::FnCall(fc) => fc
+        Factor::FnCall(call) => call
             .args()
             .iter()
-            .try_for_each(|a| check_arith_casts(a, reg, bindings)),
-        Factor::Builtin(bc) => bc
+            .try_for_each(|arg| check_expr_casts(arg, env, bindings)),
+        Factor::Builtin(call) => call
             .args()
             .iter()
-            .try_for_each(|a| check_arith_casts(a, reg, bindings)),
-        Factor::Cast(c) => {
-            if let Some(inner) = inner_factor_primitive_root(c.inner(), reg, bindings)?
-                && &inner != c.target()?.root()
+            .try_for_each(|arg| check_expr_casts(arg, env, bindings)),
+        Factor::Cast(cast) => {
+            if let Some(inner) = factor_primitive_root(cast.inner(), env, bindings)?
+                && &inner != cast.target()?.root()
             {
                 return Err(ParseError::IllegalCast {
-                    span: c.span(),
+                    span: cast.span(),
                     from: inner.to_string(),
-                    to: c.target_type().to_string(),
+                    to: cast.target_type().to_string(),
                 });
             }
             // Recurse for nested casts: `as(as(x, A), B)`.
-            check_factor_casts(c.inner(), reg, bindings)
+            check_factor_casts(cast.inner(), env, bindings)
         }
-        Factor::Group(a) => check_arith_casts(a, reg, bindings),
+        Factor::Group(expr) => check_expr_casts(expr, env, bindings),
         Factor::Tuple(fields) => fields
             .iter()
-            .try_for_each(|a| check_arith_casts(a, reg, bindings)),
-        Factor::TupleProj { tuple, .. } => check_arith_casts(tuple, reg, bindings),
-        Factor::Aggregate(agg) => Err(grammar_bug(format!(
-            "aggregate `{agg}` was not hoisted out of its expression"
+            .try_for_each(|field| check_expr_casts(field, env, bindings)),
+        Factor::TupleProj { tuple, .. } => check_expr_casts(tuple, env, bindings),
+        Factor::Aggregate(aggregate) => Err(grammar_bug(format!(
+            "aggregate `{aggregate}` was not hoisted out of its expression"
         ))),
     }
 }
 
-/// Best-effort primitive root of `f` for the same-root check. `None`
-/// for cases we can't resolve locally (UDF return, constant); the
-/// primitive pass has already validated those, so they are skipped.
-fn inner_factor_primitive_root(
-    f: &Factor,
-    reg: &TypeRegistry,
+/// The primitive root of `factor` where it can be read off: a bound
+/// variable's, or a cast's target's. `None` for anything else (a UDF's
+/// return, a constant, a computed value), which the primitive pass has
+/// already validated.
+fn factor_primitive_root(
+    factor: &Factor,
+    env: &SubtypeEnv,
     bindings: &Bindings,
 ) -> Result<Option<DataType>, ParseError> {
-    Ok(match f {
-        Factor::Var(v) => bindings.get(v).map(|&(id, _)| reg.root_primitive(id)),
+    Ok(match factor {
+        // Every type a variable may be has one primitive root.
+        Factor::Var(var) => bindings
+            .get(var)
+            .and_then(|(held, _)| held.first())
+            .map(|&id| env.registry.root_primitive(id)),
         Factor::Const(_) | Factor::FnCall(_) | Factor::Builtin(_) => None,
-        Factor::Cast(c) => Some(c.target()?.root().clone()),
+        Factor::Cast(cast) => Some(cast.target()?.root().clone()),
         // A grouped expression drops subtype identity, like multi-factor
         // arithmetic; the primitive pass already validated its contents.
         // Tuples / projections likewise carry no single primitive root here.
@@ -434,86 +528,14 @@ fn inner_factor_primitive_root(
 }
 
 // =============================================================================
-// Cast lowering: strip every `Factor::Cast(c)` after the subtype
-// check has approved it. Downstream stages never see a cast.
+// Tests
 // =============================================================================
-
-fn lower_rule(rule: &mut FlowLogRule) {
-    lower_predicates(rule.rhs_mut());
-    for arg in rule.head_mut().head_arguments_mut() {
-        match arg {
-            HeadArg::Var(_) => {}
-            HeadArg::Arith(a) => lower_arith(a),
-        }
-    }
-}
-
-fn lower_predicates(predicates: &mut [Predicate]) {
-    for pred in predicates {
-        match pred {
-            Predicate::PositiveAtom(_) | Predicate::NegativeAtom(_) => {}
-            Predicate::Compare(cmp) => {
-                lower_arith(cmp.left_mut());
-                lower_arith(cmp.right_mut());
-            }
-            Predicate::Aggregate(aggregate) => {
-                if let Some(target) = aggregate.target_mut() {
-                    lower_arith(target);
-                }
-                lower_predicates(aggregate.body_mut());
-            }
-        }
-    }
-}
-
-fn lower_arith(a: &mut Arithmetic) {
-    for f in a.factors_mut() {
-        lower_factor(f);
-    }
-}
-
-fn lower_factor(f: &mut Factor) {
-    match f {
-        Factor::Var(_) | Factor::Const(_) => {}
-        Factor::FnCall(fc) => {
-            for a in fc.args_mut() {
-                lower_arith(a);
-            }
-        }
-        Factor::Builtin(bc) => {
-            for a in bc.args_mut() {
-                lower_arith(a);
-            }
-        }
-        Factor::Group(a) => lower_arith(a),
-        Factor::Tuple(fields) => {
-            for a in fields {
-                lower_arith(a);
-            }
-        }
-        Factor::TupleProj { tuple, .. } => lower_arith(tuple),
-        // Rule construction hoisted every aggregate into a binding and
-        // named every placeholder.
-        Factor::Placeholder | Factor::Aggregate(_) => {}
-        // Drop the cast (`as(as(x, A), B)` collapses to `x`) and re-lower the
-        // inner factor, so nested casts unwrap through the recursion.
-        Factor::Cast(c) => {
-            let inner = mem::replace(
-                c.inner_mut(),
-                Factor::Const(Constant::new(DataType::IntLit, "0")),
-            );
-            *f = inner;
-            lower_factor(f);
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {
+    use flowlog_common::Span;
     use rstest::rstest;
 
-    use crate::Factor;
-    use crate::HeadArg;
     use crate::ParseError;
     use crate::assert_err;
     use crate::test_harness::checked;
@@ -571,22 +593,20 @@ mod tests {
     /// Head narrowing without `as()` is rejected, and parentheses around the
     /// variable must not bypass the check (`OnlyUsers((x))` is the same
     /// pass-through as `OnlyUsers(x)`; the parser collapses the group).
-    #[test]
-    fn head_narrowing_without_cast_rejected_even_parenthesized() {
-        for head in ["OnlyUsers(x)", "OnlyUsers((x))"] {
-            let src = format!(
-                ".type UserId <: number\n\
-                 .decl Plain(x: number)\n\
-                 .decl OnlyUsers(u: UserId)\n\
-                 .input Plain(IO=\"file\", filename=\"Plain.csv\", delimiter=\",\")\n\
-                 .output OnlyUsers\n\
-                 {head} :- Plain(x).\n"
-            );
-            assert!(
-                checked(&src).is_err(),
-                "implicit narrowing must be rejected for {head}"
-            );
-        }
+    // Cases: rule head.
+    #[rstest]
+    #[case("OnlyUsers(x)")]
+    #[case("OnlyUsers((x))")]
+    fn head_narrowing_without_cast_rejected_even_parenthesized(#[case] head: &str) {
+        let src = format!(
+            ".type UserId <: number\n\
+             .decl Plain(x: number)\n\
+             .decl OnlyUsers(u: UserId)\n\
+             .input Plain(IO=\"file\", filename=\"Plain.csv\", delimiter=\",\")\n\
+             .output OnlyUsers\n\
+             {head} :- Plain(x).\n"
+        );
+        assert_err!(checked(&src), ParseError::HeadSubtypeMismatch { .. });
     }
 
     /// `as()` between two sibling subtypes of the same primitive is allowed:
@@ -633,29 +653,6 @@ mod tests {
     #[case::a_chain_of_casts("OnlyUsers(a) :- Plain(x), p = as(as((x,), Narrow), Wide), p = (a,).")]
     fn a_field_of_a_cast_tuple_keeps_the_casts_check(#[case] rule: &str) {
         assert_err!(checked(&users_from(rule)), ParseError::IllegalCast { .. });
-    }
-
-    /// After typechecking, every `Factor::Cast` has been lowered to its inner
-    /// factor. Downstream stages never see a cast wrapper.
-    #[test]
-    fn cast_is_lowered_after_typecheck() {
-        let src = "\
-            .type UserId <: number\n\
-            .decl Plain(x: number)\n\
-            .decl OnlyUsers(u: UserId)\n\
-            .input Plain(IO=\"file\", filename=\"Plain.csv\", delimiter=\",\")\n\
-            .output OnlyUsers\n\
-            OnlyUsers(as(x, UserId)) :- Plain(x).\n";
-        let program = checked(src).expect("typecheck must succeed");
-        let rule = &program.rules()[0];
-        for arg in rule.head().head_arguments() {
-            if let HeadArg::Arith(a) = arg {
-                assert!(
-                    !matches!(a.init(), Factor::Cast(_)),
-                    "cast should have been lowered after typecheck"
-                );
-            }
-        }
     }
 
     /// Aggregates a user-id column into an order-id column.
@@ -733,6 +730,214 @@ mod tests {
                 "Out(x) :- Plain(x), t = x + 1, !Banned(t), !Retired(t).",
             )),
             ParseError::SubtypeMismatch { var, .. } if var == "t"
+        );
+    }
+
+    /// A rule with `body` over relations of `U = A | B` and `V = A | C`,
+    /// which share `A` alone, and of `A` and `B`.
+    fn overlapping_unions_with(body: &str) -> String {
+        format!(
+            ".type A <: number\n\
+             .type B <: number\n\
+             .type C <: number\n\
+             .type U = A | B\n\
+             .type V = A | C\n\
+             .decl LeftU(x: U)\n.input LeftU\n\
+             .decl RightV(x: V)\n.input RightV\n\
+             .decl ExactA(x: A)\n.input ExactA\n\
+             .decl ExactB(x: B)\n.input ExactB\n\
+             .decl Out(x: A)\n.output Out\n\
+             Out(x) :- {body}.\n"
+        )
+    }
+
+    /// A variable joined at `U` and `V` is an `A`, the one type both hold,
+    /// in whatever order its atoms stand and whether or not one of them
+    /// says so: it fills the `A` head column without an `as()`.
+    // Cases: body.
+    #[rstest]
+    #[case("LeftU(x), RightV(x)")]
+    #[case("RightV(x), LeftU(x)")]
+    #[case("LeftU(x), RightV(x), ExactA(x)")]
+    #[case("LeftU(x), ExactA(x), RightV(x)")]
+    #[case("ExactA(x), RightV(x), LeftU(x)")]
+    #[case("x = min y : ExactA(y), c = count : { LeftU(x), RightV(x) }, c > 0")]
+    fn a_variable_at_overlapping_unions_is_the_type_they_share(#[case] body: &str) {
+        checked(&overlapping_unions_with(body)).expect("`x` is an `A`");
+    }
+
+    /// `B` is in `U` alone, so no value is in `U`, `V` and `B`, wherever
+    /// the atom of `B` stands.
+    // Cases: body.
+    #[rstest]
+    #[case("LeftU(x), RightV(x), ExactB(x)")]
+    #[case("LeftU(x), ExactB(x), RightV(x)")]
+    #[case("ExactB(x), RightV(x), LeftU(x)")]
+    fn a_variable_at_overlapping_unions_cannot_be_what_one_holds_alone(#[case] body: &str) {
+        assert_err!(
+            checked(&overlapping_unions_with(body)),
+            ParseError::SubtypeMismatch { var, .. } if var == "x"
+        );
+    }
+
+    /// `head :- body.` over relations of `U = A | B | D` and
+    /// `V = A | C | D`, which share `A` and `D`, and of `A` and `C`; `OutA`
+    /// takes an `A` and `OutU` a `U`.
+    fn unions_sharing_two_with(head: &str, body: &str) -> String {
+        format!(
+            ".type A <: number\n\
+             .type B <: number\n\
+             .type C <: number\n\
+             .type D <: number\n\
+             .type U = A | B | D\n\
+             .type V = A | C | D\n\
+             .decl LeftU(x: U)\n.input LeftU\n\
+             .decl RightV(x: V)\n.input RightV\n\
+             .decl ExactA(x: A)\n.input ExactA\n\
+             .decl ExactC(x: C)\n.input ExactC\n\
+             .decl OutA(x: A)\n.output OutA\n\
+             .decl OutU(x: U)\n.output OutU\n\
+             {head} :- {body}.\n"
+        )
+    }
+
+    /// A variable joined at two unions that share two types may be either,
+    /// so it fills a column of a union that holds both, and one of `A` once
+    /// an atom of `A` narrows it, wherever that atom stands.
+    // Cases: head, body.
+    #[rstest]
+    #[case("OutU(x)", "LeftU(x), RightV(x)")]
+    #[case("OutA(x)", "LeftU(x), RightV(x), ExactA(x)")]
+    #[case("OutA(x)", "ExactA(x), LeftU(x), RightV(x)")]
+    fn a_variable_at_unions_sharing_two_types_may_be_either(
+        #[case] head: &str,
+        #[case] body: &str,
+    ) {
+        checked(&unions_sharing_two_with(head, body)).expect("`x` is an `A` or a `D`");
+    }
+
+    /// A variable that may be an `A` or a `D` fills no column of `A` alone,
+    /// and the error names both.
+    #[test]
+    fn a_variable_of_two_types_fills_no_column_of_one() {
+        assert_err!(
+            checked(&unions_sharing_two_with("OutA(x)", "LeftU(x), RightV(x)")),
+            ParseError::HeadSubtypeMismatch { expected, found, .. }
+                if expected == "a" && found == "a | d"
+        );
+    }
+
+    /// `C` is in `V` alone, so a variable joined at `U` and `V` is no `C`,
+    /// and the error names the types the two left it.
+    #[test]
+    fn a_variable_at_unions_cannot_be_a_type_only_one_holds() {
+        assert_err!(
+            checked(&unions_sharing_two_with("OutU(x)", "LeftU(x), RightV(x), ExactC(x)")),
+            ParseError::SubtypeMismatch { first_ty, later_ty, .. }
+                if first_ty == "a | d" && later_ty == "c"
+        );
+    }
+
+    /// Two operands compare when some type both may be exists, as for one
+    /// of `U` and one of `V`.
+    #[test]
+    fn operands_at_unions_compare_through_a_type_both_may_be() {
+        checked(&unions_sharing_two_with(
+            "OutU(x)",
+            "LeftU(x), RightV(y), x = y",
+        ))
+        .expect("`x` and `y` may both be an `A` or a `D`");
+    }
+
+    /// Operands that share no type do not compare, and the error names
+    /// what each may be: the union it is bound at, or the types two unions
+    /// leave it.
+    // Cases: body, the left operand's types, the right operand's.
+    #[rstest]
+    #[case("LeftU(x), ExactC(y), x = y", "u", "c")]
+    #[case("LeftU(x), RightV(x), ExactC(y), x = y", "a | d", "c")]
+    fn operands_at_unions_that_share_no_type_do_not_compare(
+        #[case] body: &str,
+        #[case] left: &str,
+        #[case] right: &str,
+    ) {
+        assert_err!(
+            checked(&unions_sharing_two_with("OutU(x)", body)),
+            ParseError::ComparisonSubtypeMismatch { left_ty, right_ty, .. }
+                if left_ty == left && right_ty == right
+        );
+    }
+
+    /// `rule` over `Visits`, of tuples whose first field is of the union
+    /// `Place = City | Town`.
+    fn visits_with(rule: &str) -> String {
+        format!(
+            ".type City <: symbol\n\
+             .type Town <: symbol\n\
+             .type Place = City | Town\n\
+             .type Visit = (place: Place, n: number)\n\
+             .decl In(c: City)\n.input In\n\
+             .decl Visits(v: Visit)\n\
+             .decl OutPlace(p: Place)\n.output OutPlace\n\
+             .decl OutCity(c: City)\n.output OutCity\n\
+             Visits((c, 1)) :- In(c).\n\
+             {rule}\n"
+        )
+    }
+
+    /// A field of a union type, taken out of its tuple, may be any type the
+    /// union holds: it fills a column of the union, and one of a member
+    /// only under an `as()`.
+    #[test]
+    fn a_tuple_field_of_a_union_type_may_be_any_member() {
+        checked(&visits_with("OutPlace(p) :- Visits(v), v = (p, _)."))
+            .expect("a `Place` fills a `Place` column");
+        assert_err!(
+            checked(&visits_with("OutCity(p) :- Visits(v), v = (p, _).")),
+            ParseError::HeadSubtypeMismatch { expected, found, .. }
+                if expected == "city" && found == "place"
+        );
+        checked(&visits_with(
+            "OutCity(as(p, City)) :- Visits(v), v = (p, _).",
+        ))
+        .expect("the cast narrows the field");
+    }
+
+    /// A union may list a type beside one it refines; the refinement adds
+    /// nothing, so `U = A | B | C`, with `B <: A`, joins `V = A | D` at `A`.
+    #[test]
+    fn a_union_member_that_refines_another_does_not_split_the_join() {
+        let src = ".type A <: number\n\
+             .type B <: A\n\
+             .type C <: number\n\
+             .type D <: number\n\
+             .type U = A | B | C\n\
+             .type V = A | D\n\
+             .decl LeftU(x: U)\n.input LeftU\n\
+             .decl RightV(x: V)\n.input RightV\n\
+             .decl Out(x: A)\n.output Out\n\
+             Out(x) :- LeftU(x), RightV(x).\n";
+        checked(src).expect("`x` is an `A`");
+    }
+
+    /// A mismatch names the atom that narrowed the variable to the type it
+    /// reports, not the first atom the variable stands in.
+    #[test]
+    fn a_mismatch_names_the_atom_that_gave_the_type() {
+        let src = banned_from("Out(x) :- Plain(x), Banned(x), Retired(x).");
+        let Err(ParseError::SubtypeMismatch {
+            first_ty,
+            first_span,
+            later_span,
+            ..
+        }) = checked(&src)
+        else {
+            panic!("`x` is no `UserId` and `ProductId`");
+        };
+        let text = |span: Span| &src[span.start() as usize..span.end() as usize];
+        assert_eq!(
+            (first_ty.as_str(), text(first_span), text(later_span)),
+            ("userid", "Banned(x)", "Retired(x)")
         );
     }
 }

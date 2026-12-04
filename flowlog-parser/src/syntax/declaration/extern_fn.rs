@@ -8,6 +8,7 @@ use educe::Educe;
 use flowlog_common::Span;
 
 use super::Attribute;
+use crate::Lexeme;
 use crate::Node;
 use crate::Rule;
 use crate::error::ParseError;
@@ -63,13 +64,25 @@ impl ExternFn {
         self.params.len()
     }
 
-    /// Parse an `extern_fn` node. `registry` only supplies the primitive
-    /// [`TypeId`](crate::types::TypeId) for each parameter: extern-fn params
-    /// are always primitives (the grammar uses `data_type`, not `type_ref`).
-    pub(crate) fn from_parsed_rule(
-        node: Node,
-        registry: &TypeRegistry,
-    ) -> Result<Self, ParseError> {
+    /// Looks up each parameter's type.
+    pub(crate) fn resolve(&mut self, registry: &TypeRegistry) -> Result<(), ParseError> {
+        for param in &mut self.params {
+            // The grammar admits only a built-in type here and every
+            // registry is seeded with them all, so a name it cannot
+            // resolve is not the user's mistake.
+            param.resolve(registry).map_err(|_| {
+                grammar_bug(format!(
+                    "extern fn param type `{}` is not a seeded primitive",
+                    param.type_name()
+                ))
+            })?;
+        }
+        Ok(())
+    }
+}
+
+impl Lexeme for ExternFn {
+    fn from_parsed_rule(node: Node) -> Result<Self, ParseError> {
         debug_assert_eq!(node.rule(), Rule::extern_fn);
         let span = node.span();
         let mut children = node.children();
@@ -83,7 +96,7 @@ impl ExternFn {
             match child.rule() {
                 Rule::extern_fn_params => {
                     for param in child.children() {
-                        params.push(parse_param(param, registry)?);
+                        params.push(parse_param(param)?);
                     }
                 }
                 Rule::data_type => {
@@ -118,21 +131,14 @@ impl fmt::Display for ExternFn {
     }
 }
 
-/// Parse a single `extern_fn_param` node (`name: type`) into an [`Attribute`].
-fn parse_param(node: Node, registry: &TypeRegistry) -> Result<Attribute, ParseError> {
+/// Reads the unresolved column an `extern_fn_param` node (`name: type`)
+/// declares.
+fn parse_param(node: Node) -> Result<Attribute, ParseError> {
     let mut parts = node.children();
-    let name = parts.next_any("name")?.text().to_string();
-    let data_type = parts
-        .next_any("type")?
-        .text()
-        .parse::<DataType>()
-        .map_err(|e| grammar_bug(format!("invalid type in extern fn param: {e}")))?;
-    let declared_id = registry.primitive_id(data_type.clone()).ok_or_else(|| {
-        grammar_bug(format!(
-            "extern fn param type `{data_type}` is not a seeded primitive"
-        ))
-    })?;
-    Ok(Attribute::new(name, data_type, declared_id, None))
+    let name = parts.next_any("name")?;
+    let ty = parts.next_any("type")?;
+    let type_name = ty.text().trim().to_string();
+    Ok(Attribute::new(name.text(), type_name, ty.span(), None))
 }
 
 #[cfg(test)]
@@ -156,12 +162,10 @@ mod tests {
     }
 
     fn ext(src: &str) -> ExternFn {
-        let registry = TypeRegistry::new();
-        ExternFn::from_parsed_rule(
-            Node::new(parse_pair(Rule::extern_fn, src), FileId::new(0)),
-            &registry,
-        )
-        .expect("extern_fn parses")
+        let node = Node::new(parse_pair(Rule::extern_fn, src), FileId::new(0));
+        let mut ext: ExternFn = node.lower().expect("extern_fn parses");
+        ext.resolve(&TypeRegistry::new()).expect("built-in types");
+        ext
     }
 
     #[test]

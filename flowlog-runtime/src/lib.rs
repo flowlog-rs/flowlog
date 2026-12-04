@@ -20,6 +20,7 @@
 //!
 //! | Module | Purpose |
 //! |--------|---------|
+//! | [`adt`] | Columns of an algebraic data type |
 //! | [`diff`] | Update weights and their arithmetic |
 //! | [`io`] | Reading relations into the engine, and the helpers around it |
 //! | [`error`] | Runtime I/O and profiling registration errors |
@@ -35,6 +36,7 @@
 //! used internally by the generated code; you should not need to
 //! reference them directly.
 
+pub mod adt;
 #[cfg(feature = "cli")]
 mod args;
 pub mod arith;

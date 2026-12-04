@@ -1,4 +1,6 @@
-//! Relation declaration types for FlowLog Datalog programs.
+//! Relation declarations: a [`Relation`] is read from a `.decl`, then its
+//! attribute types resolve and its directives are applied. [`Mutability`]
+//! is the keyword a `.decl` may carry.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -12,7 +14,7 @@ use super::Attribute;
 use super::InputSource;
 use super::Lattice;
 use super::OutputSink;
-use super::attribute::split_attribute_decl;
+use crate::Lexeme;
 use crate::Node;
 use crate::Rule;
 use crate::error::ParseError;
@@ -82,6 +84,10 @@ impl fmt::Display for Mutability {
 // =============================================================================
 
 /// A relation schema with input/output annotations.
+///
+/// A relation read from a `.decl` starts with unresolved attributes and no
+/// directive applied; every relation of a [`Program`](crate::Program) is
+/// resolved.
 #[derive(Debug, Clone, Educe)]
 #[educe(PartialEq, Eq)]
 pub struct Relation {
@@ -112,6 +118,11 @@ pub struct Relation {
     /// The mutability the `.decl` names, or `None` when it names none.
     mutability: Option<Mutability>,
 
+    /// Where the `.decl` says `overridable`, which only a component body
+    /// admits, or `None` when it does not say it.
+    #[educe(PartialEq(ignore))]
+    overridable: Option<Span>,
+
     /// The positions of the choice domain's columns, ascending, or `None`
     /// when the `.decl` declares no choice domain.
     choice_domain: Option<Vec<usize>>,
@@ -122,117 +133,25 @@ pub struct Relation {
 }
 
 impl Relation {
-    /// Like `Lexeme::from_parsed_rule` but threads the type registry
-    /// through so each attribute's surface type name can be resolved.
-    pub(crate) fn from_parsed_rule_with_registry(
-        node: Node,
-        registry: &TypeRegistry,
-    ) -> Result<Self, ParseError> {
-        debug_assert_eq!(node.rule(), Rule::declaration);
-        let span = node.span();
-        let mut children = node.children();
-
-        let name_node = children.next_any("name")?;
-        let name = name_node.text();
-        let name_span = name_node.span();
-
-        let mut attributes: Vec<Attribute> = Vec::new();
-        let mut mutability = None;
-        let mut choice_domain = None;
-
-        for child in children {
-            match child.rule() {
-                Rule::attributes_decl => {
-                    let mut seen: HashMap<String, Span> = HashMap::new();
-                    for attr in child.children() {
-                        let attr_span = attr.span();
-                        let (aname_node, type_ref, lattice) = split_attribute_decl(attr)?;
-                        let aname = aname_node.text();
-                        let type_ref_span = type_ref.span();
-                        let type_name = type_ref.text().trim().to_string();
-                        let type_id = registry.lookup(&type_name).ok_or_else(|| {
-                            ParseError::UnknownAttributeType {
-                                span: type_ref_span,
-                                name: type_name.clone(),
-                            }
-                        })?;
-                        let primitive = registry.root_primitive(type_id);
-
-                        let canonical = aname.to_lowercase();
-                        if let Some(prior) = seen.get(&canonical) {
-                            return Err(ParseError::DuplicateAttribute {
-                                span: attr_span,
-                                prior: *prior,
-                                relation: name.to_string(),
-                                name: aname.to_string(),
-                            });
-                        }
-                        seen.insert(canonical, attr_span);
-                        attributes.push(Attribute::new(
-                            aname.to_string(),
-                            primitive,
-                            type_id,
-                            lattice,
-                        ));
-                    }
-                }
-                Rule::mutability => mutability = Some(Mutability::from_node(child)?),
-                Rule::overridable_kw => {
-                    return Err(ParseError::OverridableOutsideComp {
-                        span: child.span(),
-                        name: name.to_string(),
-                    });
-                }
-                Rule::choice_domain => {
-                    let columns: Vec<&str> = attributes.iter().map(Attribute::name).collect();
-                    choice_domain = Some(resolve_choice_domain(child, name, &columns)?);
-                }
-                other => {
-                    return Err(grammar_bug(format!(
-                        "unexpected rule in relation declaration: {other:?}"
-                    )));
-                }
-            }
+    /// Resolves each attribute's type name in `registry`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParseError::UnknownAttributeType`] for an attribute type
+    /// `registry` holds no declaration of.
+    pub(crate) fn resolve(&mut self, registry: &TypeRegistry) -> Result<(), ParseError> {
+        for attribute in &mut self.attributes {
+            attribute.resolve(registry)?;
         }
-        reject_wide_relation(name, name_span, attributes.len())?;
-
-        let raw_name = name.to_string();
-        let lname = name.to_lowercase();
-        let fingerprint = compute_fp(&lname);
-        Ok(Self {
-            name: lname,
-            raw_name,
-            fingerprint,
-            attributes,
-            input: None,
-            output: None,
-            printsize: false,
-            mutability,
-            choice_domain,
-            span,
-        })
+        Ok(())
     }
 
-    /// Build a fresh relation. Tests only; production code goes through the parser.
+    /// Build a fresh relation. Tests only; production code goes through the
+    /// parser.
     #[cfg(test)]
     #[must_use]
     #[inline]
     pub fn new(name: &str, attributes: Vec<Attribute>) -> Self {
-        Self::from_components(name, attributes, None, None, Span::DUMMY)
-    }
-
-    /// Build a relation from a pre-resolved name and attribute list.
-    /// Callers must supply attributes whose `TypeId` is already bound
-    /// to the program's `TypeRegistry`, and a choice domain resolved
-    /// against them.
-    #[must_use]
-    pub(crate) fn from_components(
-        name: &str,
-        attributes: Vec<Attribute>,
-        mutability: Option<Mutability>,
-        choice_domain: Option<Vec<usize>>,
-        span: Span,
-    ) -> Self {
         let raw_name = name.to_string();
         let name = name.to_lowercase();
         let fingerprint = compute_fp(&name);
@@ -244,9 +163,10 @@ impl Relation {
             input: None,
             output: None,
             printsize: false,
-            mutability,
-            choice_domain,
-            span,
+            mutability: None,
+            overridable: None,
+            choice_domain: None,
+            span: Span::DUMMY,
         }
     }
 
@@ -302,6 +222,14 @@ impl Relation {
         self.fingerprint = compute_fp(&self.name);
     }
 
+    /// Renames the relation to `raw_name` as written: the canonical name
+    /// and the fingerprint follow it.
+    pub(crate) fn set_raw_name(&mut self, raw_name: String) {
+        self.name = raw_name.to_lowercase();
+        self.fingerprint = compute_fp(&self.name);
+        self.raw_name = raw_name;
+    }
+
     /// Relation fingerprint.
     #[must_use]
     #[inline]
@@ -310,6 +238,10 @@ impl Relation {
     }
 
     /// Data types of the relation, one per attribute.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the relation is not resolved.
     #[must_use]
     #[inline]
     pub fn data_type(&self) -> Vec<DataType> {
@@ -326,6 +258,15 @@ impl Relation {
     #[inline]
     pub fn attributes(&self) -> &[Attribute] {
         &self.attributes
+    }
+
+    /// Returns `true` if a column holds an algebraic data type, alone or
+    /// as a tuple's field.
+    #[must_use]
+    pub fn holds_adt(&self) -> bool {
+        let is_adt = |scalar: &DataType| matches!(scalar, DataType::Adt(_));
+        let mut columns = self.attributes.iter().map(Attribute::data_type);
+        columns.any(|column| column.any_scalar(&is_adt))
     }
 
     /// The first lattice column and its merge, or `None` for a plain
@@ -347,11 +288,28 @@ impl Relation {
         self.choice_domain.as_deref()
     }
 
-    /// Per-attribute declared `TypeId`s. Used by the typechecker;
-    /// downstream stages use [`Self::data_type`].
+    /// The attributes, whose type names may change until they resolve.
+    #[inline]
+    pub(crate) fn attributes_mut(&mut self) -> &mut [Attribute] {
+        &mut self.attributes
+    }
+
+    /// Where the `.decl` says `overridable`, or `None` when it does not.
     #[must_use]
-    pub(crate) fn attribute_declared_ids(&self) -> Vec<TypeId> {
-        self.attributes.iter().map(|a| a.declared_id()).collect()
+    #[inline]
+    pub(crate) fn overridable(&self) -> Option<Span> {
+        self.overridable
+    }
+
+    /// Per-attribute declared `TypeId`s, where [`Self::data_type`] gives
+    /// the storage types they erase to.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the relation is not resolved.
+    #[must_use]
+    pub(crate) fn attribute_type_ids(&self) -> Vec<TypeId> {
+        self.attributes.iter().map(|a| a.type_id()).collect()
     }
 
     /// The mutability the `.decl` names, or `None` when it names none,
@@ -523,9 +481,87 @@ impl fmt::Display for Relation {
     }
 }
 
-// =============================================================================
-// Choice domain
-// =============================================================================
+impl Lexeme for Relation {
+    /// Reads the relation a `.decl` declares, its attributes unresolved and
+    /// no directive applied.
+    ///
+    /// Checks what no type argument can change, so that a component
+    /// body's `.decl` is checked once for all of its instances: the
+    /// attribute names are distinct, the choice domain names declared
+    /// columns, and a row holds that many columns.
+    fn from_parsed_rule(node: Node) -> Result<Self, ParseError> {
+        debug_assert_eq!(node.rule(), Rule::declaration);
+        let span = node.span();
+        let mut children = node.children();
+
+        let name_node = children.next_any("name")?;
+        let raw_name = name_node.text().to_string();
+        let name_span = name_node.span();
+
+        let mut attributes: Vec<Attribute> = Vec::new();
+        let mut overridable = None;
+        let mut mutability = None;
+        let mut choice_domain = None;
+
+        for child in children {
+            match child.rule() {
+                Rule::attributes_decl => {
+                    let mut seen: HashMap<String, Span> = HashMap::new();
+                    for attribute_node in child.children() {
+                        let attribute_span = attribute_node.span();
+                        // The diagnostic names the column as written, which
+                        // lowering does not keep.
+                        let written = attribute_node
+                            .clone()
+                            .children()
+                            .next_any("attribute name")?
+                            .text()
+                            .to_string();
+                        let attribute: Attribute = attribute_node.lower()?;
+                        let canonical = attribute.name().to_string();
+                        if let Some(prior) = seen.insert(canonical, attribute_span) {
+                            return Err(ParseError::DuplicateAttribute {
+                                span: attribute_span,
+                                prior,
+                                relation: raw_name,
+                                name: written,
+                            });
+                        }
+                        attributes.push(attribute);
+                    }
+                }
+                Rule::mutability => mutability = Some(Mutability::from_node(child)?),
+                Rule::overridable_kw => overridable = Some(child.span()),
+                Rule::choice_domain => {
+                    let columns: Vec<&str> = attributes.iter().map(Attribute::name).collect();
+                    choice_domain = Some(resolve_choice_domain(child, &raw_name, &columns)?);
+                }
+                other => {
+                    return Err(grammar_bug(format!(
+                        "unexpected rule in relation declaration: {other:?}"
+                    )));
+                }
+            }
+        }
+        reject_wide_relation(&raw_name, name_span, attributes.len())?;
+
+        let name = raw_name.to_lowercase();
+        let fingerprint = compute_fp(&name);
+        Ok(Self {
+            name,
+            raw_name,
+            fingerprint,
+            attributes,
+            input: None,
+            output: None,
+            printsize: false,
+            mutability,
+            overridable,
+            choice_domain,
+            span,
+        })
+    }
+}
 
 /// Resolves a `choice_domain` node against the names of `relation`'s
 /// columns: the positions of the columns its key names, ascending. Column
@@ -535,7 +571,7 @@ impl fmt::Display for Relation {
 ///
 /// Returns a [`ParseError`] for a second key, a name of no column, or a
 /// column named twice.
-pub(super) fn resolve_choice_domain(
+fn resolve_choice_domain(
     node: Node,
     relation: &str,
     columns: &[&str],
@@ -580,21 +616,13 @@ pub(super) fn resolve_choice_domain(
     Ok(positions)
 }
 
-// =============================================================================
-// Tests
-// =============================================================================
-
 /// Refuses a relation `name` declared at `name_span` with `width` columns
 /// when that is more than a row holds.
 ///
 /// # Errors
 ///
 /// Returns [`ParseError::RelationTooWide`] past [`MAX_ROW_WIDTH`] columns.
-pub(crate) fn reject_wide_relation(
-    name: &str,
-    name_span: Span,
-    width: usize,
-) -> Result<(), ParseError> {
+fn reject_wide_relation(name: &str, name_span: Span, width: usize) -> Result<(), ParseError> {
     if width > MAX_ROW_WIDTH {
         return Err(ParseError::RelationTooWide {
             span: name_span,
@@ -604,6 +632,10 @@ pub(crate) fn reject_wide_relation(
     }
     Ok(())
 }
+
+// =============================================================================
+// Tests
+// =============================================================================
 
 #[cfg(test)]
 mod tests {
@@ -615,6 +647,8 @@ mod tests {
     use super::*;
     use crate::FlowLogParser;
     use crate::assert_err;
+    use crate::test_harness::assembled;
+    use crate::test_harness::parse_node;
     use crate::test_harness::parse_pair;
     use crate::types::DataType::Int32;
     use crate::types::DataType::String as Str;
@@ -628,11 +662,27 @@ mod tests {
         assert!(matches!(err.variant, ErrorVariant::ParsingError { .. }));
     }
 
+    // Cases: the type of `R`'s second column, holds.
+    #[rstest]
+    #[case::alone("Sign", true)]
+    #[case::tuple_field("Tagged", true)]
+    #[case::none("int32", false)]
+    fn a_relation_holds_an_adt_alone_or_in_a_tuple(#[case] column: &str, #[case] holds: bool) {
+        let source = format!(
+            ".type Sign = Neg {{}} | Pos {{}}\n\
+             .type Tagged = (s: Sign, n: int32)\n\
+             .decl R(x: int32, c: {column})\n\
+             .output R\n"
+        );
+        let program = assembled(&source).unwrap();
+        assert_eq!(program.relations()[0].holds_adt(), holds);
+    }
+
     fn attrs() -> Vec<Attribute> {
         let reg = TypeRegistry::new();
         vec![
-            Attribute::new("id".into(), Int32, reg.primitive_id(Int32).unwrap(), None),
-            Attribute::new("name".into(), Str, reg.primitive_id(Str).unwrap(), None),
+            Attribute::resolved("id", Int32, reg.primitive_id(Int32).unwrap(), None),
+            Attribute::resolved("name", Str, reg.primitive_id(Str).unwrap(), None),
         ]
     }
 
@@ -754,6 +804,21 @@ mod tests {
         assert_eq!(rel.raw_name(), "c.R");
     }
 
+    /// Renaming as written moves the canonical name and the fingerprint
+    /// with the written one, which is what qualifying a component's
+    /// relation by its instance needs.
+    #[test]
+    fn set_raw_name_renames_the_canonical_name_and_the_fingerprint() {
+        let mut rel = Relation::new("R", attrs());
+        rel.set_raw_name("c.R".to_string());
+        assert_eq!(rel.raw_name(), "c.R");
+        assert_eq!(rel.name(), "c.r");
+        assert_eq!(
+            rel.fingerprint(),
+            Relation::new("c.R", attrs()).fingerprint()
+        );
+    }
+
     /// A rendered relation spells out both directives resolved, so it shows
     /// what will actually be read and written.
     #[test]
@@ -774,10 +839,10 @@ mod tests {
     /// Parse `.decl` source through a fresh registry. Returns the `Result`
     /// so error-path tests can pin the variant.
     fn parse_decl(src: &str) -> Result<Relation, ParseError> {
-        Relation::from_parsed_rule_with_registry(
-            Node::new(parse_pair(Rule::declaration, src), FileId::new(0)),
-            &TypeRegistry::new(),
-        )
+        let node = Node::new(parse_pair(Rule::declaration, src), FileId::new(0));
+        let mut relation: Relation = node.lower()?;
+        relation.resolve(&TypeRegistry::new())?;
+        Ok(relation)
     }
 
     /// A well-formed `.decl` lowercases the relation name, keeps the surface
@@ -926,14 +991,22 @@ mod tests {
         );
     }
 
-    /// `overridable` is a comp-only keyword; on a top-level `.decl` it reaches
-    /// this producer as a stray `overridable_kw` and is rejected. (Inside a
-    /// `.comp` body decls take the `RawRelation` path, which keeps the flag.)
-    #[test]
-    fn decl_with_overridable_outside_comp_is_rejected() {
-        assert_err!(
-            parse_decl(".decl Foo(x: number) overridable"),
-            ParseError::OverridableOutsideComp { .. }
+    /// A `.decl` records where it says `overridable`, so one outside a
+    /// component can be refused at the keyword.
+    // Cases: source, (start, end) of the keyword.
+    #[rstest]
+    #[case(".decl Foo(x: number) overridable", Some((21, 32)))]
+    #[case(".decl Foo(x: number)", None)]
+    fn decl_records_where_it_is_overridable(
+        #[case] source: &str,
+        #[case] expected: Option<(u32, u32)>,
+    ) {
+        let relation: Relation = parse_node(Rule::declaration, source);
+        assert_eq!(
+            relation
+                .overridable()
+                .map(|span| (span.start(), span.end())),
+            expected
         );
     }
 

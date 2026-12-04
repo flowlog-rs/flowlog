@@ -14,5 +14,4 @@ pub use input::InputSource;
 pub use output::OrderKey;
 pub(crate) use output::OutputDirective;
 pub use output::OutputSink;
-pub(in crate::syntax::declaration) use param::parse_io_directive;
 pub(crate) use printsize::PrintSizeDirective;

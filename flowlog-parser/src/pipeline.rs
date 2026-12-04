@@ -12,7 +12,8 @@
 //! 6. `validate`: reject semantically broken rules.
 //!
 //! [`parse_str`] runs the same stages over text held in memory. The
-//! individual stages ([`check_program`], [`fold_constants`], [`prune`]) are
+//! individual stages ([`check_program`](crate::check_program),
+//! [`fold_constants`](crate::fold_constants), [`prune`](crate::prune)) are
 //! also exported at the crate root.
 
 use std::path::Path;
@@ -127,5 +128,5 @@ fn collect(path: PathBuf, combined: String, sm: &mut SourceMap) -> Result<Progra
     // Register the combined text as the authoritative "file": Pest spans point
     // into it, while the individual include files stay in `sm` for I/O errors.
     let combined_file = sm.add(path, combined);
-    assemble::collect_program(sm.text(combined_file), combined_file)
+    assemble::assemble(sm.text(combined_file), combined_file)
 }

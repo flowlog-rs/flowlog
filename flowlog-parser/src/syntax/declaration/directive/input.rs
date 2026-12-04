@@ -25,31 +25,29 @@ use crate::error::ParseError;
 #[educe(PartialEq, Eq)]
 pub(crate) struct InputDirective {
     relation_name: String,
+    raw_name: String,
     parameters: HashMap<String, String>,
     #[educe(PartialEq(ignore))]
     span: Span,
 }
 
 impl InputDirective {
-    /// Creates a directive from already-parsed parts, for a directive
-    /// synthesized rather than parsed from a pest node (e.g. a comp-internal
-    /// directive deferred to the enclosing scope).
-    pub(crate) fn new(
-        relation_name: String,
-        parameters: HashMap<String, String>,
-        span: Span,
-    ) -> Self {
-        Self {
-            relation_name,
-            parameters,
-            span,
-        }
-    }
-
     /// Canonical (lowercased) target relation name.
     #[must_use]
     pub(crate) fn relation_name(&self) -> &str {
         &self.relation_name
+    }
+
+    /// The target relation's name as the directive spells it.
+    #[must_use]
+    pub(crate) fn raw_name(&self) -> &str {
+        &self.raw_name
+    }
+
+    /// Sets the target relation to `name`, lowercased. Leaves
+    /// [`Self::raw_name`] untouched.
+    pub(crate) fn set_relation_name(&mut self, name: String) {
+        self.relation_name = name.to_lowercase();
     }
 
     /// Parsed I/O parameters, keyed by name (`IO`, `filename`, ...).
@@ -73,6 +71,7 @@ impl Lexeme for InputDirective {
         let (raw_name, parameters, span) = parse_io_directive(node)?;
         Ok(Self {
             relation_name: raw_name.to_lowercase(),
+            raw_name,
             parameters,
             span,
         })
@@ -244,6 +243,16 @@ mod tests {
     #[test]
     fn input_lowercases_the_target_relation_name() {
         assert_eq!(input(".input Edge").relation_name(), "edge");
+    }
+
+    /// Retargeting changes which relation the directive applies to, not
+    /// the spelling a diagnostic echoes.
+    #[test]
+    fn retargeting_an_input_keeps_the_name_as_written() {
+        let mut d = input(".input Edge");
+        d.set_relation_name("c.Edge".to_string());
+        assert_eq!(d.relation_name(), "c.edge");
+        assert_eq!(d.raw_name(), "Edge");
     }
 
     /// Parameter values arrive string-literal decoded, quotes stripped, so

@@ -16,9 +16,12 @@
 //! - `rule`: a rule's head and body steps, shared by both kinds of stratum.
 //! - `expr`: the expressions inside operator closures.
 //! - `ty`: the `(Data, Diff, Time)` types every collection carries.
+//! - `adt`: the enum of each algebraic data type the program declares,
+//!   which a frontend includes as its `adt` module.
 //! - `ident`, `error`, `profiling`: binding idents, internal errors, and the
 //!   profiler's side of the engine.
 
+mod adt;
 mod error;
 mod expr;
 mod ident;
@@ -34,6 +37,7 @@ mod ty;
 
 use std::collections::HashMap;
 
+pub use adt::gen_adt_types;
 pub use error::CodegenError;
 pub(crate) use expr::term::constant::const_to_token;
 use flowlog_common::Config;

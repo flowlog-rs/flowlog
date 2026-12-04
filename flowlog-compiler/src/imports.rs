@@ -1,7 +1,8 @@
 //! `use` statements emitted into the generated binary's `main.rs`.
 //!
 //! All non-stdlib references must resolve against the dependencies declared
-//! in [`crate::scaffold::render_cargo_toml`]; keep the two in sync.
+//! in [`Compiler::render_cargo_toml`](crate::Compiler::render_cargo_toml);
+//! keep the two in sync.
 
 use flowlog_common::Config;
 use flowlog_parser::Program;
@@ -61,6 +62,10 @@ pub(crate) fn gen_imports(config: &Config, program: &Program) -> TokenStream {
         #[global_allocator]
         #global
     });
+
+    if !program.adts().is_empty() {
+        out.push(quote! { mod adt; });
+    }
 
     if !program.udfs().is_empty() {
         out.push(quote! {

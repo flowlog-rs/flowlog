@@ -13,24 +13,28 @@ use crate::error::ParseError;
 #[educe(PartialEq, Eq)]
 pub(crate) struct PrintSizeDirective {
     relation_name: String,
+    raw_name: String,
     #[educe(PartialEq(ignore))]
     span: Span,
 }
 
 impl PrintSizeDirective {
-    /// Creates a directive from already-parsed parts. See
-    /// [`InputDirective::new`](super::InputDirective::new).
-    pub(crate) fn new(relation_name: String, span: Span) -> Self {
-        Self {
-            relation_name,
-            span,
-        }
-    }
-
     /// Canonical (lowercased) target relation name.
     #[must_use]
     pub(crate) fn relation_name(&self) -> &str {
         &self.relation_name
+    }
+
+    /// The target relation's name as the directive spells it.
+    #[must_use]
+    pub(crate) fn raw_name(&self) -> &str {
+        &self.raw_name
+    }
+
+    /// Sets the target relation to `name`, lowercased. Leaves
+    /// [`Self::raw_name`] untouched.
+    pub(crate) fn set_relation_name(&mut self, name: String) {
+        self.relation_name = name.to_lowercase();
     }
 
     /// Span of the directive's target relation-name token.
@@ -44,9 +48,11 @@ impl PrintSizeDirective {
 impl Lexeme for PrintSizeDirective {
     fn from_parsed_rule(node: Node) -> Result<Self, ParseError> {
         let name_node = node.children().next_any("relation name")?;
+        let raw_name = name_node.text().to_string();
         Ok(Self {
             span: name_node.span(),
-            relation_name: name_node.text().to_lowercase(),
+            relation_name: raw_name.to_lowercase(),
+            raw_name,
         })
     }
 }
@@ -57,6 +63,7 @@ mod tests {
 
     use super::*;
     use crate::Rule;
+    use crate::test_harness::parse_node;
     use crate::test_harness::parse_pair;
 
     #[test]
@@ -67,5 +74,15 @@ mod tests {
         ))
         .expect("printsize_directive parses");
         assert_eq!(d.relation_name(), "edge");
+    }
+
+    /// Retargeting changes which relation the directive applies to, not
+    /// the spelling a diagnostic echoes.
+    #[test]
+    fn retargeting_a_printsize_keeps_the_name_as_written() {
+        let mut d: PrintSizeDirective = parse_node(Rule::printsize_directive, ".printsize Edge");
+        d.set_relation_name("c.Edge".to_string());
+        assert_eq!(d.relation_name(), "c.edge");
+        assert_eq!(d.raw_name(), "Edge");
     }
 }
