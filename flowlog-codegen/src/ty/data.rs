@@ -20,6 +20,7 @@ use quote::quote;
 
 use crate::Codegen;
 use crate::CodegenError;
+use crate::adt::adt_type_tokens;
 use crate::io::relation::loaded_types;
 
 /// `(key_types, value_types)`: a relation's shape in key++value form.
@@ -235,8 +236,7 @@ pub(crate) fn slot_type(
 ///
 /// # Panics
 ///
-/// Panics on an unpinned literal type or an algebraic data type; see
-/// `user_column_tokens`.
+/// Panics on an unpinned literal type; see `user_column_tokens`.
 pub(crate) fn internal_tuple_tokens(input_types: &[DataType], string_intern: bool) -> TokenStream {
     row_type_tokens(
         input_types
@@ -267,8 +267,7 @@ pub(crate) fn internal_kv_tokens(types: &KvTypes, string_intern: bool) -> TokenS
 ///
 /// # Panics
 ///
-/// Panics on an unpinned literal type or an algebraic data type; see
-/// `user_column_tokens`.
+/// Panics on an unpinned literal type; see `user_column_tokens`.
 pub fn user_tuple_tokens(input_types: &[DataType]) -> TokenStream {
     row_type_tokens(input_types.iter().map(user_column_tokens))
 }
@@ -279,8 +278,7 @@ pub fn user_tuple_tokens(input_types: &[DataType]) -> TokenStream {
 /// # Panics
 ///
 /// Panics on `IntLit`, `FloatLit`, or `VariantLit`: the typechecker pins
-/// every literal before codegen. Panics on an algebraic data type: the
-/// parser refuses a program that declares one.
+/// every literal before codegen.
 pub(crate) fn user_column_tokens(dt: &DataType) -> TokenStream {
     match dt {
         DataType::Int8 => quote! { i8 },
@@ -299,10 +297,7 @@ pub(crate) fn user_column_tokens(dt: &DataType) -> TokenStream {
         DataType::IntLit | DataType::FloatLit | DataType::VariantLit => {
             unreachable!("unpinned literal type reached codegen; the typechecker pins all literals")
         }
-        DataType::Adt(adt) => unreachable!(
-            "algebraic data type `{}` reached codegen; the parser refuses a program that declares one",
-            adt.name()
-        ),
+        DataType::Adt(adt) => adt_type_tokens(adt),
     }
 }
 
@@ -324,8 +319,7 @@ pub(crate) fn row_is_copy(types: &[DataType], string_intern: bool) -> bool {
 ///
 /// # Panics
 ///
-/// Panics on an unpinned literal type or an algebraic data type; see
-/// [`user_column_tokens`].
+/// Panics on an unpinned literal type; see [`user_column_tokens`].
 pub(crate) fn internal_column_tokens(dt: &DataType, string_intern: bool) -> TokenStream {
     match dt {
         DataType::Float32 => quote! { ::flowlog_runtime::ordered_float::OrderedFloat<f32> },
@@ -561,6 +555,22 @@ mod tests {
             ),
             (internal.to_string(), user.to_string())
         );
+    }
+
+    /// The enum is its own internal and user type, alone and in a tuple.
+    #[test]
+    fn an_adt_column_lowers_to_its_enum_in_the_adt_module() {
+        let source = ".type Sign = Neg {} | Pos {}\n.type Tagged = (s: Sign, n: int32)\n\
+                      .decl K(x: int32)\nK(1).\n\
+                      .decl R(s: Sign, t: Tagged)\nR($Pos(), t) :- K(x), t = ($Neg(), x).\n\
+                      .output R\n";
+        let program = codegen(source).program;
+        let relations = program.relations();
+        let r = relations.iter().find(|relation| relation.name() == "r");
+        let columns = r.expect("`R` is declared").data_type();
+        let expected = quote! { (adt::Sign, (adt::Sign, i32)) }.to_string();
+        assert_eq!(internal_tuple_tokens(&columns, true).to_string(), expected);
+        assert_eq!(user_tuple_tokens(&columns).to_string(), expected);
     }
 
     // Cases: columns, string_intern, copy.

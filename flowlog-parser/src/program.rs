@@ -24,6 +24,7 @@ use crate::declaration::ExternFn;
 use crate::declaration::InputSource;
 use crate::declaration::Mutability;
 use crate::declaration::Relation;
+use crate::types::AdtType;
 use crate::types::TypeRegistry;
 
 // =============================================================================
@@ -246,6 +247,15 @@ impl Program {
     #[inline]
     pub fn has_inline_facts(&self, relation_name: &str) -> bool {
         self.facts.contains_key(relation_name)
+    }
+
+    // --- Types ---
+
+    /// Every algebraic data type the program declares, in declaration
+    /// order, whether or not a relation holds it.
+    #[must_use]
+    pub fn adts(&self) -> Vec<&AdtType> {
+        self.type_registry.adts()
     }
 
     // --- UDFs ---

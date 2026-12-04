@@ -6,6 +6,7 @@
 use ordered_float::FloatCore;
 use ordered_float::OrderedFloat;
 
+use crate::adt::Adt;
 use crate::intern::Symbol;
 use crate::intern::resolve;
 use crate::io::output::encode::Encode;
@@ -39,6 +40,15 @@ macro_rules! identity {
 }
 
 identity!((), i8, i16, i32, i64, u8, u16, u32, u64, bool, String);
+
+impl<A: Adt> Encode<A> for TypedEncoder {
+    type Output = A;
+
+    #[inline]
+    fn encode(&mut self, src: A) -> Self::Output {
+        src
+    }
+}
 
 impl Encode<Symbol> for TypedEncoder {
     type Output = String;
@@ -87,6 +97,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::adt::Sign;
     use crate::intern::intern;
     use crate::io::input::decode::Decode;
     use crate::row::Row13;
@@ -108,6 +119,11 @@ mod tests {
         TypedEncoder: Encode<T, Output = T>,
     {
         assert_eq!(TypedEncoder.encode(value), value);
+    }
+
+    #[test]
+    fn a_variant_is_unchanged() {
+        assert_eq!(TypedEncoder.encode((Sign::Zer, 7)), (Sign::Zer, 7));
     }
 
     #[test]

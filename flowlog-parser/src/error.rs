@@ -288,9 +288,16 @@ pub enum ParseError {
         variant: String,
     },
 
-    /// The program declares an algebraic data type.
-    #[error("algebraic data type `{name}` is declared, which cannot be compiled yet")]
-    AdtUnsupported { span: Span, name: String },
+    /// An `.input` relation holds an algebraic data type, alone or in a
+    /// tuple.
+    #[error(
+        "column `{column}` of the input `{relation}` holds an algebraic data type, which cannot be read yet"
+    )]
+    AdtInput {
+        span: Span,
+        relation: String,
+        column: String,
+    },
 
     /// An instantiated component declares an algebraic data type. A
     /// component no `.init` names is never expanded, so nothing in its
@@ -305,6 +312,11 @@ pub enum ParseError {
         prior: Span,
         variant: String,
     },
+
+    /// An algebraic data type or a variant has a name the language
+    /// reserves.
+    #[error("`{name}` is reserved and cannot name an algebraic data type or a variant")]
+    ReservedAdtName { span: Span, name: String },
 
     /// `.type T <: A` where `A` is an algebraic data type.
     #[error("cannot subtype the algebraic data type `{parent}` in `.type {name} <: {parent}`")]
@@ -1120,10 +1132,10 @@ impl Diagnostic for ParseError {
                 .with_labels(primary_only(*span))
                 .with_notes(vec![format!("declare the variant as `{variant} {{}}`")]),
 
-            ParseError::AdtUnsupported { span, .. } => base
+            ParseError::AdtInput { span, .. } => base
                 .with_labels(primary_only(*span))
                 .with_notes(vec![
-                    "the type is parsed and checked; storing its values is not built yet".into(),
+                    "fill the relation from rules or facts of the program instead".into(),
                 ]),
 
             ParseError::AdtInComponent { span, .. } => base
@@ -1142,6 +1154,20 @@ impl Diagnostic for ParseError {
                 .with_notes(vec![
                     "a variant is named without its type, so no two types may share one".into(),
                 ]),
+
+            ParseError::ReservedAdtName { span, name } => {
+                let notes: Vec<String> = if name.starts_with('_') {
+                    vec![
+                        "the generated code declares this name in Rust, and keeps the names that begin with `_` for itself".into(),
+                    ]
+                } else {
+                    vec![
+                        "the generated code declares this name in Rust, and the word is a Rust keyword or built-in type".into(),
+                        "another case of the word is free, as `Type` is".into(),
+                    ]
+                };
+                base.with_labels(primary_only(*span)).with_notes(notes)
+            }
 
             ParseError::SubtypeOfAdt { span, parent, .. } => base
                 .with_labels(primary_only(*span))
@@ -1868,6 +1894,32 @@ mod tests {
             "got: {out}"
         );
         assert!(!out.contains("min<T>"), "got: {out}");
+    }
+
+    /// The notes give the reason that reserves the name, not the other.
+    #[test]
+    fn reserved_adt_name_notes_say_why_the_name_is_reserved() {
+        let (sm, f) = make_sm_with(".type _serde = Only {}\n");
+        let underscore = render(
+            ParseError::ReservedAdtName {
+                span: Span::new(f, 6, 12),
+                name: "_serde".into(),
+            },
+            &sm,
+        );
+        assert!(underscore.contains("begin with `_`"), "got: {underscore}");
+        assert!(!underscore.contains("Rust keyword"), "got: {underscore}");
+
+        let (sm, f) = make_sm_with(".type type = Only {}\n");
+        let keyword = render(
+            ParseError::ReservedAdtName {
+                span: Span::new(f, 6, 10),
+                name: "type".into(),
+            },
+            &sm,
+        );
+        assert!(keyword.contains("Rust keyword"), "got: {keyword}");
+        assert!(!keyword.contains("begin with `_`"), "got: {keyword}");
     }
 
     #[test]
