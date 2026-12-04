@@ -1,5 +1,5 @@
 //! Time type codegen for the `(Data, Diff, Time)` triple, at the two levels
-//! tabled in `flowlog_runtime::time`: the clock of each step outside a
+//! tabled in `flowlog_runtime::time`: the outer time of each step outside a
 //! loop, which follows its mutability, and each loop's inner time, which
 //! refines it.
 
@@ -11,7 +11,7 @@ use crate::Codegen;
 use crate::CodegenError;
 
 // =============================================================================
-// Clock
+// OuterTime
 // =============================================================================
 
 /// The outer time a collection is computed at. A static collection never
@@ -19,13 +19,13 @@ use crate::CodegenError;
 /// `time::Once`. A collection that can change is recomputed each epoch, in
 /// the scope an incremental engine nests at `time::Epoch`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Clock {
+pub(crate) enum OuterTime {
     Once,
     Epoch,
 }
 
-impl Clock {
-    /// Returns the clock of a collection with `mutability`.
+impl OuterTime {
+    /// Returns the outer time of a collection with `mutability`.
     #[must_use]
     pub(crate) fn from_mutability(mutability: Mutability) -> Self {
         match mutability {
@@ -34,7 +34,7 @@ impl Clock {
         }
     }
 
-    /// Returns the runtime time type of the clock.
+    /// Returns the runtime time type of the outer time.
     #[must_use]
     pub(crate) fn time_tokens(self) -> TokenStream {
         match self {
@@ -48,8 +48,8 @@ impl Clock {
 // LoopTime
 // =============================================================================
 
-/// The inner time of a loop: its clock refined with an iteration counter,
-/// in the order the loop's mutability allows.
+/// The inner time of a loop: its outer time refined with an iteration
+/// counter, in the order the loop's mutability allows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LoopTime {
     /// `time::OnceLoop`: the iterations of a static loop, which every
@@ -105,18 +105,18 @@ impl Codegen {
     /// advances and its outputs are emitted at: `time::Epoch` when some
     /// input can change, else `time::Once`.
     pub(crate) fn outer_time_tokens(&self) -> TokenStream {
-        let time = self.engine_clock().time_tokens();
+        let time = self.engine_time().time_tokens();
         quote! { type Ts = #time; }
     }
 
-    /// Returns the clock of the engine's time: `Epoch` when some input can
-    /// change, else `Once`.
+    /// Returns the engine's time: `Epoch` when some input can change, else
+    /// `Once`.
     #[must_use]
-    pub(crate) fn engine_clock(&self) -> Clock {
+    pub(crate) fn engine_time(&self) -> OuterTime {
         if self.program.is_incremental() {
-            Clock::Epoch
+            OuterTime::Epoch
         } else {
-            Clock::Once
+            OuterTime::Once
         }
     }
 
@@ -128,13 +128,15 @@ impl Codegen {
     /// that runs once: no input there can change, so the planner cannot
     /// produce one.
     pub(crate) fn loop_time(&self, mutability: Mutability) -> Result<LoopTime, CodegenError> {
-        match (self.engine_clock(), mutability) {
-            (Clock::Once | Clock::Epoch, Mutability::Static) => Ok(LoopTime::Once),
-            (Clock::Once, Mutability::Append | Mutability::Mutable) => Err(CodegenError::internal(
-                format!("a {mutability} loop in an engine without an input that changes"),
-            )),
-            (Clock::Epoch, Mutability::Append) => Ok(LoopTime::Lex),
-            (Clock::Epoch, Mutability::Mutable) => Ok(LoopTime::Epoch),
+        match (self.engine_time(), mutability) {
+            (OuterTime::Once | OuterTime::Epoch, Mutability::Static) => Ok(LoopTime::Once),
+            (OuterTime::Once, Mutability::Append | Mutability::Mutable) => {
+                Err(CodegenError::internal(format!(
+                    "a {mutability} loop in an engine without an input that changes"
+                )))
+            }
+            (OuterTime::Epoch, Mutability::Append) => Ok(LoopTime::Lex),
+            (OuterTime::Epoch, Mutability::Mutable) => Ok(LoopTime::Epoch),
         }
     }
 }

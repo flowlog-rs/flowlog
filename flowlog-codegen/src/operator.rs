@@ -45,7 +45,7 @@ struct Operator<'a> {
     /// steps share by fingerprint, not the step's.
     arrange: Option<String>,
     /// The inner time of the loop the step runs in, or `None` outside any
-    /// loop, where the step runs at its clock.
+    /// loop, where the step runs at its outer time.
     loop_time: Option<LoopTime>,
     /// Whether string columns are interned.
     si: bool,

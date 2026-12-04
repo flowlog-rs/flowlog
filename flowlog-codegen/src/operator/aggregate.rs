@@ -121,7 +121,7 @@ impl Codegen {
         // `count` adds up values of its answer type; the other operators
         // add up their target column.
         let accumulated = column.map_or(ty, |idx| &matches_type.1[idx]);
-        // Outside a loop the step runs at its clock, `Once` or `Epoch`,
+        // Outside a loop the step runs at its outer time, `Once` or `Epoch`,
         // and both are total.
         let total_clock = loop_time.is_none_or(LoopTime::is_total);
         let answers = answers(*op, matches_mutability, accumulated, total_clock);
@@ -379,10 +379,10 @@ mod tests {
         assert_eq!(entry_points_called(&program), ["aggregate_abelian"]);
     }
 
-    /// A mutable `count` folds its matches in and out at the engine's
-    /// clock but reduces inside a mutable loop, whose times are not all
-    /// ordered. Counting from `Hub` makes `Big` and `Hub` derive each
-    /// other, which puts the count in their loop.
+    /// A mutable `count` folds its matches in and out at the engine's time
+    /// but reduces inside a mutable loop, whose times are not all ordered.
+    /// Counting from `Hub` makes `Big` and `Hub` derive each other, which
+    /// puts the count in their loop.
     // Cases: the relation the counted nodes come from, entry point.
     #[rstest]
     #[case::outside_a_loop("Source", "aggregate_abelian")]
