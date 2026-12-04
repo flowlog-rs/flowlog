@@ -85,6 +85,20 @@ impl NodeManager {
         Ok(())
     }
 
+    /// Registers another name for the current producer of `output`.
+    pub(crate) fn alias_output(
+        &mut self,
+        alias: String,
+        output: &str,
+    ) -> Result<(), ProfilerError> {
+        let producer = self.latest_producer.get(output).copied().ok_or_else(|| {
+            ProfilerError::internal(format!("cannot alias unrecorded output {output:?}"))
+        })?;
+        self.shadow(&alias);
+        self.latest_producer.insert(alias, producer);
+        Ok(())
+    }
+
     /// Builds the node, consuming `operator_steps` addresses for its range
     /// and recording `output_variable_name` as produced by it, so later
     /// nodes naming that variable resolve their parent to this one.

@@ -11,6 +11,7 @@
 //! collapse, and the export maps it into the relation once, outside.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use flowlog_parser::Mutability;
@@ -41,7 +42,7 @@ use crate::ty::diff::weight_tokens;
 struct Recursion {
     /// The weight every relation binding shares, which picks the loop's time.
     mutability: Mutability,
-    /// `in_X` for each relation or arrangement `X` that enters the loop.
+    /// `in_X` for each collection `X` that enters the loop as rows.
     entered: HashMap<u64, Ident>,
     /// The arrangement cache inside the loop: each entering arrangement as
     /// it entered, then what the bodies arrange.
@@ -162,6 +163,11 @@ impl Codegen {
 
         // Phase 2: feedback variables, after the entered bindings so that a
         // variable shadows the entered binding of its own relation.
+        // Their physical types must be known before the bodies can record
+        // the types of the contributors that will fill them.
+        for (&relation, binding) in stratum.relation_bindings() {
+            self.record_collapse_type(relation, binding.collapse())?;
+        }
         let variable_stmts = self.gen_variables(stratum, &mut recursion, &step, plan_graph)?;
 
         // Phase 3: the bodies, over the entered bindings and the variables.
@@ -218,9 +224,8 @@ impl Codegen {
         })
     }
 
-    /// Returns `let in_X = X.enter(inner);` for each collection entering
-    /// the loop of `stratum`, binding it in `recursion`, and binding an
-    /// entering arrangement in the loop's arrangement cache as well.
+    /// Returns the collection and arrangement bindings read inside the loop,
+    /// entering each from its outer binding and recording its local name.
     fn gen_enter(
         &self,
         stratum: &StratumPlanner,
@@ -228,22 +233,43 @@ impl Codegen {
         plan_graph: &mut Option<PlanGraph>,
     ) -> Vec<TokenStream> {
         let mut stmts = Vec::new();
+        let row_inputs: HashSet<u64> = stratum
+            .recursive_transformations()
+            .iter()
+            .filter(|step| step.is_map())
+            .flat_map(|step| step.input_fingerprints())
+            .collect();
+        let arranged_inputs: HashSet<u64> = stratum
+            .recursive_transformations()
+            .iter()
+            .filter(|step| !step.is_map())
+            .flat_map(|step| step.input_fingerprints())
+            .collect();
         for collection in stratum.recursion_enter_collections() {
             let fp = collection.fingerprint();
-            let source = self.find_entering_ident(fp);
-            let entered = format_ident!("in_{}", source);
-            // Clone before entering: an outer-scope arrangement shared
-            // across strata through the program-wide cache may be entered
-            // by several recursive blocks. TraceAgent is Rc-backed, so the
-            // clone is cheap.
-            stmts.push(quote! { let #entered = #source.clone().enter(inner); });
-            with_plan_graph(plan_graph, |plan_graph| {
-                plan_graph.enter_operator(source.to_string(), entered.to_string());
-            });
-            if self.outer_fp_to_arrangement.contains_key(&fp) {
-                recursion.arranged.insert(fp, entered.clone());
+            let arrangement = self
+                .outer_fp_to_arrangement
+                .get(&fp)
+                .filter(|_| arranged_inputs.contains(&fp));
+            if row_inputs.contains(&fp) || arrangement.is_none() {
+                let source = self.find_global_ident(fp);
+                let entered = format_ident!("in_{source}");
+                stmts.push(quote! { let #entered = #source.clone().enter(inner); });
+                with_plan_graph(plan_graph, |plan_graph| {
+                    plan_graph.enter_operator(source.to_string(), entered.to_string());
+                });
+                recursion.entered.insert(fp, entered);
             }
-            recursion.entered.insert(fp, entered);
+            if let Some(source) = arrangement {
+                let entered = format_ident!("in_{source}");
+                // Outer arrangements can enter several loops, so each loop
+                // receives its own cheap reference-counted handle.
+                stmts.push(quote! { let #entered = #source.clone().enter(inner); });
+                with_plan_graph(plan_graph, |plan_graph| {
+                    plan_graph.enter_operator(source.to_string(), entered.to_string());
+                });
+                recursion.arranged.insert(fp, entered);
+            }
         }
         stmts
     }
@@ -509,6 +535,7 @@ impl Codegen {
 #[cfg(test)]
 mod tests {
     use flowlog_common::compute_fp;
+    use flowlog_parser::DataType;
     use flowlog_planner::planner::ProgramPlanner;
     use proc_macro2::Span;
 
@@ -628,5 +655,45 @@ mod tests {
         };
         assert_eq!(statements.len(), 1);
         assert_eq!(statements[0].to_string(), expected.to_string());
+    }
+
+    #[test]
+    fn feedback_types_are_registered_before_the_recursive_body_is_generated() {
+        let mut codegen = codegen(
+            ".decl R(a:int32,b:symbol,c:int64)\n.input R\n.output R\n\
+             R(a+1,b,c) :- R(a,b,c), a < 2.\n",
+        );
+        codegen.config.str_intern = false;
+        let plan = ProgramPlanner::from_program(&codegen.program, &mut None).unwrap();
+        let stratum = plan
+            .strata()
+            .iter()
+            .find(|stratum| stratum.is_recursive())
+            .unwrap();
+        let collapse = stratum.relation_bindings()[&compute_fp("r")].collapse();
+
+        // Declarations initially populate the registry. Remove that entry so
+        // only the recursive generator can supply the feedback variable's type.
+        assert!(
+            codegen
+                .global_fp_to_type
+                .remove(&collapse.fingerprint())
+                .is_some()
+        );
+        let generated = codegen.gen_recursion(stratum, &mut None).unwrap();
+
+        assert_eq!(
+            codegen.find_global_type(collapse.fingerprint()).unwrap(),
+            &(
+                Vec::new(),
+                vec![DataType::Int32, DataType::String, DataType::Int64],
+            ),
+        );
+        let expected = quote! {
+            let (recursive_rel_0_r_var, recursive_rel_0_r) =
+                Variable::<_, Vec<((i32, String, i64), _, ::flowlog_runtime::diff::Static)>>::new
+        };
+        let generated = generated.to_string();
+        assert!(generated.contains(&expected.to_string()), "{generated}");
     }
 }

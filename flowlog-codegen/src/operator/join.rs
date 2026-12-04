@@ -42,6 +42,7 @@ impl Codegen {
         let Operator {
             name,
             literal,
+            keyed,
             arrange,
             si,
             ..
@@ -62,7 +63,7 @@ impl Codegen {
         let left_type = self.find_global_type(left.fingerprint())?.clone();
         let right_type = self.find_global_type(right.fingerprint())?.clone();
         let value = self.join_projection(flow.value(), si, &left_type, &right_type)?;
-        let out_expr = if arrange.is_some() {
+        let out_expr = if keyed {
             let key = self.join_projection(flow.key(), si, &left_type, &right_type)?;
             keyed_output(output, key, value)
         } else {
@@ -71,7 +72,8 @@ impl Codegen {
         let pred = self.join_compare_predicate(flow.compares(), si, &left_type, &right_type)?;
         let body = join_body_tokens(pred, out_expr);
 
-        let arrange_stmt = register_arrangement(arranged_map, output, &out, arrange.as_deref());
+        let arrange_stmt =
+            register_arrangement(arranged_map, output, &out, arrange.as_deref(), plan_graph)?;
         Ok(quote! {
             let #out = ::flowlog_runtime::operators::join(
                 #l.clone(),
@@ -101,6 +103,7 @@ impl Codegen {
         let Operator {
             name,
             literal,
+            keyed,
             arrange,
             recursive,
             si,
@@ -126,7 +129,7 @@ impl Codegen {
         let (anti_k, anti_v) = kv_params(flow.key(), flow.value(), flow.compares(), None);
         let input_type = self.find_global_type(right.fingerprint())?.clone();
         let value = self.kv_projection(flow.value(), si, &input_type)?;
-        let out_expr = if arrange.is_some() {
+        let out_expr = if keyed {
             keyed_output(
                 output,
                 self.kv_projection(flow.key(), si, &input_type)?,
@@ -136,7 +139,8 @@ impl Codegen {
             value
         };
 
-        let arrange_stmt = register_arrangement(arranged_map, output, &out, arrange.as_deref());
+        let arrange_stmt =
+            register_arrangement(arranged_map, output, &out, arrange.as_deref(), plan_graph)?;
         Ok(quote! {
             let #out = ::flowlog_runtime::operators::antijoin(
                 #l.clone(),
