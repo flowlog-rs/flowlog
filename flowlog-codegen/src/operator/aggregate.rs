@@ -204,8 +204,7 @@ impl Codegen {
 
 /// Returns how `op` answers over matches of weight `matches` when it adds
 /// up values of type `accumulated`. `total_clock` is `true` when the
-/// aggregate's times are totally ordered: outside any loop, or in a loop
-/// whose time is total.
+/// aggregate's times are totally ordered.
 ///
 /// A mutable aggregate replaces its answers only when its reduction can
 /// subtract a deleted match exactly, an integer total, and its times come
