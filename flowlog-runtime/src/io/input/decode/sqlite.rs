@@ -4,6 +4,7 @@ use ordered_float::OrderedFloat;
 use rusqlite::Row as SqlRow;
 use rusqlite::types::ValueRef;
 
+use crate::adt::Adt;
 use crate::error::RuntimeError;
 use crate::intern::Symbol;
 use crate::intern::dictionary;
@@ -139,6 +140,25 @@ impl ReadSqlite for Symbol {
     }
 }
 
+/// A value of an algebraic data type is the text SQLite output stores
+/// for it, `$` and its variant's name, under either layout.
+impl<A: Adt> ReadSqlite for A {
+    const COLUMNS: usize = 1;
+    fn read<const DICTIONARY: bool>(
+        row: &SqlRow<'_>,
+        column: &mut usize,
+    ) -> Result<Self, RuntimeError> {
+        let (index, value) = cell(row, column)?;
+        let read = match value {
+            ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+                .ok()
+                .and_then(|text| A::from_variant(text.strip_prefix('$')?)),
+            ValueRef::Null | ValueRef::Integer(_) | ValueRef::Real(_) | ValueRef::Blob(_) => None,
+        };
+        read.ok_or_else(|| refused(index, value, A::NAME))
+    }
+}
+
 macro_rules! floats {
     ($($ty:ty),+ $(,)?) => {$(
         impl ReadSqlite for OrderedFloat<$ty> {
@@ -191,6 +211,7 @@ mod tests {
     use rusqlite::types::Value;
 
     use super::*;
+    use crate::adt::Sign;
     use crate::error::RuntimeError as Error;
     use crate::intern::resolve;
     use crate::row::Row13;
@@ -269,6 +290,37 @@ mod tests {
         let error = <(i8,)>::decode(&SqliteRow(rows.next().unwrap().unwrap())).unwrap_err();
         assert!(
             matches!(error, Error::SqliteValue { column: 0, value, expected: "i8" } if value == expected)
+        );
+    }
+
+    #[test]
+    fn a_variant_cell_is_read_from_the_text_output_stores() {
+        let connection = Connection::open_in_memory().unwrap();
+        let mut statement = connection.prepare("SELECT 7, '$Neg'").unwrap();
+        let mut rows = statement.query([]).unwrap();
+        let row = rows.next().unwrap().unwrap();
+
+        let mut column = 0;
+        let read: (i32, Sign) = ReadSqlite::read::<true>(row, &mut column).unwrap();
+
+        assert_eq!(read, (7, Sign::Neg));
+        assert_eq!(column, 2);
+    }
+
+    // Cases: stored value, value the error names.
+    #[rstest]
+    #[case(Value::Text("$Nope".to_owned()), "$Nope")]
+    #[case(Value::Text("Pos".to_owned()), "Pos")]
+    #[case(Value::Text(" $Pos".to_owned()), " $Pos")]
+    #[case(Value::Integer(2), "2")]
+    #[case(Value::Null, "NULL")]
+    fn a_cell_that_is_no_variant_is_rejected(#[case] value: Value, #[case] expected: &str) {
+        let connection = Connection::open_in_memory().unwrap();
+        let mut query = connection.prepare("SELECT ?").unwrap();
+        let mut rows = query.query([value]).unwrap();
+        let error = <(Sign,)>::decode(&SqliteRow(rows.next().unwrap().unwrap())).unwrap_err();
+        assert!(
+            matches!(error, Error::SqliteValue { column: 0, value, expected: "Sign" } if value == expected)
         );
     }
 

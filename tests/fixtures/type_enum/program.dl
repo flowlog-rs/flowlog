@@ -4,7 +4,8 @@
 //           `.type T = A {} | B {}`, and their constants, `$A()`
 // Covers  : a variant constant in a rule head, a fact, a body atom and a
 //           comparison; a join and a count grouped on a column of the type;
-//           the type as a tuple's field; output as `$A`
+//           the type as a tuple's field; output as `$A`, and an input
+//           column that reads it back
 // =============================================================================
 
 .type Sign = Neg {} | Zer {} | Pos {}
@@ -45,3 +46,10 @@ PerSign(s, c) :- Signs(_, s), c = count : { Signs(y, s) }.
 .decl TaggedLit(p: Tagged)
 TaggedLit(p) :- Signs(x, s), Lit(x, n), p = (s, n).
 .output TaggedLit
+
+// R7: a column of the type read from a file, joined with derived values
+.decl Guess(x: symbol, s: Sign)
+.input Guess(IO="file", filename="Guess.csv", delimiter=",")
+.decl Right(x: symbol, s: Sign)
+Right(x, s) :- Guess(x, s), Signs(x, s).
+.output Right

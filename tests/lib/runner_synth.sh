@@ -221,6 +221,33 @@ tuple_field_types() {
     return 1
 }
 
+# If `typename` names an algebraic data type (`.type T = A {} | B {}`), echo
+# its name as declared, which the engine's enum `adt::T` takes, and return 0.
+# Otherwise return 1. As in `tuple_field_types`, the name matches in any case
+# and a bare `=` alias (`.type U = T`) is followed transitively.
+adt_type_name() {
+    local dl_file="$1"
+    local typename="$2"
+    local f line
+    while IFS= read -r f; do
+        [[ -f "$f" ]] || continue
+        line=$(grep -iE "^[[:space:]]*\.type[[:space:]]+${typename}[[:space:]]*=" "$f" 2>/dev/null | head -1 || true)
+        [[ -n "$line" ]] || continue
+        if [[ "$line" == *'{'* ]]; then
+            echo "$line" | sed -E 's/^[[:space:]]*\.type[[:space:]]+([^[:space:]=]+).*$/\1/'
+            return 0
+        fi
+        [[ "$line" == *'('* ]] && return 1
+        # Bare alias RHS; follow it.
+        local rhs
+        rhs=$(echo "$line" | sed -E 's/^[^=]*=[[:space:]]*//; s/[[:space:]]+$//')
+        [[ -z "$rhs" ]] && return 1
+        adt_type_name "$dl_file" "$rhs"
+        return $?
+    done < <(all_dl_files "$dl_file")
+    return 1
+}
+
 # Rust expression that formats the value at `access` (a place expr like `r.0`)
 # for output. A primitive column is its bare `Display`; a tuple column resolves
 # to the FlowLog tuple form `(a, b)` (comma-space separated, recursing into
@@ -276,10 +303,11 @@ _row_ctor() {
 # Rust type for a column's declared `dltype`, resolving `.type` tuple aliases to
 # the nested Rust tuple they lower to (e.g. `P = (a:int32, b:int32)` -> `(i32,
 # i32)`), recursing for nesting and emitting the 1-tuple trailing comma.
-# Primitives fall back to `dl_to_rust_type`.
+# An algebraic data type is its enum in the engine's `adt` module. Primitives
+# fall back to `dl_to_rust_type`.
 dl_to_rust_type_deep() {
     local dl_file="$1" dltype="$2"
-    local field_types
+    local field_types adt_name
     if field_types=$(tuple_field_types "$dl_file" "$dltype") && [[ -n "$field_types" ]]; then
         local tys="" first=1 ft sub n=0
         for ft in $field_types; do
@@ -288,8 +316,29 @@ dl_to_rust_type_deep() {
             n=$((n + 1))
         done
         _row_ty "$n" "$tys"
+    elif adt_name=$(adt_type_name "$dl_file" "$dltype"); then
+        printf 'prog::adt::%s' "$adt_name"
     else
         dl_to_rust_type "$dltype"
+    fi
+}
+
+# Rust expression that parses `cell` (an expr for a trimmed `&str`, like
+# `cols[0].trim()`) as an input column declared `dltype`. A value of an
+# algebraic data type is read as output writes it, `$` and its variant's name.
+parse_col_expr() {
+    local dl_file="$1"
+    local cell="$2"
+    local dltype="$3"
+    local rust_ty
+    rust_ty=$(dl_to_rust_type_deep "$dl_file" "$dltype")
+    if [[ "$rust_ty" == "String" ]]; then
+        printf '%s.to_string()' "$cell"
+    elif [[ "$rust_ty" == prog::adt::* ]]; then
+        printf '<%s as ::flowlog_runtime::adt::Adt>::from_variant(%s.strip_prefix(%s).expect("bad col")).expect("bad col")' \
+            "$rust_ty" "$cell" "'\$'"
+    else
+        printf '%s.parse::<%s>().expect("bad col")' "$cell" "$rust_ty"
     fi
 }
 
@@ -425,14 +474,8 @@ gen_csv_loader() {
     local arity=0
     for pair in $typed_fields; do
         local dltype="${pair#*:}"
-        local rust_ty
-        rust_ty=$(dl_to_rust_type "$dltype")
         local expr
-        if [[ "$rust_ty" == "String" ]]; then
-            expr="cols.next().unwrap().trim().to_string()"
-        else
-            expr="cols.next().unwrap().trim().parse::<${rust_ty}>().unwrap()"
-        fi
+        expr=$(parse_col_expr "$dl_file" "cols.next().unwrap().trim()" "$dltype")
         if (( first )); then
             tuple_exprs="${expr}"
             first=0
@@ -627,16 +670,6 @@ EOF
 # keeps a host-side mirror of every output relation and diffs it against
 # each new snapshot to reproduce the binary's `<cols>\t<+1|-1>` line format.
 
-# Rust parse expression for one CSV column at index `idx` of type `rust_ty`.
-_inc_col_parse() {
-    local idx="$1" rust_ty="$2"
-    if [[ "$rust_ty" == "String" ]]; then
-        printf 'cols[%s].trim().to_string()' "$idx"
-    else
-        printf 'cols[%s].trim().parse::<%s>().expect("bad col")' "$idx" "$rust_ty"
-    fi
-}
-
 # Tuple-literal type for a relation, e.g. `(i32, i32)` or `(String,)`.
 _inc_tuple_ty() {
     local dl_file="$1" rel="$2"
@@ -686,10 +719,8 @@ _inc_put_arm_nonnullary() {
     local i=0
     for pair in $typed_fields; do
         local dltype="${pair#*:}"
-        local rust_ty
-        rust_ty=$(dl_to_rust_type "$dltype")
         local parse_expr
-        parse_expr=$(_inc_col_parse "$i" "$rust_ty")
+        parse_expr=$(parse_col_expr "$dl_file" "cols[${i}].trim()" "$dltype")
         (( arity > 0 )) && parse_lines+=$'\n'
         parse_lines+="                        ${parse_expr},"
         arity=$((arity + 1))
@@ -759,10 +790,8 @@ _inc_file_arm_nonnullary() {
     local i=0
     for pair in $typed_fields; do
         local dltype="${pair#*:}"
-        local rust_ty
-        rust_ty=$(dl_to_rust_type "$dltype")
         local parse_expr
-        parse_expr=$(_inc_col_parse "$i" "$rust_ty")
+        parse_expr=$(parse_col_expr "$dl_file" "cols[${i}].trim()" "$dltype")
         (( arity > 0 )) && parse_lines+=$'\n'
         parse_lines+="                                ${parse_expr},"
         arity=$((arity + 1))
@@ -1012,10 +1041,8 @@ EOF
         local parse_lines="" i=0
         for pair in $typed_fields; do
             local dltype="${pair#*:}"
-            local rust_ty
-            rust_ty=$(dl_to_rust_type "$dltype")
             local parse_expr
-            parse_expr=$(_inc_col_parse "$i" "$rust_ty")
+            parse_expr=$(parse_col_expr "$dl_file" "cols[${i}].trim()" "$dltype")
             (( i > 0 )) && parse_lines+=$'\n'
             parse_lines+="                    ${parse_expr},"
             i=$((i + 1))
