@@ -4,7 +4,7 @@
 //! refines it.
 
 use flowlog_parser::Mutability;
-use flowlog_profiler::Order;
+use flowlog_profiler::TimeOrder;
 use proc_macro2::TokenStream;
 use quote::quote;
 
@@ -90,10 +90,10 @@ impl LoopTime {
     /// time but `EpochLoop`. An operator that reads changes in time order
     /// needs a total one.
     #[must_use]
-    pub(crate) fn order(self) -> Order {
+    pub(crate) fn order(self) -> TimeOrder {
         match self {
-            Self::Once | Self::Lex => Order::Total,
-            Self::Epoch => Order::Partial,
+            Self::Once | Self::Lex => TimeOrder::Total,
+            Self::Epoch => TimeOrder::Partial,
         }
     }
 }
@@ -102,8 +102,8 @@ impl LoopTime {
 /// the loop it runs in, or `None` outside any loop, where it runs at its
 /// outer time, `Once` or `Epoch`, and both are total.
 #[must_use]
-pub(crate) fn time_order(loop_time: Option<LoopTime>) -> Order {
-    loop_time.map_or(Order::Total, LoopTime::order)
+pub(crate) fn time_order(loop_time: Option<LoopTime>) -> TimeOrder {
+    loop_time.map_or(TimeOrder::Total, LoopTime::order)
 }
 
 // =============================================================================
@@ -192,24 +192,24 @@ mod tests {
         (
             quote! { ::flowlog_runtime::time::OnceLoop },
             quote! { ::flowlog_runtime::timely::order::Product::new((), 1) },
-            Order::Total,
+            TimeOrder::Total,
         )
     )]
     #[case(
         LoopTime::Lex,
-        (quote! { ::flowlog_runtime::time::LexLoop }, quote! { (0, 1) }, Order::Total)
+        (quote! { ::flowlog_runtime::time::LexLoop }, quote! { (0, 1) }, TimeOrder::Total)
     )]
     #[case(
         LoopTime::Epoch,
         (
             quote! { ::flowlog_runtime::time::EpochLoop },
             quote! { ::flowlog_runtime::timely::order::Product::new(0, 1) },
-            Order::Partial,
+            TimeOrder::Partial,
         )
     )]
     fn a_loop_time_names_its_type_step_and_order(
         #[case] time: LoopTime,
-        #[case] expected: (TokenStream, TokenStream, Order),
+        #[case] expected: (TokenStream, TokenStream, TimeOrder),
     ) {
         let (inner_time, step, order) = expected;
         assert_eq!(

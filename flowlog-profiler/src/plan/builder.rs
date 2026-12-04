@@ -12,7 +12,7 @@ use crate::plan::steps;
 use crate::plan::steps::Answers;
 use crate::plan::steps::Groups;
 use crate::plan::steps::Merge;
-use crate::plan::steps::Order;
+use crate::plan::steps::TimeOrder;
 
 // =============================================================================
 // PlanGraph: rules, scopes, and the shared node builder
@@ -198,7 +198,7 @@ impl PlanGraph {
         output_variable_name: String,
         fingerprint: u64,
         filter: Mutability,
-        order: Order,
+        order: TimeOrder,
     ) {
         self.push_node(
             name,
@@ -220,7 +220,7 @@ impl PlanGraph {
         fingerprint: u64,
         is_key_only: bool,
         filter: Mutability,
-        order: Order,
+        order: TimeOrder,
     ) {
         self.push_node(
             name,
@@ -243,7 +243,7 @@ impl PlanGraph {
         output_variable_name: String,
         fingerprint: u64,
         rows: Mutability,
-        order: Order,
+        order: TimeOrder,
     ) {
         self.push_node(
             format!("{name}: {rows} {merge}"),
@@ -306,7 +306,7 @@ impl PlanGraph {
         output_variable_name: String,
         lift_count: u32,
         concat_count: u32,
-        dedup: Option<(Mutability, Order)>,
+        dedup: Option<(Mutability, TimeOrder)>,
     ) {
         let (label, dedup) = match dedup {
             Some((mutability, order)) => ("concat & dedup", steps::dedup(mutability, order)),

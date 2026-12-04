@@ -55,11 +55,10 @@ pub(crate) fn arrange(is_key_only: bool) -> u32 {
 /// its implementation by its exact time, as a dedup does at `()` and at an
 /// `Epoch`, but how many operators it builds depends on the order alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Order {
-    /// Any two times are ordered: an engine's clock, `Once` or `Epoch`, and
-    /// a `OnceLoop` or `LexLoop` inside a loop.
+pub enum TimeOrder {
+    /// Any two times are ordered.
     Total,
-    /// Two times may be unordered: an `EpochLoop`, a mutable loop's time.
+    /// Two times may be unordered, as in a mutable loop.
     Partial,
 }
 
@@ -67,22 +66,22 @@ pub enum Order {
 /// at times ordered as `order`. Every implementation builds three, except
 /// for a signed collection at an `EpochLoop`: its `Product<u32, u16>` is
 /// only partially ordered, so it needs the full `.threshold(...)`.
-pub(crate) fn dedup(mutability: Mutability, order: Order) -> u32 {
+pub(crate) fn dedup(mutability: Mutability, order: TimeOrder) -> u32 {
     match (mutability, order) {
-        (Mutability::Static | Mutability::Append, _) | (Mutability::Mutable, Order::Total) => {
+        (Mutability::Static | Mutability::Append, _) | (Mutability::Mutable, TimeOrder::Total) => {
             THRESHOLD_TOTAL
         }
-        (Mutability::Mutable, Order::Partial) => THRESHOLD,
+        (Mutability::Mutable, TimeOrder::Partial) => THRESHOLD,
     }
 }
 
 /// Operators from `operators::input_dedup` on an input of weight `mutability`:
-/// a presence input dedups at the engine's clock; a signed one maps each row
+/// a presence input dedups at the engine's time; a signed one maps each row
 /// to a key, arranges it through the membership latch, and reads the
 /// arrangement back as a collection.
 pub(crate) fn input_dedup(mutability: Mutability) -> u32 {
     match mutability {
-        Mutability::Static | Mutability::Append => dedup(mutability, Order::Total),
+        Mutability::Static | Mutability::Append => dedup(mutability, TimeOrder::Total),
         Mutability::Mutable => 3 * ONE,
     }
 }
@@ -95,7 +94,7 @@ pub(crate) fn input_dedup(mutability: Mutability) -> u32 {
 /// source (FlatMap) and counts each pair (FlatMap), the matched arm joins
 /// and counts each match negated (FlatMap), then their concatenation, a
 /// `diff::Mutable` dedup, and the projection.
-pub(crate) fn anti_join(filter: Mutability, order: Order) -> u32 {
+pub(crate) fn anti_join(filter: Mutability, order: TimeOrder) -> u32 {
     match filter {
         Mutability::Static => return ONE,
         Mutability::Append | Mutability::Mutable => {}
@@ -197,10 +196,10 @@ impl fmt::Display for Merge {
 /// There, at an `EpochLoop`, the choice dedups its rows and maps each to
 /// carry its round.
 #[must_use]
-pub(crate) fn merge(merge: Merge, rows: Mutability, order: Order) -> u32 {
+pub(crate) fn merge(merge: Merge, rows: Mutability, order: TimeOrder) -> u32 {
     let carries_rounds = match merge {
         Merge::Lattice => false,
-        Merge::Choice => order == Order::Partial,
+        Merge::Choice => order == TimeOrder::Partial,
     };
     let rounds = if carries_rounds {
         dedup(rows, order) + ONE
@@ -302,14 +301,15 @@ mod tests {
 
     // Cases: merge, rows weight, order, operators.
     #[rstest]
-    #[case(Merge::Lattice, Mutability::Mutable, Order::Partial, 4)]
-    #[case(Merge::Choice, Mutability::Mutable, Order::Total, 4)]
-    #[case(Merge::Choice, Mutability::Static, Order::Total, 5)]
-    #[case(Merge::Choice, Mutability::Mutable, Order::Partial, 9)]
+    #[case(Merge::Lattice, Mutability::Mutable, TimeOrder::Partial, 4)]
+    #[case(Merge::Choice, Mutability::Mutable, TimeOrder::Total, 4)]
+    #[case(Merge::Choice, Mutability::Static, TimeOrder::Total, 5)]
+    #[case(Merge::Choice, Mutability::Append, TimeOrder::Partial, 9)]
+    #[case(Merge::Choice, Mutability::Mutable, TimeOrder::Partial, 9)]
     fn only_a_choice_at_a_partial_order_carries_rounds_before_its_lattice_merge(
         #[case] kind: Merge,
         #[case] rows: Mutability,
-        #[case] order: Order,
+        #[case] order: TimeOrder,
         #[case] expected: u32,
     ) {
         assert_eq!(merge(kind, rows, order), expected);
@@ -317,15 +317,15 @@ mod tests {
 
     // Cases: filter, order, operators.
     #[rstest]
-    #[case(Mutability::Static, Order::Total, 1)]
-    #[case(Mutability::Static, Order::Partial, 1)]
-    #[case(Mutability::Append, Order::Total, 9)]
-    #[case(Mutability::Append, Order::Partial, 10)]
-    #[case(Mutability::Mutable, Order::Total, 9)]
-    #[case(Mutability::Mutable, Order::Partial, 10)]
+    #[case(Mutability::Static, TimeOrder::Total, 1)]
+    #[case(Mutability::Static, TimeOrder::Partial, 1)]
+    #[case(Mutability::Append, TimeOrder::Total, 9)]
+    #[case(Mutability::Append, TimeOrder::Partial, 10)]
+    #[case(Mutability::Mutable, TimeOrder::Total, 9)]
+    #[case(Mutability::Mutable, TimeOrder::Partial, 10)]
     fn antijoin_operators_follow_the_filter_weight_and_order(
         #[case] filter: Mutability,
-        #[case] order: Order,
+        #[case] order: TimeOrder,
         #[case] expected: u32,
     ) {
         assert_eq!(anti_join(filter, order), expected);
@@ -345,15 +345,15 @@ mod tests {
 
     // Cases: weight, order, operators.
     #[rstest]
-    #[case(Mutability::Static, Order::Total, 3)]
-    #[case(Mutability::Static, Order::Partial, 3)]
-    #[case(Mutability::Append, Order::Total, 3)]
-    #[case(Mutability::Append, Order::Partial, 3)]
-    #[case(Mutability::Mutable, Order::Total, 3)]
-    #[case(Mutability::Mutable, Order::Partial, 4)]
+    #[case(Mutability::Static, TimeOrder::Total, 3)]
+    #[case(Mutability::Static, TimeOrder::Partial, 3)]
+    #[case(Mutability::Append, TimeOrder::Total, 3)]
+    #[case(Mutability::Append, TimeOrder::Partial, 3)]
+    #[case(Mutability::Mutable, TimeOrder::Total, 3)]
+    #[case(Mutability::Mutable, TimeOrder::Partial, 4)]
     fn dedup_operators_follow_its_weight_and_order(
         #[case] mutability: Mutability,
-        #[case] order: Order,
+        #[case] order: TimeOrder,
         #[case] expected: u32,
     ) {
         assert_eq!(dedup(mutability, order), expected);

@@ -18,8 +18,8 @@ use flowlog_planner::planner::TransformationFlow;
 use flowlog_planner::planner::aggregate_mutability;
 use flowlog_profiler::Answers;
 use flowlog_profiler::Groups;
-use flowlog_profiler::Order;
 use flowlog_profiler::PlanGraph;
+use flowlog_profiler::TimeOrder;
 use flowlog_profiler::with_plan_graph;
 use proc_macro2::Ident;
 use proc_macro2::TokenStream;
@@ -212,7 +212,7 @@ fn answers(
     op: AggregationOperator,
     matches: Mutability,
     accumulated: &DataType,
-    order: Order,
+    order: TimeOrder,
 ) -> Answers {
     let adds_up = match op {
         AggregationOperator::Count | AggregationOperator::Sum | AggregationOperator::Mean => true,
@@ -222,7 +222,7 @@ fn answers(
     match matches {
         Mutability::Static => Answers::Settled,
         Mutability::Append => Answers::Replaced,
-        Mutability::Mutable if order == Order::Total && abelian => Answers::Replaced,
+        Mutability::Mutable if order == TimeOrder::Total && abelian => Answers::Replaced,
         Mutability::Mutable => Answers::Reduced,
     }
 }
@@ -320,7 +320,7 @@ mod tests {
     ) {
         let answers_at = |order| answers(op, Mutability::Mutable, &accumulated, order);
         assert_eq!(
-            (answers_at(Order::Total), answers_at(Order::Partial)),
+            (answers_at(TimeOrder::Total), answers_at(TimeOrder::Partial)),
             (at_a_total_order, Answers::Reduced),
         );
     }

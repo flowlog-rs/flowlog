@@ -28,8 +28,8 @@ pub use metrics::Stats;
 pub use plan::Answers;
 pub use plan::Groups;
 pub use plan::Merge;
-pub use plan::Order;
 pub use plan::PlanGraph;
+pub use plan::TimeOrder;
 // The record API offered to the producing crates (flowlog-planner and
 // flowlog-codegen); the fallible variant serves recording steps whose
 // failure must surface (e.g. an unbalanced scope exit).
