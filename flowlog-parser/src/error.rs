@@ -288,17 +288,6 @@ pub enum ParseError {
         variant: String,
     },
 
-    /// An `.input` relation holds an algebraic data type, alone or in a
-    /// tuple.
-    #[error(
-        "column `{column}` of the input `{relation}` holds an algebraic data type, which cannot be read yet"
-    )]
-    AdtInput {
-        span: Span,
-        relation: String,
-        column: String,
-    },
-
     /// An instantiated component declares an algebraic data type. A
     /// component no `.init` names is never expanded, so nothing in its
     /// body is checked, this included.
@@ -1131,12 +1120,6 @@ impl Diagnostic for ParseError {
             ParseError::AdtVariantFields { span, variant, .. } => base
                 .with_labels(primary_only(*span))
                 .with_notes(vec![format!("declare the variant as `{variant} {{}}`")]),
-
-            ParseError::AdtInput { span, .. } => base
-                .with_labels(primary_only(*span))
-                .with_notes(vec![
-                    "fill the relation from rules or facts of the program instead".into(),
-                ]),
 
             ParseError::AdtInComponent { span, .. } => base
                 .with_labels(primary_only(*span))

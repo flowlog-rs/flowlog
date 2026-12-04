@@ -32,10 +32,14 @@ pub fn gen_adt_types(program: &Program) -> Option<TokenStream> {
 
 /// Returns the enum for `adt` with its `Adt` and `Display` impls.
 fn gen_adt(adt: &AdtType) -> TokenStream {
-    let name = format_ident!("{}", adt.name());
-    let spell = |variant: &String| format_ident!("{variant}");
-    let variants: Vec<Ident> = adt.variants().iter().map(spell).collect();
-    let spellings = adt.variants();
+    let type_name = adt.name();
+    let type_ident = format_ident!("{type_name}");
+    let variant_names = adt.variants();
+    let variant_idents: Vec<Ident> = variant_names
+        .iter()
+        .map(|variant| format_ident!("{variant}"))
+        .collect();
+    // Every path is absolute: the program may name a type `Option`.
     quote! {
         #[derive(
             Clone,
@@ -50,20 +54,29 @@ fn gen_adt(adt: &AdtType) -> TokenStream {
             ::flowlog_runtime::serde::Deserialize,
         )]
         #[serde(crate = "::flowlog_runtime::serde")]
-        pub enum #name {
-            #(#variants,)*
+        pub enum #type_ident {
+            #(#variant_idents,)*
         }
 
-        impl ::flowlog_runtime::adt::Adt for #name {
+        impl ::flowlog_runtime::adt::Adt for #type_ident {
+            const NAME: &'static str = #type_name;
+
             fn variant(&self) -> &'static str {
                 match self {
-                    #(Self::#variants => #spellings,)*
+                    #(Self::#variant_idents => #variant_names,)*
+                }
+            }
+
+            fn from_variant(variant: &str) -> ::core::option::Option<Self> {
+                match variant {
+                    #(#variant_names => ::core::option::Option::Some(Self::#variant_idents),)*
+                    _ => ::core::option::Option::None,
                 }
             }
         }
 
         // What output writes for the value, for the host to print one by.
-        impl ::core::fmt::Display for #name {
+        impl ::core::fmt::Display for #type_ident {
             fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
                 f.write_str("$")?;
                 f.write_str(::flowlog_runtime::adt::Adt::variant(self))
@@ -127,10 +140,20 @@ mod tests {
             }
 
             impl ::flowlog_runtime::adt::Adt for Sign {
+                const NAME: &'static str = "Sign";
+
                 fn variant(&self) -> &'static str {
                     match self {
                         Self::Neg => "Neg",
                         Self::Pos => "Pos",
+                    }
+                }
+
+                fn from_variant(variant: &str) -> ::core::option::Option<Self> {
+                    match variant {
+                        "Neg" => ::core::option::Option::Some(Self::Neg),
+                        "Pos" => ::core::option::Option::Some(Self::Pos),
+                        _ => ::core::option::Option::None,
                     }
                 }
             }

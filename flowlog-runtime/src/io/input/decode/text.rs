@@ -8,6 +8,7 @@ use std::fmt;
 use ordered_float::FloatCore;
 use ordered_float::OrderedFloat;
 
+use crate::adt::Adt;
 use crate::error::Position;
 use crate::error::RuntimeError;
 use crate::intern::Symbol;
@@ -136,6 +137,25 @@ impl DecodeCell for Symbol {
     }
 }
 
+/// A column of an algebraic data type: the cell is what output writes for
+/// a value, `$` and its variant's name, with surrounding whitespace
+/// ignored.
+impl<A: Adt> DecodeCell for A {
+    #[inline]
+    fn decode_cell(cell: &str, row: &TextRow<'_>, column: usize) -> Result<Self, RuntimeError> {
+        let cell = cell.trim();
+        match cell.strip_prefix('$').and_then(A::from_variant) {
+            Some(value) => Ok(value),
+            None => Err(RuntimeError::Malformed {
+                at: row.position()?,
+                column,
+                value: cell.to_owned(),
+                expected: A::NAME,
+            }),
+        }
+    }
+}
+
 /// A float column: the slot wraps, because a differential tuple must be
 /// `Ord` and a bare float is not (`NaN`).
 impl<F: FloatCore + DecodeCell> DecodeCell for OrderedFloat<F> {
@@ -213,6 +233,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::adt::Sign;
     use crate::row::Row13;
 
     /// A comma-delimited row, read as line 7 of its file.
@@ -292,6 +313,35 @@ mod tests {
         let t: (OrderedFloat<f32>, OrderedFloat<f64>) =
             Decode::decode(&row("0.5,2.25")).expect("row");
         assert_eq!(t, (OrderedFloat(0.5), OrderedFloat(2.25)));
+    }
+
+    #[test]
+    fn a_variant_cell_is_read_with_its_surrounding_whitespace_ignored() {
+        let t: (i32, Sign, Sign) = Decode::decode(&row("1,$Pos, $Neg\t")).expect("row");
+        assert_eq!(t, (1, Sign::Pos, Sign::Neg));
+    }
+
+    /// A cell that is no value of its type names the type, as a number's
+    /// does. The source spelling, `$Pos()`, is not what output writes.
+    // Cases: cell.
+    #[rstest]
+    #[case::no_dollar("Pos")]
+    #[case::other_case("$pos")]
+    #[case::parentheses("$Pos()")]
+    #[case::unknown("$Nope")]
+    #[case::dollar_alone("$")]
+    #[case::empty("")]
+    fn a_cell_that_is_no_variant_is_refused_with_its_coordinates(#[case] cell: &str) {
+        let text = format!("1,{cell}");
+        let err = <(i32, Sign)>::decode(&row(&text)).expect_err("no such variant");
+        assert!(
+            matches!(
+                &err,
+                RuntimeError::Malformed { at: Position::Line(7), column: 1, value, expected: "Sign" }
+                    if value == cell
+            ),
+            "got: {err}"
+        );
     }
 
     /// A cell that does not parse names the row, column, and value.

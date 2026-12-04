@@ -1,0 +1,10 @@
+begin
+insert reading a,$Pos
+insert reading b,$Zer
+insert reading c,$Neg
+commit
+begin
+delete reading c,$Neg
+insert reading b,$Pos
+commit
+quit

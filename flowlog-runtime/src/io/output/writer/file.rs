@@ -182,6 +182,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::adt::Sign;
     use crate::error::Position;
     use crate::intern::Symbol;
     use crate::intern::intern;
@@ -420,19 +421,29 @@ mod tests {
 
     #[test]
     fn scalar_file_rows_roundtrip_through_text_input() {
-        type Rows = TestRelation<(i32, Symbol, bool, OrderedFloat<f64>), 4>;
-        let row = (7i32, intern("alpha"), false, OrderedFloat(2.5f64));
+        type Rows = TestRelation<(i32, Symbol, bool, OrderedFloat<f64>, Sign), 5>;
+        let row = (
+            7i32,
+            intern("alpha"),
+            false,
+            OrderedFloat(2.5f64),
+            Sign::Zer,
+        );
         let mut bytes = Vec::new();
         let mut writer = FileWriter::new(&mut bytes, b'\t');
         Writer::<Rows, ()>::write_row(&mut writer, (row, (), 1)).expect("file row");
         Writer::<Rows, ()>::finish(writer).expect("flush output");
-        assert_eq!(bytes, b"7\talpha\tfalse\t2.5\n");
+        assert_eq!(bytes, b"7\talpha\tfalse\t2.5\t$Zer\n");
         let text = TextRow {
             text: str::from_utf8(&bytes).expect("UTF-8 row"),
             delim: b'\t',
             locate: &|| Ok(Position::Line(1)),
         };
-        let decoded: (i32, Symbol, bool, OrderedFloat<f64>) = Decode::decode(&text).expect("row");
-        assert_eq!(decoded, (7, intern("alpha"), false, OrderedFloat(2.5)));
+        let decoded: (i32, Symbol, bool, OrderedFloat<f64>, Sign) =
+            Decode::decode(&text).expect("row");
+        assert_eq!(
+            decoded,
+            (7, intern("alpha"), false, OrderedFloat(2.5), Sign::Zer)
+        );
     }
 }

@@ -10,8 +10,6 @@
 //! - every variable of a negated atom or a comparison is bound (range
 //!   restriction);
 //! - only an EDB declares a mutability;
-//! - no input holds an algebraic data type, which the runtime cannot
-//!   read yet;
 //! - no two SQLite outputs of one database are named `X` and `_X`, and
 //!   none is named `_SymbolTable`.
 //!
@@ -23,7 +21,6 @@
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 
-use crate::DataType;
 use crate::OutputSink;
 use crate::Relation;
 use crate::ast::FlowLogRule;
@@ -53,7 +50,6 @@ pub(crate) fn validate(program: &Program) -> Result<(), ParseError> {
         check_body_vars_bound(rule, &body_bound)?;
     }
     check_mutability_on_edbs_only(program)?;
-    check_no_adt_inputs(program)?;
     check_sqlite_outputs_distinct(program)?;
     Ok(())
 }
@@ -232,28 +228,6 @@ fn check_mutability_on_edbs_only(program: &Program) -> Result<(), ParseError> {
     Ok(())
 }
 
-/// Rejects an `.input` relation with a column of an algebraic data type,
-/// alone or as a tuple's field. A relation the program's own rules and
-/// facts fill may hold one.
-// TODO: remove with `ParseError::AdtInput` once flowlog-runtime decodes a
-// variant from a file's cell, a shell's tuple, and a host's row.
-fn check_no_adt_inputs(program: &Program) -> Result<(), ParseError> {
-    let inputs = program.relations().iter().filter(|rel| rel.has_input());
-    for rel in inputs {
-        for attribute in rel.attributes() {
-            let ty = attribute.data_type();
-            if ty.any_scalar(&|scalar| matches!(scalar, DataType::Adt(_))) {
-                return Err(ParseError::AdtInput {
-                    span: attribute.type_span(),
-                    relation: rel.raw_name().to_string(),
-                    column: attribute.name().to_string(),
-                });
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Rejects SQLite outputs whose dictionary-layout table would replace
 /// another object: `X` and `_X` to one database, as `X` is stored in a table
 /// named `_X`, which `_X`'s view would replace; and `_SymbolTable`, stored
@@ -309,34 +283,6 @@ mod tests {
     /// Drive `validate` on the pruned program, the rung below this stage.
     fn validated(src: &str) -> Result<(), ParseError> {
         validate(&pruned(src).expect("earlier stages should accept"))
-    }
-
-    // --- Algebraic data types ---
-
-    /// The program over the type `Sign` whose relation `R` holds one,
-    /// read from a file when `directive` is an `.input`.
-    fn sign_program(directive: &str) -> String {
-        format!(
-            ".type Sign = Neg {{}} | Pos {{}}\n\
-             .decl R(x: int32, s: Sign)\n\
-             {directive}\n\
-             .output R\n\
-             R(1, $Pos()).\n"
-        )
-    }
-
-    #[test]
-    fn an_input_holding_an_adt_is_rejected() {
-        let input = ".input R(IO=\"file\", filename=\"R.csv\", delimiter=\",\")";
-        assert_err!(
-            validated(&sign_program(input)),
-            ParseError::AdtInput { relation, column, .. } if relation == "R" && column == "s"
-        );
-    }
-
-    #[test]
-    fn a_relation_the_program_fills_may_hold_an_adt() {
-        validated(&sign_program("")).unwrap();
     }
 
     // --- Aggregate variables ---
