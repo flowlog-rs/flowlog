@@ -68,9 +68,8 @@ pub enum TimeOrder {
 /// only partially ordered, so it needs the full `.threshold(...)`.
 pub(crate) fn dedup(mutability: Mutability, order: TimeOrder) -> u32 {
     match (mutability, order) {
-        (Mutability::Static | Mutability::Append, _) | (Mutability::Mutable, TimeOrder::Total) => {
-            THRESHOLD_TOTAL
-        }
+        (Mutability::Static | Mutability::Append, TimeOrder::Total | TimeOrder::Partial)
+        | (Mutability::Mutable, TimeOrder::Total) => THRESHOLD_TOTAL,
         (Mutability::Mutable, TimeOrder::Partial) => THRESHOLD,
     }
 }
