@@ -6,8 +6,9 @@ compiler.
 
 This crate is consumed by code generated from [`flowlog-build`](https://crates.io/crates/flowlog-build)
 and by executables built with `flowlog-compiler`.
-You typically don't call into it directly, except to give a library engine
-its `RecursionLimit`.
+You typically don't call into it directly. A program that hosts a library
+engine does for a few items, such as `initialize` at startup and the
+engine's `RecursionLimit`.
 
 ## What it offers
 
