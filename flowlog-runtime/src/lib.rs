@@ -15,6 +15,8 @@
 //! ```
 //!
 //! Call [`initialize`] during startup, before runtime I/O or worker threads.
+//! A library engine's `with_recursion_limit` takes a [`RecursionLimit`],
+//! which bounds its loops; [`Loops`] shares it with every worker.
 //!
 //! ## What's in this crate
 //!
