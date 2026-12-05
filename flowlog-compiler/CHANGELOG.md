@@ -2,6 +2,46 @@
 
 ## [Unreleased]
 
+## [0.10.0](https://github.com/flowlog-rs/flowlog/compare/flowlog-compiler-v0.9.1...flowlog-compiler-v0.10.0) - 2026-12-05
+
+### Added
+
+- compile algebraic data types with fieldless variants ([#705](https://github.com/flowlog-rs/flowlog/pull/705))
+- *(profiler)* report arrangement records per operator ([#566](https://github.com/flowlog-rs/flowlog/pull/566))
+- read algebraic data types with fieldless variants from inputs ([#708](https://github.com/flowlog-rs/flowlog/pull/708))
+- *(parser)* accept algebraic data types with fieldless variants ([#704](https://github.com/flowlog-rs/flowlog/pull/704))
+- [**breaking**] let an input hold its rows in another column order ([#656](https://github.com/flowlog-rs/flowlog/pull/656))
+- *(parser)* accept union types, `.type U = A | B` ([#691](https://github.com/flowlog-rs/flowlog/pull/691))
+
+### Fixed
+
+- [**breaking**] fail a loop that runs out of iterations instead of truncating it ([#663](https://github.com/flowlog-rs/flowlog/pull/663))
+- *(planner)* name each planned step by what it computes ([#624](https://github.com/flowlog-rs/flowlog/pull/624))
+- *(parser)* refuse component instances nested past a limit ([#683](https://github.com/flowlog-rs/flowlog/pull/683))
+- *(parser)* resolve a type name wherever the type is declared ([#693](https://github.com/flowlog-rs/flowlog/pull/693))
+- *(parser)* bind a supertype's argument in an inherited tuple `.type` ([#679](https://github.com/flowlog-rs/flowlog/pull/679))
+- *(parser)* [**breaking**] check a component's directives with the top-level ones ([#669](https://github.com/flowlog-rs/flowlog/pull/669))
+- *(planner)* [**breaking**] limit where a lattice value may go inside its recursion ([#688](https://github.com/flowlog-rs/flowlog/pull/688))
+
+### Other
+
+- name module entries foo.rs, not foo/mod.rs ([#686](https://github.com/flowlog-rs/flowlog/pull/686))
+- fix stale references and check private rustdoc links in CI ([#660](https://github.com/flowlog-rs/flowlog/pull/660))
+- *(runtime)* [**breaking**] move the incremental epoch loop into the runtime ([#602](https://github.com/flowlog-rs/flowlog/pull/602))
+- *(codegen)* [**breaking**] compute an incremental engine's static part once, at `()` ([#658](https://github.com/flowlog-rs/flowlog/pull/658))
+- *(profiler)* [**breaking**] count a loop's operators by how its times are ordered ([#661](https://github.com/flowlog-rs/flowlog/pull/661))
+- *(codegen)* [**breaking**] give each loop's time a type that knows its order ([#659](https://github.com/flowlog-rs/flowlog/pull/659))
+- *(planner)* [**breaking**] carry a step's operation as a field ([#654](https://github.com/flowlog-rs/flowlog/pull/654))
+- *(runtime)* require an abelian semiring to fold a match out ([#625](https://github.com/flowlog-rs/flowlog/pull/625))
+- *(parser)* [**breaking**] keep each lattice's facts in one table ([#628](https://github.com/flowlog-rs/flowlog/pull/628))
+- *(runtime)* [**breaking**] drop the flowlog_ prefix from operators ([#630](https://github.com/flowlog-rs/flowlog/pull/630))
+- *(parser)* split cast lowering from the subtype pass and name both passes alike ([#690](https://github.com/flowlog-rs/flowlog/pull/690))
+- *(parser)* build a program from one list of items ([#681](https://github.com/flowlog-rs/flowlog/pull/681))
+- *(parser)* [**breaking**] lower a component's `.decl` with the top-level one ([#678](https://github.com/flowlog-rs/flowlog/pull/678))
+- list every crate and how the runtime is depended on ([#601](https://github.com/flowlog-rs/flowlog/pull/601))
+- replace per-type macros with generics ([#631](https://github.com/flowlog-rs/flowlog/pull/631))
+- *(runtime)* rename the Semiring trait to Accumulator ([#626](https://github.com/flowlog-rs/flowlog/pull/626))
+
 ## [0.9.1](https://github.com/flowlog-rs/flowlog/compare/flowlog-compiler-v0.9.0...flowlog-compiler-v0.9.1) - 2026-11-23
 
 ### Added
