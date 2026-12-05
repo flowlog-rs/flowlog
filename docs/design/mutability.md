@@ -723,15 +723,24 @@ exit, and an append loop truncates its epoch, then makes timely panic once
 a later epoch has work for it **[E10]**. FlowLog's loops use
 `operators::Variable` instead, which fails the run.
 
-- **The limit.** A loop counts up to `time::LAST_ITERATION`, one short of
-  `u16::MAX`. A row still changing in it fails the run with "recursion
-  through `R` did not reach a fixpoint: it still changed in iteration
-  65534, the last a loop can count".
-- **Why one short.** The feedback edge advances a time by one iteration,
-  so it must take every time a loop holds somewhere. At the top, a
+- **The limit.** A loop counts up to its `time::last_iteration`, which
+  keeps one iteration below `u16::MAX` in reserve for each of the loop's
+  variables: 65534 for a loop of one relation. A row still changing in it
+  fails the run with "recursion through `R` did not reach a fixpoint: it
+  still changed in iteration 65534, the last its loop can count".
+- **Why a reserve.** A feedback edge advances a time by one iteration, so
+  it must take every time a loop holds somewhere. Past the top, a
   `LexLoop`'s summary breaks the order of times that timely's progress
   tracking needs: it takes `(e, MAX)` nowhere, yet the later `(e + 1, 0)`
-  to `(e + 1, 1)`. That is the append panic above.
+  to `(e + 1, 1)`. An operator past that edge then sees no time left and
+  shuts down with the next epoch still to come. That is the append panic
+  above.
+- **Why one per variable.** A time reaches the loop's other operators
+  across as many feedback edges as lie between them, up to one per
+  variable, and each of those times must exist. In a cycle `A`, `B`, `C`
+  with one iteration in reserve, a time of `B` in the last iteration
+  reaches `A` across two edges, that is nowhere: the same panic, and a
+  probe on `A` that passes before `B` has recorded its failure **[E10]**.
 - **No time reaches the top.** The variable drops a row in the last
   iteration. A message stamped there leaves under its other rows' own
   times: rows of a later epoch in a `LexLoop`, or rows above another
@@ -1023,6 +1032,12 @@ Experiments live outside the repository. They link this checkout's
   - **The edge.** At `n < 65533` every run settles in time: 65,534 rows,
     and `100000` too where it is committed. At `n < 65534` every run fails,
     with one error line and no panic.
+  - **A cycle.** `A(n) :- Seed(n).`, `B(n) :- A(n).`, `C(n) :- B(n).` and
+    `A(n + 1) :- C(n), n < 30000.` with an append `Seed` take three
+    iterations a row. With one iteration in reserve, a runtime test of
+    this loop makes timely panic ("Operator prematurely shut down"). With
+    three, the compiled program fails in iteration 65532 with the error,
+    exit 1, at 1 and 4 workers, and at `n < 20000` it writes 20,001 rows.
   - **A later epoch.** Committing `100000`, then `0`, then `5` writes the
     first epoch's row, fails the second epoch, and never runs the third.
   - **The library engines.** With differential's variable, `BatchEngine::run`

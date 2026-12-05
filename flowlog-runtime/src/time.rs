@@ -21,8 +21,8 @@
 //! those operators apply inside a presence loop. [`OnceLoop`] is total
 //! already: its outer time has one value.
 //!
-//! Every loop time is a [`LoopClock`], which counts iterations up to
-//! [`LAST_ITERATION`].
+//! Every loop time is a [`LoopClock`], which counts iterations up to its
+//! loop's [`last_iteration`].
 
 use differential_dataflow::lattice::Lattice;
 use timely::order::Product;
@@ -43,15 +43,25 @@ pub type Epoch = u32;
 /// A loop's iteration counter.
 pub type Iteration = u16;
 
-/// The last iteration a loop counts. A row still changing in it has no
-/// next iteration to reach, so its loop fails instead of dropping it.
+/// Returns the last iteration a loop of `variables` recursive collections
+/// counts. A row still changing in it has no next iteration to reach, so
+/// its loop fails instead of dropping it.
 ///
-/// `Iteration::MAX` stays in reserve, so the feedback edge maps every time
-/// a loop holds somewhere. Timely's progress tracking needs a path summary
-/// that keeps the order of the times it maps, and a [`LexLoop`]'s does not
-/// at the top: it maps `(e, MAX)` nowhere, but the later `(e + 1, 0)` to
-/// `(e + 1, 1)`.
-pub const LAST_ITERATION: Iteration = Iteration::MAX - 1;
+/// One iteration per variable stays in reserve below `Iteration::MAX`. A
+/// time a loop holds reaches the loop's other operators across up to that
+/// many feedback edges, one iteration on at each, and every one of those
+/// times must exist. Timely's progress tracking needs a path summary that
+/// keeps the order of the times it maps, and a [`LexLoop`]'s does not past
+/// the top: it maps `(e, MAX)` nowhere, but the later `(e + 1, 0)` to
+/// `(e + 1, 1)`, so an operator would see no time left and shut down with
+/// the next epoch still to come.
+#[must_use]
+pub fn last_iteration(variables: usize) -> Iteration {
+    // More variables than the counter holds leave no iteration to run, and
+    // the loop fails in its first.
+    let reserved = Iteration::try_from(variables).unwrap_or(Iteration::MAX);
+    Iteration::MAX - reserved
+}
 
 /// The time of a static loop, which every engine runs once.
 pub type OnceLoop = Product<Once, Iteration>;
@@ -135,7 +145,8 @@ impl TotalClock for LexLoop {
     }
 }
 
-/// The time of a loop, which counts iterations up to [`LAST_ITERATION`]: a
+/// The time of a loop, which counts iterations up to its loop's
+/// [`last_iteration`]: a
 /// [`OnceLoop`], an [`EpochLoop`] or a [`LexLoop`].
 pub trait LoopClock: Timestamp {
     /// The path summary of a loop's feedback edge: one iteration on, at the
@@ -144,9 +155,9 @@ pub trait LoopClock: Timestamp {
     fn next_iteration() -> Self::Summary;
 
     /// The time one iteration after `self`, at the same outer time, or
-    /// `None` in the last iteration.
+    /// `None` from iteration `last` on.
     #[must_use]
-    fn successor(&self) -> Option<Self>;
+    fn successor(&self, last: Iteration) -> Option<Self>;
 }
 
 impl LoopClock for OnceLoop {
@@ -154,8 +165,8 @@ impl LoopClock for OnceLoop {
         Product::new((), 1)
     }
 
-    fn successor(&self) -> Option<Self> {
-        Some(Product::new((), next(self.inner)?))
+    fn successor(&self, last: Iteration) -> Option<Self> {
+        Some(Product::new((), next(self.inner, last)?))
     }
 }
 
@@ -164,8 +175,8 @@ impl LoopClock for EpochLoop {
         Product::new(0, 1)
     }
 
-    fn successor(&self) -> Option<Self> {
-        Some(Product::new(self.outer, next(self.inner)?))
+    fn successor(&self, last: Iteration) -> Option<Self> {
+        Some(Product::new(self.outer, next(self.inner, last)?))
     }
 }
 
@@ -174,16 +185,16 @@ impl LoopClock for LexLoop {
         (0, 1)
     }
 
-    fn successor(&self) -> Option<Self> {
+    fn successor(&self, last: Iteration) -> Option<Self> {
         let (epoch, iteration) = *self;
-        Some((epoch, next(iteration)?))
+        Some((epoch, next(iteration, last)?))
     }
 }
 
-/// The iteration after `iteration`, or `None` after the last.
+/// The iteration after `iteration`, or `None` from `last` on.
 #[must_use]
-fn next(iteration: Iteration) -> Option<Iteration> {
-    (iteration < LAST_ITERATION).then(|| iteration + 1)
+fn next(iteration: Iteration, last: Iteration) -> Option<Iteration> {
+    (iteration < last).then(|| iteration + 1)
 }
 
 #[cfg(test)]
@@ -291,22 +302,39 @@ mod tests {
     }
 
     /// A loop's time moves on one iteration, as its feedback edge does,
-    /// until the last iteration, which has no next one.
-    // Cases: time, successor.
+    /// until its loop's last iteration, which has no next one.
+    // Cases: time, last iteration, successor.
     #[rstest]
-    #[case(OnceLoop::new((), 0), Some(OnceLoop::new((), 1)))]
-    #[case(OnceLoop::new((), LAST_ITERATION), None)]
-    #[case(EpochLoop::new(3, LAST_ITERATION - 1), Some(EpochLoop::new(3, LAST_ITERATION)))]
-    #[case(EpochLoop::new(3, LAST_ITERATION), None)]
-    #[case((3_u32, LAST_ITERATION - 1), Some((3, LAST_ITERATION)))]
-    #[case((3_u32, LAST_ITERATION), None)]
+    #[case(OnceLoop::new((), 0), 7, Some(OnceLoop::new((), 1)))]
+    #[case(OnceLoop::new((), 7), 7, None)]
+    #[case(EpochLoop::new(3, 6), 7, Some(EpochLoop::new(3, 7)))]
+    #[case(EpochLoop::new(3, 7), 7, None)]
+    #[case((3_u32, 6_u16), 7, Some((3, 7)))]
+    #[case((3_u32, 7_u16), 7, None)]
+    #[case((3_u32, 8_u16), 7, None)]
     fn a_loop_counts_up_to_its_last_iteration<T: LoopClock>(
         #[case] time: T,
+        #[case] last: Iteration,
         #[case] successor: Option<T>,
     ) {
-        assert_eq!(time.successor(), successor);
+        assert_eq!(time.successor(last), successor);
         if successor.is_some() {
             assert_eq!(T::next_iteration().results_in(&time), successor);
         }
+    }
+
+    /// A loop reserves one iteration below the counter's top for each of
+    /// its variables, and has none left once they outnumber the counter.
+    // Cases: variables, last iteration.
+    #[rstest]
+    #[case(1, 65_534)]
+    #[case(3, 65_532)]
+    #[case(65_535, 0)]
+    #[case(70_000, 0)]
+    fn a_loop_reserves_an_iteration_for_each_variable(
+        #[case] variables: usize,
+        #[case] expected: Iteration,
+    ) {
+        assert_eq!(last_iteration(variables), expected);
     }
 }

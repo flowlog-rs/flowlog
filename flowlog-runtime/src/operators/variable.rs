@@ -1,6 +1,8 @@
-//! A loop's recursive collection, [`Variable`]: differential's, except that
-//! a row still changing in the last iteration a loop can count,
-//! [`LAST_ITERATION`], fails the run instead of vanishing.
+//! Variables: a [`Variable`] holds a relation's rows inside a loop and
+//! feeds them back one iteration later. A row with no next iteration, one
+//! still changing in the loop's [`last_iteration`], fails the run.
+//!
+//! [`last_iteration`]: crate::time::last_iteration
 
 use differential_dataflow::AsCollection;
 use differential_dataflow::VecCollection;
@@ -14,31 +16,22 @@ use timely::dataflow::operators::feedback::Handle;
 use timely::dataflow::operators::generic::Operator;
 
 use crate::Failure;
-use crate::time::LAST_ITERATION;
+use crate::time::Iteration;
 use crate::time::LoopClock;
 
 // =============================================================================
 // Variable
 // =============================================================================
 
-// Follows differential 0.26's `Variable`:
-// https://github.com/TimelyDataflow/differential-dataflow/tree/e7c2470
-// See `differential-dataflow/src/operators/iterate.rs` at that revision.
-// It diverges as follows:
-//
-// - A row in the last iteration is dropped with a recorded `Failure`,
-//   where differential's `results_in` drops it without a word: a recursion
-//   that needs more iterations would end truncated, with a clean exit.
-// - No time passes `LAST_ITERATION`, where differential's reach the
-//   counter's top; see `LAST_ITERATION` for what breaks there.
-// - The feedback step is the loop time's, `LoopClock::next_iteration`,
-//   not a parameter.
-
 /// The recursive collection of a relation in a loop: empty until
 /// [`Variable::set`] feeds it the relation's rows, one iteration later.
 pub struct Variable<'scope, T: LoopClock, D: 'static, R: 'static> {
     feedback: Handle<'scope, T, Vec<(D, T, R)>>,
-    relation: &'static str,
+    /// The relation's name as the program spells it, for a failure's
+    /// message.
+    relation_name: &'static str,
+    /// The last iteration the loop counts: a row in it has no next one.
+    last_iteration: Iteration,
     failure: Failure,
 }
 
@@ -48,50 +41,60 @@ where
     D: Clone + 'static,
     R: Clone + 'static,
 {
-    /// Creates the recursive collection of `relation` in the loop `scope`,
-    /// with its variable. A row the variable cannot advance is recorded in
-    /// `failure`.
+    /// Creates the recursive collection of the relation named
+    /// `relation_name` in the loop `scope`, with its variable.
+    /// `last_iteration` is the loop's
+    /// [`last_iteration`](crate::time::last_iteration), the same for each
+    /// of its variables. A row the variable cannot advance past it is
+    /// recorded in `failure`.
     #[must_use]
     pub fn new(
         scope: Scope<'scope, T>,
-        relation: &'static str,
+        relation_name: &'static str,
+        last_iteration: Iteration,
         failure: &Failure,
     ) -> (Self, VecCollection<'scope, T, D, R>) {
         let (feedback, rows) = scope.feedback(T::next_iteration());
         let variable = Self {
             feedback,
-            relation,
+            relation_name,
+            last_iteration,
             failure: failure.clone(),
         };
         (variable, rows.as_collection())
     }
 
     /// Feeds `next` back as the relation's rows, one iteration later, in
-    /// the one operator differential's variable builds.
+    /// one operator.
     ///
     /// A row moves on to its time's [`LoopClock::successor`], so no time in
-    /// the loop passes [`LAST_ITERATION`]. A row in the last iteration has
+    /// the loop passes its last iteration. A row in the last iteration has
     /// none and is dropped, and its worker records the failure, once,
     /// before it releases the row's time: every worker sees the failure
     /// once that time drains.
     pub fn set(self, next: VecCollection<'scope, T, D, R>) {
         let Self {
             feedback,
-            relation,
+            relation_name,
+            last_iteration,
             failure,
         } = self;
         let mut reported = false;
         // The feedback edge advances a message's stamp by one iteration too,
-        // so a stamp in the last iteration would come back at
-        // `Iteration::MAX`: such a message is restamped first.
+        // so a stamp in the last iteration would come back past it: such a
+        // message is restamped first.
         next.inner
             .unary(Pipeline, "ResultsIn", move |_, _| {
                 move |input, output| {
                     input.for_each(|capability, rows| {
-                        let stamp = restamp(&capability, rows);
-                        if advance(rows) && !reported {
+                        let stamp = restamp(&capability, rows, last_iteration);
+                        if advance(rows, last_iteration) && !reported {
                             reported = true;
-                            failure.record(unconverged(relation));
+                            failure.record(format!(
+                                "recursion through `{relation_name}` did not reach a \
+                                 fixpoint: it still changed in iteration \
+                                 {last_iteration}, the last its loop can count"
+                            ));
                         }
                         match stamp {
                             Some(stamp) => output.session(&stamp).give_container(rows),
@@ -105,7 +108,7 @@ where
 }
 
 /// The stamp to feed `rows` back under instead of `capability`'s, if that
-/// has an element in the last iteration: the times of the rows that
+/// has an element in `last_iteration`: the times of the rows that
 /// advance. Such a stamp can still carry rows that move on: those of a
 /// later epoch in a lexicographic loop, or those above another element of
 /// a product stamp.
@@ -113,25 +116,26 @@ where
 fn restamp<D, T: LoopClock, R>(
     capability: &InputCapability<T>,
     rows: &[(D, T, R)],
+    last_iteration: Iteration,
 ) -> Option<CapabilitySet<T>> {
-    let last = capability
+    let at_last = capability
         .stamp()
         .iter()
-        .any(|time| time.successor().is_none());
-    last.then(|| {
+        .any(|time| time.successor(last_iteration).is_none());
+    at_last.then(|| {
         rows.iter()
-            .filter(|(_, time, _)| time.successor().is_some())
+            .filter(|(_, time, _)| time.successor(last_iteration).is_some())
             .map(|(_, time, _)| capability.delayed(time, 0))
             .collect()
     })
 }
 
-/// Moves each of `rows` on to its time's successor, and drops a row in the
-/// last iteration. Returns whether it dropped any.
+/// Moves each of `rows` on to its time's successor, and drops a row in
+/// `last_iteration`. Returns whether it dropped any.
 #[must_use]
-fn advance<D, T: LoopClock, R>(rows: &mut Vec<(D, T, R)>) -> bool {
+fn advance<D, T: LoopClock, R>(rows: &mut Vec<(D, T, R)>, last_iteration: Iteration) -> bool {
     let len = rows.len();
-    rows.retain_mut(|(_, time, _)| match time.successor() {
+    rows.retain_mut(|(_, time, _)| match time.successor(last_iteration) {
         Some(later) => {
             *time = later;
             true
@@ -139,16 +143,6 @@ fn advance<D, T: LoopClock, R>(rows: &mut Vec<(D, T, R)>) -> bool {
         None => false,
     });
     rows.len() < len
-}
-
-/// The failure of a recursion through `relation` that still changed in the
-/// last iteration.
-#[must_use]
-fn unconverged(relation: &str) -> String {
-    format!(
-        "recursion through `{relation}` did not reach a fixpoint: it still changed \
-         in iteration {LAST_ITERATION}, the last a loop can count"
-    )
 }
 
 // =============================================================================
@@ -176,13 +170,16 @@ mod tests {
     use crate::operators::map;
     use crate::time::Epoch;
     use crate::time::EpochLoop;
-    use crate::time::Iteration;
     use crate::time::LexLoop;
     use crate::time::OnceLoop;
+    use crate::time::last_iteration;
+
+    /// The last iteration of a loop of one variable.
+    const LAST_ITERATION: Iteration = 65_534;
 
     /// What a recursion through `Nat` fails with.
     const UNCONVERGED: &str = "recursion through `Nat` did not reach a fixpoint: it still \
-                               changed in iteration 65534, the last a loop can count";
+                               changed in iteration 65534, the last its loop can count";
 
     /// Runs `Nat(n + 1) :- Nat(n), n < 2` from `Nat(0)`, seeded at
     /// iteration `first` rather than 0 so that the loop reaches the last
@@ -201,7 +198,7 @@ mod tests {
                         .to_stream(scope)
                         .as_collection();
                 scope.scoped::<OnceLoop, _, _>("Iterative", |inner| {
-                    let (variable, nat) = Variable::new(inner, "Nat", &shared);
+                    let (variable, nat) = Variable::new(inner, "Nat", LAST_ITERATION, &shared);
                     let seed = map(zero.enter(inner), "Late", move |n, _, weight| {
                         [(n, OnceLoop::new((), first), weight)]
                     });
@@ -271,8 +268,12 @@ mod tests {
                 scope
                     .scoped::<LexLoop, _, _>("Iterative", |inner| {
                         let limit = limit.enter(inner);
-                        let (variable, nat) =
-                            Variable::<_, (u32,), diff::Append>::new(inner, "Nat", &shared);
+                        let (variable, nat) = Variable::<_, (u32,), diff::Append>::new(
+                            inner,
+                            "Nat",
+                            LAST_ITERATION,
+                            &shared,
+                        );
                         let seed = map(
                             zero.enter(inner),
                             "Late",
@@ -304,6 +305,83 @@ mod tests {
         assert_eq!(failure.messages(), [UNCONVERGED]);
     }
 
+    /// A loop of several variables reserves an iteration for each, so one
+    /// that runs out still lets the next epoch through, and every probe
+    /// waits for the failure. Here `B` runs out, two feedback edges from
+    /// the loop's only output, `A`: a time in the last iteration reaches
+    /// `A` through both edges, and with one iteration in reserve it would
+    /// reach none, so the arrangement of `C` would shut down early and
+    /// make timely panic, as a single variable at the counter's top does.
+    #[test]
+    fn a_cycle_of_variables_out_of_iterations_still_lets_the_next_epoch_through() {
+        let last = last_iteration(3);
+        let failure = Failure::new();
+        let shared = failure.clone();
+        let failed_by_epoch = timely::execute_directly(move |worker| {
+            let probe = ProbeHandle::new();
+            let mut limits = worker.dataflow::<Epoch, _, _>(|scope| {
+                let zero: VecCollection<'_, Epoch, (u32,), diff::Append> =
+                    Some(((0_u32,), 0, diff::Append))
+                        .into_iter()
+                        .to_stream(scope)
+                        .as_collection();
+                let (limits, limit) = scope.new_collection::<(u32,), diff::Append>();
+                let limit = map(limit, "Key: Limit", |m, time, weight| {
+                    [(((), m), time, weight)]
+                });
+                let limit = arrange(limit, "Arrange: Limit");
+                scope
+                    .scoped::<LexLoop, _, _>("Iterative", |inner| {
+                        let limit = limit.enter(inner);
+                        let (a_variable, a) =
+                            Variable::<_, (u32,), diff::Append>::new(inner, "A", last, &shared);
+                        let (b_variable, b) =
+                            Variable::<_, (u32,), diff::Append>::new(inner, "B", last, &shared);
+                        let (c_variable, c) =
+                            Variable::<_, (u32,), diff::Append>::new(inner, "C", last, &shared);
+                        // `A(0)` one iteration before the last, so `B(0)`
+                        // falls in the last.
+                        let seed = map(
+                            zero.enter(inner),
+                            "Late",
+                            move |n, (epoch, _): LexLoop, weight| [(n, (epoch, last - 1), weight)],
+                        );
+                        let c = map(c, "Key: C", |n: (u32,), time, weight| {
+                            [(((), n), time, weight)]
+                        });
+                        let c = arrange(c, "Arrange: C");
+                        let succ = join(c, limit, "Join", |_, n, m| {
+                            (n.0 < m.0).then_some((n.0 + 1,))
+                        });
+                        let next_a = dedup(seed.concat(succ));
+                        a_variable.set(next_a.clone());
+                        b_variable.set(dedup(a));
+                        c_variable.set(dedup(b));
+                        next_a.leave(scope)
+                    })
+                    .probe_with(&probe);
+                limits
+            });
+            limits.update((u32::MAX,), diff::Append);
+            let mut failed_by_epoch = Vec::new();
+            for epoch in 1..=2 {
+                limits.advance_to(epoch);
+                limits.flush();
+                worker.step_while(|| probe.less_than(&epoch));
+                failed_by_epoch.push(shared.any());
+            }
+            failed_by_epoch
+        });
+        assert_eq!(failed_by_epoch, [true, true]);
+        assert_eq!(
+            failure.messages(),
+            [
+                "recursion through `B` did not reach a fixpoint: it still changed in \
+              iteration 65532, the last its loop can count"
+            ]
+        );
+    }
+
     /// A message, as its stamp and its rows' times.
     #[derive(Debug, PartialEq, Eq)]
     struct Message<T> {
@@ -330,8 +408,12 @@ mod tests {
                         .to_stream(scope)
                         .as_collection();
                 scope.scoped::<T, _, _>("Iterative", |inner| {
-                    let (variable, fed) =
-                        Variable::<_, u32, diff::Append>::new(inner, "Nat", &shared);
+                    let (variable, fed) = Variable::<_, u32, diff::Append>::new(
+                        inner,
+                        "Nat",
+                        LAST_ITERATION,
+                        &shared,
+                    );
                     let held = zero
                         .enter(inner)
                         .inner
