@@ -30,8 +30,8 @@ pub(crate) struct Output {
     /// Part of the skeleton's `worker_init`: each `.output` relation's
     /// worker-local emitter.
     pub local_emitters: Vec<TokenStream>,
-    /// The skeleton's `publish`: each worker-local emitter's publish into
-    /// its emitter.
+    /// Part of the skeleton's `step_and_publish`: each worker-local
+    /// emitter's publish into its emitter.
     pub publishes: Vec<TokenStream>,
 }
 
