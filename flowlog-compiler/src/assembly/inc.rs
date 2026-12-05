@@ -6,7 +6,6 @@ use flowlog_codegen::Skeleton;
 use proc_macro2::TokenStream;
 use quote::quote;
 
-use super::Loops;
 use crate::io::input::Input;
 use crate::io::output::Output;
 
@@ -19,7 +18,6 @@ pub(super) fn gen_incremental_main(
     skeleton: &Skeleton,
     input: &Input,
     runtime_args: &TokenStream,
-    loops: &Loops,
     output: &Output,
 ) -> TokenStream {
     let Skeleton {
@@ -43,11 +41,10 @@ pub(super) fn gen_incremental_main(
         emit: emit_output,
         emit_reads_epoch,
     } = output;
-    let Loops {
-        declare: declare_loops,
-        capture: capture_loops,
-        warn,
-    } = loops;
+    // Only a dataflow with loops names them.
+    let capture_loops = skeleton
+        .has_loops
+        .then(|| quote! { let loops = loops.clone(); });
 
     let exit_on_worker_error = super::exit_on_worker_error();
     // The session starts with a preload only if anything was loaded for
@@ -81,7 +78,7 @@ pub(super) fn gen_incremental_main(
             };
             let failure = ::flowlog_runtime::Failure::new();
             let broadcast = Broadcast::new(workers, &failure);
-            #declare_loops
+            let loops = ::flowlog_runtime::Loops::new(recursion_limit, &failure);
 
             #emitters
 
@@ -163,7 +160,9 @@ pub(super) fn gen_incremental_main(
                             |time_stamp| shell.next_request(time_stamp),
                             |#committed_epoch, made| {
                                 #emit_output
-                                #warn
+                                                for warning in loops.warnings() {
+                                    eprintln!("warning: {warning}");
+                                }
                                 println!("{:?}:\tCommitted & executed", made.elapsed());
                             },
                             run_phase,

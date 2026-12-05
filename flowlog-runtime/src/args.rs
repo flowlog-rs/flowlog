@@ -97,6 +97,9 @@ struct Cli {
 }
 
 impl Cli {
+    /// Returns the limit the flags set: an error past every iteration a
+    /// loop can count, when neither is given.
+    #[must_use]
     fn recursion_limit(&self) -> RecursionLimit {
         match self.return_at_recursion_limit {
             Some(iterations) => RecursionLimit::return_at(iterations),
@@ -216,28 +219,33 @@ mod tests {
         assert_eq!(parse(args).unwrap().recursion_limit(), limit);
     }
 
-    /// A limit is a number of iterations a loop can count, and one flag
-    /// sets it.
-    // Cases: arguments, error.
+    /// A limit is a number of iterations a loop can count.
     #[rstest]
-    #[case::zero(&["--return-at-recursion-limit", "0"], ErrorKind::ValueValidation)]
-    #[case::too_many(&["--error-at-recursion-limit", "65536"], ErrorKind::ValueValidation)]
-    #[case::not_a_number(&["--return-at-recursion-limit", "ten"], ErrorKind::ValueValidation)]
-    #[case::both_flags(
-        &["--error-at-recursion-limit", "3", "--return-at-recursion-limit", "3"],
-        ErrorKind::ArgumentConflict,
-    )]
-    fn a_bad_recursion_limit_is_refused(#[case] args: &[&str], #[case] kind: ErrorKind) {
-        let error = parse(args).unwrap_err();
-        assert_eq!(error.kind(), kind, "{error}");
-        if kind == ErrorKind::ValueValidation {
-            assert!(
-                error
-                    .to_string()
-                    .contains("expected a number of iterations from 1 to 65535"),
-                "{error}"
-            );
-        }
+    #[case::zero("0")]
+    #[case::too_many("65536")]
+    #[case::not_a_number("ten")]
+    fn a_limit_that_is_not_a_count_of_iterations_is_refused(#[case] limit: &str) {
+        let error = parse(&["--return-at-recursion-limit", limit]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ValueValidation, "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("expected a number of iterations from 1 to 65535"),
+            "{error}"
+        );
+    }
+
+    /// One flag sets the limit, so a run takes at most one.
+    #[test]
+    fn both_recursion_limit_flags_are_refused() {
+        let error = parse(&[
+            "--error-at-recursion-limit",
+            "3",
+            "--return-at-recursion-limit",
+            "3",
+        ])
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ArgumentConflict, "{error}");
     }
 
     /// Every option the executable passes through reaches Timely's parser

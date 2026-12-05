@@ -19,12 +19,11 @@ impl Compiler {
     pub(crate) fn assemble(&self, skeleton: &Skeleton, imports: &TokenStream) -> String {
         let output = self.gen_output();
         let input = self.gen_input();
-        let runtime_args = self.gen_runtime_args(skeleton.has_loops);
-        let loops = gen_loops(skeleton.has_loops);
+        let runtime_args = self.gen_runtime_args();
         let main_fn = if self.program.is_incremental() {
-            inc::gen_incremental_main(skeleton, &input, &runtime_args, &loops, &output)
+            inc::gen_incremental_main(skeleton, &input, &runtime_args, &output)
         } else {
-            batch::gen_batch_main(skeleton, &input, &runtime_args, &loops, &output)
+            batch::gen_batch_main(skeleton, &input, &runtime_args, &output)
         };
         let declarations = &skeleton.declarations;
 
@@ -36,9 +35,8 @@ impl Compiler {
     }
 
     /// Returns the parse of the runtime arguments, with the compiled
-    /// directories as defaults. It binds the recursion limit only for a
-    /// dataflow that `has_loops`.
-    fn gen_runtime_args(&self, has_loops: bool) -> TokenStream {
+    /// directories as defaults.
+    fn gen_runtime_args(&self) -> TokenStream {
         let default_fact_dir = self.options.fact_dir().unwrap_or(".");
         let default_output_dir = if self.config.output_to_stdout() {
             "-"
@@ -48,42 +46,11 @@ impl Compiler {
 
         let fact_dir = self.program.has_file_inputs().then(|| quote! { fact_dir, });
         let output_dir = self.program.has_outputs().then(|| quote! { output_dir, });
-        let recursion_limit = has_loops.then(|| quote! { recursion_limit, });
         quote! {
             let ::flowlog_runtime::RuntimeArgs {
-                config: timely_config, #fact_dir #output_dir #recursion_limit ..
+                config: timely_config, recursion_limit, #fact_dir #output_dir ..
             } = ::flowlog_runtime::RuntimeArgs::from_env(#default_fact_dir, #default_output_dir);
         }
-    }
-}
-
-/// The fragments that pass a dataflow's `loops` in, at the recursion limit
-/// of the runtime arguments, and pass their warnings on: all empty for a
-/// dataflow without loops, which never names them.
-#[derive(Default)]
-struct Loops {
-    /// After `failure`, in which the loops record an error.
-    declare: TokenStream,
-    /// Among the worker closure's captures.
-    capture: TokenStream,
-    /// Once results are out: each warning, on stderr.
-    warn: TokenStream,
-}
-
-fn gen_loops(has_loops: bool) -> Loops {
-    if !has_loops {
-        return Loops::default();
-    }
-    Loops {
-        declare: quote! {
-            let loops = ::flowlog_runtime::Loops::new(recursion_limit, &failure);
-        },
-        capture: quote! { let loops = loops.clone(); },
-        warn: quote! {
-            for warning in loops.warnings() {
-                eprintln!("warning: {warning}");
-            }
-        },
     }
 }
 
@@ -153,7 +120,7 @@ mod tests {
         let main = assemble(
             ".decl S(x: int32)\n.input S\n.decl M(x: int32) mutable\n.input M\n\
              .decl Out(x: int32)\nOut(x) :- S(x), M(x).\n.output Out\n",
-            false,
+            /* has_loops */ false,
         );
         let close = main
             .find("inputs.close_static()")
@@ -162,11 +129,11 @@ mod tests {
         assert!(close < step, "{main}");
     }
 
-    /// A `main` whose dataflow has loops reads the recursion limit, and
-    /// warns once the results of its run, or of each commit, are out; a
-    /// `main` without loops never names them.
+    /// A `main` warns once the results of its run, or of each commit, are
+    /// out, and clones the loops into its workers only for a dataflow with
+    /// loops, which alone names them.
     #[rstest]
-    fn only_a_main_with_loops_warns_after_its_results(
+    fn a_main_warns_after_its_results(
         #[values(false, true)] incremental: bool,
         #[values(false, true)] has_loops: bool,
     ) {
@@ -178,13 +145,14 @@ mod tests {
             ),
             has_loops,
         );
-        assert_eq!(main.contains("recursion_limit"), has_loops, "{main}");
-        assert_eq!(main.contains("loops"), has_loops, "{main}");
-        if has_loops {
-            let emitter = output_emitter_ident("out").to_string();
-            let emit = main.rfind(&emitter).expect("emits the results");
-            let warn = main.find("loops.warnings()").expect("warns");
-            assert!(emit < warn, "{main}");
-        }
+        let emitter = output_emitter_ident("out").to_string();
+        let emit = main.rfind(&emitter).expect("emits the results");
+        let warn = main.find("loops.warnings()").expect("warns");
+        assert!(emit < warn, "{main}");
+        assert_eq!(
+            main.contains("let loops = loops.clone();"),
+            has_loops,
+            "{main}"
+        );
     }
 }

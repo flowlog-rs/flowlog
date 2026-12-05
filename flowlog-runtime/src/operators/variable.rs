@@ -186,7 +186,7 @@ mod tests {
         RecursionLimit::return_at(NonZero::new(iterations).expect("a positive limit"))
     }
 
-    /// What a loop reported: its failures, then its warnings.
+    /// The reports of a loop: its failures, then its warnings.
     #[derive(Debug, PartialEq)]
     struct Reports {
         failures: Vec<String>,

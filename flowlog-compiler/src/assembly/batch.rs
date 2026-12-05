@@ -6,7 +6,6 @@ use flowlog_codegen::Skeleton;
 use proc_macro2::TokenStream;
 use quote::quote;
 
-use super::Loops;
 use crate::io::input::Input;
 use crate::io::output::Output;
 
@@ -18,7 +17,6 @@ pub(super) fn gen_batch_main(
     skeleton: &Skeleton,
     input: &Input,
     runtime_args: &TokenStream,
-    loops: &Loops,
     output: &Output,
 ) -> TokenStream {
     let Skeleton {
@@ -42,11 +40,10 @@ pub(super) fn gen_batch_main(
         emit: emit_output,
         ..
     } = output;
-    let Loops {
-        declare: declare_loops,
-        capture: capture_loops,
-        warn,
-    } = loops;
+    // Only a dataflow with loops names them.
+    let capture_loops = skeleton
+        .has_loops
+        .then(|| quote! { let loops = loops.clone(); });
 
     let exit_on_worker_error = super::exit_on_worker_error();
 
@@ -57,7 +54,7 @@ pub(super) fn gen_batch_main(
             #load_dictionary
             #initialize_output
             let failure = ::flowlog_runtime::Failure::new();
-            #declare_loops
+            let loops = ::flowlog_runtime::Loops::new(recursion_limit, &failure);
 
             #emitters
 
@@ -115,7 +112,9 @@ pub(super) fn gen_batch_main(
 
             println!("{:?}:\tDataflow executed", timer.elapsed());
             #emit_output
-            #warn
+            for warning in loops.warnings() {
+                eprintln!("warning: {warning}");
+            }
         }
     }
 }

@@ -41,6 +41,7 @@ const WARNINGS_FIELD: &str = "warnings";
 
 /// Names the results field of the recursion limit's warnings, which
 /// [`validate_api_surface`] keeps from every relation.
+#[must_use]
 pub(super) fn warnings_field_ident() -> Ident {
     format_ident!("{WARNINGS_FIELD}")
 }
@@ -290,28 +291,35 @@ mod tests {
     }
 
     /// Every program's results carry the recursion limit's warnings, so no
-    /// output may take their field; a size field is suffixed out of the way.
+    /// output may take their field, however its name is cased.
+    // Cases: relation, error.
     #[rstest]
-    #[case("warnings")]
-    #[case("Warnings")]
-    fn an_output_cannot_take_the_warnings_field(#[case] name: &str) {
+    #[case(
+        "warnings",
+        "relation `warnings` cannot be exposed through the library API: `warnings` is the \
+         results field of the recursion limit's warnings: rename the relation, or drop its \
+         `.output` directive"
+    )]
+    #[case(
+        "Warnings",
+        "relation `Warnings` cannot be exposed through the library API: `warnings` is the \
+         results field of the recursion limit's warnings: rename the relation, or drop its \
+         `.output` directive"
+    )]
+    fn an_output_cannot_take_the_warnings_field(#[case] name: &str, #[case] expected: &str) {
         let output = program(&format!(
             ".decl {name}(x: int32)\n.input {name}\n.output {name}\n"
         ));
         let BuildError::Io(error) = validate_api_surface(&output).expect_err("warnings field");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(
-            error.to_string(),
-            format!(
-                "relation `{name}` cannot be exposed through the library API: `warnings` \
-                 is the results field of the recursion limit's warnings: rename the relation, \
-                 or drop its `.output` directive"
-            ),
-        );
+        assert_eq!(error.to_string(), expected);
+    }
 
-        let sized = program(&format!(
-            ".decl {name}(x: int32)\n.input {name}\n.printsize {name}\n"
-        ));
+    /// A size field is suffixed, so `warnings_size` stays clear of the
+    /// warnings field.
+    #[test]
+    fn a_sized_relation_named_warnings_is_accepted() {
+        let sized = program(".decl warnings(x: int32)\n.input warnings\n.printsize warnings\n");
         validate_api_surface(&sized).expect("a size field is `warnings_size`");
     }
 

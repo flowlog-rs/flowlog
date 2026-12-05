@@ -820,7 +820,6 @@ mod tests {
     use flowlog_parser::test_harness::program;
 
     use super::*;
-    use crate::engine::tests::skeleton;
 
     /// A worker closes the static inputs before its first step loop, which
     /// waits for the static outputs that only closed inputs complete.
@@ -830,9 +829,19 @@ mod tests {
             ".decl S(x: int32)\n.input S\n.decl M(x: int32) mutable\n.input M\n\
              .decl Out(x: int32)\nOut(x) :- S(x), M(x).\n.output Out\n",
         );
+        let skeleton = Skeleton {
+            declarations: TokenStream::new(),
+            emitters: TokenStream::new(),
+            emitter_captures: TokenStream::new(),
+            worker_init: TokenStream::new(),
+            dataflow: TokenStream::new(),
+            has_loops: false,
+            step_loop: quote! { skeleton_step_loop(); },
+            metrics_write: TokenStream::new(),
+            publish: TokenStream::new(),
+        };
         let engine =
-            gen_lib_incremental_engine(&program, /* uses_ord */ false, &skeleton(false))
-                .to_string();
+            gen_lib_incremental_engine(&program, /* uses_ord */ false, &skeleton).to_string();
         let close = engine
             .find("inputs . close_static ()")
             .expect("closes the static inputs");

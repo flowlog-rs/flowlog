@@ -164,7 +164,6 @@ impl Codegen {
         // Phase 2: feedback variables, after the entered bindings so that a
         // variable shadows the entered binding of its own relation.
         let variable_stmts = self.gen_variables(stratum, &mut recursion, plan_graph)?;
-        self.has_loops |= !variable_stmts.is_empty();
 
         // Phase 3: the bodies, over the entered bindings and the variables.
         let body_stmts: Vec<TokenStream> = stratum

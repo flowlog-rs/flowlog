@@ -1,6 +1,6 @@
-//! How many iterations a loop may run, and what a loop that needs more
-//! reports: Materialize's `ERROR AT RECURSION LIMIT` and `RETURN AT
-//! RECURSION LIMIT`, set for a whole run.
+//! Recursion limits: the iterations a loop may run, and the report of a
+//! loop that needs more, after Materialize's `ERROR AT RECURSION LIMIT`
+//! and `RETURN AT RECURSION LIMIT`, set for a whole run.
 //!
 //! A loop runs one iteration after another until its rows stop changing.
 //! Under a [`RecursionLimit`] of `N`, it runs iterations `0` to `N - 1`,
@@ -28,16 +28,16 @@ use crate::time::Iteration;
 // Recursion limit
 // =============================================================================
 
-/// How many iterations a loop may run, and what happens to a loop still
-/// changing in the last of them: an error, or a warning beside the results
-/// of the iterations it ran. [`Self::MAX`] by default.
+/// The iterations a loop may run, and the fate of a loop still changing
+/// in the last of them: an error, or a warning beside the results of the
+/// iterations it ran. [`Self::MAX`] by default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RecursionLimit {
     iterations: NonZero<Iteration>,
     at_limit: AtLimit,
 }
 
-/// What a loop still changing at its limit does.
+/// The fate of a loop still changing at its limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AtLimit {
     Error,
@@ -68,7 +68,9 @@ impl RecursionLimit {
         }
     }
 
-    /// The last iteration the limit lets a loop run, counting from 0.
+    /// Returns the last iteration the limit lets a loop run, counting
+    /// from 0.
+    #[must_use]
     const fn last_iteration(self) -> Iteration {
         self.iterations.get() - 1
     }
@@ -96,12 +98,14 @@ impl Default for RecursionLimit {
 pub struct Loops {
     limit: RecursionLimit,
     failure: Failure,
-    /// The relations whose loops returned at the limit, each once.
+    /// The names of the relations whose loops returned at the limit, each
+    /// once.
     cut: Arc<Mutex<BTreeSet<&'static str>>>,
 }
 
 impl Loops {
-    /// The loops of a run at `limit`, whose errors go to `failure`.
+    /// Creates the loops of a run at `limit`, whose errors go to `failure`.
+    #[must_use]
     pub fn new(limit: RecursionLimit, failure: &Failure) -> Self {
         Self {
             limit,
@@ -110,18 +114,25 @@ impl Loops {
         }
     }
 
-    /// A warning for each relation whose loop has returned at the limit, in
-    /// order of relation.
+    /// Returns a warning for each relation whose loop has returned at the
+    /// limit, in order of relation.
     ///
     /// A relation stays listed for the rest of the run: a static or an append
     /// loop never derives the rows it missed, so every later result lacks
     /// them too. A mutable loop recomputes each epoch, and stays listed even
     /// once an epoch needs fewer iterations.
+    #[must_use]
     pub fn warnings(&self) -> Vec<String> {
-        let iterations = self.limit.iterations;
+        let iterations = count(self.limit.iterations);
         self.cut()
             .iter()
-            .map(|relation| stopped(relation, iterations))
+            .map(|relation_name| {
+                format!(
+                    "recursion through `{relation_name}` stopped at the recursion limit \
+                     of {iterations}, before reaching a fixpoint: its results may be \
+                     incomplete"
+                )
+            })
             .collect()
     }
 
@@ -135,14 +146,17 @@ impl Loops {
             .min(time::last_iteration(variables))
     }
 
-    /// Reports that the loop through `relation` still changed in its last
-    /// iteration.
-    pub(crate) fn reached_limit(&self, relation: &'static str) {
-        let iterations = self.limit.iterations;
+    /// Reports that the loop through the relation named `relation_name`
+    /// still changed in its last iteration.
+    pub(crate) fn reached_limit(&self, relation_name: &'static str) {
         match self.limit.at_limit {
-            AtLimit::Error => self.failure.record(unconverged(relation, iterations)),
+            AtLimit::Error => self.failure.record(format!(
+                "recursion through `{relation_name}` did not reach a fixpoint within \
+                 the recursion limit of {}",
+                count(self.limit.iterations)
+            )),
             AtLimit::Return => {
-                self.cut().insert(relation);
+                self.cut().insert(relation_name);
             }
         }
     }
@@ -152,25 +166,8 @@ impl Loops {
     }
 }
 
-/// The error of a loop through `relation` still changing after `iterations`.
-fn unconverged(relation: &str, iterations: NonZero<Iteration>) -> String {
-    format!(
-        "recursion through `{relation}` did not reach a fixpoint within the recursion \
-         limit of {}",
-        count(iterations)
-    )
-}
-
-/// The warning of a loop through `relation` stopped after `iterations`.
-fn stopped(relation: &str, iterations: NonZero<Iteration>) -> String {
-    format!(
-        "recursion through `{relation}` stopped at the recursion limit of {}, before \
-         reaching a fixpoint: its results may be incomplete",
-        count(iterations)
-    )
-}
-
-/// `iterations`, in words.
+/// Returns `iterations` in words.
+#[must_use]
 fn count(iterations: NonZero<Iteration>) -> String {
     match iterations.get() {
         1 => "1 iteration".to_owned(),

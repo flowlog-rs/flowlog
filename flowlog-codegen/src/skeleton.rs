@@ -119,7 +119,7 @@ impl Codegen {
                 #(#local_emitters)*
             },
             dataflow,
-            has_loops: self.has_loops,
+            has_loops: strata.iter().any(StratumPlanner::is_recursive),
             step_loop,
             metrics_write,
             publish: quote! { #(#publishes)* },
