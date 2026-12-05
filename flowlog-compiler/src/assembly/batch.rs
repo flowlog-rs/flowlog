@@ -25,7 +25,6 @@ pub(super) fn gen_batch_main(
         worker_init,
         dataflow,
         step_loop,
-        metrics_write,
         publish,
         ..
     } = skeleton;
@@ -98,8 +97,6 @@ pub(super) fn gen_batch_main(
                     }
 
                     #publish
-
-                    #metrics_write
                     Ok(())
                 }
             })
