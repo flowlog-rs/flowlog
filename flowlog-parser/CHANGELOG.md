@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/flowlog-rs/flowlog/compare/flowlog-parser-v0.5.1...flowlog-parser-v0.6.0) - 2026-12-05
+
+### Added
+
+- read algebraic data types with fieldless variants from inputs ([#708](https://github.com/flowlog-rs/flowlog/pull/708))
+- compile algebraic data types with fieldless variants ([#705](https://github.com/flowlog-rs/flowlog/pull/705))
+- *(parser)* accept algebraic data types with fieldless variants ([#704](https://github.com/flowlog-rs/flowlog/pull/704))
+- *(parser)* accept union types, `.type U = A | B` ([#691](https://github.com/flowlog-rs/flowlog/pull/691))
+
+### Fixed
+
+- *(parser)* resolve a type name wherever the type is declared ([#693](https://github.com/flowlog-rs/flowlog/pull/693))
+- *(parser)* refuse component instances nested past a limit ([#683](https://github.com/flowlog-rs/flowlog/pull/683))
+- *(parser)* bind a supertype's argument in an inherited tuple `.type` ([#679](https://github.com/flowlog-rs/flowlog/pull/679))
+- *(parser)* [**breaking**] check a component's directives with the top-level ones ([#669](https://github.com/flowlog-rs/flowlog/pull/669))
+
+### Other
+
+- *(parser)* split cast lowering from the subtype pass and name both passes alike ([#690](https://github.com/flowlog-rs/flowlog/pull/690))
+- name module entries foo.rs, not foo/mod.rs ([#686](https://github.com/flowlog-rs/flowlog/pull/686))
+- *(parser)* build a program from one list of items ([#681](https://github.com/flowlog-rs/flowlog/pull/681))
+- fix stale references and check private rustdoc links in CI ([#660](https://github.com/flowlog-rs/flowlog/pull/660))
+- *(parser)* [**breaking**] lower a component's `.decl` with the top-level one ([#678](https://github.com/flowlog-rs/flowlog/pull/678))
+- *(codegen)* [**breaking**] compute an incremental engine's static part once, at `()` ([#658](https://github.com/flowlog-rs/flowlog/pull/658))
+- list every crate and how the runtime is depended on ([#601](https://github.com/flowlog-rs/flowlog/pull/601))
+- *(parser)* [**breaking**] keep each lattice's facts in one table ([#628](https://github.com/flowlog-rs/flowlog/pull/628))
+- replace per-type macros with generics ([#631](https://github.com/flowlog-rs/flowlog/pull/631))
+
 ## [0.5.1](https://github.com/flowlog-rs/flowlog/compare/flowlog-parser-v0.5.0...flowlog-parser-v0.5.1) - 2026-11-23
 
 ### Added

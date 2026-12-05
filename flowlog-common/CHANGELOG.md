@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.3](https://github.com/flowlog-rs/flowlog/compare/flowlog-common-v0.4.2...flowlog-common-v0.4.3) - 2026-12-05
+
+### Added
+
+- compile algebraic data types with fieldless variants ([#705](https://github.com/flowlog-rs/flowlog/pull/705))
+
+### Fixed
+
+- *(parser)* refuse component instances nested past a limit ([#683](https://github.com/flowlog-rs/flowlog/pull/683))
+
 ## [0.4.2](https://github.com/flowlog-rs/flowlog/compare/flowlog-common-v0.4.1...flowlog-common-v0.4.2) - 2026-11-23
 
 ### Added
