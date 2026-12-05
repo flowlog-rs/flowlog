@@ -482,7 +482,7 @@ mod tests {
         Load(usize),
         /// Fails as it runs the epoch, as a loop that ran out of iterations
         /// does.
-        Run(usize, Epoch),
+        Run { worker: usize, epoch: Epoch },
     }
 
     const OUT_OF_ITERATIONS: &str = "recursion did not reach a fixpoint";
@@ -511,7 +511,11 @@ mod tests {
                 // arbitrarily: long enough for a party that did not wait to
                 // read first.
                 thread::sleep(Duration::from_millis(5));
-                if fault == Some(Fault::Run(index, time)) {
+                let failing = Fault::Run {
+                    worker: index,
+                    epoch: time,
+                };
+                if fault == Some(failing) {
                     failure.record(OUT_OF_ITERATIONS.to_owned());
                 }
                 runs.fetch_add(1, Ordering::Relaxed);
@@ -672,7 +676,11 @@ mod tests {
     /// to meet them.
     #[test]
     fn a_host_asks_nothing_once_a_run_has_failed() {
-        let hosted = host(3, Some(Fault::Run(1, 2)));
+        let fault = Fault::Run {
+            worker: 1,
+            epoch: 2,
+        };
+        let hosted = host(3, Some(fault));
         for ran in hosted.ran {
             assert_eq!(
                 ran,
@@ -828,7 +836,10 @@ mod tests {
         let driven = drive(
             preloads,
             &[commit("1,2"), commit("3,4"), Request::Quit],
-            Some(Fault::Run(failing, 1)),
+            Some(Fault::Run {
+                worker: failing,
+                epoch: 1,
+            }),
         );
         for (served, ran) in driven.workers {
             assert_eq!(served, Ok(()));

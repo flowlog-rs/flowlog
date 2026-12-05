@@ -181,6 +181,7 @@ impl LoopClock for LexLoop {
 }
 
 /// The iteration after `iteration`, or `None` after the last.
+#[must_use]
 fn next(iteration: Iteration) -> Option<Iteration> {
     (iteration < LAST_ITERATION).then(|| iteration + 1)
 }
