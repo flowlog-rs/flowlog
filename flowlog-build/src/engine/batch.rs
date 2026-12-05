@@ -231,10 +231,12 @@ fn gen_run_body(
         let messages = failure.messages();
         assert!(messages.is_empty(), "{}", messages.join("\n"));
 
+        // Before the outputs' locals, one of which may be named `loops`.
+        let #warnings = loops.warnings();
         #(#drain_locals)*
         BatchResults {
             #(#result_fields,)*
-            #warnings: loops.warnings(),
+            #warnings,
         }
     }
 }

@@ -88,8 +88,11 @@ lib_env_for() {
     while (( ${#flags[@]} )); do
         case "${flags[0]}" in
             -w|--workers) workers="${flags[1]:-}" ;;
-            --error-at-recursion-limit) limit="error:${flags[1]:-}" ;;
-            --return-at-recursion-limit) limit="return:${flags[1]:-}" ;;
+            --error-at-recursion-limit|--return-at-recursion-limit)
+                # At most one, as the executable takes.
+                [[ -z "$limit" ]] || return 1
+                limit="${flags[0]#--}"
+                limit="${limit%%-at-recursion-limit}:${flags[1]:-}" ;;
             *) return 1 ;;
         esac
         flags=("${flags[@]:2}")
@@ -143,7 +146,7 @@ run_lib_task() {
     fi
     # The synthesized main reads `data/<csv>` and writes `output/<rel>`
     # relative to the crate root.
-    if ! (cd "${LIB_RUNNER_DIR}" && env "${run_env[@]}" "$LIB_RUNNER_BIN" >"$run_log" 2>>"$build_log"); then
+    if ! (cd "${LIB_RUNNER_DIR}" && env -u RECURSION_LIMIT "${run_env[@]}" "$LIB_RUNNER_BIN" >"$run_log" 2>>"$build_log"); then
         fail_task "lib run failed" "$(log_tail "$build_log" 25)"
         return
     fi

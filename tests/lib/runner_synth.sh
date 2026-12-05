@@ -622,7 +622,7 @@ fn recursion_limit() -> flowlog_runtime::RecursionLimit {
 }
 
 /// Appends each warning to `output/warnings`, as the binary prints it.
-fn write_warnings(warnings: &[String]) {
+fn write_warnings(warnings: &[std::string::String]) {
     if warnings.is_empty() {
         return;
     }
