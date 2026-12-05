@@ -119,7 +119,8 @@ for warning in &results.warnings {
   last iteration, even if the next one would have changed nothing.
 - **Downstream.** A warning names each relation still changing when its
   loop stopped. The loop's other relations, and every rule that reads
-  them, may miss rows too.
+  them, may miss rows too, or be wrong: a lattice value short of its
+  bound, a negation over a missing row.
 - **Sticky.** An `IncrementalEngine` keeps a loop's warning in every later
   commit's results: a static or append loop never derives the rows it
   missed. A mutable loop recomputes each epoch, and stays listed too.

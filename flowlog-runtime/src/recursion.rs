@@ -12,7 +12,9 @@
 //!
 //! The report is conservative. A loop that changed in its last iteration
 //! may have reached its fixpoint all the same, as only the next iteration
-//! would tell, so its results may be complete.
+//! would tell, so its results may be complete. A loop that had not lacks
+//! rows, and what reads it can be wrong outright: a lattice value short of
+//! its bound, or a row of a negation that a missing row would have removed.
 
 use std::collections::BTreeSet;
 use std::num::NonZero;
@@ -129,8 +131,8 @@ impl Loops {
             .map(|relation_name| {
                 format!(
                     "recursion through `{relation_name}` stopped at the recursion limit \
-                     of {iterations}, before reaching a fixpoint: its results may be \
-                     incomplete"
+                     of {iterations}, before reaching a fixpoint: results may be \
+                     incomplete or wrong"
                 )
             })
             .collect()
@@ -216,9 +218,9 @@ mod tests {
         loops.reached_limit("Path");
         let warnings = [
             "recursion through `Nat` stopped at the recursion limit of 3 iterations, before \
-             reaching a fixpoint: its results may be incomplete",
+             reaching a fixpoint: results may be incomplete or wrong",
             "recursion through `Path` stopped at the recursion limit of 3 iterations, before \
-             reaching a fixpoint: its results may be incomplete",
+             reaching a fixpoint: results may be incomplete or wrong",
         ];
         assert_eq!(loops.warnings(), warnings);
         assert_eq!(loops.warnings(), warnings);
@@ -233,7 +235,7 @@ mod tests {
             loops.warnings(),
             [
                 "recursion through `Nat` stopped at the recursion limit of 1 iteration, before \
-              reaching a fixpoint: its results may be incomplete"
+              reaching a fixpoint: results may be incomplete or wrong"
             ]
         );
     }

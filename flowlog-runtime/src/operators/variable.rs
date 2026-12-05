@@ -293,7 +293,7 @@ mod tests {
         vec![(0, 0), (1, 1), (2, 2)],
         Reports::warned(&[
             "recursion through `Nat` stopped at the recursion limit of 3 iterations, before \
-             reaching a fixpoint: its results may be incomplete",
+             reaching a fixpoint: results may be incomplete or wrong",
         ]),
     )]
     #[case::returning_the_base_case(
@@ -302,7 +302,7 @@ mod tests {
         vec![(0, 0)],
         Reports::warned(&[
             "recursion through `Nat` stopped at the recursion limit of 1 iteration, before \
-             reaching a fixpoint: its results may be incomplete",
+             reaching a fixpoint: results may be incomplete or wrong",
         ]),
     )]
     fn a_loop_reports_only_if_its_last_iteration_changes(

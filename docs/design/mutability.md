@@ -741,10 +741,11 @@ and never in silence.
   through `R` did not reach a fixpoint within the recursion limit of `N`
   iterations". Under `return_at`, the run goes on with what `N` iterations
   derived, and warns "recursion through `R` stopped at the recursion limit
-  of `N` iterations, before reaching a fixpoint: its results may be
-  incomplete" **[E11]**. A warning names each relation still changing; the
+  of `N` iterations, before reaching a fixpoint: results may be incomplete
+  or wrong" **[E11]**. A warning names each relation still changing; the
   loop's other relations, and every rule that reads the loop, may miss
-  rows as well.
+  rows as well. They may also be wrong: a lattice value stops short of its
+  bound, and a negation keeps the rows a missing row would have removed.
 - **Conservative.** Only the next iteration would tell whether the last
   change was the loop's final one, so a loop that converges in exactly `N`
   iterations reports too.

@@ -102,7 +102,7 @@ run_compiler_task() {
     if sizes=$(sed 's/^\[t=[0-9][0-9]*\] >> //' "$run_log" | grep '^\[size\]'); then
         printf '%s\n' "$sizes" > "${output_dir}/printsize"
     fi
-    if warnings=$(sed 's/^\[t=[0-9][0-9]*\] >> //' "$run_log" | grep '^warning: '); then
+    if warnings=$(sed 's/^\(\[t=[0-9][0-9]*\] >> \)*//' "$run_log" | grep '^warning: '); then
         printf '%s\n' "$warnings" > "${output_dir}/warnings"
     fi
     if (( sqlite )) && ! export_sqlite_outputs "$test_dir" "$work_dir" >>"$run_log" 2>&1; then

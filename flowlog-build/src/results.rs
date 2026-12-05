@@ -53,7 +53,7 @@ pub(crate) fn gen_batch_results(program: &Program) -> TokenStream {
     let warnings = warnings_field_ident();
     fields.push(quote! {
         /// A warning for each loop that returned at the recursion limit,
-        /// before reaching a fixpoint: its results may be incomplete.
+        /// before reaching a fixpoint: results may be incomplete or wrong.
         pub #warnings: Vec<String>
     });
 
@@ -90,7 +90,7 @@ pub(crate) fn gen_incremental_results(program: &Program) -> TokenStream {
     fields.push(quote! {
         /// A warning for each loop that has returned at the recursion
         /// limit, before reaching a fixpoint, in this epoch or an earlier
-        /// one: its results may be incomplete.
+        /// one: results may be incomplete or wrong.
         pub #warnings: Vec<String>
     });
 
