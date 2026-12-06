@@ -88,7 +88,7 @@ where
                         let stamp = restamp(&capability, rows, last_iteration);
                         if advance(rows, last_iteration) && !reported {
                             reported = true;
-                            loops.reached_limit(relation_name);
+                            loops.reached_limit(relation_name, last_iteration);
                         }
                         match stamp {
                             Some(stamp) => output.session(&stamp).give_container(rows),
@@ -463,8 +463,8 @@ mod tests {
         assert_eq!(
             failure.messages(),
             [
-                "recursion through `B` did not reach a fixpoint within the recursion limit of \
-              65535 iterations"
+                "recursion through `B` did not reach a fixpoint within 65533 iterations, \
+                 the most its loop can count"
             ]
         );
     }

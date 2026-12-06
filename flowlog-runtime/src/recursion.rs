@@ -16,7 +16,7 @@
 //! rows, and what reads it can be wrong outright: a lattice value short of
 //! its bound, or a row of a negation that a missing row would have removed.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::num::NonZero;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -101,8 +101,8 @@ pub struct Loops {
     limit: RecursionLimit,
     failure: Failure,
     /// The names of the relations whose loops returned at the limit, each
-    /// once.
-    cut: Arc<Mutex<BTreeSet<&'static str>>>,
+    /// with the last iteration its loop ran.
+    cut: Arc<Mutex<BTreeMap<&'static str, Iteration>>>,
 }
 
 impl Loops {
@@ -125,14 +125,13 @@ impl Loops {
     /// once an epoch needs fewer iterations.
     #[must_use]
     pub fn warnings(&self) -> Vec<String> {
-        let iterations = count(self.limit.iterations);
         self.cut()
             .iter()
-            .map(|relation_name| {
+            .map(|(relation_name, &last_iteration)| {
                 format!(
-                    "recursion through `{relation_name}` stopped at the recursion limit \
-                     of {iterations}, before reaching a fixpoint: results may be \
-                     incomplete or wrong"
+                    "recursion through `{relation_name}` stopped at {}, before \
+                     reaching a fixpoint: results may be incomplete or wrong",
+                    self.ran(last_iteration)
                 )
             })
             .collect()
@@ -149,21 +148,33 @@ impl Loops {
     }
 
     /// Reports that the loop through the relation named `relation_name`
-    /// still changed in its last iteration.
-    pub(crate) fn reached_limit(&self, relation_name: &'static str) {
+    /// still changed in `last_iteration`, its last.
+    pub(crate) fn reached_limit(&self, relation_name: &'static str, last_iteration: Iteration) {
         match self.limit.at_limit {
             AtLimit::Error => self.failure.record(format!(
-                "recursion through `{relation_name}` did not reach a fixpoint within \
-                 the recursion limit of {}",
-                count(self.limit.iterations)
+                "recursion through `{relation_name}` did not reach a fixpoint within {}",
+                self.ran(last_iteration)
             )),
             AtLimit::Return => {
-                self.cut().insert(relation_name);
+                self.cut().insert(relation_name, last_iteration);
             }
         }
     }
 
-    fn cut(&self) -> MutexGuard<'_, BTreeSet<&'static str>> {
+    /// Returns the iterations of a loop that ran through `last_iteration`,
+    /// in words: the recursion limit, or fewer for a loop that cannot
+    /// count that far.
+    #[must_use]
+    fn ran(&self, last_iteration: Iteration) -> String {
+        let iterations = NonZero::<Iteration>::MIN.saturating_add(last_iteration);
+        if iterations == self.limit.iterations {
+            format!("the recursion limit of {}", count(iterations))
+        } else {
+            format!("{}, the most its loop can count", count(iterations))
+        }
+    }
+
+    fn cut(&self) -> MutexGuard<'_, BTreeMap<&'static str, Iteration>> {
         self.cut.lock().expect("loops poisoned")
     }
 }
@@ -194,8 +205,8 @@ mod tests {
     fn an_error_fails_the_run() {
         let failure = Failure::new();
         let loops = Loops::new(RecursionLimit::default(), &failure);
-        loops.reached_limit("Nat");
-        loops.reached_limit("Nat");
+        loops.reached_limit("Nat", 65_534);
+        loops.reached_limit("Nat", 65_534);
         assert_eq!(
             failure.messages(),
             [
@@ -213,9 +224,9 @@ mod tests {
         let failure = Failure::new();
         let loops = Loops::new(RecursionLimit::return_at(iterations(3)), &failure);
         let worker = loops.clone();
-        worker.reached_limit("Path");
-        worker.reached_limit("Nat");
-        loops.reached_limit("Path");
+        worker.reached_limit("Path", 2);
+        worker.reached_limit("Nat", 2);
+        loops.reached_limit("Path", 2);
         let warnings = [
             "recursion through `Nat` stopped at the recursion limit of 3 iterations, before \
              reaching a fixpoint: results may be incomplete or wrong",
@@ -227,10 +238,27 @@ mod tests {
         assert!(!failure.any());
     }
 
+    /// A loop of several relations stops before the default limit, at the
+    /// last iteration it can count, and its report names the iterations
+    /// it ran.
+    #[test]
+    fn a_loop_that_cannot_count_to_the_limit_reports_what_it_ran() {
+        let failure = Failure::new();
+        let loops = Loops::new(RecursionLimit::default(), &failure);
+        loops.reached_limit("Nat", loops.last_iteration(2));
+        assert_eq!(
+            failure.messages(),
+            [
+                "recursion through `Nat` did not reach a fixpoint within 65534 iterations, the \
+              most its loop can count"
+            ]
+        );
+    }
+
     #[test]
     fn a_limit_of_one_iteration_says_so() {
         let loops = Loops::new(RecursionLimit::return_at(iterations(1)), &Failure::new());
-        loops.reached_limit("Nat");
+        loops.reached_limit("Nat", 0);
         assert_eq!(
             loops.warnings(),
             [
