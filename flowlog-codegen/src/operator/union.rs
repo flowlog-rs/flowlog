@@ -4,7 +4,6 @@
 //! the binding's flow into the relation's own layout.
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::mem;
 
 use flowlog_parser::Mutability;
@@ -19,7 +18,6 @@ use quote::quote;
 use syn::LitStr;
 
 use super::Operator;
-use super::Shape;
 use crate::Codegen;
 use crate::CodegenError;
 use crate::ty::diff::weight_tokens;
@@ -185,21 +183,14 @@ impl Codegen {
             ),
         ]);
         let label = format!("Map: {name}");
-        let shape = if keys > 0 {
-            Shape::Arranged(format!("Arrange: {output}"))
-        } else {
-            Shape::Rows
-        };
-        // The export runs outside every loop, where nothing is streamed.
-        let streamed = HashSet::new();
         let operator = Operator {
             literal: LitStr::new(&label, Span::call_site()),
-            shape,
+            arrange: (keys > 0).then(|| format!("Arrange: {output}")),
+            looked_up: None,
             name: label,
             loop_time: None,
             si: self.config.str_intern_enabled(),
             local_fp_to_ident: &local_fp_to_ident,
-            streamed: &streamed,
         };
         let stmts = if keys > 0 {
             let mut outer_fp_to_arrangement = mem::take(&mut self.outer_fp_to_arrangement);

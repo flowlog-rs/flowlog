@@ -144,7 +144,9 @@ impl Codegen {
     }
 
     /// Returns the operator keying the rows of `input` into `output` by
-    /// `flow`, and its arrangement unless the output is streamed.
+    /// `flow`, and the arrangement, unless `operator` has none: the pairs
+    /// are then streamed, a key-only one as `(key, ())`, the pair a lookup
+    /// reads.
     pub(super) fn gen_row_to_kv(
         &mut self,
         operator: Operator<'_>,
@@ -159,7 +161,7 @@ impl Codegen {
         let Operator {
             name,
             literal,
-            shape,
+            arrange,
             si,
             ..
         } = operator;
@@ -174,35 +176,33 @@ impl Codegen {
         );
         let input_type = self.find_global_type(input.fingerprint())?.clone();
         let row_ty = internal_tuple_tokens(&input_type.1, si);
-        let out_expr = keyed_output(
-            &shape,
-            output,
-            self.row_projection(flow.key(), &row_fields, si, &input_type)?,
-            self.row_projection(flow.value(), &row_fields, si, &input_type)?,
-        );
+        let key = self.row_projection(flow.key(), &row_fields, si, &input_type)?;
+        let value = self.row_projection(flow.value(), &row_fields, si, &input_type)?;
+        let out_expr = if arrange.is_some() {
+            keyed_output(output, key, value)
+        } else {
+            quote! { ( #key, #value ) }
+        };
         let pred = self.row_predicate(flow, &row_fields, si, &input_type)?;
 
         // An identity projection into a key-only arrangement aliases
-        // the input, which the arrangement then reads directly. A streamed
-        // output pairs each key with `()`, which takes a map.
+        // the input, which the arrangement then reads directly.
         let is_identity = pred.is_none()
-            && shape.is_arranged()
+            && arrange.is_some()
             && output.is_k_only()
             && flow.value().is_empty()
             && is_identity_row_projection(flow.key(), input_arity);
 
         with_plan_graph(plan_graph, |plan_graph| {
             let inputs = vec![inp.to_string()];
+            let arr = arrangement_ident(&out).to_string();
             let fp = output.fingerprint();
-            let k_only = output.is_k_only();
-            if !shape.is_arranged() {
+            if arrange.is_none() {
                 plan_graph.map_join_operator(name, inputs, out.to_string(), fp);
             } else if is_identity {
-                let arr = arrangement_ident(&out).to_string();
-                plan_graph.arrange_operator(name, inputs, arr, fp, k_only);
+                plan_graph.arrange_operator(name, inputs, arr, fp, output.is_k_only());
             } else {
-                let arr = arrangement_ident(&out).to_string();
-                plan_graph.map_join_arrange_operator(name, inputs, arr, fp, k_only);
+                plan_graph.map_join_arrange_operator(name, inputs, arr, fp, output.is_k_only());
             }
         });
 
@@ -218,7 +218,7 @@ impl Codegen {
                 );
             }
         };
-        let arrange_stmt = register_arrangement(arranged_map, output, &out, &shape);
+        let arrange_stmt = register_arrangement(arranged_map, output, &out, arrange.as_deref());
         Ok(quote! {
             #map_stmt
             #arrange_stmt
@@ -227,7 +227,7 @@ impl Codegen {
 
     /// Returns the operator mapping the keyed `input` into `output` by
     /// `flow`, as rows or keyed as `operator` says, and the arrangement of
-    /// an arranged output.
+    /// a keyed output.
     pub(super) fn gen_kv_map(
         &mut self,
         operator: Operator<'_>,
@@ -242,16 +242,15 @@ impl Codegen {
         let Operator {
             name,
             literal,
-            shape,
+            arrange,
             si,
             ..
         } = operator;
 
         let input_type = self.find_global_type(input.fingerprint())?.clone();
         let value = self.kv_projection(flow.value(), si, &input_type)?;
-        let out_expr = if shape.is_keyed() {
+        let out_expr = if arrange.is_some() {
             keyed_output(
-                &shape,
                 output,
                 self.kv_projection(flow.key(), si, &input_type)?,
                 value,
@@ -264,7 +263,7 @@ impl Codegen {
         with_plan_graph(plan_graph, |plan_graph| {
             let inputs = vec![inp.to_string()];
             let fp = output.fingerprint();
-            if shape.is_arranged() {
+            if arrange.is_some() {
                 let arr = arrangement_ident(&out).to_string();
                 plan_graph.map_join_arrange_operator(name, inputs, arr, fp, output.is_k_only());
             } else {
@@ -274,7 +273,7 @@ impl Codegen {
 
         let closure_param = kv_closure_param(input, flow);
         let body = flat_map_body_tokens(pred, out_expr);
-        let arrange_stmt = register_arrangement(arranged_map, output, &out, &shape);
+        let arrange_stmt = register_arrangement(arranged_map, output, &out, arrange.as_deref());
         Ok(quote! {
             let #out = ::flowlog_runtime::operators::map(
                 #inp.clone(),

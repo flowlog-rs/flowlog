@@ -2,8 +2,8 @@
 //! antijoin keeping what the filter side lacks, and the pieces only they
 //! assemble. A join with a streamed input looks its pairs up in the other
 //! input's arrangement instead. A join's output is rows or keyed as its
-//! [`Operator`] says; an arranged output is arranged for the steps that
-//! read it.
+//! [`Operator`] says; a keyed output is arranged for the joins that read
+//! it.
 
 use std::collections::HashMap;
 
@@ -16,6 +16,7 @@ use proc_macro2::TokenStream;
 use quote::quote;
 
 use super::Operator;
+use super::Side;
 use super::arranged_input;
 use super::keyed_output;
 use super::register_arrangement;
@@ -30,14 +31,14 @@ use crate::ty::time::time_order;
 impl Codegen {
     /// Returns the join of the arrangements of `left` and `right` on their
     /// keys into `output` by `flow`, as rows or keyed as `operator` says,
-    /// and the arrangement of an arranged output.
+    /// and the arrangement of a keyed output.
     ///
-    /// When one input is streamed, the join instead looks each of its pairs
-    /// up in the other input's arrangement, as of the pair's time, and
-    /// emits each key's pairs in the order the join would. The analysis
-    /// that streams it guarantees the other input is settled: every update
-    /// at the loop's least time, which every pair sees, so the lookup finds
-    /// all that the join would.
+    /// An input `operator` has looked up is streamed, not arranged: the
+    /// join instead looks each of its pairs up in the other input's
+    /// arrangement, as of the pair's time, and emits each key's pairs in
+    /// the order the join would. The analysis that streams it guarantees
+    /// the other input is settled: every update at the loop's least time,
+    /// which every pair sees, so the lookup finds all that the join would.
     pub(super) fn gen_join(
         &mut self,
         operator: Operator<'_>,
@@ -47,33 +48,24 @@ impl Codegen {
         arranged_map: &mut HashMap<u64, Ident>,
         plan_graph: &mut Option<PlanGraph>,
     ) -> Result<TokenStream, CodegenError> {
-        let streams = |input: &Collection| operator.streamed.contains(&input.fingerprint());
-        let streamed = match (streams(left), streams(right)) {
-            (false, false) => None,
-            (true, false) => Some(Side::Left),
-            (false, true) => Some(Side::Right),
-            (true, true) => {
-                return Err(CodegenError::internal(format!(
-                    "join into {output} streams both of its inputs"
-                )));
-            }
-        };
         let local = operator.local_fp_to_ident;
-        // A streamed input is read as its pairs, the other as its
-        // arrangement.
-        let read = |input: &Collection, side| {
-            if streamed == Some(side) {
-                Ok(find_local_ident(local, input.fingerprint()))
-            } else {
-                arranged_input(local, arranged_map, input)
-            }
+        let looked_up = operator.looked_up;
+        let (l, r) = match looked_up {
+            None => arranged_inputs(local, arranged_map, left, right)?,
+            Some(Side::Left) => (
+                find_local_ident(local, left.fingerprint()),
+                arranged_input(local, arranged_map, right)?,
+            ),
+            Some(Side::Right) => (
+                arranged_input(local, arranged_map, left)?,
+                find_local_ident(local, right.fingerprint()),
+            ),
         };
-        let (l, r) = (read(left, Side::Left)?, read(right, Side::Right)?);
         let out = find_local_ident(local, output.fingerprint());
         let Operator {
             name,
             literal,
-            shape,
+            arrange,
             si,
             ..
         } = operator;
@@ -81,7 +73,7 @@ impl Codegen {
         with_plan_graph(plan_graph, |plan_graph| {
             let inputs = vec![l.to_string(), r.to_string()];
             let fp = output.fingerprint();
-            if shape.is_arranged() {
+            if arrange.is_some() {
                 let arr = arrangement_ident(&out).to_string();
                 plan_graph.map_join_arrange_operator(name, inputs, arr, fp, output.is_k_only());
             } else {
@@ -93,20 +85,21 @@ impl Codegen {
         let left_type = self.find_global_type(left.fingerprint())?.clone();
         let right_type = self.find_global_type(right.fingerprint())?.clone();
         let value = self.join_projection(flow.value(), si, &left_type, &right_type)?;
-        let out_expr = if shape.is_keyed() {
+        let out_expr = if arrange.is_some() {
             let key = self.join_projection(flow.key(), si, &left_type, &right_type)?;
-            keyed_output(&shape, output, key, value)
+            keyed_output(output, key, value)
         } else {
             value
         };
         let pred = self.join_compare_predicate(flow.compares(), si, &left_type, &right_type)?;
         let body = join_body_tokens(pred, out_expr);
 
+        let arrange_stmt = register_arrangement(arranged_map, output, &out, arrange.as_deref());
         // A lookup hands its closure the streamed pair's value before the
         // arranged one's, whichever side of the join each is on, and emits
         // a key's pairs in the join's order, its left input's outer, so the
         // steps reading them meet the order a join would give them.
-        let step = match streamed {
+        let step = match looked_up {
             None => quote! {
                 ::flowlog_runtime::operators::join(
                     #l.clone(),
@@ -136,7 +129,6 @@ impl Codegen {
                 )
             },
         };
-        let arrange_stmt = register_arrangement(arranged_map, output, &out, &shape);
         Ok(quote! {
             let #out = #step;
             #arrange_stmt
@@ -146,7 +138,7 @@ impl Codegen {
     /// Returns the antijoin keeping the pairs of the `right` arrangement
     /// whose key the key-only `left` arrangement lacks, into `output` by
     /// `flow`, as rows or keyed as `operator` says, and the arrangement of
-    /// an arranged output.
+    /// a keyed output.
     pub(super) fn gen_antijoin(
         &mut self,
         operator: Operator<'_>,
@@ -161,7 +153,7 @@ impl Codegen {
         let Operator {
             name,
             literal,
-            shape,
+            arrange,
             loop_time,
             si,
             ..
@@ -172,7 +164,7 @@ impl Codegen {
             let inputs = vec![l.to_string(), r.to_string()];
             let fp = output.fingerprint();
             let filter = left.mutability();
-            if shape.is_arranged() {
+            if arrange.is_some() {
                 let arr = arrangement_ident(&out).to_string();
                 let k_only = output.is_k_only();
                 plan_graph.anti_join_arrange_operator(name, inputs, arr, fp, k_only, filter, order);
@@ -186,9 +178,8 @@ impl Codegen {
         let (anti_k, anti_v) = kv_params(flow.key(), flow.value(), flow.compares(), None);
         let input_type = self.find_global_type(right.fingerprint())?.clone();
         let value = self.kv_projection(flow.value(), si, &input_type)?;
-        let out_expr = if shape.is_keyed() {
+        let out_expr = if arrange.is_some() {
             keyed_output(
-                &shape,
                 output,
                 self.kv_projection(flow.key(), si, &input_type)?,
                 value,
@@ -197,7 +188,7 @@ impl Codegen {
             value
         };
 
-        let arrange_stmt = register_arrangement(arranged_map, output, &out, &shape);
+        let arrange_stmt = register_arrangement(arranged_map, output, &out, arrange.as_deref());
         Ok(quote! {
             let #out = ::flowlog_runtime::operators::antijoin(
                 #l.clone(),
@@ -210,15 +201,8 @@ impl Codegen {
     }
 }
 
-/// A side of a join.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Side {
-    Left,
-    Right,
-}
-
-/// Returns the arrangements of an antijoin's `left` and `right` inputs, or
-/// an internal error when either is not arranged yet.
+/// Returns the arrangements of a join's `left` and `right` inputs, or an
+/// internal error when either is not arranged yet.
 fn arranged_inputs(
     local_fp_to_ident: &HashMap<u64, Ident>,
     arranged_map: &HashMap<u64, Ident>,

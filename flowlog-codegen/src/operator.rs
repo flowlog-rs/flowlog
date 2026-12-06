@@ -41,8 +41,15 @@ struct Operator<'a> {
     name: String,
     /// The name as the literal the dataflow passes the operator.
     literal: LitStr,
-    /// How the step hands its output on.
-    shape: Shape,
+    /// The name of the output's arrangement when the output is keyed, and
+    /// `None` when it is rows, or a keying of rows that is streamed. The
+    /// name is the collection's, which other steps share by fingerprint,
+    /// not the step's.
+    arrange: Option<String>,
+    /// The input a join looks up in its other input's arrangement, as its
+    /// pairs are streamed; `None` for a join of two arrangements, and for
+    /// every other step.
+    looked_up: Option<Side>,
     /// The inner time of the loop the step runs in, or `None` outside any
     /// loop, where the step runs at its outer time.
     loop_time: Option<LoopTime>,
@@ -51,45 +58,23 @@ struct Operator<'a> {
     /// The binding of every collection in scope: the global ones outside
     /// a loop, the loop's own inside one.
     local_fp_to_ident: &'a HashMap<u64, Ident>,
-    /// The keyed collections in scope that are streamed, so a join reading
-    /// one looks it up in its other input. Empty outside a loop.
-    streamed: &'a HashSet<u64>,
-}
-
-/// How a step hands its output to the steps that read it.
-enum Shape {
-    /// As rows.
-    Rows,
-    /// As key-value pairs, arranged under the name for the steps that read
-    /// them by key. The name is the collection's, which other steps share
-    /// by fingerprint, not the step's.
-    Arranged(String),
-    /// As key-value pairs that are never arranged: every step reading them
-    /// looks each pair up in its other input. A key-only pair is
-    /// `(key, ())`, the pair a lookup reads.
-    Streamed,
-}
-
-impl Shape {
-    /// Returns `true` unless the output is rows.
-    fn is_keyed(&self) -> bool {
-        !matches!(self, Self::Rows)
-    }
-
-    /// Returns `true` if the output is arranged.
-    fn is_arranged(&self) -> bool {
-        matches!(self, Self::Arranged(_))
-    }
 }
 
 /// A loop as the steps of its bodies see it.
 pub(crate) struct Loop {
     /// The loop's inner time.
     pub(crate) time: LoopTime,
-    /// The keyed outputs of the bodies that are streamed rather than
-    /// arranged: every step reading one joins it with a settled
-    /// arrangement, so looks up its pairs there instead.
+    /// The keyings of rows among the bodies' outputs that are streamed
+    /// rather than arranged: every step reading one joins it with a
+    /// settled arrangement, so looks up its pairs there instead.
     pub(crate) streamed: HashSet<u64>,
+}
+
+/// A side of a join.
+#[derive(Clone, Copy)]
+enum Side {
+    Left,
+    Right,
 }
 
 impl Codegen {
@@ -112,16 +97,24 @@ impl Codegen {
         in_loop: Option<&Loop>,
         plan_graph: &mut Option<PlanGraph>,
     ) -> Result<TokenStream, CodegenError> {
-        let no_loop = HashSet::new();
-        let streamed = in_loop.map_or(&no_loop, |in_loop| &in_loop.streamed);
         let (left, right) = transformation.inputs();
         let (output, flow) = (transformation.output(), transformation.flow());
         let operation = transformation.operation();
-        let looks_up = matches!(operation, Operation::JoinToRow | Operation::JoinToKv)
-            && transformation
-                .input_fingerprints()
-                .iter()
-                .any(|fp| streamed.contains(fp));
+        let streams = |collection: &Collection| {
+            let fp = collection.fingerprint();
+            in_loop.is_some_and(|in_loop| in_loop.streamed.contains(&fp))
+        };
+        // The input a join looks up in its other input's arrangement. The
+        // other one is settled, so never streamed too.
+        let looked_up = if !operation.is_join() {
+            None
+        } else if streams(left) {
+            Some(Side::Left)
+        } else if right.is_some_and(|right| streams(right)) {
+            Some(Side::Right)
+        } else {
+            None
+        };
 
         // `atom_fps` decides *which* inputs are named atoms; the label
         // text comes from `display_name` (the user's spelling).
@@ -137,29 +130,25 @@ impl Codegen {
         } else {
             format!(" <- {}", edb_names.join(", "))
         };
-        let shape = if !transformation.need_arrange() {
-            Shape::Rows
-        } else if streamed.contains(&output.fingerprint()) {
-            Shape::Streamed
+        // The profile names what runs: a join that looks up runs a lookup,
+        // and keying rows that are streamed runs a map, arranging nothing.
+        let label = if looked_up.is_some() {
+            "Lookup"
+        } else if streams(output) {
+            "Map"
         } else {
-            Shape::Arranged(format!("Arrange: {output}"))
-        };
-        // The profile names what runs: a lookup is a join's operator, but
-        // its own one, and keying rows that are streamed arranges nothing.
-        let label = match (operation, &shape) {
-            _ if looks_up => "Lookup",
-            (Operation::RowToKv, Shape::Streamed) => "Map",
-            _ => transformation.profile_operation_name(),
+            transformation.profile_operation_name()
         };
         let name = format!("{label}: {flow}{edb_suffix}");
+        let arranges = transformation.need_arrange() && !streams(output);
         let operator = Operator {
             literal: LitStr::new(&name, Span::call_site()),
-            shape,
+            arrange: arranges.then(|| format!("Arrange: {output}")),
+            looked_up,
             name,
             loop_time: in_loop.map(|in_loop| in_loop.time),
             si: self.config.str_intern_enabled(),
             local_fp_to_ident,
-            streamed,
         };
 
         // Cache the planner's value for this collection by fingerprint:
@@ -229,18 +218,18 @@ impl Codegen {
 // Shared pieces
 // =============================================================================
 
-/// Returns the statement arranging the keyed `output` when `shape` says it
-/// is arranged, bound as the [`arrangement_ident`] of `collection` under
-/// the shape's name: by itself when it is key-only, else by key. Records
-/// the arrangement in `arranged_map` for the joins that read it. Returns
-/// nothing for an output that is rows or streamed.
+/// Returns the statement arranging the keyed `output`, bound as the
+/// [`arrangement_ident`] of `collection` under `name`: by itself when it is
+/// key-only, else by key. Records the arrangement in `arranged_map` for the
+/// joins that read it. Returns nothing for an output that is not
+/// arranged, which has no `name`.
 fn register_arrangement(
     arranged_map: &mut HashMap<u64, Ident>,
     output: &Collection,
     collection: &Ident,
-    shape: &Shape,
+    name: Option<&str>,
 ) -> TokenStream {
-    let Shape::Arranged(name) = shape else {
+    let Some(name) = name else {
         return quote! {};
     };
     let arrangement = arrangement_ident(collection);
@@ -272,16 +261,10 @@ fn arranged_input(
     })
 }
 
-/// Returns a keyed output's pair as `shape` hands it on: the key alone for
-/// a key-only arrangement, which arranges it by itself, else
-/// `(key, value)`, whose value a key-only output has empty.
-fn keyed_output(
-    shape: &Shape,
-    output: &Collection,
-    key: TokenStream,
-    value: TokenStream,
-) -> TokenStream {
-    if shape.is_arranged() && output.is_k_only() {
+/// Returns a keyed output's tuple: the key alone when `output` is key-only,
+/// else `(key, value)`.
+fn keyed_output(output: &Collection, key: TokenStream, value: TokenStream) -> TokenStream {
+    if output.is_k_only() {
         quote! { #key }
     } else {
         quote! { ( #key, #value ) }

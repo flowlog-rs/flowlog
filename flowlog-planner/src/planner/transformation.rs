@@ -76,6 +76,23 @@ impl Operation {
         }
     }
 
+    /// Returns `true` for a join of two arrangements on their keys. An
+    /// antijoin is not one.
+    #[must_use]
+    pub fn is_join(self) -> bool {
+        match self {
+            Self::JoinToRow | Self::JoinToKv => true,
+            Self::RowToRow
+            | Self::RowToKv
+            | Self::KvToRow
+            | Self::KvToKv
+            | Self::AntiJoinToRow
+            | Self::AntiJoinToKv
+            | Self::AggregateToRow
+            | Self::AggregateToKv => false,
+        }
+    }
+
     /// Returns `true` if the output needs arranging by key, the shape a
     /// join or an aggregate reads. A row output does not, even when its
     /// layout has no key columns either.

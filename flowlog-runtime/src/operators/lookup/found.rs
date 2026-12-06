@@ -231,29 +231,27 @@ where
                                     sums,
                                     position,
                                     ..
-                                }) => position.answer(
-                                    outer,
-                                    run.len(),
-                                    sums.len(),
-                                    &mut fuel,
-                                    |outers, inners| match outer {
-                                        Outer::Rows => {
-                                            for row in &run[outers] {
-                                                for value in inners.clone() {
-                                                    answer(row, values.index(value), &sums[value]);
-                                                }
-                                            }
-                                        }
-                                        Outer::Values => {
-                                            let rows = &run[inners];
-                                            for value in outers {
-                                                for row in rows {
-                                                    answer(row, values.index(value), &sums[value]);
-                                                }
-                                            }
-                                        }
-                                    },
-                                ),
+                                }) => {
+                                    let stored = |range: Range<usize>| {
+                                        range.map(|value| (values.index(value), &sums[value]))
+                                    };
+                                    position.answer(
+                                        outer,
+                                        run.len(),
+                                        sums.len(),
+                                        &mut fuel,
+                                        |outers, inners| {
+                                            answer_block(
+                                                outer,
+                                                run,
+                                                outers,
+                                                inners,
+                                                stored,
+                                                &mut answer,
+                                            );
+                                        },
+                                    )
+                                }
                                 None => {
                                     seek.clear();
                                     seek.push_own(key);
@@ -265,31 +263,24 @@ where
                                         time,
                                         &mut matches,
                                     );
+                                    let read = |range: Range<usize>| {
+                                        matches[range].iter().map(|(value, sum)| (*value, sum))
+                                    };
                                     let mut position = Position::default();
                                     let answered = position.answer(
                                         outer,
                                         run.len(),
                                         matches.len(),
                                         &mut fuel,
-                                        |outers, inners| match outer {
-                                            Outer::Rows => {
-                                                let (rows, values) =
-                                                    (&run[outers], &matches[inners]);
-                                                for row in rows {
-                                                    for (value, sum) in values {
-                                                        answer(row, *value, sum);
-                                                    }
-                                                }
-                                            }
-                                            Outer::Values => {
-                                                let (values, rows) =
-                                                    (&matches[outers], &run[inners]);
-                                                for (value, sum) in values {
-                                                    for row in rows {
-                                                        answer(row, *value, sum);
-                                                    }
-                                                }
-                                            }
+                                        |outers, inners| {
+                                            answer_block(
+                                                outer,
+                                                run,
+                                                outers,
+                                                inners,
+                                                read,
+                                                &mut answer,
+                                            );
                                         },
                                     );
                                     if !answered {
@@ -321,6 +312,41 @@ where
             }
         })
         .as_collection()
+}
+
+/// Passes `answer` one block of a key's answers, in the order `outer`
+/// gives: each of the `outers` with each of the `inners`, which are ranges
+/// of `rows` and of the key's values, or the reverse. `values` yields the
+/// values in a range, each with its sum.
+fn answer_block<Row, Value, Sum, Values>(
+    outer: Outer,
+    rows: &[Row],
+    outers: Range<usize>,
+    inners: Range<usize>,
+    values: impl Fn(Range<usize>) -> Values,
+    mut answer: impl FnMut(&Row, Value, Sum),
+) where
+    Value: Copy,
+    Sum: Copy,
+    Values: Iterator<Item = (Value, Sum)>,
+{
+    match outer {
+        Outer::Rows => {
+            for row in &rows[outers] {
+                for (value, sum) in values(inners.clone()) {
+                    answer(row, value, sum);
+                }
+            }
+        }
+        Outer::Values => {
+            let rows = &rows[inners];
+            for (value, sum) in values(outers) {
+                for row in rows {
+                    answer(row, value, sum);
+                }
+            }
+        }
+    }
 }
 
 /// Collects into `matches` each value of `key` whose updates a row at
@@ -375,7 +401,7 @@ fn visible<C: Cursor, V: Version<C::Time>>(
 // Runs stopped within
 // =============================================================================
 
-/// How far a run of rows with one key is answered: next comes the
+/// The progress of answering a run of rows with one key: next comes the
 /// `inner`th answer of its `outer`th row, or value, as [`Outer`] says.
 #[derive(Debug, Default, Clone, Copy)]
 struct Position {
@@ -390,6 +416,7 @@ impl Position {
     /// each with the same range of inner values or rows. A run answered
     /// whole is one block. Returns `true` once every answer is passed, or
     /// `false`, with `self` at the next, if the fuel ran out first.
+    #[must_use]
     fn answer(
         &mut self,
         outer: Outer,
@@ -446,7 +473,8 @@ impl Position {
 // a run answered within one activation reads them in place.
 #[derive(Debug)]
 struct Stopped<C: Cursor> {
-    /// How many rows the run has, from the group's first unanswered row.
+    /// The number of rows in the run, from the group's first unanswered
+    /// row.
     rows: usize,
     values: C::ValContainer,
     sums: Vec<C::Diff>,
@@ -1152,8 +1180,8 @@ mod tests {
     }
 
     thread_local! {
-        /// How many times [`Counted`] has been asked on this thread whether
-        /// a row sees an update.
+        /// The number of times [`Counted`] has been asked on this thread
+        /// whether a row sees an update.
         static ASKED: Cell<usize> = const { Cell::new(0) };
     }
 
@@ -1244,8 +1272,8 @@ mod tests {
     }
 
     thread_local! {
-        /// How many times [`Key`]s have been compared for equality on this
-        /// thread.
+        /// The number of times [`Key`]s have been compared for equality on
+        /// this thread.
         static COMPARED: Cell<usize> = const { Cell::new(0) };
     }
 

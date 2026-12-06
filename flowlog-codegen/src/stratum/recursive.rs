@@ -538,6 +538,7 @@ impl Codegen {
 /// and so entered with every update at the loop's least time, which every
 /// time in the loop sees. `arranged` is the loop's arrangement cache as the
 /// enter left it.
+#[must_use]
 fn settled(stratum: &StratumPlanner, arranged: &HashMap<u64, Ident>) -> HashSet<u64> {
     stratum
         .recursion_enter_collections()
@@ -551,23 +552,23 @@ fn settled(stratum: &StratumPlanner, arranged: &HashMap<u64, Ident>) -> HashSet<
 /// Returns the keyed outputs of `steps`, a loop's bodies, to stream rather
 /// than arrange: each keys the rows of one of the loop's `variables`, and
 /// every step reading it joins it with a `settled` arrangement.
-///
-/// Each such join looks the pairs up in the settled arrangement instead,
-/// which finds what the join would: every update there is at the loop's
-/// least time, which each pair sees, so a match lands at the pair's time,
-/// as the join puts it. All the skipped arrangement would add is to sum
-/// equal pairs, and there are none: a variable's rows are distinct at
-/// each time, and a keying that keeps every column keeps them so. Other
-/// keyed outputs stay arranged, as a join's output repeats a pair for
-/// each way it is derived, and a lookup would answer every copy. Any
-/// other reader needs its input arranged: it reads the arrangement, or,
-/// for a key-only input, the bare keys a streamed collection pairs with
-/// `()`.
-///
-/// A keying that several joins read streams to each of them, and each
-/// lookup exchanges and sorts its own copy of the pairs. Measured on the
-/// benchmarks, that costs less than arranging the pairs once and joining
-/// the arrangement in each.
+// Each such join looks the pairs up in the settled arrangement instead,
+// which finds what the join would: every update there is at the loop's
+// least time, which each pair sees, so a match lands at the pair's time,
+// as the join puts it. All the skipped arrangement would add is to sum
+// equal pairs, and there are none: a variable's rows are distinct at
+// each time, and a keying that keeps every column keeps them so. Other
+// keyed outputs stay arranged, as a join's output repeats a pair for
+// each way it is derived, and a lookup would answer every copy. Any
+// other reader needs its input arranged: it reads the arrangement, or,
+// for a key-only input, the bare keys a streamed collection pairs with
+// `()`.
+//
+// A keying that several joins read streams to each of them, and each
+// lookup exchanges and sorts its own copy of the pairs. Measured on the
+// benchmarks, that costs less than arranging the pairs once and joining
+// the arrangement in each.
+#[must_use]
 fn streamed_outputs(
     steps: &[Transformation],
     settled: &HashSet<u64>,
@@ -591,6 +592,7 @@ fn streamed_outputs(
 
 /// Returns `true` if `step` keys the rows of one of `variables`, using
 /// each of their columns as is, so distinct rows key to distinct pairs.
+#[must_use]
 fn keys_variable(step: &Transformation, variables: &HashSet<u64>) -> bool {
     let input = step.inputs().0;
     if step.operation() != Operation::RowToKv || !variables.contains(&input.fingerprint()) {
@@ -605,7 +607,13 @@ fn keys_variable(step: &Transformation, variables: &HashSet<u64>) -> bool {
         .filter(|arg| arg.rest().is_empty())
         .filter_map(|arg| match arg.init() {
             FactorArgument::Var(TransformationArgument::KV((_, idx))) => Some(*idx),
-            _ => None,
+            FactorArgument::Var(TransformationArgument::Jn(_))
+            | FactorArgument::Const(_)
+            | FactorArgument::FnCall { .. }
+            | FactorArgument::Builtin { .. }
+            | FactorArgument::Group(_)
+            | FactorArgument::Tuple { .. }
+            | FactorArgument::TupleProj { .. } => None,
         })
         .collect();
     (0..input.arity().1).all(|idx| kept.contains(&idx))
@@ -613,11 +621,12 @@ fn keys_variable(step: &Transformation, variables: &HashSet<u64>) -> bool {
 
 /// Returns the input `step` could look up in its other input: the one
 /// that is not settled, when `step` is a join and the other one is.
+#[must_use]
 fn lookup_input(step: &Transformation, settled: &HashSet<u64>) -> Option<u64> {
     let (left, Some(right)) = step.inputs() else {
         return None;
     };
-    if !matches!(step.operation(), Operation::JoinToRow | Operation::JoinToKv) {
+    if !step.operation().is_join() {
         return None;
     }
     let (left, right) = (left.fingerprint(), right.fingerprint());
@@ -856,19 +865,18 @@ mod tests {
 
     /// A lookup emits a key's pairs in the order of the join it replaces,
     /// the join's left input outer, whichever side the variable is on.
-    // Cases: rules, the lookups given rows outer and values outer.
+    // Cases: rules, lookups given rows outer, lookups given values outer.
     #[rstest]
-    #[case::variable_on_the_left(
-        "Tc(x, y) :- Arc(x, y).\nTc(x, y) :- Tc(x, z), Arc(z, y).",
-        (1, 0)
-    )]
+    #[case::variable_on_the_left("Tc(x, y) :- Arc(x, y).\nTc(x, y) :- Tc(x, z), Arc(z, y).", 1, 0)]
     #[case::variable_on_the_right(
         "Tc(x, y) :- Arc(x, y).\nTc(x, y) :- Arc(a, x), Tc(a, b), Arc(b, y).",
-        (0, 1)
+        0,
+        1
     )]
     fn a_lookup_keeps_the_order_of_the_join_it_replaces(
         #[case] rules: &str,
-        #[case] expected: (usize, usize),
+        #[case] rows_outer: usize,
+        #[case] values_outer: usize,
     ) {
         let mut codegen = codegen(&format!("{GRAPHS}{rules}\n"));
         let planner = ProgramPlanner::from_program(&codegen.program, &mut None).expect("plans");
@@ -882,6 +890,10 @@ mod tests {
             dataflow.matches(&path).count()
         };
 
-        assert_eq!((given("Rows"), given("Values")), expected, "{dataflow}");
+        assert_eq!(
+            (given("Rows"), given("Values")),
+            (rows_outer, values_outer),
+            "{dataflow}"
+        );
     }
 }

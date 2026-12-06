@@ -48,7 +48,7 @@ impl Codegen {
     /// aggregation, answering the arrangement of `groups` or, without
     /// groups, the empty key when the matches have no key, its answer
     /// rows mapped into `output` by `flow`, as rows or keyed as
-    /// `operator` says, and the arrangement of an arranged output.
+    /// `operator` says, and the arrangement of a keyed output.
     ///
     /// A filter on the answer row needs its own map after the reduce;
     /// without one the projection runs inside the reduce's merge.
@@ -82,7 +82,7 @@ impl Codegen {
         let Operator {
             name,
             literal,
-            shape,
+            arrange,
             loop_time,
             si,
             ..
@@ -129,9 +129,8 @@ impl Codegen {
         let answer_ty = internal_column_tokens(ty, si);
         let (k, v) = kv_params(key, value, compares, None);
         let value_expr = self.kv_projection(value, si, &answer_row)?;
-        let out_expr = if shape.is_keyed() {
+        let out_expr = if arrange.is_some() {
             keyed_output(
-                &shape,
                 output,
                 self.kv_projection(key, si, &answer_row)?,
                 value_expr,
@@ -146,13 +145,12 @@ impl Codegen {
                 .chain(groups.as_ref())
                 .map(Ident::to_string)
                 .collect();
-            let (output_name, arrange) = if shape.is_arranged() {
-                (
+            let (output_name, arrange) = match arrange.as_deref() {
+                Some(_) => (
                     arrangement_ident(&out).to_string(),
                     Some(output.is_k_only()),
-                )
-            } else {
-                (out.to_string(), None)
+                ),
+                None => (out.to_string(), None),
             };
             plan_graph.aggregate_operator(
                 name,
@@ -171,7 +169,7 @@ impl Codegen {
         // The merge sees the answer as a scalar; the projection reads it
         // as the answer row's one value column.
         let rebind = (v.to_string() == "v").then(|| quote! { let v = (v,); });
-        let arrange_stmt = register_arrangement(arranged_map, output, &out, &shape);
+        let arrange_stmt = register_arrangement(arranged_map, output, &out, arrange.as_deref());
         let step = match pred {
             None => quote! {
                 let #out = #aggregate(
