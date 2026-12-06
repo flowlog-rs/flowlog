@@ -75,8 +75,10 @@ pub(super) fn gen_batch_main(
 
                     // Closing the inputs, all static in a batch engine, is
                     // what lets the dataflow drain to fixpoint, so a worker
-                    // whose load failed records it before closing them,
-                    // drains like the others, and returns it after.
+                    // whose load failed closes them and drains like the
+                    // others, and returns the error after. It records the
+                    // error first, so the message survives a panic while
+                    // draining.
                     #initialize_inputs
                     #load_inputs
                     if let Err(error) = &loaded {
