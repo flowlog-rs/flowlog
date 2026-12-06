@@ -11,7 +11,6 @@
 //! collapse, and the export maps it into the relation once, outside.
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use flowlog_parser::Mutability;
@@ -43,7 +42,7 @@ use crate::ty::time::LoopTime;
 struct Recursion {
     /// The weight every relation binding shares, which picks the loop's time.
     mutability: Mutability,
-    /// `in_X` for each collection `X` that enters the loop as rows.
+    /// `in_X` for each relation or arrangement `X` that enters the loop.
     entered: HashMap<u64, Ident>,
     /// The arrangement cache inside the loop: each entering arrangement as
     /// it entered, then what the bodies arrange.
@@ -228,74 +227,32 @@ impl Codegen {
         })
     }
 
-    /// Returns the collection and arrangement bindings read inside the loop,
-    /// entering each from its outer binding and recording its local name.
+    /// Returns `let in_X = X.enter(inner);` for each collection entering
+    /// the loop of `stratum`, binding it in `recursion`, and binding an
+    /// entering arrangement in the loop's arrangement cache as well.
     fn gen_enter(
         &self,
         stratum: &StratumPlanner,
         recursion: &mut Recursion,
         plan_graph: &mut Option<PlanGraph>,
     ) -> Vec<TokenStream> {
-        let row_inputs: HashSet<u64> = stratum
-            .recursive_transformations()
-            .iter()
-            .filter(|step| step.is_map())
-            .flat_map(|step| step.input_fingerprints())
-            .collect();
-        let arranged_inputs: HashSet<u64> = stratum
-            .recursive_transformations()
-            .iter()
-            .filter(|step| !step.is_map())
-            .flat_map(|step| step.input_fingerprints())
-            .collect();
-        let fingerprints = stratum
-            .recursion_enter_collections()
-            .iter()
-            .map(|collection| collection.fingerprint());
-        self.gen_enter_bindings(
-            fingerprints,
-            &row_inputs,
-            &arranged_inputs,
-            recursion,
-            plan_graph,
-        )
-    }
-
-    /// Emits the scope bindings and records each entered representation in
-    /// its own cache. Collections with no arrangement reader enter as rows.
-    fn gen_enter_bindings(
-        &self,
-        fingerprints: impl IntoIterator<Item = u64>,
-        row_inputs: &HashSet<u64>,
-        arranged_inputs: &HashSet<u64>,
-        recursion: &mut Recursion,
-        plan_graph: &mut Option<PlanGraph>,
-    ) -> Vec<TokenStream> {
         let mut stmts = Vec::new();
-        for fp in fingerprints {
-            let arrangement = self
-                .outer_fp_to_arrangement
-                .get(&fp)
-                .filter(|_| arranged_inputs.contains(&fp));
-            if row_inputs.contains(&fp) || arrangement.is_none() {
-                let source = self.find_global_ident(fp);
-                let entered = format_ident!("in_{source}");
-                stmts.push(quote! { let #entered = #source.clone().enter(inner); });
-                with_plan_graph(plan_graph, |plan_graph| {
-                    plan_graph.enter_operator(source.to_string(), entered.to_string());
-                });
-                recursion.entered.insert(fp, entered);
+        for collection in stratum.recursion_enter_collections() {
+            let fp = collection.fingerprint();
+            let source = self.find_entering_ident(fp);
+            let entered = format_ident!("in_{}", source);
+            // Clone before entering: an outer-scope arrangement shared
+            // across strata through the program-wide cache may be entered
+            // by several recursive blocks. TraceAgent is Rc-backed, so the
+            // clone is cheap.
+            stmts.push(quote! { let #entered = #source.clone().enter(inner); });
+            with_plan_graph(plan_graph, |plan_graph| {
+                plan_graph.enter_operator(source.to_string(), entered.to_string());
+            });
+            if self.outer_fp_to_arrangement.contains_key(&fp) {
+                recursion.arranged.insert(fp, entered.clone());
             }
-            if let Some(source) = arrangement {
-                let entered = format_ident!("in_{source}");
-                // Outer arrangements can enter several loops, so each loop
-                // receives its own cheap reference-counted handle.
-                stmts.push(quote! { let #entered = #source.clone().enter(inner); });
-                with_plan_graph(plan_graph, |plan_graph| {
-                    plan_graph.enter_operator(source.to_string(), entered.to_string());
-                });
-                recursion.arranged.insert(fp, entered);
-            }
+            recursion.entered.insert(fp, entered);
         }
         stmts
     }
@@ -571,7 +528,6 @@ mod tests {
     use flowlog_parser::DataType;
     use flowlog_planner::planner::ProgramPlanner;
     use proc_macro2::Span;
-    use rstest::rstest;
 
     use super::*;
     use crate::test_harness::codegen;
@@ -660,73 +616,6 @@ mod tests {
                 compute_fp("r")
             )),
             "{error}"
-        );
-    }
-
-    /// Plans at this stack level do not introduce a layout adapter reading
-    /// an external arrangement. Supply the reader sets at the scope boundary.
-    // Cases: row read, arrangement read, bindings, row cache, arrangement cache.
-    #[rstest]
-    #[case::arrangement_only(
-        false,
-        true,
-        quote! { let in_source_arr = source_arr.clone().enter(inner); },
-        None,
-        Some("in_source_arr"),
-    )]
-    #[case::both_representations(
-        true,
-        true,
-        quote! {
-            let in_source = source.clone().enter(inner);
-            let in_source_arr = source_arr.clone().enter(inner);
-        },
-        Some("in_source"),
-        Some("in_source_arr"),
-    )]
-    #[case::unused_cached_arrangement(
-        true,
-        false,
-        quote! { let in_source = source.clone().enter(inner); },
-        Some("in_source"),
-        None,
-    )]
-    fn recursive_entry_binds_only_the_representations_read(
-        #[case] reads_rows: bool,
-        #[case] reads_arrangement: bool,
-        #[case] expected: TokenStream,
-        #[case] entered: Option<&str>,
-        #[case] arranged: Option<&str>,
-    ) {
-        let mut codegen = codegen(SELF_RECURSIVE);
-        let fp = compute_fp("source");
-        codegen.global_fp_to_ident.insert(fp, ident("source"));
-        codegen
-            .outer_fp_to_arrangement
-            .insert(fp, ident("source_arr"));
-        let row_inputs = reads_rows.then_some(fp).into_iter().collect();
-        let arranged_inputs = reads_arrangement.then_some(fp).into_iter().collect();
-
-        let mut recursion = Recursion::new(Mutability::Static);
-        let generated: TokenStream = codegen
-            .gen_enter_bindings(
-                [fp],
-                &row_inputs,
-                &arranged_inputs,
-                &mut recursion,
-                &mut None,
-            )
-            .into_iter()
-            .collect();
-
-        assert_eq!(generated.to_string(), expected.to_string());
-        assert_eq!(
-            recursion.entered,
-            entered.map(|name| (fp, ident(name))).into_iter().collect()
-        );
-        assert_eq!(
-            recursion.arranged,
-            arranged.map(|name| (fp, ident(name))).into_iter().collect()
         );
     }
 

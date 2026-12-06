@@ -88,43 +88,13 @@ impl Codegen {
         // binding already entered without scanning it.
         let mut bindings: Vec<Ident> = Vec::new();
         let mut entered: HashSet<Ident> = HashSet::new();
-        let mut row_inputs = HashSet::new();
-        let mut arranged_inputs = HashSet::new();
-        for stratum in strata {
-            let recursive = if stratum.non_static_relation_bindings().is_empty() {
-                &[][..]
-            } else {
-                stratum.recursive_transformations()
-            };
-            let steps = stratum
-                .non_recursive_non_static_transformations()
-                .iter()
-                .chain(recursive);
-            for step in steps {
-                let inputs = if step.is_map() {
-                    &mut row_inputs
-                } else {
-                    &mut arranged_inputs
-                };
-                inputs.extend(step.input_fingerprints());
-            }
-        }
         let entering = strata
             .iter()
             .flat_map(StratumPlanner::non_static_enter_collections);
         for collection in entering {
-            let fp = collection.fingerprint();
-            if row_inputs.contains(&fp) || !arranged_inputs.contains(&fp) {
-                let binding = self.find_global_ident(fp);
-                if entered.insert(binding.clone()) {
-                    bindings.push(binding);
-                }
-            }
-            if arranged_inputs.contains(&fp) {
-                let binding = self.find_entering_ident(fp);
-                if entered.insert(binding.clone()) {
-                    bindings.push(binding);
-                }
+            let binding = self.find_entering_ident(collection.fingerprint());
+            if entered.insert(binding.clone()) {
+                bindings.push(binding);
             }
         }
         // The entered bindings are what the scope takes in from outside, so
