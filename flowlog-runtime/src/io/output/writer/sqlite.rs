@@ -130,6 +130,8 @@ impl SqliteWriter {
 #[derive(Debug)]
 pub struct TableWriter<'a> {
     statement: Statement<'a>,
+    /// The buffer each row's [`SqliteEncoder`] builds text in.
+    text: String,
 }
 
 impl<'a> TableWriter<'a> {
@@ -218,7 +220,10 @@ impl<'a> TableWriter<'a> {
         let statement = transaction.prepare(&format!(
             "INSERT INTO {table} ({names}) VALUES ({parameters})"
         ))?;
-        Ok(Self { statement })
+        Ok(Self {
+            statement,
+            text: String::new(),
+        })
     }
 }
 
@@ -331,7 +336,7 @@ where
                 diff,
             });
         }
-        let mut encoder = SqliteEncoder::new(&mut self.statement);
+        let mut encoder = SqliteEncoder::new(&mut self.statement, &mut self.text);
         row.write(&mut encoder)?;
         if encoder.is_empty() {
             encoder.bind(1)?;
@@ -671,7 +676,9 @@ mod tests {
             " \u{e9}\0\t\n ".to_owned(),
         );
         let mut query = connection.prepare("SELECT ?, ?, ?, ?, ?").unwrap();
-        input.write(&mut SqliteEncoder::new(&mut query)).unwrap();
+        input
+            .write(&mut SqliteEncoder::new(&mut query, &mut String::new()))
+            .unwrap();
         let mut rows = query.raw_query();
         let row = rows.next().unwrap().unwrap();
         let decoded =
@@ -688,7 +695,7 @@ mod tests {
             <((i64, u32), (bool, OrderedFloat<f64>), Symbol)>::decode(&SqliteRow(row)).unwrap();
         let mut output = connection.prepare("SELECT ?, ?, ?, ?, ?").unwrap();
         interned
-            .write(&mut SqliteEncoder::new(&mut output))
+            .write(&mut SqliteEncoder::new(&mut output, &mut String::new()))
             .unwrap();
         let mut rows = output.raw_query();
         let id: u32 = rows.next().unwrap().unwrap().get(4).unwrap();

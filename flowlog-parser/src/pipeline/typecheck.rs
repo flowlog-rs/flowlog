@@ -58,25 +58,52 @@
 //!   separately by the range-restriction pass, not here.
 
 mod env;
+mod lower;
 mod primitive;
 mod subtype;
 
 use flowlog_common::Config;
 
 use self::env::PrimitiveEnv;
+use self::env::SubtypeEnv;
 use crate::ParseError;
 use crate::Program;
 
-/// Type-check every rule and pin each polymorphic literal to its concrete
+/// Type-checks every rule and pins each polymorphic literal to its concrete
 /// width. Stops at the first failure; on `Ok(())` the program's literals are
 /// fully concrete and subtype rules have been enforced.
 ///
 /// Runs two passes: Pass 1 (`primitive`) checks primitive `DataType`s and
-/// pins literals; Pass 2 (`subtype`) enforces subtype rules and lowers
-/// `as()` casts. `config` gates config-dependent builtins (`ord`) and is
-/// updated with `ord`'s serial-load requirement.
+/// pins literals; Pass 2 (`subtype`) enforces subtype rules. `as()` casts
+/// are then stripped (`lower`), having nothing left to say. `config` gates
+/// config-dependent builtins (`ord`) and is updated with `ord`'s
+/// serial-load requirement.
 pub fn check_program(program: &mut Program, config: &mut Config) -> Result<(), ParseError> {
     let env = PrimitiveEnv::from_program(program);
     primitive::check_and_pin(program, &env, config)?;
-    subtype::check_and_lower(program)
+    subtype::check(program.rules(), &SubtypeEnv::from_program(program))?;
+    lower::lower_casts(program);
+    Ok(())
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use crate::test_harness::checked;
+
+    /// A program that type-checks holds no `as()`: each cast is stripped
+    /// once the subtype pass has read it.
+    #[test]
+    fn a_checked_program_holds_no_cast() {
+        let src = "\
+            .type UserId <: number\n\
+            .decl Plain(x: number)\n.input Plain\n\
+            .decl OnlyUsers(u: UserId)\n.output OnlyUsers\n\
+            OnlyUsers(as(x, UserId)) :- Plain(x).\n";
+        let program = checked(src).expect("type-checks");
+        assert_eq!(program.rules()[0].to_string(), "onlyusers(x) :- Plain(x).");
+    }
 }

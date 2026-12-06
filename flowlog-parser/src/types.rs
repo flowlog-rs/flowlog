@@ -12,6 +12,7 @@
 mod data_type;
 mod registry;
 
+pub use data_type::AdtType;
 pub use data_type::DataType;
 pub(crate) use registry::TypeId;
 pub(crate) use registry::TypeRegistry;
