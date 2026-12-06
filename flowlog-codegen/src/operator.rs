@@ -14,7 +14,6 @@ use flowlog_planner::planner::Operation;
 use flowlog_planner::planner::StratumPlanner;
 use flowlog_planner::planner::Transformation;
 use flowlog_profiler::PlanGraph;
-use flowlog_profiler::try_with_plan_graph;
 use proc_macro2::Ident;
 use proc_macro2::Span;
 use proc_macro2::TokenStream;
@@ -25,6 +24,7 @@ use crate::Codegen;
 use crate::CodegenError;
 use crate::ident::arrangement_ident;
 use crate::ident::find_local_ident;
+use crate::ty::time::LoopTime;
 
 mod aggregate;
 mod choice;
@@ -40,12 +40,13 @@ struct Operator<'a> {
     name: String,
     /// The name as the literal the dataflow passes the operator.
     literal: LitStr,
-    /// Whether the output holds keys and values rather than rows.
-    keyed: bool,
-    /// The name of the output's arrangement when a reader needs one.
+    /// The name of the output's arrangement when the output is keyed, and
+    /// `None` when it is rows. The name is the collection's, which other
+    /// steps share by fingerprint, not the step's.
     arrange: Option<String>,
-    /// Whether the step sits inside a loop.
-    recursive: bool,
+    /// The inner time of the loop the step runs in, or `None` outside any
+    /// loop, where the step runs at its outer time.
+    loop_time: Option<LoopTime>,
     /// Whether string columns are interned.
     si: bool,
     /// The binding of every collection in scope: the global ones outside
@@ -55,23 +56,24 @@ struct Operator<'a> {
 
 impl Codegen {
     /// Returns the operator that computes `transformation`, followed by its
-    /// output's arrangement when a reader needs one.
+    /// output's arrangement when the output is keyed.
     ///
     /// `local_fp_to_ident` names every collection in scope: the global
     /// bindings outside a loop, the loop's own inside one. `arranged_map`
-    /// holds the arrangements built so far; a join reads its inputs from it.
-    /// Also records the output's types and mutability by fingerprint, and its
-    /// profiler node.
+    /// holds the arrangement of every keyed collection built so far; a join
+    /// reads its inputs from it and a keyed output is added to it.
+    /// `loop_time` is the inner time of the loop the step runs in, `None`
+    /// outside one. Also records the output's types and mutability by
+    /// fingerprint, and its profiler node.
     pub(crate) fn gen_operator(
         &mut self,
         local_fp_to_ident: &HashMap<u64, Ident>,
         transformation: &Transformation,
         arranged_map: &mut HashMap<u64, Ident>,
         stratum: &StratumPlanner,
+        loop_time: Option<LoopTime>,
         plan_graph: &mut Option<PlanGraph>,
     ) -> Result<TokenStream, CodegenError> {
-        let recursive = stratum.is_recursive_transformation(transformation);
-
         // `atom_fps` decides *which* inputs are named atoms; the label
         // text comes from `display_name` (the user's spelling).
         let atom_fps = stratum.atom_fps();
@@ -93,33 +95,18 @@ impl Codegen {
             edb_suffix,
         );
         let keyed = transformation.need_arrange();
-        let output_fp = transformation.output().fingerprint();
-        let arrange = keyed
-            && if recursive {
-                stratum
-                    .recursive_transformations()
-                    .iter()
-                    .filter(|step| !step.is_map())
-                    .any(|step| {
-                        let (left, right) = step.inputs();
-                        left.fingerprint() == output_fp
-                            || right.is_some_and(|input| input.fingerprint() == output_fp)
-                    })
-            } else {
-                self.arranged_inputs.contains(&output_fp)
-            };
         let operator = Operator {
             literal: LitStr::new(&name, Span::call_site()),
-            keyed,
-            arrange: arrange.then(|| format!("Arrange: {}", transformation.output())),
+            arrange: keyed.then(|| format!("Arrange: {}", transformation.output())),
             name,
-            recursive,
+            loop_time,
             si: self.config.str_intern_enabled(),
             local_fp_to_ident,
         };
 
         // Cache the planner's value for this collection by fingerprint:
         // unions and outputs downstream know their parts only by fingerprint.
+        let output_fp = transformation.output().fingerprint();
         self.global_fp_to_mutability
             .insert(output_fp, transformation.output().mutability());
         let inputs = transformation.input_fingerprints();
@@ -194,40 +181,27 @@ impl Codegen {
 /// Returns the statement arranging the keyed `output`, bound as the
 /// [`arrangement_ident`] of `collection` under `name`: by itself when it is
 /// key-only, else by key. Records the arrangement in `arranged_map` for the
-/// joins that read it, and registers the collection as another name for the
-/// arrangement's recorded profiler node. Returns nothing without `name`.
-///
-/// # Errors
-///
-/// Returns an internal error if the arrangement's profiler node is missing.
+/// joins that read it. Returns nothing for an output that is rows, which
+/// has no `name`.
 fn register_arrangement(
     arranged_map: &mut HashMap<u64, Ident>,
     output: &Collection,
     collection: &Ident,
     name: Option<&str>,
-    plan_graph: &mut Option<PlanGraph>,
-) -> Result<TokenStream, CodegenError> {
+) -> TokenStream {
     let Some(name) = name else {
-        return Ok(quote! {});
+        return quote! {};
     };
     let arrangement = arrangement_ident(collection);
-    try_with_plan_graph(plan_graph, |graph| {
-        graph.alias_output(collection.to_string(), &arrangement.to_string())
-    })
-    .map_err(|error| {
-        CodegenError::internal(format!(
-            "recording collection `{collection}` for arrangement `{arrangement}`: {error}"
-        ))
-    })?;
     arranged_map.insert(output.fingerprint(), arrangement.clone());
     let arrange = if output.is_k_only() {
         quote! { arrange_self }
     } else {
         quote! { arrange }
     };
-    Ok(quote! {
+    quote! {
         let #arrangement = ::flowlog_runtime::operators::#arrange(#collection.clone(), #name);
-    })
+    }
 }
 
 /// Returns the arrangement of `input`, or an internal error when it is

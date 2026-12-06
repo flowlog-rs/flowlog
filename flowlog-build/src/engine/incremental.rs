@@ -26,6 +26,7 @@ use quote::quote;
 use crate::bindings::printsize_field_ident;
 use crate::bindings::results_field_ident;
 use crate::bindings::user_tuple_ident;
+use crate::bindings::warnings_field_ident;
 
 pub(crate) fn gen_lib_incremental_engine(
     program: &Program,
@@ -68,9 +69,18 @@ pub(crate) fn gen_lib_incremental_engine(
 
         impl IncrementalEngine {
             /// Spawn a pool of `workers` timely workers on a dedicated
-            /// thread and return the engine handle. The dataflow stays
-            /// alive for the engine's lifetime; `Drop` joins it.
+            /// thread, whose loops fail at `RecursionLimit::MAX`, and
+            /// return the engine handle. The dataflow stays alive for the
+            /// engine's lifetime; `Drop` joins it.
             pub fn new(workers: usize) -> Self {
+                Self::with_recursion_limit(workers, ::flowlog_runtime::RecursionLimit::MAX)
+            }
+
+            /// Like `new`, with loops that stop at `recursion_limit`.
+            pub fn with_recursion_limit(
+                workers: usize,
+                recursion_limit: ::flowlog_runtime::RecursionLimit,
+            ) -> Self {
                 let workers = workers.max(1);
                 #new_body
             }
@@ -91,12 +101,19 @@ pub(crate) fn gen_lib_incremental_engine(
                 self.clear_staged();
             }
 
-            /// Applies staged updates as one epoch and returns output deltas.
+            /// Applies staged updates as one epoch and returns output deltas,
+            /// each loop run to its fixpoint or its recursion limit.
             ///
             /// # Panics
             ///
             /// Panics if no transaction is active. Call `begin()` or stage
             /// an update before committing.
+            ///
+            /// Panics if a loop fails at its recursion limit, still
+            /// changing in its last iteration under
+            /// `RecursionLimit::error_at`: it needs more iterations to
+            /// reach its fixpoint, or never reaches one. The engine stays
+            /// failed, and every later commit panics alike.
             pub fn commit(&mut self) -> IncrementalResults {
                 assert!(
                     self.in_txn,
@@ -210,6 +227,8 @@ fn gen_engine_struct(
             #(#nullary_slot_fields,)*
 
             broadcast: Broadcast,
+            failure: ::flowlog_runtime::Failure,
+            loops: ::flowlog_runtime::Loops,
 
             #(#emitter_fields,)*
 
@@ -295,9 +314,15 @@ fn gen_new_body(
 
     let worker_closure =
         gen_worker_closure(program, non_nullary_edbs, nullary_edbs, skeleton, uses_ord);
+    // Only a dataflow with loops names them.
+    let capture_loops = skeleton
+        .has_loops
+        .then(|| quote! { let loops = loops.clone(); });
 
     quote! {
-        let broadcast = Broadcast::new(workers + 1);
+        let failure = ::flowlog_runtime::Failure::new();
+        let broadcast = Broadcast::new(workers + 1, &failure);
+        let loops = ::flowlog_runtime::Loops::new(recursion_limit, &failure);
 
         #(#slot_inits)*
         #(#nullary_slot_inits)*
@@ -306,6 +331,8 @@ fn gen_new_body(
 
         let worker_thread = ::std::thread::spawn({
             let broadcast = broadcast.clone();
+            let failure = failure.clone();
+            #capture_loops
             #(#slot_clones_for_thread)*
             #emitter_captures
 
@@ -325,6 +352,8 @@ fn gen_new_body(
             #(#nullary_staged_self_inits,)*
             #(#slot_struct_inits,)*
             broadcast,
+            failure,
+            loops,
             #(#emitter_self_inits,)*
             worker_thread: Some(worker_thread),
         }
@@ -431,6 +460,13 @@ fn gen_worker_closure(
 
                         #metrics_write
 
+                        // A loop that failed at its recursion limit, on any
+                        // worker, has recorded it by now: the epoch's
+                        // results are wrong, and the session ends with it.
+                        if failure.any() {
+                            return Ok(());
+                        }
+
                         #publish
                     }
                     Phase::Close(time_stamp) => {
@@ -516,24 +552,32 @@ fn gen_commit_body(
 
     let drain_blocks = gen_drain_blocks(program);
     let result_field_names = gen_result_field_names(program);
+    let warnings = warnings_field_ident();
 
     quote! {
         #(#stage_moves)*
         #(#nullary_stage_moves)*
 
         self.epoch += 1;
-        // Returns once every worker has run the epoch and published its
-        // results.
+        // Returns once every worker has run the epoch and, unless a loop
+        // failed at its recursion limit, published its results; a loop
+        // that returned at it has reported by then.
         self.broadcast.commit();
 
         // Workers have finished reading, so committed host rows need not
         // stay allocated while the engine waits for the next transaction.
         #(#release_rows)*
 
+        // A loop that failed at its recursion limit, in this epoch or an
+        // earlier one, ended the session: no result is right.
+        let messages = self.failure.messages();
+        assert!(messages.is_empty(), "{}", messages.join("\n"));
+
         #(#drain_blocks)*
 
         IncrementalResults {
-            #(#result_field_names),*
+            #(#result_field_names,)*
+            #warnings: self.loops.warnings(),
         }
     }
 }
@@ -791,6 +835,7 @@ mod tests {
             emitter_captures: TokenStream::new(),
             worker_init: TokenStream::new(),
             dataflow: TokenStream::new(),
+            has_loops: false,
             step_loop: quote! { skeleton_step_loop(); },
             metrics_write: TokenStream::new(),
             publish: TokenStream::new(),

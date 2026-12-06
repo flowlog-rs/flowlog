@@ -260,6 +260,15 @@ impl Relation {
         &self.attributes
     }
 
+    /// Returns `true` if a column holds an algebraic data type, alone or
+    /// as a tuple's field.
+    #[must_use]
+    pub fn holds_adt(&self) -> bool {
+        let is_adt = |scalar: &DataType| matches!(scalar, DataType::Adt(_));
+        let mut columns = self.attributes.iter().map(Attribute::data_type);
+        columns.any(|column| column.any_scalar(&is_adt))
+    }
+
     /// The first lattice column and its merge, or `None` for a plain
     /// relation. Validation rejects a relation with more than one.
     #[must_use]
@@ -638,6 +647,7 @@ mod tests {
     use super::*;
     use crate::FlowLogParser;
     use crate::assert_err;
+    use crate::test_harness::assembled;
     use crate::test_harness::parse_node;
     use crate::test_harness::parse_pair;
     use crate::types::DataType::Int32;
@@ -650,6 +660,22 @@ mod tests {
     fn relation_and_attribute_names_cannot_be_keywords(#[case] source: &str) {
         let err = FlowLogParser::parse(Rule::declaration, source).unwrap_err();
         assert!(matches!(err.variant, ErrorVariant::ParsingError { .. }));
+    }
+
+    // Cases: the type of `R`'s second column, holds.
+    #[rstest]
+    #[case::alone("Sign", true)]
+    #[case::tuple_field("Tagged", true)]
+    #[case::none("int32", false)]
+    fn a_relation_holds_an_adt_alone_or_in_a_tuple(#[case] column: &str, #[case] holds: bool) {
+        let source = format!(
+            ".type Sign = Neg {{}} | Pos {{}}\n\
+             .type Tagged = (s: Sign, n: int32)\n\
+             .decl R(x: int32, c: {column})\n\
+             .output R\n"
+        );
+        let program = assembled(&source).unwrap();
+        assert_eq!(program.relations()[0].holds_adt(), holds);
     }
 
     fn attrs() -> Vec<Attribute> {

@@ -13,6 +13,7 @@ use std::io::Write;
 use ordered_float::FloatCore;
 use ordered_float::OrderedFloat;
 
+use crate::adt::Adt;
 use crate::intern::Symbol;
 use crate::intern::resolve;
 use crate::io::output::encode::Encode;
@@ -175,6 +176,20 @@ impl EncodeField for () {
     }
 }
 
+/// A value without fields is `$` and its variant's name, with no
+/// parentheses, as Souffle writes one to a file.
+impl<A: Adt> EncodeField for A {
+    #[inline]
+    fn encode_field<const DEBUG: bool, W: Write>(
+        &self,
+        out: &mut W,
+        _integers: &mut itoa::Buffer,
+    ) -> io::Result<()> {
+        out.write_all(b"$")?;
+        out.write_all(self.variant().as_bytes())
+    }
+}
+
 // =============================================================================
 // Tuples
 // =============================================================================
@@ -231,6 +246,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::adt::Sign;
     use crate::intern::intern;
     use crate::row::Row13;
 
@@ -273,6 +289,23 @@ mod tests {
             .encode(&row)
             .expect("debug row");
         assert_eq!(bytes, debug.as_bytes());
+    }
+
+    /// Neither style quotes a variant or gives it parentheses.
+    #[test]
+    fn a_variant_is_a_dollar_sign_and_its_name_in_both_styles() {
+        let row = (Sign::Pos, (Sign::Neg, 7));
+        let mut plain = Vec::new();
+        let mut debug = Vec::new();
+        let mut integers = itoa::Buffer::new();
+        TextEncoder::<_, false>::new(&mut plain, b"\t", &mut integers)
+            .encode(&row)
+            .expect("plain row");
+        TextEncoder::<_, true>::new(&mut debug, b", ", &mut integers)
+            .encode(&row)
+            .expect("debug row");
+        assert_eq!(plain, b"$Pos\t($Neg, 7)");
+        assert_eq!(debug, b"$Pos, ($Neg, 7)");
     }
 
     #[test]

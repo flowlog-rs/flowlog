@@ -4,23 +4,27 @@ use ordered_float::OrderedFloat;
 use rusqlite::Statement;
 use rusqlite::ToSql;
 
+use crate::adt::Adt;
 use crate::error::RuntimeError;
 use crate::intern::Symbol;
 use crate::row::for_each_row;
 use crate::row::row_type;
 
 /// Binds fields in declaration order. Text is borrowed until SQLite copies it
-/// into statement storage; no intermediate owned text is created.
+/// into statement storage; no owned text is created for a cell.
 #[derive(Debug)]
 pub struct SqliteEncoder<'borrow, 'stmt> {
     statement: &'borrow mut Statement<'stmt>,
+    /// The buffer [`Self::bind_text`] hands out.
+    text: &'borrow mut String,
     columns: usize,
 }
 
 impl<'borrow, 'stmt> SqliteEncoder<'borrow, 'stmt> {
-    pub fn new(statement: &'borrow mut Statement<'stmt>) -> Self {
+    pub fn new(statement: &'borrow mut Statement<'stmt>, text: &'borrow mut String) -> Self {
         Self {
             statement,
+            text,
             columns: 0,
         }
     }
@@ -31,6 +35,19 @@ impl<'borrow, 'stmt> SqliteEncoder<'borrow, 'stmt> {
 
     pub fn bind(&mut self, value: impl ToSql) -> Result<(), RuntimeError> {
         self.statement.raw_bind_parameter(self.columns + 1, value)?;
+        self.columns += 1;
+        Ok(())
+    }
+
+    /// Binds the text `build` appends to the empty buffer it is given. The
+    /// buffer is one for every cell, so a value that has to build its text
+    /// allocates none.
+    pub fn bind_text(&mut self, build: impl FnOnce(&mut String)) -> Result<(), RuntimeError> {
+        self.text.clear();
+        build(self.text);
+        // Not `self.bind`: it borrows the whole encoder, the text with it.
+        self.statement
+            .raw_bind_parameter(self.columns + 1, self.text.as_str())?;
         self.columns += 1;
         Ok(())
     }
@@ -102,6 +119,20 @@ impl EncodeField for String {
     }
     fn write(&self, encoder: &mut SqliteEncoder<'_, '_>) -> Result<(), RuntimeError> {
         encoder.bind(self.as_str())
+    }
+}
+
+/// A value without fields is stored as text file output writes it: `$`
+/// and its variant's name.
+impl<A: Adt> EncodeField for A {
+    fn columns(name: &str, columns: &mut Vec<(String, Column)>) {
+        columns.push((name.to_owned(), Column::Text));
+    }
+    fn write(&self, encoder: &mut SqliteEncoder<'_, '_>) -> Result<(), RuntimeError> {
+        encoder.bind_text(|text| {
+            text.push('$');
+            text.push_str(self.variant());
+        })
     }
 }
 
@@ -183,6 +214,7 @@ mod tests {
     use rusqlite::Connection;
 
     use super::*;
+    use crate::adt::Sign;
     use crate::intern::intern;
     use crate::row::Row13;
 
@@ -207,7 +239,7 @@ mod tests {
             .unwrap();
 
         Row13(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
-            .write(&mut SqliteEncoder::new(&mut statement))
+            .write(&mut SqliteEncoder::new(&mut statement, &mut String::new()))
             .unwrap();
 
         let mut rows = statement.raw_query();
@@ -217,12 +249,43 @@ mod tests {
     }
 
     #[test]
+    fn a_variant_is_a_text_column_holding_what_a_file_would() {
+        let mut columns = Vec::new();
+        <Sign as EncodeField>::columns("s", &mut columns);
+        assert_eq!(columns, [("s".to_owned(), Column::Text)]);
+
+        let connection = Connection::open_in_memory().unwrap();
+        let mut statement = connection.prepare("SELECT ?").unwrap();
+        Sign::Pos
+            .write(&mut SqliteEncoder::new(&mut statement, &mut String::new()))
+            .unwrap();
+        let mut rows = statement.raw_query();
+        let stored: String = rows.next().unwrap().unwrap().get(0).unwrap();
+        assert_eq!(stored, "$Pos");
+    }
+
+    /// One buffer serves the row, so the first cell's text has to be
+    /// SQLite's own before the second is built.
+    #[test]
+    fn the_variants_of_one_row_each_keep_their_text() {
+        let connection = Connection::open_in_memory().unwrap();
+        let mut statement = connection.prepare("SELECT ?, ?").unwrap();
+        (Sign::Pos, Sign::Neg)
+            .write(&mut SqliteEncoder::new(&mut statement, &mut String::new()))
+            .unwrap();
+        let mut rows = statement.raw_query();
+        let row = rows.next().unwrap().unwrap();
+        let stored: [String; 2] = [row.get(0).unwrap(), row.get(1).unwrap()];
+        assert_eq!(stored, ["$Pos", "$Neg"]);
+    }
+
+    #[test]
     fn unsigned_overflow_is_rejected_at_its_column() {
         let connection = Connection::open_in_memory().unwrap();
         let mut statement = connection.prepare("SELECT ?, ?").unwrap();
 
         let error = (7i32, u64::MAX)
-            .write(&mut SqliteEncoder::new(&mut statement))
+            .write(&mut SqliteEncoder::new(&mut statement, &mut String::new()))
             .unwrap_err();
 
         assert!(matches!(error, RuntimeError::SqliteValue {
@@ -239,7 +302,7 @@ mod tests {
         let mut statement = connection.prepare("SELECT ?").unwrap();
 
         let error = (OrderedFloat(value),)
-            .write(&mut SqliteEncoder::new(&mut statement))
+            .write(&mut SqliteEncoder::new(&mut statement, &mut String::new()))
             .unwrap_err();
 
         assert!(matches!(error, RuntimeError::SqliteValue {
@@ -259,7 +322,8 @@ mod tests {
         for (owned, interned) in [("a long first string", "first"), ("x\0y", "next"), ("", "")] {
             {
                 let row = (owned.to_owned(), intern(interned));
-                row.write(&mut SqliteEncoder::new(&mut statement)).unwrap();
+                row.write(&mut SqliteEncoder::new(&mut statement, &mut String::new()))
+                    .unwrap();
             }
             statement.raw_execute().unwrap();
         }

@@ -26,6 +26,9 @@ fixture = Path(sys.argv[1]).resolve()
 output = Path(sys.argv[2]).resolve() / "output"
 with sqlite3.connect((output / "output.sqlite").as_uri() + "?mode=ro", uri=True) as database:
     for expected in sorted((fixture / "expected").iterdir()):
+        # A run's warning lines, which the runner captured as text.
+        if expected.name == "warnings":
+            continue
         table = '"' + expected.name.replace('"', '""') + '"'
         with (output / expected.name).open("w") as target:
             for row in database.execute(f"SELECT * FROM {table}"):

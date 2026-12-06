@@ -47,8 +47,9 @@ impl Compiler {
         let fact_dir = self.program.has_file_inputs().then(|| quote! { fact_dir, });
         let output_dir = self.program.has_outputs().then(|| quote! { output_dir, });
         quote! {
-            let ::flowlog_runtime::RuntimeArgs { config: timely_config, #fact_dir #output_dir .. } =
-                ::flowlog_runtime::RuntimeArgs::from_env(#default_fact_dir, #default_output_dir);
+            let ::flowlog_runtime::RuntimeArgs {
+                config: timely_config, recursion_limit, #fact_dir #output_dir ..
+            } = ::flowlog_runtime::RuntimeArgs::from_env(#default_fact_dir, #default_output_dir);
         }
     }
 }
@@ -82,40 +83,76 @@ fn exit_on_worker_error() -> TokenStream {
 
 #[cfg(test)]
 mod tests {
+    use flowlog_codegen::output_emitter_ident;
     use flowlog_common::Config;
     use flowlog_parser::test_harness::program;
+    use rstest::rstest;
 
     use super::*;
     use crate::CompileOptions;
 
-    /// An incremental `main` closes the static inputs before its first step
-    /// loop, which waits for the static outputs that only closed inputs
-    /// complete.
-    #[test]
-    fn static_inputs_close_before_the_static_outputs_are_awaited() {
-        let program = program(
-            ".decl S(x: int32)\n.input S\n.decl M(x: int32) mutable\n.input M\n\
-             .decl Out(x: int32)\nOut(x) :- S(x), M(x).\n.output Out\n",
-        );
+    /// The `main` of `source` around a stub skeleton, whose step loop is
+    /// `skeleton_step_loop()`.
+    fn assemble(source: &str, has_loops: bool) -> String {
         let options = CompileOptions::new(
             "p.dl", None, None, None, None, None, /* check_only */ false,
         );
-        let compiler = Compiler::new(Config::default(), options, program);
+        let compiler = Compiler::new(Config::default(), options, program(source));
         let skeleton = Skeleton {
             declarations: TokenStream::new(),
             emitters: TokenStream::new(),
             emitter_captures: TokenStream::new(),
             worker_init: TokenStream::new(),
             dataflow: TokenStream::new(),
+            has_loops,
             step_loop: quote! { skeleton_step_loop(); },
             metrics_write: TokenStream::new(),
             publish: TokenStream::new(),
         };
-        let main = compiler.assemble(&skeleton, &TokenStream::new());
+        compiler.assemble(&skeleton, &TokenStream::new())
+    }
+
+    /// An incremental `main` closes the static inputs before its first step
+    /// loop, which waits for the static outputs that only closed inputs
+    /// complete.
+    #[test]
+    fn static_inputs_close_before_the_static_outputs_are_awaited() {
+        let main = assemble(
+            ".decl S(x: int32)\n.input S\n.decl M(x: int32) mutable\n.input M\n\
+             .decl Out(x: int32)\nOut(x) :- S(x), M(x).\n.output Out\n",
+            /* has_loops */ false,
+        );
         let close = main
             .find("inputs.close_static()")
             .expect("closes the static inputs");
         let step = main.find("skeleton_step_loop()").expect("steps");
         assert!(close < step, "{main}");
+    }
+
+    /// A `main` warns once the results of its run, or of each commit, are
+    /// out, and clones the loops into its workers only for a dataflow with
+    /// loops, which alone names them.
+    #[rstest]
+    fn a_main_warns_after_its_results(
+        #[values(false, true)] incremental: bool,
+        #[values(false, true)] has_loops: bool,
+    ) {
+        let mutable = if incremental { " mutable" } else { "" };
+        let main = assemble(
+            &format!(
+                ".decl e(x: int32){mutable}\n.input e\n\
+                 .decl out(x: int32)\nout(x) :- e(x).\n.output out\n"
+            ),
+            has_loops,
+        );
+        let emitter = output_emitter_ident("out").to_string();
+        let emit = main.rfind(&emitter).expect("emits the results");
+        let warn = main.find("loops.warnings()").expect("warns");
+        assert!(emit < warn, "{main}");
+        assert_eq!(
+            main.contains("let loops = loops.clone();"),
+            has_loops,
+            "{main}"
+        );
     }
 }

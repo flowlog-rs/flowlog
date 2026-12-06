@@ -11,6 +11,7 @@ use flowlog_parser::DataType;
 use flowlog_planner::planner::ArithmeticArgument;
 use flowlog_planner::planner::FactorArgument;
 use flowlog_planner::planner::ProgramPlanner;
+use flowlog_planner::planner::RelationBinding;
 use flowlog_planner::planner::TransformationArgument;
 use flowlog_planner::planner::TransformationFlow;
 use proc_macro2::Ident;
@@ -20,6 +21,7 @@ use quote::quote;
 
 use crate::Codegen;
 use crate::CodegenError;
+use crate::adt::adt_type_tokens;
 use crate::io::relation::loaded_types;
 
 /// `(key_types, value_types)`: a relation's shape in key++value form.
@@ -58,6 +60,43 @@ impl Codegen {
             self.global_fp_to_type
                 .insert(relation.fingerprint(), (Vec::new(), types));
         }
+        Ok(())
+    }
+
+    /// Registers the binding's physical collapse row type in its stored
+    /// column order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error if the binding has no relation declaration
+    /// or its collapse does not hold each declared column once as a row.
+    pub(crate) fn record_collapse_type(
+        &mut self,
+        binding: &RelationBinding,
+    ) -> Result<(), CodegenError> {
+        let relation = binding.output().fingerprint();
+        let collapse = binding.collapse();
+        let declaration = self
+            .program
+            .relation_by_fingerprint(relation)
+            .ok_or_else(|| {
+                CodegenError::internal(format!(
+                    "collapse 0x{:016x} has no declaration for relation 0x{relation:016x}",
+                    collapse.fingerprint(),
+                ))
+            })?;
+        let layout = collapse
+            .relation_layout(declaration.arity())
+            .ok_or_else(|| {
+                CodegenError::internal(format!(
+                    "collapse 0x{:016x} does not hold each column of relation `{}` exactly once",
+                    collapse.fingerprint(),
+                    declaration.raw_name(),
+                ))
+            })?;
+        let types = loaded_types(declaration, Some(&layout))?;
+        self.global_fp_to_type
+            .insert(collapse.fingerprint(), (Vec::new(), types));
         Ok(())
     }
 
@@ -276,8 +315,8 @@ pub fn user_tuple_tokens(input_types: &[DataType]) -> TokenStream {
 ///
 /// # Panics
 ///
-/// Panics on `IntLit` or `FloatLit`: the typechecker pins every literal
-/// before codegen.
+/// Panics on `IntLit`, `FloatLit`, or `VariantLit`: the typechecker pins
+/// every literal before codegen.
 pub(crate) fn user_column_tokens(dt: &DataType) -> TokenStream {
     match dt {
         DataType::Int8 => quote! { i8 },
@@ -293,9 +332,10 @@ pub(crate) fn user_column_tokens(dt: &DataType) -> TokenStream {
         DataType::String => quote! { String },
         DataType::Bool => quote! { bool },
         DataType::FixedTuple(fields) => user_tuple_tokens(fields),
-        DataType::IntLit | DataType::FloatLit => {
+        DataType::IntLit | DataType::FloatLit | DataType::VariantLit => {
             unreachable!("unpinned literal type reached codegen; the typechecker pins all literals")
         }
+        DataType::Adt(adt) => adt_type_tokens(adt),
     }
 }
 
@@ -335,7 +375,9 @@ pub(crate) fn internal_column_tokens(dt: &DataType, string_intern: bool) -> Toke
         | DataType::UInt64
         | DataType::Bool
         | DataType::IntLit
-        | DataType::FloatLit => user_column_tokens(dt),
+        | DataType::FloatLit
+        | DataType::VariantLit
+        | DataType::Adt(_) => user_column_tokens(dt),
     }
 }
 
@@ -551,6 +593,22 @@ mod tests {
             ),
             (internal.to_string(), user.to_string())
         );
+    }
+
+    /// The enum is its own internal and user type, alone and in a tuple.
+    #[test]
+    fn an_adt_column_lowers_to_its_enum_in_the_adt_module() {
+        let source = ".type Sign = Neg {} | Pos {}\n.type Tagged = (s: Sign, n: int32)\n\
+                      .decl K(x: int32)\nK(1).\n\
+                      .decl R(s: Sign, t: Tagged)\nR($Pos(), t) :- K(x), t = ($Neg(), x).\n\
+                      .output R\n";
+        let program = codegen(source).program;
+        let relations = program.relations();
+        let r = relations.iter().find(|relation| relation.name() == "r");
+        let columns = r.expect("`R` is declared").data_type();
+        let expected = quote! { (adt::Sign, (adt::Sign, i32)) }.to_string();
+        assert_eq!(internal_tuple_tokens(&columns, true).to_string(), expected);
+        assert_eq!(user_tuple_tokens(&columns).to_string(), expected);
     }
 
     // Cases: columns, string_intern, copy.
