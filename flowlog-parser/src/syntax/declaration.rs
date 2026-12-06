@@ -33,5 +33,6 @@ pub(crate) use directive::PrintSizeDirective;
 pub use extern_fn::ExternFn;
 pub use relation::Mutability;
 pub use relation::Relation;
+pub(crate) use type_decl::AdtVariant;
 pub(crate) use type_decl::TypeDecl;
 pub(crate) use type_decl::TypeDeclKind;

@@ -1,15 +1,18 @@
-//! Declaration lookups for primitive type checking, gathered once from the
-//! program.
+//! Declaration lookups for type checking, gathered once from the program.
 //!
 //! Checking a rule repeatedly needs a relation's declared column types (to
 //! bind and check its variables) and a UDF's signature (to check its call
 //! arguments). [`PrimitiveEnv`] holds both as by-name maps built up front, so
-//! no checker re-walks the program's declarations.
+//! no checker re-walks the program's declarations. [`SubtypeEnv`] holds the
+//! column types the subtype pass reads, which keep the names the primitive
+//! types erase.
 
 use std::collections::HashMap;
 
 use crate::DataType;
 use crate::Program;
+use crate::TypeId;
+use crate::TypeRegistry;
 
 /// Relation name -> its declared column primitive types.
 pub(crate) type DeclTypes = HashMap<String, Vec<DataType>>;
@@ -24,15 +27,16 @@ pub(crate) struct PrimitiveEnv {
 }
 
 impl PrimitiveEnv {
-    /// Snapshot `program`'s relation column types and UDF signatures into the
-    /// lookup maps.
+    /// Snapshots `program`'s relation column types and UDF signatures into
+    /// the lookup maps.
+    #[must_use]
     pub(crate) fn from_program(program: &Program) -> Self {
-        let decls = program
+        let decls: DeclTypes = program
             .relations()
             .iter()
             .map(|r| (r.name().to_string(), r.data_type()))
             .collect();
-        let udfs = program
+        let udfs: UdfSigs = program
             .udfs()
             .iter()
             .map(|u| {
@@ -49,5 +53,32 @@ impl PrimitiveEnv {
             })
             .collect();
         Self { decls, udfs }
+    }
+}
+
+/// Relation name -> its declared column types, by [`TypeId`].
+pub(crate) type DeclTypeIds = HashMap<String, Vec<TypeId>>;
+
+/// Each relation's declared column types, keyed by name, and the registry
+/// that relates those types.
+pub(crate) struct SubtypeEnv<'reg> {
+    pub(crate) decls: DeclTypeIds,
+    pub(crate) registry: &'reg TypeRegistry,
+}
+
+impl<'reg> SubtypeEnv<'reg> {
+    /// Snapshots `program`'s relation column types into the lookup map,
+    /// beside its type registry.
+    #[must_use]
+    pub(crate) fn from_program(program: &'reg Program) -> Self {
+        let decls: DeclTypeIds = program
+            .relations()
+            .iter()
+            .map(|r| (r.name().to_string(), r.attribute_type_ids()))
+            .collect();
+        Self {
+            decls,
+            registry: &program.type_registry,
+        }
     }
 }

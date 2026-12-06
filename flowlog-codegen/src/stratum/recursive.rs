@@ -31,6 +31,7 @@ use crate::CodegenError;
 use crate::ident::find_local_ident;
 use crate::ty::data::internal_kv_tokens;
 use crate::ty::diff::weight_tokens;
+use crate::ty::time::LoopTime;
 
 // =============================================================================
 // Recursion
@@ -148,7 +149,7 @@ impl Codegen {
         // Every relation binding in a recursive stratum has the same weight,
         // which with the engine picks the loop's time.
         let mutability = self.recursive_mutability(stratum)?;
-        let (inner_time, step) = self.inner_time_tokens(mutability)?;
+        let time = self.loop_time(mutability)?;
         let mut recursion = Recursion::new(mutability);
 
         // The plan graph mirrors the dataflow: the scope opens here and
@@ -165,10 +166,10 @@ impl Codegen {
         // variable shadows the entered binding of its own relation.
         // Their physical types must be known before the bodies can record
         // the types of the contributors that will fill them.
-        for (&relation, binding) in stratum.relation_bindings() {
-            self.record_collapse_type(relation, binding.collapse())?;
+        for binding in stratum.relation_bindings().values() {
+            self.record_collapse_type(binding)?;
         }
-        let variable_stmts = self.gen_variables(stratum, &mut recursion, &step, plan_graph)?;
+        let variable_stmts = self.gen_variables(stratum, &mut recursion, plan_graph)?;
 
         // Phase 3: the bodies, over the entered bindings and the variables.
         let body_stmts: Vec<TokenStream> = stratum
@@ -180,6 +181,7 @@ impl Codegen {
                     tx,
                     &mut recursion.arranged,
                     stratum,
+                    Some(time),
                     plan_graph,
                 )
             })
@@ -187,7 +189,8 @@ impl Codegen {
 
         // Phase 4: each relation's binding, `next_X`, which the feedback and
         // the leave read.
-        let binding_stmts = self.gen_relation_bindings(stratum, &mut recursion, plan_graph)?;
+        let binding_stmts =
+            self.gen_relation_bindings(stratum, &mut recursion, time, plan_graph)?;
 
         // Phase 5: feedback, `recursive_X_var.set(next_X)`.
         let set_stmts = self.gen_feedback(stratum, &recursion, plan_graph)?;
@@ -209,7 +212,7 @@ impl Codegen {
 
         let body = quote! {
             |inner| {
-                use ::flowlog_runtime::differential_dataflow::operators::iterate::Variable;
+                use ::flowlog_runtime::operators::Variable;
                 #(#enter_stmts)*
                 #(#variable_stmts)*
                 #(#body_stmts)*
@@ -218,6 +221,7 @@ impl Codegen {
                 #leave_expr
             }
         };
+        let inner_time = time.time_tokens();
         Ok(quote! {
             let #leave_pattern = scope.scoped::<#inner_time, _, _>("Iterative", #body);
             #(#export_stmts)*
@@ -276,12 +280,14 @@ impl Codegen {
 
     /// Declares an empty feedback variable for each feedback collection,
     /// holding that collection's rows at the loop's weight, and registers
-    /// it in `recursion`.
+    /// it in `recursion`, after the loop's last iteration: the recursion
+    /// limit of the dataflow's `loops`, less an iteration in reserve for
+    /// each variable. A variable reports there a row it cannot advance,
+    /// under its relation's name.
     fn gen_variables(
         &self,
         stratum: &StratumPlanner,
         recursion: &mut Recursion,
-        step: &TokenStream,
         plan_graph: &mut Option<PlanGraph>,
     ) -> Result<Vec<TokenStream>, CodegenError> {
         // Before `set` constrains the variable, closures may read its row
@@ -289,14 +295,18 @@ impl Codegen {
         // be known at those uses.
         let weight = weight_tokens(recursion.mutability);
         let string_intern = self.config.str_intern_enabled();
-        let mut stmts = Vec::new();
+        let variables = stratum.recursion_feedback_collections().len();
+        let mut stmts = vec![quote! {
+            let last_iteration = loops.last_iteration(#variables);
+        }];
         for collection in stratum.recursion_feedback_collections() {
             let fp = collection.fingerprint();
             let kv_type = internal_kv_tokens(self.find_global_type(fp)?, string_intern);
+            let relation = self.display_name(fp);
             let name = format_ident!("recursive_{}", self.find_global_ident(fp));
             with_plan_graph(plan_graph, |plan_graph| {
                 plan_graph.recursive_feedback_operator(
-                    self.display_name(fp),
+                    relation.clone(),
                     name.to_string(),
                     name.to_string(),
                 );
@@ -304,7 +314,9 @@ impl Codegen {
             let var_name = format_ident!("{}_var", name);
             stmts.push(quote! {
                 let (#var_name, #name) =
-                    Variable::<_, Vec<(#kv_type, _, #weight)>>::new(inner, #step);
+                    Variable::<_, #kv_type, #weight>::new(
+                        inner, #relation, last_iteration, &loops,
+                    );
             });
             recursion.variables.insert(fp, name);
         }
@@ -317,12 +329,13 @@ impl Codegen {
 
     /// Returns each relation's binding in `stratum` as `next_<fp>`, `fp`
     /// its collapse's, applying its planned operation to the union of its
-    /// rule results and entered seed. Records the completed bindings in
-    /// `recursion`.
+    /// rule results and entered seed at the loop's `time`. Records the
+    /// completed bindings in `recursion`.
     fn gen_relation_bindings(
         &mut self,
         stratum: &StratumPlanner,
         recursion: &mut Recursion,
+        time: LoopTime,
         plan_graph: &mut Option<PlanGraph>,
     ) -> Result<Vec<TokenStream>, CodegenError> {
         let mutability = recursion.mutability;
@@ -336,9 +349,7 @@ impl Codegen {
                 binding.input_seed(),
                 binding.input_contributors(),
             )?;
-            let rows = self.gen_relation_binding(
-                &parts, binding, &next, /*recursive*/ true, plan_graph,
-            )?;
+            let rows = self.gen_relation_binding(&parts, binding, &next, Some(time), plan_graph)?;
             // Every relation binding of the loop shares the loop's weight.
             debug_assert_eq!(
                 binding.output().mutability(),
@@ -643,18 +654,18 @@ mod tests {
             .find(|plan| plan.is_recursive())
             .unwrap();
         let mut recursion = Recursion::new(Mutability::Static);
-        let (_, step) = codegen.inner_time_tokens(Mutability::Static).unwrap();
         let statements = codegen
-            .gen_variables(stratum, &mut recursion, &step, &mut None)
+            .gen_variables(stratum, &mut recursion, &mut None)
             .unwrap();
         let expected = quote! {
+            let last_iteration = loops.last_iteration(1usize);
             let (recursive_rel_0_r_var, recursive_rel_0_r) =
-                Variable::<_, Vec<((i32, String, i64), _, ::flowlog_runtime::diff::Static)>>::new(
-                    inner, #step
+                Variable::<_, (i32, String, i64), ::flowlog_runtime::diff::Static>::new(
+                    inner, "R", last_iteration, &loops,
                 );
         };
-        assert_eq!(statements.len(), 1);
-        assert_eq!(statements[0].to_string(), expected.to_string());
+        let statements: TokenStream = statements.into_iter().collect();
+        assert_eq!(statements.to_string(), expected.to_string());
     }
 
     #[test]
@@ -691,7 +702,7 @@ mod tests {
         );
         let expected = quote! {
             let (recursive_rel_0_r_var, recursive_rel_0_r) =
-                Variable::<_, Vec<((i32, String, i64), _, ::flowlog_runtime::diff::Static)>>::new
+                Variable::<_, (i32, String, i64), ::flowlog_runtime::diff::Static>::new
         };
         let generated = generated.to_string();
         assert!(generated.contains(&expected.to_string()), "{generated}");

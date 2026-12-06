@@ -435,7 +435,7 @@ mod tests {
                     literal: LitStr::new("map", Span::call_site()),
                     keyed: true,
                     arrange: materialize.then(|| "arrangement".into()),
-                    recursive: false,
+                    loop_time: None,
                     si: false,
                     local_fp_to_ident: &local,
                 },

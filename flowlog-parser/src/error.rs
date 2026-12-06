@@ -22,6 +22,7 @@ use flowlog_common::BUG_URL;
 use flowlog_common::Diagnostic;
 use flowlog_common::FileId;
 use flowlog_common::InternalError;
+use flowlog_common::MAX_INSTANTIATION_DEPTH;
 use flowlog_common::MAX_ROW_WIDTH;
 use flowlog_common::Span;
 use flowlog_common::labels;
@@ -84,9 +85,10 @@ fn builtin_param_types(op: BuiltinOperator, index: usize, scalars: &[DataType]) 
     types.join(" | ")
 }
 
-/// Build the `[primary, secondary]` label pair for a "duplicate X, first
-/// declared at Y" style diagnostic. Dummy spans (no source position) drop
-/// out instead of pointing at a bogus file.
+/// Build the `[primary, secondary]` label pair for a diagnostic that
+/// points at two sites, such as "duplicate X, first declared at Y". Dummy
+/// spans (no source position) drop out instead of pointing at a bogus
+/// file.
 fn dup_labels(span: Span, prior: Span, here: &str, first: &str) -> Vec<Label<FileId>> {
     [
         primary_label(span).map(|l| l.with_message(here)),
@@ -205,6 +207,19 @@ pub enum ParseError {
         parent: String,
     },
 
+    /// `.type` declarations that refer to one another in a cycle, as
+    /// `.type A <: B` with `.type B = A`, or one that refers to itself.
+    /// `others` holds where the rest of the cycle is declared and the name
+    /// each declares, in the order each refers to the next. The name tells
+    /// apart the types of two instances of one component, which share a
+    /// span.
+    #[error("circular `.type` declaration involving `{name}`")]
+    CircularTypeDecl {
+        span: Span,
+        name: String,
+        others: Vec<(Span, String)>,
+    },
+
     /// `.decl R(x: T)` where `T` is undeclared.
     #[error("attribute references unknown type `{name}`")]
     UnknownAttributeType { span: Span, name: String },
@@ -231,10 +246,99 @@ pub enum ParseError {
         parent: String,
     },
 
+    /// `.type X <: Y` where `Y` is a union type. Unions are not
+    /// subtypeable.
+    #[error("`.type {name} <: {parent}`: unions cannot be subtyped")]
+    SubtypeOfUnion {
+        span: Span,
+        name: String,
+        parent: String,
+    },
+
     /// `.type T <: ( ... )`: an inline tuple RHS declared with `<:`. A tuple
     /// definition is its own kind of `.type` and must use `=`.
     #[error("`.type {name} <: ( ... )`: a tuple type must be defined with `=`, not `<:`")]
     TupleSubtypeDecl { span: Span, name: String },
+
+    /// `.type T <: A | B`: a union RHS declared with `<:`. A union
+    /// definition is its own kind of `.type` and must use `=`.
+    #[error("`.type {name} <: ... | ...`: a union type must be defined with `=`, not `<:`")]
+    UnionSubtypeDecl { span: Span, name: String },
+
+    /// `.type T = A | B` where member `B` is a tuple type.
+    #[error("union type `{name}` has the tuple type `{member}` as a member")]
+    UnionOfTuple {
+        span: Span,
+        name: String,
+        member: String,
+    },
+
+    /// `.type T <: A {} | B {}`: an algebraic data type declared with
+    /// `<:`. Its definition is its own kind of `.type` and must use `=`.
+    #[error(
+        "`.type {name} <: ... {{}}`: an algebraic data type must be defined with `=`, not `<:`"
+    )]
+    AdtSubtypeDecl { span: Span, name: String },
+
+    /// `.type T = A { x: number }`: a variant that declares fields.
+    #[error("variant `{variant}` of `{name}` has fields, which a variant cannot hold yet")]
+    AdtVariantFields {
+        span: Span,
+        name: String,
+        variant: String,
+    },
+
+    /// An instantiated component declares an algebraic data type. A
+    /// component no `.init` names is never expanded, so nothing in its
+    /// body is checked, this included.
+    #[error("algebraic data type `{name}` is declared in a component, which is not supported yet")]
+    AdtInComponent { span: Span, name: String },
+
+    /// Two variants share a name, in one algebraic data type or in two.
+    #[error("duplicate variant `{variant}`")]
+    DuplicateVariant {
+        span: Span,
+        prior: Span,
+        variant: String,
+    },
+
+    /// An algebraic data type or a variant has a name the language
+    /// reserves.
+    #[error("`{name}` is reserved and cannot name an algebraic data type or a variant")]
+    ReservedAdtName { span: Span, name: String },
+
+    /// `.type T <: A` where `A` is an algebraic data type.
+    #[error("cannot subtype the algebraic data type `{parent}` in `.type {name} <: {parent}`")]
+    SubtypeOfAdt {
+        span: Span,
+        name: String,
+        parent: String,
+    },
+
+    /// `.type T = A | B` where member `B` is an algebraic data type.
+    #[error("union type `{name}` has the algebraic data type `{member}` as a member")]
+    UnionOfAdt {
+        span: Span,
+        name: String,
+        member: String,
+    },
+
+    /// `$B()` where no algebraic data type declares a variant `B`.
+    #[error("unknown variant `{variant}`")]
+    UnknownVariant { span: Span, variant: String },
+
+    /// `.type T = A | B` where `B` lowers to another primitive than `A`,
+    /// whose primitive is `root`.
+    #[error(
+        "union type `{name}` mixes primitives: member `{member}` is a `{member_root}`, not a `{root}`"
+    )]
+    UnionRootMismatch {
+        span: Span,
+        name: String,
+        root: String,
+        member: String,
+        member_root: String,
+    },
 
     /// `.decl R(...)` with more columns than a row holds.
     #[error(
@@ -307,6 +411,26 @@ pub enum ParseError {
     /// `.comp A : B { ... }` where the inheritance chain cycles back to `A`.
     #[error("circular component inheritance involving `{name}`")]
     CircularInheritance { span: Span, name: String },
+
+    /// An `.init` in an instance of the component it names, directly or
+    /// through others, with the same type arguments: expanding it would
+    /// never end. `root` is the top-level `.init` the expansion started
+    /// from.
+    #[error("circular component instantiation involving `{name}`")]
+    CircularInstantiation {
+        span: Span,
+        root: Span,
+        name: String,
+    },
+
+    /// An `.init` nested more than [`MAX_INSTANTIATION_DEPTH`] instances
+    /// deep. `root` is the top-level `.init` the expansion started from.
+    #[error("component instances are nested more than {MAX_INSTANTIATION_DEPTH} deep")]
+    InstantiationTooDeep {
+        span: Span,
+        root: Span,
+        name: String,
+    },
 
     /// `.init c = Foo<...>` passes a different number of type arguments
     /// than `Foo`'s `.comp` declaration accepts.
@@ -555,9 +679,11 @@ pub enum ParseError {
         found: usize,
     },
 
-    /// Sibling subtypes joined at the same variable (no meet).
+    /// A variable bound as `first_ty` at `first_span` is used as `later_ty` at
+    /// `later_span`, but the types have no value in common: sibling subtypes
+    /// or unions that share no type.
     #[error(
-        "variable `{var}` declared as `{first_ty}` but later used as `{later_ty}` (no common subtype)"
+        "variable `{var}` is bound as `{first_ty}` but used as `{later_ty}` (no common subtype)"
     )]
     SubtypeMismatch {
         var: Variable,
@@ -828,8 +954,20 @@ impl Diagnostic for ParseError {
             ParseError::UnknownTypeParent { span, parent, .. } => base
                 .with_labels(primary_only(*span))
                 .with_notes(vec![format!(
-                    "declare `{parent}` with a `.type {parent} = ...` (or `<:`) earlier in the program"
+                    "declare `{parent}` with a `.type {parent} = ...` (or `<:`)"
                 )]),
+
+            ParseError::CircularTypeDecl { span, name, others } => {
+                let mut label_vec = primary_only(*span);
+                for (other, other_name) in others {
+                    let label = secondary_label(*other);
+                    let message = format!("the cycle passes through `{other_name}`, declared here");
+                    label_vec.extend(label.map(|l| l.with_message(message)));
+                }
+                base.with_labels(label_vec).with_notes(vec![format!(
+                    "`.type {name}` refers transitively to itself; break the cycle"
+                )])
+            }
 
             ParseError::UnknownAttributeType { span, name } => base
                 .with_labels(primary_only(*span))
@@ -847,6 +985,28 @@ impl Diagnostic for ParseError {
                 .with_labels(primary_only(*span))
                 .with_notes(vec![format!(
                     "`.comp {name}` inherits transitively from itself; break the cycle"
+                )]),
+
+            ParseError::CircularInstantiation { span, root, name } => base
+                .with_labels(dup_labels(
+                    *span,
+                    *root,
+                    "instantiated again here",
+                    "expansion starts at this `.init`",
+                ))
+                .with_notes(vec![format!(
+                    "this `.init` is in an instance of `{name}` with the same type arguments, so expanding it never ends; break the cycle"
+                )]),
+
+            ParseError::InstantiationTooDeep { span, root, name } => base
+                .with_labels(dup_labels(
+                    *span,
+                    *root,
+                    "nested too deep here",
+                    "expansion starts at this `.init`",
+                ))
+                .with_notes(vec![format!(
+                    "this `.init` of `{name}` is reached through a chain of nested `.init`s; nest fewer instances"
                 )]),
 
             ParseError::ComponentArityMismatch { span, .. } => {
@@ -911,7 +1071,7 @@ impl Diagnostic for ParseError {
             ParseError::TupleFieldUnknownType {
                 span, field_type, ..
             } => base.with_labels(primary_only(*span)).with_notes(vec![format!(
-                "declare `{field_type}` earlier (a built-in primitive or a `.type`)"
+                "either use a built-in primitive or declare `{field_type}` with a `.type`"
             )]),
 
             ParseError::RecursiveTuple { span, name } => base
@@ -926,10 +1086,95 @@ impl Diagnostic for ParseError {
                     "`{parent}` is a tuple type; use `=` to alias it instead of `<:` to subtype it"
                 )]),
 
+            ParseError::SubtypeOfUnion { span, parent, .. } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![format!(
+                    "`{parent}` is a union type; subtype one of its members instead"
+                )]),
+
             ParseError::TupleSubtypeDecl { span, .. } => base
                 .with_labels(primary_only(*span))
                 .with_notes(vec![
                     "tuples cannot be subtyped; define the tuple with `=`".into(),
+                ]),
+
+            ParseError::UnionSubtypeDecl { span, .. } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![
+                    "`<:` names one parent; define the union with `=`".into(),
+                ]),
+
+            ParseError::UnionOfTuple { span, .. } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![
+                    "a union's members are scalar types: primitives, subtypes, and other unions"
+                        .into(),
+                ]),
+
+            ParseError::AdtSubtypeDecl { span, .. } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![
+                    "`<:` names one parent; define the data type with `=`".into(),
+                ]),
+
+            ParseError::AdtVariantFields { span, variant, .. } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![format!("declare the variant as `{variant} {{}}`")]),
+
+            ParseError::AdtInComponent { span, .. } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![
+                    "declare the type outside the component, whose body may still name it".into(),
+                ]),
+
+            ParseError::DuplicateVariant { span, prior, .. } => base
+                .with_labels(dup_labels(
+                    *span,
+                    *prior,
+                    "redeclared here",
+                    "first declared here",
+                ))
+                .with_notes(vec![
+                    "a variant is named without its type, so no two types may share one".into(),
+                ]),
+
+            ParseError::ReservedAdtName { span, name } => {
+                let notes: Vec<String> = if name.starts_with('_') {
+                    vec![
+                        "the generated code declares this name in Rust, and keeps the names that begin with `_` for itself".into(),
+                    ]
+                } else {
+                    vec![
+                        "the generated code declares this name in Rust, and the word is a Rust keyword or built-in type".into(),
+                        "another case of the word is free, as `Type` is".into(),
+                    ]
+                };
+                base.with_labels(primary_only(*span)).with_notes(notes)
+            }
+
+            ParseError::SubtypeOfAdt { span, parent, .. } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![format!(
+                    "`{parent}` is an algebraic data type; use `=` to alias it instead of `<:` to subtype it"
+                )]),
+
+            ParseError::UnionOfAdt { span, .. } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![
+                    "a union's members are scalar types: primitives, subtypes, and other unions"
+                        .into(),
+                ]),
+
+            ParseError::UnknownVariant { span, variant } => base
+                .with_labels(labels(*span, format!("no type declares a variant `{variant}`")))
+                .with_notes(vec![format!(
+                    "add `.type ... = {variant} {{}} | ...`; a variant's name is spelled exactly as declared"
+                )]),
+
+            ParseError::UnionRootMismatch { span, .. } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![
+                    "every member of a union must lower to the same primitive".into(),
                 ]),
 
             ParseError::RelationTooWide { span, .. } => base
@@ -1200,10 +1445,11 @@ impl Diagnostic for ParseError {
                     label_vec.push(l.with_message(format!("`{var}` used as `{later_ty}` here")));
                 }
                 if let Some(l) = secondary_label(*first_span) {
-                    label_vec.push(l.with_message(format!("`{var}` first bound as `{first_ty}`")));
+                    label_vec.push(l.with_message(format!("`{var}` bound as `{first_ty}` here")));
                 }
                 base.with_labels(label_vec).with_notes(vec![
-                    "sibling subtypes of the same primitive are intentionally incompatible; \
+                    "sibling subtypes of the same primitive are intentionally incompatible, \
+                     and two unions join only through the types both hold; \
                      wrap one side with `as(expr, OtherType)` if you really mean to join them"
                         .into(),
                 ])
@@ -1518,6 +1764,64 @@ mod tests {
     }
 
     #[test]
+    fn circular_type_decl_labels_each_declaration_of_the_cycle() {
+        let (sm, f) = make_sm_with(".type A <: B\n.type B = A\n");
+        let out = render(
+            ParseError::CircularTypeDecl {
+                span: Span::new(f, 0, 12),
+                name: "A".into(),
+                others: vec![(Span::new(f, 13, 24), "B".into())],
+            },
+            &sm,
+        );
+        assert!(
+            out.contains("circular `.type` declaration involving `A`"),
+            "got: {out}"
+        );
+        assert!(
+            out.contains("the cycle passes through `B`, declared here"),
+            "got: {out}"
+        );
+    }
+
+    #[test]
+    fn circular_instantiation_labels_the_init_and_where_expansion_starts() {
+        let (sm, f) = make_sm_with(".comp Loop { .init next = Loop }\n.init a = Loop\n");
+        let out = render(
+            ParseError::CircularInstantiation {
+                span: Span::new(f, 13, 30),
+                root: Span::new(f, 33, 47),
+                name: "Loop".into(),
+            },
+            &sm,
+        );
+        assert!(out.contains("instantiated again here"), "got: {out}");
+        assert!(
+            out.contains("expansion starts at this `.init`"),
+            "got: {out}"
+        );
+    }
+
+    #[test]
+    fn instantiation_too_deep_labels_the_init_and_where_expansion_starts() {
+        let (sm, f) = make_sm_with(".comp C1 { .init next = C2 }\n.init a = C1\n");
+        let out = render(
+            ParseError::InstantiationTooDeep {
+                span: Span::new(f, 11, 26),
+                root: Span::new(f, 29, 41),
+                name: "C2".into(),
+            },
+            &sm,
+        );
+        assert!(out.contains("nested more than 100 deep"), "got: {out}");
+        assert!(out.contains("nested too deep here"), "got: {out}");
+        assert!(
+            out.contains("expansion starts at this `.init`"),
+            "got: {out}"
+        );
+    }
+
+    #[test]
     fn duplicate_extern_fn_labels_both_sites() {
         let (sm, f) =
             make_sm_with(".extern fn foo(x: int64) -> int64\n.extern fn foo(y: int64) -> int64\n");
@@ -1573,6 +1877,32 @@ mod tests {
             "got: {out}"
         );
         assert!(!out.contains("min<T>"), "got: {out}");
+    }
+
+    /// The notes give the reason that reserves the name, not the other.
+    #[test]
+    fn reserved_adt_name_notes_say_why_the_name_is_reserved() {
+        let (sm, f) = make_sm_with(".type _serde = Only {}\n");
+        let underscore = render(
+            ParseError::ReservedAdtName {
+                span: Span::new(f, 6, 12),
+                name: "_serde".into(),
+            },
+            &sm,
+        );
+        assert!(underscore.contains("begin with `_`"), "got: {underscore}");
+        assert!(!underscore.contains("Rust keyword"), "got: {underscore}");
+
+        let (sm, f) = make_sm_with(".type type = Only {}\n");
+        let keyword = render(
+            ParseError::ReservedAdtName {
+                span: Span::new(f, 6, 10),
+                name: "type".into(),
+            },
+            &sm,
+        );
+        assert!(keyword.contains("Rust keyword"), "got: {keyword}");
+        assert!(!keyword.contains("begin with `_`"), "got: {keyword}");
     }
 
     #[test]

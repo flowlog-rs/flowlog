@@ -11,7 +11,7 @@ use crate::error::grammar_bug;
 use crate::pipeline::typecheck::env::DeclTypes;
 use crate::pipeline::typecheck::primitive::Bindings;
 
-/// Bind the variables of a positive atom. A positive atom is a binding site:
+/// Binds the variables of a positive atom. A positive atom is a binding site:
 /// each variable takes its column's type, and a later use at a different type
 /// is a `TypeMismatch`. Const arguments are only checked for family fit here,
 /// not pinned; [`pin_atom`] does that, so a rule's whole binding map is built
@@ -21,15 +21,16 @@ pub(super) fn bind_atom(
     decls: &DeclTypes,
     bindings: &mut Bindings,
 ) -> Result<(), ParseError> {
-    for (arg, col_ty) in atom.arguments().iter().zip(declared_columns(atom, decls)?) {
+    let typed_args = atom.arguments().iter().zip(declared_columns(atom, decls)?);
+    for (arg, col_ty) in typed_args {
         match arg {
-            AtomArg::Var(v) => match bindings.get(v) {
+            AtomArg::Var(var) => match bindings.get(var) {
                 None => {
-                    bindings.insert(v.clone(), (col_ty.clone(), atom.span()));
+                    bindings.insert(var.clone(), (col_ty.clone(), atom.span()));
                 }
                 Some((first_ty, first_span)) if first_ty != col_ty => {
                     return Err(ParseError::TypeMismatch {
-                        var: v.clone(),
+                        var: var.clone(),
                         first_ty: first_ty.clone(),
                         first_span: *first_span,
                         later_ty: col_ty.clone(),
@@ -38,11 +39,11 @@ pub(super) fn bind_atom(
                 }
                 Some(_) => {}
             },
-            AtomArg::Const(c) => {
-                if !c.ty().fits(col_ty) {
+            AtomArg::Const(constant) => {
+                if !constant.ty().fits(col_ty) {
                     return Err(ParseError::LiteralColumnMismatch {
                         span: atom.span(),
-                        literal: c.to_string(),
+                        literal: constant.to_string(),
                         expected: col_ty.clone(),
                     });
                 }
@@ -53,7 +54,7 @@ pub(super) fn bind_atom(
     Ok(())
 }
 
-/// Bind the variables of a negative atom that `assigned` holds. A negative
+/// Binds the variables of a negative atom that `assigned` holds. A negative
 /// atom binds nothing else, but an assignment defines such a variable for
 /// the atom to read ([`FlowLogRule::assigned_vars`]), so the column it fills
 /// gives it its type, as a positive atom's would. The first column seen
@@ -66,19 +67,20 @@ pub(super) fn bind_negated_atom(
     decls: &DeclTypes,
     bindings: &mut Bindings,
 ) -> Result<(), ParseError> {
-    for (arg, col_ty) in atom.arguments().iter().zip(declared_columns(atom, decls)?) {
-        if let AtomArg::Var(v) = arg
-            && assigned.contains(v)
+    let typed_args = atom.arguments().iter().zip(declared_columns(atom, decls)?);
+    for (arg, col_ty) in typed_args {
+        if let AtomArg::Var(var) = arg
+            && assigned.contains(var)
         {
             bindings
-                .entry(v.clone())
+                .entry(var.clone())
                 .or_insert_with(|| (col_ty.clone(), atom.span()));
         }
     }
     Ok(())
 }
 
-/// Check the arguments of a negative atom. A negative atom is not a binding
+/// Checks the arguments of a negative atom. A negative atom is not a binding
 /// site, so it introduces nothing: a variable already bound, by a positive
 /// atom or [`bind_negated_atom`], must match this column's type, while an
 /// unbound one is left for the range-restriction pass. Const arguments are
@@ -88,14 +90,15 @@ pub(super) fn check_atom(
     decls: &DeclTypes,
     bindings: &Bindings,
 ) -> Result<(), ParseError> {
-    for (arg, col_ty) in atom.arguments().iter().zip(declared_columns(atom, decls)?) {
+    let typed_args = atom.arguments().iter().zip(declared_columns(atom, decls)?);
+    for (arg, col_ty) in typed_args {
         match arg {
-            AtomArg::Var(v) => {
-                if let Some((bound_ty, bound_span)) = bindings.get(v)
+            AtomArg::Var(var) => {
+                if let Some((bound_ty, bound_span)) = bindings.get(var)
                     && bound_ty != col_ty
                 {
                     return Err(ParseError::TypeMismatch {
-                        var: v.clone(),
+                        var: var.clone(),
                         first_ty: bound_ty.clone(),
                         first_span: *bound_span,
                         later_ty: col_ty.clone(),
@@ -103,11 +106,11 @@ pub(super) fn check_atom(
                     });
                 }
             }
-            AtomArg::Const(c) => {
-                if !c.ty().fits(col_ty) {
+            AtomArg::Const(constant) => {
+                if !constant.ty().fits(col_ty) {
                     return Err(ParseError::LiteralColumnMismatch {
                         span: atom.span(),
-                        literal: c.to_string(),
+                        literal: constant.to_string(),
                         expected: col_ty.clone(),
                     });
                 }
@@ -118,7 +121,7 @@ pub(super) fn check_atom(
     Ok(())
 }
 
-/// Pin every polymorphic const argument of `atom` to its declared column
+/// Pins every polymorphic const argument of `atom` to its declared column
 /// type. Call after [`bind_atom`] / [`check_atom`] has already validated the
 /// family fit.
 pub(super) fn pin_atom(atom: &mut Atom, decls: &DeclTypes) -> Result<(), ParseError> {
@@ -129,11 +132,12 @@ pub(super) fn pin_atom(atom: &mut Atom, decls: &DeclTypes) -> Result<(), ParseEr
         };
         decl.clone()
     };
-    for (arg, col_ty) in atom.arguments_mut().iter_mut().zip(col_types.iter()) {
-        if let AtomArg::Const(c) = arg
-            && c.is_polymorphic()
+    let typed_args = atom.arguments_mut().iter_mut().zip(col_types.iter());
+    for (arg, col_ty) in typed_args {
+        if let AtomArg::Const(constant) = arg
+            && constant.is_polymorphic()
         {
-            c.pin(col_ty.clone(), span)?;
+            constant.pin(col_ty.clone(), span)?;
         }
     }
     Ok(())

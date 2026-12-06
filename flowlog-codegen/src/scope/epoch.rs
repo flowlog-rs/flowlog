@@ -17,7 +17,7 @@ use crate::Codegen;
 use crate::CodegenError;
 use crate::io::input::Input;
 use crate::tuple_tokens;
-use crate::ty::time::Clock;
+use crate::ty::time::OuterTime;
 
 impl Codegen {
     /// Returns the scope an incremental engine nests at `time::Epoch`, as
@@ -40,16 +40,16 @@ impl Codegen {
         let Input {
             declarations: inputs,
             handles,
-        } = self.gen_input(Clock::Epoch, plan_graph);
+        } = self.gen_input(OuterTime::Epoch, plan_graph);
         let strata = self.gen_non_static_strata(strata, plan_graph)?;
-        let inspectors = self.gen_inspectors(Clock::Epoch, plan_graph)?;
+        let inspectors = self.gen_inspectors(OuterTime::Epoch, plan_graph)?;
         try_with_plan_graph(plan_graph, |plan_graph| plan_graph.leave_scope())
             .map_err(|e| CodegenError::internal(format!("recording `Epoch` scope exit: {e}")))?;
 
         // The closure returns the tuple its caller binds, both spelled the
         // same. The probe names its time, as the scope may have no output
         // to infer it from.
-        let epoch = Clock::Epoch.time_tokens();
+        let epoch = OuterTime::Epoch.time_tokens();
         let returned = tuple_tokens(
             handles
                 .iter()

@@ -16,7 +16,7 @@ use crate::CodegenError;
 use crate::local_emitter_ident;
 use crate::output_emitter_ident;
 use crate::relation_marker_ident;
-use crate::ty::time::Clock;
+use crate::ty::time::OuterTime;
 
 /// The outputs' fragments, one entry per output in each, grouped by where
 /// the [`Skeleton`](crate::Skeleton) places them.
@@ -63,14 +63,14 @@ impl Codegen {
         output
     }
 
-    /// Returns the inspectors of every IDB at `clock`, for the scope at
-    /// `clock` to hold: a size inspector for `.printsize`, and a row
+    /// Returns the inspectors of every IDB at `outer_time`, for the scope at
+    /// `outer_time` to hold: a size inspector for `.printsize`, and a row
     /// inspector for `.output`. Each scope inspects the outputs it
     /// computes, so a static output's updates never enter an incremental
     /// engine's `Epoch` scope, which would wake on each batch of them.
     pub(crate) fn gen_inspectors(
         &self,
-        clock: Clock,
+        outer_time: OuterTime,
         plan_graph: &mut Option<PlanGraph>,
     ) -> Result<Vec<TokenStream>, CodegenError> {
         let mut inspectors = Vec::new();
@@ -78,7 +78,7 @@ impl Codegen {
 
         for idb in self.program.idbs() {
             let mutability = self.mutability(idb.fingerprint())?;
-            if Clock::from_mutability(mutability) != clock {
+            if OuterTime::from_mutability(mutability) != outer_time {
                 continue;
             }
             let collection = self.find_global_ident(idb.fingerprint());
@@ -211,9 +211,9 @@ impl Codegen {
         if !self.program.is_incremental() {
             return quote! {};
         }
-        match Clock::from_mutability(mutability) {
-            Clock::Once => quote! { .probe_with(&once_probe) },
-            Clock::Epoch => quote! { .probe_with(&probe) },
+        match OuterTime::from_mutability(mutability) {
+            OuterTime::Once => quote! { .probe_with(&once_probe) },
+            OuterTime::Epoch => quote! { .probe_with(&probe) },
         }
     }
 }
@@ -250,16 +250,17 @@ mod tests {
         );
     }
 
-    /// Each scope inspects the outputs at its clock, so a static output's
-    /// updates never enter the `Epoch` scope: `once_probe` probes them in
-    /// the dataflow's own scope, and `probe` the rest in the nested one.
+    /// Each scope inspects the outputs at its outer time, so a static
+    /// output's updates never enter the `Epoch` scope: `once_probe` probes
+    /// them in the dataflow's own scope, and `probe` the rest in the nested
+    /// one.
     /// Static `S` gets a size and a row inspector, mutable `M` a size one.
-    // Cases: clock, inspectors, probe.
+    // Cases: outer time, inspectors, probe.
     #[rstest]
-    #[case::once(Clock::Once, 2, quote! { .probe_with(&once_probe) })]
-    #[case::epoch(Clock::Epoch, 1, quote! { .probe_with(&probe) })]
-    fn each_scope_inspects_the_outputs_at_its_clock(
-        #[case] clock: Clock,
+    #[case::once(OuterTime::Once, 2, quote! { .probe_with(&once_probe) })]
+    #[case::epoch(OuterTime::Epoch, 1, quote! { .probe_with(&probe) })]
+    fn each_scope_inspects_the_outputs_at_its_outer_time(
+        #[case] outer_time: OuterTime,
         #[case] count: usize,
         #[case] probe: TokenStream,
     ) {
@@ -269,7 +270,7 @@ mod tests {
         );
         let inspectors = strings(
             codegen
-                .gen_inspectors(clock, &mut None)
+                .gen_inspectors(outer_time, &mut None)
                 .expect("inspectors"),
         );
         assert_eq!(inspectors.len(), count, "{inspectors:?}");

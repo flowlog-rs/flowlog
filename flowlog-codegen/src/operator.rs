@@ -25,6 +25,7 @@ use crate::Codegen;
 use crate::CodegenError;
 use crate::ident::arrangement_ident;
 use crate::ident::find_local_ident;
+use crate::ty::time::LoopTime;
 
 mod aggregate;
 mod choice;
@@ -44,8 +45,9 @@ struct Operator<'a> {
     keyed: bool,
     /// The name of the output's arrangement when a reader needs one.
     arrange: Option<String>,
-    /// Whether the step sits inside a loop.
-    recursive: bool,
+    /// The inner time of the loop the step runs in, or `None` outside any
+    /// loop, where the step runs at its outer time.
+    loop_time: Option<LoopTime>,
     /// Whether string columns are interned.
     si: bool,
     /// The binding of every collection in scope: the global ones outside
@@ -59,19 +61,19 @@ impl Codegen {
     ///
     /// `local_fp_to_ident` names every collection in scope: the global
     /// bindings outside a loop, the loop's own inside one. `arranged_map`
-    /// holds the arrangements built so far; a join reads its inputs from it.
-    /// Also records the output's types and mutability by fingerprint, and its
-    /// profiler node.
+    /// holds the arrangements built so far for joins to read.
+    /// `loop_time` is the inner time of the loop the step runs in, `None`
+    /// outside one. Also records the output's types and mutability by
+    /// fingerprint, and its profiler node.
     pub(crate) fn gen_operator(
         &mut self,
         local_fp_to_ident: &HashMap<u64, Ident>,
         transformation: &Transformation,
         arranged_map: &mut HashMap<u64, Ident>,
         stratum: &StratumPlanner,
+        loop_time: Option<LoopTime>,
         plan_graph: &mut Option<PlanGraph>,
     ) -> Result<TokenStream, CodegenError> {
-        let recursive = stratum.is_recursive_transformation(transformation);
-
         // `atom_fps` decides *which* inputs are named atoms; the label
         // text comes from `display_name` (the user's spelling).
         let atom_fps = stratum.atom_fps();
@@ -95,7 +97,7 @@ impl Codegen {
         let keyed = transformation.need_arrange();
         let output_fp = transformation.output().fingerprint();
         let arrange = keyed
-            && if recursive {
+            && if loop_time.is_some() {
                 stratum
                     .recursive_transformations()
                     .iter()
@@ -113,7 +115,7 @@ impl Codegen {
             keyed,
             arrange: arrange.then(|| format!("Arrange: {}", transformation.output())),
             name,
-            recursive,
+            loop_time,
             si: self.config.str_intern_enabled(),
             local_fp_to_ident,
         };
