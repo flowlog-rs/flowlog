@@ -29,17 +29,6 @@ impl PlanGraph {
         self.rules.push(Rule::new(rule_text, plan_tree_info));
     }
 
-    /// Registers `alias` as another name for a recorded output, without adding
-    /// a node or consuming operator addresses. Leaving the current scope
-    /// restores any producer previously bound to `alias`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an internal error if `output` has not been recorded.
-    pub fn alias_output(&mut self, alias: String, output: &str) -> Result<(), ProfilerError> {
-        self.node_manager.alias_output(alias, output)
-    }
-
     /// Switch to the input block.
     pub fn update_input_block(&mut self) {
         self.node_manager.update_input_block();

@@ -82,7 +82,6 @@ impl Codegen {
         let Operator {
             name,
             literal,
-            keyed,
             arrange,
             loop_time,
             si,
@@ -130,7 +129,7 @@ impl Codegen {
         let answer_ty = internal_column_tokens(ty, si);
         let (k, v) = kv_params(key, value, compares, None);
         let value_expr = self.kv_projection(value, si, &answer_row)?;
-        let out_expr = if keyed {
+        let out_expr = if arrange.is_some() {
             keyed_output(
                 output,
                 self.kv_projection(key, si, &answer_row)?,
@@ -170,8 +169,7 @@ impl Codegen {
         // The merge sees the answer as a scalar; the projection reads it
         // as the answer row's one value column.
         let rebind = (v.to_string() == "v").then(|| quote! { let v = (v,); });
-        let arrange_stmt =
-            register_arrangement(arranged_map, output, &out, arrange.as_deref(), plan_graph)?;
+        let arrange_stmt = register_arrangement(arranged_map, output, &out, arrange.as_deref());
         let step = match pred {
             None => quote! {
                 let #out = #aggregate(

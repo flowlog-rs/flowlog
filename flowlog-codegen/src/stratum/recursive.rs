@@ -11,7 +11,6 @@
 //! collapse, and the export maps it into the relation once, outside.
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use flowlog_parser::Mutability;
@@ -43,7 +42,7 @@ use crate::ty::time::LoopTime;
 struct Recursion {
     /// The weight every relation binding shares, which picks the loop's time.
     mutability: Mutability,
-    /// `in_X` for each collection `X` that enters the loop as rows.
+    /// `in_X` for each relation or arrangement `X` that enters the loop.
     entered: HashMap<u64, Ident>,
     /// The arrangement cache inside the loop: each entering arrangement as
     /// it entered, then what the bodies arrange.
@@ -228,8 +227,9 @@ impl Codegen {
         })
     }
 
-    /// Returns the collection and arrangement bindings read inside the loop,
-    /// entering each from its outer binding and recording its local name.
+    /// Returns `let in_X = X.enter(inner);` for each collection entering
+    /// the loop of `stratum`, binding it in `recursion`, and binding an
+    /// entering arrangement in the loop's arrangement cache as well.
     fn gen_enter(
         &self,
         stratum: &StratumPlanner,
@@ -237,43 +237,22 @@ impl Codegen {
         plan_graph: &mut Option<PlanGraph>,
     ) -> Vec<TokenStream> {
         let mut stmts = Vec::new();
-        let row_inputs: HashSet<u64> = stratum
-            .recursive_transformations()
-            .iter()
-            .filter(|step| step.is_map())
-            .flat_map(|step| step.input_fingerprints())
-            .collect();
-        let arranged_inputs: HashSet<u64> = stratum
-            .recursive_transformations()
-            .iter()
-            .filter(|step| !step.is_map())
-            .flat_map(|step| step.input_fingerprints())
-            .collect();
         for collection in stratum.recursion_enter_collections() {
             let fp = collection.fingerprint();
-            let arrangement = self
-                .outer_fp_to_arrangement
-                .get(&fp)
-                .filter(|_| arranged_inputs.contains(&fp));
-            if row_inputs.contains(&fp) || arrangement.is_none() {
-                let source = self.find_global_ident(fp);
-                let entered = format_ident!("in_{source}");
-                stmts.push(quote! { let #entered = #source.clone().enter(inner); });
-                with_plan_graph(plan_graph, |plan_graph| {
-                    plan_graph.enter_operator(source.to_string(), entered.to_string());
-                });
-                recursion.entered.insert(fp, entered);
+            let source = self.find_entering_ident(fp);
+            let entered = format_ident!("in_{}", source);
+            // Clone before entering: an outer-scope arrangement shared
+            // across strata through the program-wide cache may be entered
+            // by several recursive blocks. TraceAgent is Rc-backed, so the
+            // clone is cheap.
+            stmts.push(quote! { let #entered = #source.clone().enter(inner); });
+            with_plan_graph(plan_graph, |plan_graph| {
+                plan_graph.enter_operator(source.to_string(), entered.to_string());
+            });
+            if self.outer_fp_to_arrangement.contains_key(&fp) {
+                recursion.arranged.insert(fp, entered.clone());
             }
-            if let Some(source) = arrangement {
-                let entered = format_ident!("in_{source}");
-                // Outer arrangements can enter several loops, so each loop
-                // receives its own cheap reference-counted handle.
-                stmts.push(quote! { let #entered = #source.clone().enter(inner); });
-                with_plan_graph(plan_graph, |plan_graph| {
-                    plan_graph.enter_operator(source.to_string(), entered.to_string());
-                });
-                recursion.arranged.insert(fp, entered);
-            }
+            recursion.entered.insert(fp, entered);
         }
         stmts
     }

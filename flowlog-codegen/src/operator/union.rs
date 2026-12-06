@@ -185,9 +185,7 @@ impl Codegen {
         let label = format!("Map: {name}");
         let operator = Operator {
             literal: LitStr::new(&label, Span::call_site()),
-            keyed: keys > 0,
-            arrange: (keys > 0 && self.arranged_inputs.contains(&output.fingerprint()))
-                .then(|| format!("Arrange: {output}")),
+            arrange: (keys > 0).then(|| format!("Arrange: {output}")),
             name: label,
             loop_time: None,
             si: self.config.str_intern_enabled(),
@@ -637,7 +635,6 @@ mod tests {
             .expect("R is arranged by its first column for the join");
         let key_first = projection(vec![column(0)], vec![column(1)]);
         let binding = s_binding_with(&mut codegen, &plan, Some(Arc::clone(&keyed)), key_first);
-        codegen.arranged_inputs.insert(keyed.fingerprint());
         let stmts = codegen.gen_binding_export(&binding, &mut None).unwrap();
         let expected = quote! {
             let t_5630250810448206133 = ::flowlog_runtime::operators::map(
