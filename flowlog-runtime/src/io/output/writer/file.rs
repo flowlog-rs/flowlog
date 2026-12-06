@@ -33,28 +33,35 @@ const SEGMENT_ROWS: usize = 8192;
 pub struct FileWriter<W: Write = File> {
     out: BufWriter<W>,
     delimiter: u8,
+    arity: usize,
     bytes: Vec<u8>,
     integers: itoa::Buffer,
     pool: Vec<Vec<u8>>,
 }
 
 impl FileWriter<File> {
-    /// Creates or truncates the resolved output path immediately.
+    /// Creates or truncates the resolved output path immediately, for rows
+    /// of `arity` columns separated by `delimiter`.
     ///
     /// Errors may leave a partial file. Parent directories must already exist.
-    pub(in crate::io::output) fn create(path: &Path, delimiter: u8) -> io::Result<Self> {
+    pub(in crate::io::output) fn create(
+        path: &Path,
+        delimiter: u8,
+        arity: usize,
+    ) -> io::Result<Self> {
         // Immediate truncation and partial writes are observable. Atomic
         // replacement would defer visibility until the entire output succeeds.
-        Ok(Self::new(File::create(path)?, delimiter))
+        Ok(Self::new(File::create(path)?, delimiter, arity))
     }
 }
 
 impl<W: Write> FileWriter<W> {
     /// Buffers a byte sink until the buffer fills or [`finish`](Self::finish).
-    fn new(out: W, delimiter: u8) -> Self {
+    fn new(out: W, delimiter: u8, arity: usize) -> Self {
         Self {
             out: BufWriter::with_capacity(OUTPUT_BUFFER_BYTES, out),
             delimiter,
+            arity,
             bytes: Vec::new(),
             integers: itoa::Buffer::new(),
             pool: Vec::new(),
@@ -75,6 +82,7 @@ where
         self.bytes.clear();
         encode_row::<INCREMENTAL, R>(
             &row,
+            self.arity,
             self.delimiter,
             diff,
             &mut self.bytes,
@@ -89,7 +97,7 @@ where
     /// At most one 8K-row segment per Rayon lane is formatted at a time.
     /// Scratch retains its largest wave until this writer is dropped.
     fn write_batch(&mut self, per_worker: &mut [Vec<(R::Tuple, T, i32)>]) -> io::Result<()> {
-        if R::ARITY == 0 {
+        if self.arity == 0 {
             for rows in per_worker {
                 rows.drain(..)
                     .try_for_each(|row| Writer::<R, T, INCREMENTAL>::write_row(self, row))?;
@@ -111,6 +119,7 @@ where
             while self.pool.len() < wave.len() {
                 self.pool.push(Vec::new());
             }
+            let arity = self.arity;
             let delimiter = self.delimiter;
             self.pool[..wave.len()]
                 .par_iter_mut()
@@ -119,7 +128,14 @@ where
                     bytes.clear();
                     let mut integers = itoa::Buffer::new();
                     for (row, _, diff) in rows.iter() {
-                        encode_row::<INCREMENTAL, R>(row, delimiter, *diff, bytes, &mut integers);
+                        encode_row::<INCREMENTAL, R>(
+                            row,
+                            arity,
+                            delimiter,
+                            *diff,
+                            bytes,
+                            &mut integers,
+                        );
                     }
                 });
             for bytes in &self.pool[..wave.len()] {
@@ -148,6 +164,7 @@ impl<W: Write + Debug> Debug for FileWriter<W> {
 #[inline]
 fn encode_row<const INCREMENTAL: bool, R: Relation>(
     row: &R::Tuple,
+    arity: usize,
     delimiter: u8,
     diff: i32,
     bytes: &mut Vec<u8>,
@@ -159,7 +176,7 @@ fn encode_row<const INCREMENTAL: bool, R: Relation>(
     TextEncoder::<_, false>::new(bytes, &[delimiter], integers)
         .encode(row)
         .expect("writing to a Vec cannot fail");
-    if INCREMENTAL && R::ARITY > 0 {
+    if INCREMENTAL && arity > 0 {
         bytes.push(delimiter);
         if diff >= 0 {
             bytes.push(b'+');
@@ -193,17 +210,23 @@ mod tests {
     struct TestRelation<T, const ARITY: usize>(T);
 
     impl<T: differential_dataflow::Data, const ARITY: usize> Relation for TestRelation<T, ARITY> {
-        const NAME: &'static str = "Out";
-        const ARITY: usize = ARITY;
         type Tuple = T;
         type Loaded = Self::Tuple;
         type Stored = Self::Tuple;
 
-        fn load(row: Self::Tuple) -> Self::Loaded {
+        fn name(&self) -> &str {
+            "Out"
+        }
+
+        fn arity(&self) -> usize {
+            ARITY
+        }
+
+        fn load(&self, row: Self::Tuple) -> Self::Loaded {
             row
         }
 
-        fn restore(row: &Self::Stored) -> Self::Tuple {
+        fn restore(&self, row: &Self::Stored) -> Self::Tuple {
             row.clone()
         }
     }
@@ -215,7 +238,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("output directory");
         let path = dir.path().join("Out.csv");
         fs::write(&path, "previous output").expect("existing file");
-        let mut writer = FileWriter::create(&path, b'\t').expect("create output");
+        let mut writer = FileWriter::create(&path, b'\t', 1).expect("create output");
         assert_eq!(fs::metadata(&path).expect("output metadata").len(), 0);
         for row in rows {
             Writer::<TestRelation<_, 1>, ()>::write_row(&mut writer, (row, (), 1))
@@ -229,7 +252,7 @@ mod tests {
     fn creating_a_file_does_not_create_missing_parent_directories() {
         let dir = tempfile::tempdir().expect("output directory");
         let path = dir.path().join("missing").join("Out.csv");
-        let error = FileWriter::create(&path, b'\t').expect_err("missing parent");
+        let error = FileWriter::create(&path, b'\t', 1).expect_err("missing parent");
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         assert!(!path.parent().expect("parent path").exists());
     }
@@ -237,7 +260,7 @@ mod tests {
     #[test]
     fn sequential_writes_preserve_delivery_order_and_delta_weights() {
         let mut bytes = Vec::new();
-        let mut writer = FileWriter::new(&mut bytes, b'|');
+        let mut writer = FileWriter::new(&mut bytes, b'|', 1);
         Writer::<TestRelation<_, 1>, (), true>::write_row(&mut writer, ((7,), (), -2))
             .expect("retract row");
         Writer::<TestRelation<_, 1>, (), true>::write_row(&mut writer, ((3,), (), 5))
@@ -263,7 +286,7 @@ mod tests {
             second.push(((3,), 4, 7));
             let mut partitions = vec![Vec::new(), first, Vec::new(), second, Vec::new()];
             let mut bytes = Vec::new();
-            let mut writer = FileWriter::new(&mut bytes, b'\t');
+            let mut writer = FileWriter::new(&mut bytes, b'\t', 1);
             Writer::<TestRelation<_, 1>, _, true>::write_batch(&mut writer, &mut partitions)
                 .expect("parallel output");
             Writer::<TestRelation<(i32,), 1>, i32, true>::finish(writer).expect("flush output");
@@ -282,7 +305,7 @@ mod tests {
             .expect("formatting pool");
         pool.install(|| {
             let mut partitions = vec![vec![((7,), (), 1); 5 * 8192]];
-            let mut writer = FileWriter::new(io::sink(), b'\t');
+            let mut writer = FileWriter::new(io::sink(), b'\t', 1);
             Writer::<TestRelation<_, 1>, _, false>::write_batch(&mut writer, &mut partitions)
                 .expect("parallel output");
             assert_eq!(writer.pool.len(), 2);
@@ -306,7 +329,7 @@ mod tests {
     fn empty_partitions_write_no_bytes() {
         let mut partitions: Vec<Vec<((i32,), (), i32)>> = vec![Vec::new(), Vec::new()];
         let mut bytes = Vec::new();
-        let mut writer = FileWriter::new(&mut bytes, b'\t');
+        let mut writer = FileWriter::new(&mut bytes, b'\t', 1);
         Writer::<TestRelation<_, 1>, _, false>::write_batch(&mut writer, &mut partitions)
             .expect("empty partitions");
         Writer::<TestRelation<(i32,), 1>, ()>::finish(writer).expect("flush empty output");
@@ -340,7 +363,7 @@ mod tests {
             }
         }
 
-        let mut writer = FileWriter::new(Failing { fail_write }, b'\t');
+        let mut writer = FileWriter::new(Failing { fail_write }, b'\t', 1);
         Writer::<TestRelation<_, 1>, ()>::write_row(&mut writer, ((7,), (), 1))
             .expect("buffer row");
         let error =
@@ -361,7 +384,7 @@ mod tests {
             (OrderedFloat(1.0), OrderedFloat(1.0)),
         ];
         let mut bytes = Vec::new();
-        let mut writer = FileWriter::new(&mut bytes, b'\t');
+        let mut writer = FileWriter::new(&mut bytes, b'\t', 2);
         let mut partitions = [
             Vec::new(),
             rows.into_iter().map(|row| (row, (), 1)).collect(),
@@ -382,7 +405,7 @@ mod tests {
     #[case(i32::MAX, b"7|+2147483647\n")]
     fn incremental_rows_append_signed_weights(#[case] diff: i32, #[case] expected: &[u8]) {
         let mut bytes = Vec::new();
-        let mut writer = FileWriter::new(&mut bytes, b'|');
+        let mut writer = FileWriter::new(&mut bytes, b'|', 1);
         Writer::<TestRelation<_, 1>, (), true>::write_row(&mut writer, ((7,), (), diff))
             .expect("delta row");
         Writer::<TestRelation<(i32,), 1>, (), true>::finish(writer).expect("flush output");
@@ -395,7 +418,7 @@ mod tests {
     #[case(1)]
     fn nullary_file_rows_always_use_the_presence_marker(#[case] diff: i32) {
         let mut bytes = Vec::new();
-        let mut writer = FileWriter::new(&mut bytes, b',');
+        let mut writer = FileWriter::new(&mut bytes, b',', 0);
         Writer::<TestRelation<(), 0>, ()>::write_row(&mut writer, ((), (), diff))
             .expect("nullary row");
         Writer::<TestRelation<(), 0>, (), true>::write_row(&mut writer, ((), (), diff))
@@ -409,7 +432,7 @@ mod tests {
     fn sequential_rows_reuse_formatting_storage() {
         type Rows = TestRelation<(i32, Symbol, (bool,)), 3>;
         let mut bytes = Vec::new();
-        let mut writer = FileWriter::new(&mut bytes, b'|');
+        let mut writer = FileWriter::new(&mut bytes, b'|', 3);
         let row = (7, intern("hello"), (false,));
         Writer::<Rows, (), true>::write_row(&mut writer, (row, (), -1)).expect("delta row");
         let storage = (writer.bytes.as_ptr(), writer.bytes.capacity());
@@ -430,7 +453,7 @@ mod tests {
             Sign::Zer,
         );
         let mut bytes = Vec::new();
-        let mut writer = FileWriter::new(&mut bytes, b'\t');
+        let mut writer = FileWriter::new(&mut bytes, b'\t', 5);
         Writer::<Rows, ()>::write_row(&mut writer, (row, (), 1)).expect("file row");
         Writer::<Rows, ()>::finish(writer).expect("flush output");
         assert_eq!(bytes, b"7\talpha\tfalse\t2.5\t$Zer\n");

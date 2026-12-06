@@ -170,17 +170,23 @@ mod tests {
     struct TestRelation<D, const ARITY: usize>(D);
 
     impl<D: differential_dataflow::Data, const ARITY: usize> Relation for TestRelation<D, ARITY> {
-        const NAME: &'static str = "Out";
-        const ARITY: usize = ARITY;
         type Tuple = D;
         type Loaded = Self::Tuple;
         type Stored = Self::Tuple;
 
-        fn load(row: Self::Tuple) -> Self::Loaded {
+        fn name(&self) -> &str {
+            "Out"
+        }
+
+        fn arity(&self) -> usize {
+            ARITY
+        }
+
+        fn load(&self, row: Self::Tuple) -> Self::Loaded {
             row
         }
 
-        fn restore(row: &Self::Stored) -> Self::Tuple {
+        fn restore(&self, row: &Self::Stored) -> Self::Tuple {
             row.clone()
         }
     }

@@ -46,7 +46,7 @@ Paths below are relative to `flowlog-runtime/src/io/`.
 
 | file            | holds                                                          |
 |-----------------|----------------------------------------------------------------|
-| `relation.rs`   | `Relation` (`NAME`, `ARITY`, `Tuple`, `facts`) |
+| `relation.rs`   | `Relation` (`name`, `arity`, `Tuple`, `facts`) |
 | `input/loader.rs`     | `Loader<R, T, D>`: worker settings, loading sources, and managing the session |
 | `input/reader.rs`     | `Reader<T>`: the shared row-reading contract, and the `ingest` loop |
 | `input/reader/put.rs` | The single-text-row reader |
@@ -83,23 +83,30 @@ Both generators share the relation declarations and loader container:
 ```rust
 pub struct RelEdge;
 impl ::flowlog_runtime::io::Relation for RelEdge {
-    const NAME: &'static str = "Edge";
-    const ARITY: usize = 2;
     type Tuple = (i32, Symbol);
+
+    fn name(&self) -> &str {
+        "Edge"
+    }
+
+    fn arity(&self) -> usize {
+        2
+    }
+
     // The row the dataflow holds Edge as once loaded; the declared row
     // unless the plan loads Edge in another column order.
     type Loaded = Self::Tuple;
     // The row the dataflow holds for output; the declared row unless the
     // plan outputs Edge in another column order.
     type Stored = Self::Tuple;
-    fn load(row: Self::Tuple) -> Self::Loaded {
+    fn load(&self, row: Self::Tuple) -> Self::Loaded {
         row
     }
 
-    fn restore(row: &Self::Stored) -> Self::Tuple {
+    fn restore(&self, row: &Self::Stored) -> Self::Tuple {
         *row
     }
-    // fn facts() only when the program has .fact rows for Edge
+    // fn facts(&self) only when the program has .fact rows for Edge
 }
 // in the Inputs container:  pub in_edge: Loader<RelEdge, Ts, Diff>
 ```
@@ -107,16 +114,16 @@ impl ::flowlog_runtime::io::Relation for RelEdge {
 Each worker constructs its loader once:
 
 ```rust
-let mut loader = Loader::<RelEdge, Ts, Diff>::new(session, peers, index, uses_ord)?;
+let mut loader = Loader::<RelEdge, Ts, Diff>::new(RelEdge, session, peers, index, uses_ord)?;
 loader.load_file(path, diff)?;
 loader.load_put(text, ordinal, diff)?;
 loader.load_rows(&rows, diff)?;
 ```
 
 `uses_ord` belongs to the program's execution settings, not the relation.
-`Relation::INPUT_DELIMITER` selects the delimiter for files and text puts,
-with a tab default. `Relation::INPUT_HAS_HEADER` controls header handling,
-defaulting to false. Typed host rows do not consult these constants or
+`Relation::input_delimiter` selects the delimiter for files and text puts,
+with a tab default. `Relation::input_has_header` controls header handling,
+defaulting to false. Typed host rows do not consult these settings or
 carry text-format settings.
 
 A compiled binary calls `load_file` at preload and `load_put` /

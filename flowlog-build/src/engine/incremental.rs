@@ -786,7 +786,7 @@ fn static_check(rel: &Relation) -> TokenStream {
         assert!(
             self.epoch == 0,
             "{}",
-            ::flowlog_runtime::RuntimeError::StaticRelation { relation: #relation },
+            ::flowlog_runtime::RuntimeError::StaticRelation { relation: #relation.to_owned() },
         );
     }
 }

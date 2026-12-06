@@ -414,17 +414,23 @@ mod tests {
 
     struct Named;
     impl Relation for Named {
-        const NAME: &'static str = "Named";
-        const ARITY: usize = 2;
         type Tuple = (Symbol, i32);
         type Loaded = Self::Tuple;
         type Stored = Self::Tuple;
 
-        fn load(row: Self::Tuple) -> Self::Loaded {
+        fn name(&self) -> &str {
+            "Named"
+        }
+
+        fn arity(&self) -> usize {
+            2
+        }
+
+        fn load(&self, row: Self::Tuple) -> Self::Loaded {
             row
         }
 
-        fn restore(row: &Self::Stored) -> Self::Tuple {
+        fn restore(&self, row: &Self::Stored) -> Self::Tuple {
             *row
         }
     }
@@ -461,7 +467,7 @@ mod tests {
         assert_eq!(loaded_count(), Some(beta.index() + 1));
 
         let mut rows = Vec::new();
-        read::<Named>(&path, &["name", "number"], 1, 0, false, |row| {
+        read::<Named>("Named", &path, &["name", "number"], 1, 0, false, |row| {
             rows.push(row)
         })
         .unwrap();
@@ -476,7 +482,8 @@ mod tests {
                 .execute("INSERT INTO _Named VALUES (?, 3)", [unloaded.ordinal()])
                 .unwrap();
         }
-        let error = read::<Named>(&path, &["name", "number"], 1, 0, false, |_| {}).unwrap_err();
+        let error =
+            read::<Named>("Named", &path, &["name", "number"], 1, 0, false, |_| {}).unwrap_err();
         assert!(
             matches!(
                 error,
@@ -496,7 +503,7 @@ mod tests {
 
         // Writing back extends the table from the loaded count on and
         // replaces the relation in place.
-        let emitter = Emitter::<Named, ()>::new();
+        let emitter = Emitter::<Named, ()>::new(Named);
         let worker = emitter.worker();
         worker.record(&(unloaded, 4), &(), 1);
         worker.publish();
@@ -538,7 +545,7 @@ mod tests {
         // accepts it.
         assert!(numbers_loaded(unloaded));
         let mut rows = Vec::new();
-        read::<Named>(&path, &["name", "number"], 1, 0, false, |row| {
+        read::<Named>("Named", &path, &["name", "number"], 1, 0, false, |row| {
             rows.push(row)
         })
         .unwrap();

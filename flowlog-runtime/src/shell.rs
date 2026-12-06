@@ -184,7 +184,9 @@ mod tests {
     fn check(op: &TxnOp) -> Option<Result<(), RuntimeError>> {
         match op.rel() {
             "edge" => Some(Ok(())),
-            "fixed" => Some(Err(RuntimeError::StaticRelation { relation: "fixed" })),
+            "fixed" => Some(Err(RuntimeError::StaticRelation {
+                relation: "fixed".to_owned(),
+            })),
             _ => None,
         }
     }

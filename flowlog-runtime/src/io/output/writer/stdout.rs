@@ -22,18 +22,18 @@ use crate::io::output::writer::Writer;
 /// Writes timestamped rows and counts without staging their text.
 pub struct StdoutWriter {
     out: Stdout,
-    name: &'static str,
     prefix: String,
+    arity: usize,
     integers: itoa::Buffer,
 }
 
 impl StdoutWriter {
-    /// Binds the relation name without acquiring stdout's lock.
-    pub(in crate::io::output) fn new(name: &'static str) -> Self {
+    /// Binds the relation's name and arity without acquiring stdout's lock.
+    pub(in crate::io::output) fn new(name: &str, arity: usize) -> Self {
         Self {
             out: io::stdout(),
-            name,
             prefix: format!("[tuple][{name}]  t="),
+            arity,
             integers: itoa::Buffer::new(),
         }
     }
@@ -64,6 +64,7 @@ where
             &row,
             &mut self.out.lock(),
             &self.prefix,
+            self.arity,
             &time,
             diff,
             &mut self.integers,
@@ -87,7 +88,7 @@ where
 impl Debug for StdoutWriter {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         out.debug_struct("StdoutWriter")
-            .field("name", &self.name)
+            .field("prefix", &self.prefix)
             .finish_non_exhaustive()
     }
 }
@@ -98,6 +99,7 @@ fn write_record<R: Relation, W: Write, T: Debug>(
     row: &R::Tuple,
     out: &mut W,
     prefix: &str,
+    arity: usize,
     time: &T,
     diff: i32,
     integers: &mut itoa::Buffer,
@@ -107,9 +109,9 @@ where
 {
     out.write_all(prefix.as_bytes())?;
     write!(out, "{time:?}")?;
-    out.write_all(if R::ARITY == 0 { b"  " } else { b"  data=(" })?;
+    out.write_all(if arity == 0 { b"  " } else { b"  data=(" })?;
     TextEncoder::<_, true>::new(out, b", ", integers).encode(row)?;
-    if R::ARITY > 0 {
+    if arity > 0 {
         out.write_all(b")")?;
     }
     out.write_all(if diff >= 0 { b"  diff=+" } else { b"  diff=" })?;
@@ -135,17 +137,23 @@ mod tests {
     struct TestRelation<T, const ARITY: usize>(T);
 
     impl<T: differential_dataflow::Data, const ARITY: usize> Relation for TestRelation<T, ARITY> {
-        const NAME: &'static str = "Out";
-        const ARITY: usize = ARITY;
         type Tuple = T;
         type Loaded = Self::Tuple;
         type Stored = Self::Tuple;
 
-        fn load(row: Self::Tuple) -> Self::Loaded {
+        fn name(&self) -> &str {
+            "Out"
+        }
+
+        fn arity(&self) -> usize {
+            ARITY
+        }
+
+        fn load(&self, row: Self::Tuple) -> Self::Loaded {
             row
         }
 
-        fn restore(row: &Self::Stored) -> Self::Tuple {
+        fn restore(&self, row: &Self::Stored) -> Self::Tuple {
             row.clone()
         }
     }
@@ -154,7 +162,7 @@ mod tests {
     fn stdout_rows_and_independent_sizes_share_the_existing_layout() {
         const CHILD: &str = "FLOWLOG_STDOUT_WRITER_CHILD";
         if env::var_os(CHILD).is_some() {
-            let mut writer = StdoutWriter::new("Out");
+            let mut writer = StdoutWriter::new("Out", 4);
             Writer::<TestRelation<_, 4>, _>::write_batch(
                 &mut writer,
                 &mut [
@@ -168,7 +176,8 @@ mod tests {
             )
             .expect("stdout batch");
             StdoutWriter::write_size("Out", &5, 42).expect("independent count");
-            Writer::<TestRelation<_, 0>, _>::write_row(&mut writer, ((), (2, 3), -1))
+            let mut flag = StdoutWriter::new("Out", 0);
+            Writer::<TestRelation<_, 0>, _>::write_row(&mut flag, ((), (2, 3), -1))
                 .expect("nullary row");
             StdoutWriter::write_size("CountOnly", &(), -2).expect("count without rows");
             return;
@@ -216,6 +225,7 @@ mod tests {
             &(7,),
             &mut bytes,
             "[tuple][Out]  t=",
+            1,
             &(),
             diff,
             &mut itoa::Buffer::new(),
@@ -258,6 +268,7 @@ mod tests {
             &(7, String::from("hello"), OrderedFloat(1.0f64)),
             &mut out,
             "[tuple][Out]  t=",
+            3,
             &(),
             1,
             &mut itoa::Buffer::new(),
@@ -308,6 +319,7 @@ mod tests {
             &(String::from("hello"),),
             &mut out,
             "[tuple][Out]  t=",
+            1,
             &(),
             1,
             &mut itoa::Buffer::new(),

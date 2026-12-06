@@ -9,13 +9,13 @@ use std::iter;
 use differential_dataflow::Data;
 
 /// Declares one relation independently of how its rows are read or written.
+///
+/// Each method must return the same answer on every call.
+// Methods on a value rather than associated constants, because a relation
+// declared while the program runs has no type of its own to hold constants.
+// A relation declared by a type pays nothing for it: a unit struct's methods
+// inline to the constants they return.
 pub trait Relation {
-    /// The name as the `.decl` spells it, for diagnostics.
-    const NAME: &'static str;
-
-    /// The declared number of columns; zero denotes a nullary fact.
-    const ARITY: usize;
-
     /// The row as declared, columns in declaration order: what input
     /// reads, inline facts give, and output writes and orders.
     type Tuple: Data;
@@ -28,38 +28,67 @@ pub trait Relation {
     /// columns in the order the plan stores them.
     type Stored: Data;
 
-    /// Separates cells in input files and text puts. Must be ASCII.
-    const INPUT_DELIMITER: u8 = b'\t';
+    /// The name as the `.decl` spells it.
+    #[must_use]
+    fn name(&self) -> &str;
 
-    /// Skips the first line of each input file, once across all workers.
-    const INPUT_HAS_HEADER: bool = false;
+    /// The declared number of columns; zero denotes a nullary fact.
+    #[must_use]
+    fn arity(&self) -> usize;
 
-    /// Separates columns in output files; typed and stdout output ignore it.
-    const OUTPUT_DELIMITER: u8 = b'\t';
+    /// The byte that separates cells in input files and text puts. Must be
+    /// ASCII.
+    #[must_use]
+    fn input_delimiter(&self) -> u8 {
+        b'\t'
+    }
 
-    /// Whether output rows use [`compare`](Self::compare) for ordering.
-    const ORDERED: bool = false;
+    /// Returns `true` if each input file starts with a header line, which a
+    /// load skips once across all workers.
+    #[must_use]
+    fn input_has_header(&self) -> bool {
+        false
+    }
 
-    /// The output row limit, applied only when [`ORDERED`](Self::ORDERED).
-    const LIMIT: Option<usize> = None;
+    /// The byte that separates columns in output files; typed and stdout
+    /// output ignore it.
+    #[must_use]
+    fn output_delimiter(&self) -> u8 {
+        b'\t'
+    }
+
+    /// Returns `true` if output rows are ordered by
+    /// [`compare`](Self::compare).
+    #[must_use]
+    fn is_ordered(&self) -> bool {
+        false
+    }
+
+    /// The output row limit, applied only to an
+    /// [ordered](Self::is_ordered) relation.
+    #[must_use]
+    fn limit(&self) -> Option<usize> {
+        None
+    }
 
     /// Compares output tuples without their timestamps or update weights.
     /// Interned string columns must compare their resolved contents.
-    fn compare(a: &Self::Tuple, b: &Self::Tuple) -> Ordering {
+    #[must_use]
+    fn compare(&self, a: &Self::Tuple, b: &Self::Tuple) -> Ordering {
         a.cmp(b)
     }
 
     /// Returns the row an input holds the declared row `row` as.
-    fn load(row: Self::Tuple) -> Self::Loaded;
+    #[must_use]
+    fn load(&self, row: Self::Tuple) -> Self::Loaded;
 
     /// Returns the declared row `row` holds.
-    fn restore(row: &Self::Stored) -> Self::Tuple;
+    #[must_use]
+    fn restore(&self, row: &Self::Stored) -> Self::Tuple;
 
     /// The `.fact` rows written in the program itself, or none.
-    ///
-    /// A method rather than a constant slice because an interned string
-    /// has no constant form: its key exists only once the interner does.
-    fn facts() -> impl IntoIterator<Item = Self::Tuple> {
+    #[must_use]
+    fn facts(&self) -> impl IntoIterator<Item = Self::Tuple> {
         iter::empty()
     }
 }
@@ -73,21 +102,27 @@ mod tests {
         struct WithoutFacts;
 
         impl Relation for WithoutFacts {
-            const NAME: &'static str = "WithoutFacts";
-            const ARITY: usize = 1;
             type Tuple = (i32,);
             type Loaded = Self::Tuple;
             type Stored = Self::Tuple;
 
-            fn load(row: Self::Tuple) -> Self::Loaded {
+            fn name(&self) -> &str {
+                "WithoutFacts"
+            }
+
+            fn arity(&self) -> usize {
+                1
+            }
+
+            fn load(&self, row: Self::Tuple) -> Self::Loaded {
                 row
             }
 
-            fn restore(row: &Self::Stored) -> Self::Tuple {
+            fn restore(&self, row: &Self::Stored) -> Self::Tuple {
                 *row
             }
         }
 
-        assert_eq!(WithoutFacts::facts().into_iter().next(), None);
+        assert_eq!(WithoutFacts.facts().into_iter().next(), None);
     }
 }

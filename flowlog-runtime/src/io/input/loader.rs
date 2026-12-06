@@ -44,6 +44,7 @@ type Session<R, T, D> = InputSession<T, <R as Relation>::Loaded, D>;
 ///
 /// Operations on a closed loader panic, except repeated [`close`](Self::close).
 pub struct Loader<R: Relation, T: Timestamp, D: Semigroup + 'static> {
+    relation: R,
     session: Option<Session<R, T, D>>,
     /// Coordinates used to divide input; `None` disables reading on this
     /// worker.
@@ -53,13 +54,15 @@ pub struct Loader<R: Relation, T: Timestamp, D: Semigroup + 'static> {
 }
 
 impl<R: Relation, T: Timestamp, D: Semigroup + 'static> Loader<R, T, D> {
-    /// Binds the session to worker `index` among `peers` workers.
+    /// Binds `relation` and its session to worker `index` among `peers`
+    /// workers.
     ///
     /// `peers` must be nonzero and `index < peers`. When the program uses
     /// `ord`, worker 0 reads every source as a lone peer and the others
     /// read nothing, so string interning order is independent of worker
     /// count. Pass the same program-wide `uses_ord` to every loader.
     pub fn new(
+        relation: R,
         session: Session<R, T, D>,
         peers: usize,
         index: usize,
@@ -74,6 +77,7 @@ impl<R: Relation, T: Timestamp, D: Semigroup + 'static> Loader<R, T, D> {
             (true, _) => None,
         };
         Ok(Self {
+            relation,
             session: Some(session),
             partition,
             #[cfg(feature = "sqlite")]
@@ -84,8 +88,8 @@ impl<R: Relation, T: Timestamp, D: Semigroup + 'static> Loader<R, T, D> {
     /// Loads this worker's share of the file at `path`, applying each row
     /// with weight `diff`.
     ///
-    /// Text uses [`Relation::INPUT_DELIMITER`] and
-    /// [`Relation::INPUT_HAS_HEADER`]. String cells are preserved verbatim;
+    /// Text uses [`Relation::input_delimiter`] and
+    /// [`Relation::input_has_header`]. String cells are preserved verbatim;
     /// numeric and boolean cells ignore surrounding whitespace. Delimiters
     /// and line endings cannot be quoted or escaped.
     ///
@@ -99,7 +103,7 @@ impl<R: Relation, T: Timestamp, D: Semigroup + 'static> Loader<R, T, D> {
     {
         self.read_file(path, diff)
             .map_err(|source| RuntimeError::Load {
-                relation: R::NAME,
+                relation: self.relation.name().to_owned(),
                 origin: Origin::File(path.to_path_buf()),
                 source: Box::new(source),
             })
@@ -111,20 +115,21 @@ impl<R: Relation, T: Timestamp, D: Semigroup + 'static> Loader<R, T, D> {
     where
         R::Tuple: for<'l> Decode<TextRow<'l>>,
     {
-        let Some((session, peers, index)) = self.share() else {
+        let Some(mut share) = self.share() else {
             return Ok(());
         };
-        validate_delimiter(R::INPUT_DELIMITER)?;
+        let relation = share.relation;
+        validate_delimiter(relation.input_delimiter())?;
         let file = File::open(path).map_err(RuntimeError::CannotOpen)?;
         let reader = FileReader::open(
             file,
-            R::ARITY == 0,
-            R::INPUT_DELIMITER,
-            R::INPUT_HAS_HEADER,
-            peers,
-            index,
+            relation.arity() == 0,
+            relation.input_delimiter(),
+            relation.input_has_header(),
+            share.peers,
+            share.index,
         )?;
-        ingest(reader, |tuple| session.update(R::load(tuple), diff.clone()))
+        ingest(reader, |tuple| share.apply(tuple, diff.clone()))
     }
 
     /// Loads this worker's share of named SQLite columns, applying `diff` to
@@ -143,14 +148,21 @@ impl<R: Relation, T: Timestamp, D: Semigroup + 'static> Loader<R, T, D> {
         R::Tuple: ReadSqlite,
     {
         let uses_ord = self.uses_ord;
-        let Some((session, peers, index)) = self.share() else {
+        let Some(mut share) = self.share() else {
             return Ok(());
         };
-        sqlite::read::<R>(path, columns, peers, index, uses_ord, |row| {
-            session.update(R::load(row), diff.clone());
-        })
+        let relation = share.relation;
+        sqlite::read::<R>(
+            relation.name(),
+            path,
+            columns,
+            share.peers,
+            share.index,
+            uses_ord,
+            |row| share.apply(row, diff.clone()),
+        )
         .map_err(|source| RuntimeError::Load {
-            relation: R::NAME,
+            relation: relation.name().to_owned(),
             origin: Origin::Database(path.to_path_buf()),
             source: Box::new(source),
         })
@@ -171,7 +183,7 @@ impl<R: Relation, T: Timestamp, D: Semigroup + 'static> Loader<R, T, D> {
     {
         self.read_put(text, ordinal, diff)
             .map_err(|source| RuntimeError::Load {
-                relation: R::NAME,
+                relation: self.relation.name().to_owned(),
                 origin: Origin::Put,
                 source: Box::new(source),
             })
@@ -183,16 +195,17 @@ impl<R: Relation, T: Timestamp, D: Semigroup + 'static> Loader<R, T, D> {
     where
         R::Tuple: for<'l> Decode<TextRow<'l>>,
     {
-        let Some((session, peers, index)) = self.share() else {
+        let Some(mut share) = self.share() else {
             return Ok(());
         };
-        validate_delimiter(R::INPUT_DELIMITER)?;
-        let Some(mut reader) = PutReader::open(text, ordinal, R::INPUT_DELIMITER, peers, index)
+        let delimiter = share.relation.input_delimiter();
+        validate_delimiter(delimiter)?;
+        let Some(mut reader) = PutReader::open(text, ordinal, delimiter, share.peers, share.index)
         else {
             return Ok(());
         };
         if let Some(tuple) = reader.next()? {
-            session.update(R::load(tuple), diff);
+            share.apply(tuple, diff);
         }
         Ok(())
     }
@@ -207,15 +220,15 @@ impl<R: Relation, T: Timestamp, D: Semigroup + 'static> Loader<R, T, D> {
     where
         R::Tuple: Decode<U>,
     {
-        let Some((session, peers, index)) = self.share() else {
+        let Some(mut share) = self.share() else {
             return Ok(());
         };
-        let Some(reader) = HostReader::open(rows, peers, index) else {
+        let Some(reader) = HostReader::open(rows, share.peers, share.index) else {
             return Ok(());
         };
-        ingest(reader, |tuple| session.update(R::load(tuple), diff.clone())).map_err(|source| {
+        ingest(reader, |tuple| share.apply(tuple, diff.clone())).map_err(|source| {
             RuntimeError::Load {
-                relation: R::NAME,
+                relation: share.relation.name().to_owned(),
                 origin: Origin::Rows,
                 source: Box::new(source),
             }
@@ -227,11 +240,11 @@ impl<R: Relation, T: Timestamp, D: Semigroup + 'static> Loader<R, T, D> {
     /// Each call applies the facts again; this method does not track whether
     /// they have already been loaded.
     pub fn inline_facts(&mut self, one: D) {
-        let Some((session, _, 0)) = self.share() else {
+        let Some(mut share) = self.share().filter(|share| share.index == 0) else {
             return;
         };
-        for tuple in R::facts() {
-            session.update(R::load(tuple), one.clone());
+        for tuple in share.relation.facts() {
+            share.apply(tuple, one.clone());
         }
     }
 
@@ -243,12 +256,14 @@ impl<R: Relation, T: Timestamp, D: Semigroup + 'static> Loader<R, T, D> {
     ///
     /// Panics if the current timestamp is not less than or equal to `t`.
     pub fn advance_to(&mut self, t: T) {
-        self.session().advance_to(t);
+        let (_, session) = self.bound();
+        session.advance_to(t);
     }
 
     /// Sends buffered updates and publishes the session's timestamp.
     pub fn flush(&mut self) {
-        self.session().flush();
+        let (_, session) = self.bound();
+        session.flush();
     }
 
     /// Flushes pending updates and releases the input handle.
@@ -261,26 +276,35 @@ impl<R: Relation, T: Timestamp, D: Semigroup + 'static> Loader<R, T, D> {
         }
     }
 
-    /// The session and this worker's `(peers, index)`, or `None` when the
-    /// worker reads nothing.
+    /// This worker's share of a load, or `None` when the worker reads
+    /// nothing.
     ///
     /// # Panics
     ///
     /// Panics if the session is already closed, on every worker: a load
     /// after close is a bug whether or not this worker would have read.
-    fn share(&mut self) -> Option<(&mut Session<R, T, D>, usize, usize)> {
+    fn share(&mut self) -> Option<Share<'_, R, T, D>> {
         let partition = self.partition;
-        let session = self.session();
-        partition.map(|(peers, index)| (session, peers, index))
+        let (relation, session) = self.bound();
+        partition.map(|(peers, index)| Share {
+            relation,
+            session,
+            peers,
+            index,
+        })
     }
 
+    /// The relation and the session bound to it.
+    ///
     /// # Panics
     ///
     /// Panics if the session is already closed.
-    fn session(&mut self) -> &mut Session<R, T, D> {
-        self.session
+    fn bound(&mut self) -> (&R, &mut Session<R, T, D>) {
+        let session = self
+            .session
             .as_mut()
-            .unwrap_or_else(|| panic!("relation `{}`: loaded after close", R::NAME))
+            .unwrap_or_else(|| panic!("relation `{}`: loaded after close", self.relation.name()));
+        (&self.relation, session)
     }
 }
 
@@ -290,6 +314,27 @@ fn validate_delimiter(delimiter: u8) -> Result<(), RuntimeError> {
         return Err(RuntimeError::InvalidDelimiter { delimiter });
     }
     Ok(())
+}
+
+// =============================================================================
+// Share
+// =============================================================================
+
+/// One worker's share of a load, borrowed from its [`Loader`]: its
+/// coordinates among the workers dividing the input, and where its rows go.
+struct Share<'loader, R: Relation, T: Timestamp, D: Semigroup + 'static> {
+    relation: &'loader R,
+    session: &'loader mut Session<R, T, D>,
+    peers: usize,
+    index: usize,
+}
+
+impl<R: Relation, T: Timestamp, D: Semigroup + 'static> Share<'_, R, T, D> {
+    /// Applies the declared row `tuple` with weight `diff`, held as the
+    /// relation loads it.
+    fn apply(&mut self, tuple: R::Tuple, diff: D) {
+        self.session.update(self.relation.load(tuple), diff);
+    }
 }
 
 // =============================================================================
@@ -314,108 +359,164 @@ mod tests {
     type Ts = u32;
     type Diff = i32;
 
+    #[derive(Default)]
     struct Numbers<const DELIMITER: u8 = b'\t'>;
 
     impl<const DELIMITER: u8> Relation for Numbers<DELIMITER> {
-        const NAME: &'static str = "Numbers";
-        const INPUT_DELIMITER: u8 = DELIMITER;
-        const ARITY: usize = 1;
         type Tuple = (i32,);
         type Loaded = Self::Tuple;
         type Stored = Self::Tuple;
 
-        fn load(row: Self::Tuple) -> Self::Loaded {
+        fn name(&self) -> &str {
+            "Numbers"
+        }
+
+        fn arity(&self) -> usize {
+            1
+        }
+
+        fn input_delimiter(&self) -> u8 {
+            DELIMITER
+        }
+
+        fn load(&self, row: Self::Tuple) -> Self::Loaded {
             row
         }
 
-        fn restore(row: &Self::Stored) -> Self::Tuple {
+        fn restore(&self, row: &Self::Stored) -> Self::Tuple {
             *row
         }
     }
 
+    #[derive(Default)]
     struct Mixed<const HAS_HEADER: bool = false>;
 
     impl<const HAS_HEADER: bool> Relation for Mixed<HAS_HEADER> {
-        const NAME: &'static str = "Mixed";
-        const INPUT_DELIMITER: u8 = b',';
-        const INPUT_HAS_HEADER: bool = HAS_HEADER;
-        const OUTPUT_DELIMITER: u8 = b'|';
-        const ARITY: usize = 4;
         type Tuple = (i32, Symbol, bool, OrderedFloat<f64>);
         type Loaded = Self::Tuple;
         type Stored = Self::Tuple;
 
-        fn load(row: Self::Tuple) -> Self::Loaded {
+        fn name(&self) -> &str {
+            "Mixed"
+        }
+
+        fn arity(&self) -> usize {
+            4
+        }
+
+        fn input_delimiter(&self) -> u8 {
+            b','
+        }
+
+        fn input_has_header(&self) -> bool {
+            HAS_HEADER
+        }
+
+        fn output_delimiter(&self) -> u8 {
+            b'|'
+        }
+
+        fn load(&self, row: Self::Tuple) -> Self::Loaded {
             row
         }
 
-        fn restore(row: &Self::Stored) -> Self::Tuple {
+        fn restore(&self, row: &Self::Stored) -> Self::Tuple {
             *row
         }
     }
 
+    #[derive(Default)]
     struct Flagged<const DELIMITER: u8 = b'\t'>;
 
     impl<const DELIMITER: u8> Relation for Flagged<DELIMITER> {
-        const NAME: &'static str = "Flagged";
-        const INPUT_DELIMITER: u8 = DELIMITER;
-        const ARITY: usize = 0;
         type Tuple = ();
         type Loaded = Self::Tuple;
         type Stored = Self::Tuple;
 
-        fn load(row: Self::Tuple) -> Self::Loaded {
+        fn name(&self) -> &str {
+            "Flagged"
+        }
+
+        fn arity(&self) -> usize {
+            0
+        }
+
+        fn input_delimiter(&self) -> u8 {
+            DELIMITER
+        }
+
+        fn load(&self, row: Self::Tuple) -> Self::Loaded {
             row
         }
 
-        fn restore(row: &Self::Stored) -> Self::Tuple {
+        fn restore(&self, row: &Self::Stored) -> Self::Tuple {
             *row
         }
     }
 
+    #[derive(Default)]
     struct WithFacts<const DELIMITER: u8 = b'\t'>;
 
     impl<const DELIMITER: u8> Relation for WithFacts<DELIMITER> {
-        const NAME: &'static str = "WithFacts";
-        const INPUT_DELIMITER: u8 = DELIMITER;
-        const ARITY: usize = 2;
         type Tuple = (i32, Symbol);
         type Loaded = Self::Tuple;
         type Stored = Self::Tuple;
 
-        fn load(row: Self::Tuple) -> Self::Loaded {
+        fn name(&self) -> &str {
+            "WithFacts"
+        }
+
+        fn arity(&self) -> usize {
+            2
+        }
+
+        fn input_delimiter(&self) -> u8 {
+            DELIMITER
+        }
+
+        fn load(&self, row: Self::Tuple) -> Self::Loaded {
             row
         }
 
-        fn restore(row: &Self::Stored) -> Self::Tuple {
+        fn restore(&self, row: &Self::Stored) -> Self::Tuple {
             *row
         }
 
-        fn facts() -> impl IntoIterator<Item = Self::Tuple> {
+        fn facts(&self) -> impl IntoIterator<Item = Self::Tuple> {
             [(1, intern("a")), (2, intern("b"))]
         }
     }
 
     /// Loads its two columns the other way around, with a fact of its own.
+    #[derive(Default)]
     struct Reordered;
 
     impl Relation for Reordered {
-        const NAME: &'static str = "Reordered";
-        const INPUT_DELIMITER: u8 = b',';
-        const ARITY: usize = 2;
         type Tuple = (i32, Symbol);
         type Loaded = (Symbol, i32);
         type Stored = Self::Tuple;
 
-        fn load(row: Self::Tuple) -> Self::Loaded {
+        fn name(&self) -> &str {
+            "Reordered"
+        }
+
+        fn arity(&self) -> usize {
+            2
+        }
+
+        fn input_delimiter(&self) -> u8 {
+            b','
+        }
+
+        fn load(&self, row: Self::Tuple) -> Self::Loaded {
             (row.1, row.0)
         }
 
-        fn restore(row: &Self::Stored) -> Self::Tuple {
+        fn restore(&self, row: &Self::Stored) -> Self::Tuple {
             *row
         }
 
-        fn facts() -> impl IntoIterator<Item = Self::Tuple> {
+        fn facts(&self) -> impl IntoIterator<Item = Self::Tuple> {
             [(3, intern("c"))]
         }
     }
@@ -437,20 +538,27 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
     struct HostOnly;
 
     impl Relation for HostOnly {
-        const NAME: &'static str = "HostOnly";
-        const ARITY: usize = 2;
         type Tuple = HostOnlySlot;
         type Loaded = Self::Tuple;
         type Stored = Self::Tuple;
 
-        fn load(row: Self::Tuple) -> Self::Loaded {
+        fn name(&self) -> &str {
+            "HostOnly"
+        }
+
+        fn arity(&self) -> usize {
+            2
+        }
+
+        fn load(&self, row: Self::Tuple) -> Self::Loaded {
             row
         }
 
-        fn restore(row: &Self::Stored) -> Self::Tuple {
+        fn restore(&self, row: &Self::Stored) -> Self::Tuple {
             row.clone()
         }
     }
@@ -464,7 +572,7 @@ mod tests {
         drive: impl FnOnce(&mut Loader<R, Ts, Diff>) + Send + Sync + 'static,
     ) -> Vec<(R::Loaded, Diff)>
     where
-        R: Relation + 'static,
+        R: Relation + Default + 'static,
         R::Loaded: Send,
     {
         timely::execute_directly(move |worker| {
@@ -483,7 +591,7 @@ mod tests {
                 probe
             });
             let mut loader =
-                Loader::<R, Ts, Diff>::new(session, peers, index, uses_ord).expect("valid worker");
+                Loader::new(R::default(), session, peers, index, uses_ord).expect("valid worker");
             drive(&mut loader);
             loader.advance_to(1);
             loader.flush();
@@ -496,7 +604,7 @@ mod tests {
     }
 
     /// The relation, origin, and underlying error of a `Load` error.
-    fn load_parts(error: RuntimeError) -> (&'static str, Origin, RuntimeError) {
+    fn load_parts(error: RuntimeError) -> (String, Origin, RuntimeError) {
         match error {
             RuntimeError::Load {
                 relation,
@@ -574,7 +682,10 @@ mod tests {
         let got = deliveries::<Mixed>(1, 0, false, move |loader| {
             let error = loader.load_file(&path, 1).expect_err("maybe is not a bool");
             let (relation, origin, source) = load_parts(error);
-            assert_eq!((relation, origin), ("Mixed", Origin::File(path.clone())));
+            assert_eq!(
+                (relation.as_str(), origin),
+                ("Mixed", Origin::File(path.clone()))
+            );
             assert!(matches!(
                 source,
                 RuntimeError::Malformed {
@@ -614,7 +725,10 @@ mod tests {
         let updates = deliveries::<Numbers>(1, 0, false, move |loader| {
             let error = loader.load_file(&path, 1).expect_err("missing file");
             let (relation, origin, source) = load_parts(error);
-            assert_eq!((relation, origin), ("Numbers", Origin::File(path.clone())));
+            assert_eq!(
+                (relation.as_str(), origin),
+                ("Numbers", Origin::File(path.clone()))
+            );
             assert!(matches!(source, RuntimeError::CannotOpen(_)));
         });
         assert!(updates.is_empty());
@@ -625,13 +739,13 @@ mod tests {
     #[case(Numbers::<0xA9>, 0xA9)]
     #[case(Numbers::<0xFF>, 0xFF)]
     fn invalid_delimiters_are_rejected_before_opening_a_file<R: Relation<Tuple = (i32,)>>(
-        #[case] _relation: R,
+        #[case] relation: R,
         #[case] delimiter: u8,
     ) {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("missing.csv");
         let mut loader =
-            Loader::<R, Ts, Diff>::new(InputSession::new(), 1, 0, false).expect("loader");
+            Loader::<R, Ts, Diff>::new(relation, InputSession::new(), 1, 0, false).expect("loader");
         let error = loader.load_file(&path, 1).expect_err("invalid delimiter");
         assert!(matches!(
             load_parts(error).2,
@@ -756,7 +870,8 @@ mod tests {
         #[case] index: usize,
         #[case] uses_ord: bool,
     ) {
-        let result = Loader::<Mixed, Ts, Diff>::new(InputSession::new(), peers, index, uses_ord);
+        let result =
+            Loader::<Mixed, Ts, Diff>::new(Mixed, InputSession::new(), peers, index, uses_ord);
         assert!(matches!(result,
             Err(RuntimeError::InvalidWorker { peers: actual_peers, index: actual_index })
                 if actual_peers == peers && actual_index == index
@@ -807,7 +922,7 @@ mod tests {
                 .load_put("x,z,true,2.5", 0, 1)
                 .expect_err("x is not i32");
             let (relation, origin, source) = load_parts(err);
-            assert_eq!((relation, origin), ("Mixed", Origin::Put));
+            assert_eq!((relation.as_str(), origin), ("Mixed", Origin::Put));
             assert!(
                 matches!(
                     source,
@@ -838,7 +953,7 @@ mod tests {
     #[case(1)]
     fn text_puts_validate_delimiters_before_selecting_the_owner(#[case] index: usize) {
         let mut loader =
-            Loader::<Flagged<0xA9>, Ts, Diff>::new(InputSession::new(), 2, index, false)
+            Loader::<Flagged<0xA9>, Ts, Diff>::new(Flagged, InputSession::new(), 2, index, false)
                 .expect("loader");
         let error = loader.load_put("", 0, 1).expect_err("invalid delimiter");
         assert!(matches!(
@@ -927,7 +1042,7 @@ mod tests {
                 probe
             });
             let mut loader =
-                Loader::<Numbers, Ts, Diff>::new(session, 1, 0, false).expect("loader");
+                Loader::<Numbers, Ts, Diff>::new(Numbers, session, 1, 0, false).expect("loader");
             loader.load_rows(&[(7,)], 3).expect("rows");
             loader.close();
             worker.step_while(|| !probe.done());
@@ -949,7 +1064,7 @@ mod tests {
                 probe
             });
             let mut loader =
-                Loader::<Numbers, Ts, Diff>::new(session, 1, 0, false).expect("loader");
+                Loader::<Numbers, Ts, Diff>::new(Numbers, session, 1, 0, false).expect("loader");
             loader.load_rows(&[(7,)], 1).expect("initial rows");
             loader.advance_to(1);
             loader.flush();
@@ -971,8 +1086,8 @@ mod tests {
 
     #[test]
     fn close_is_idempotent() {
-        let mut loader =
-            Loader::<Mixed, Ts, Diff>::new(InputSession::new(), 1, 0, false).expect("valid worker");
+        let mut loader = Loader::<Mixed, Ts, Diff>::new(Mixed, InputSession::new(), 1, 0, false)
+            .expect("valid worker");
         loader.close();
         loader.close();
     }
@@ -985,8 +1100,9 @@ mod tests {
         #[case] index: usize,
         #[case] uses_ord: bool,
     ) {
-        let mut loader = Loader::<Mixed, Ts, Diff>::new(InputSession::new(), 2, index, uses_ord)
-            .expect("valid worker");
+        let mut loader =
+            Loader::<Mixed, Ts, Diff>::new(Mixed, InputSession::new(), 2, index, uses_ord)
+                .expect("valid worker");
         loader.close();
         loader.inline_facts(1);
     }

@@ -130,18 +130,22 @@ impl SqliteWriter {
 #[derive(Debug)]
 pub struct TableWriter<'a> {
     statement: Statement<'a>,
+    /// The relation's name, which a refused weight reports.
+    relation: &'a str,
     /// The buffer each row's [`SqliteEncoder`] builds text in.
     text: String,
 }
 
 impl<'a> TableWriter<'a> {
-    /// Prepares the relation's table in `layout`, replacing it on `reset`.
+    /// Prepares the table of the relation named `relation` in `layout`,
+    /// replacing it on `reset`.
     ///
     /// # Errors
     ///
     /// If the plain layout is asked to store a symbol column: it has no
     /// symbol table to resolve the ids through.
     pub(in crate::io::output) fn new<R: Relation, const INCREMENTAL: bool>(
+        relation: &'a str,
         transaction: &'a Transaction<'_>,
         names: &[&str],
         reset: bool,
@@ -154,8 +158,7 @@ impl<'a> TableWriter<'a> {
         let mut columns = columns::<R::Tuple>(names)?;
         if !dictionary_layout && columns.iter().any(|(_, column)| *column == Column::Symbol) {
             return Err(RuntimeError::SqliteSchema(format!(
-                "relation `{}` has interned string columns, which only the dictionary layout stores",
-                R::NAME
+                "relation `{relation}` has interned string columns, which only the dictionary layout stores"
             )));
         }
         if INCREMENTAL {
@@ -179,14 +182,14 @@ impl<'a> TableWriter<'a> {
             })
             .collect();
         let table_name = if dictionary_layout {
-            format!("_{}", R::NAME)
+            format!("_{relation}")
         } else {
-            R::NAME.to_owned()
+            relation.to_owned()
         };
         let table = sqlite_identifier(&table_name);
         if reset {
             if dictionary_layout {
-                drop_object(transaction, R::NAME)?;
+                drop_object(transaction, relation)?;
             }
             drop_object(transaction, &table_name)?;
             let definitions = columns
@@ -208,7 +211,7 @@ impl<'a> TableWriter<'a> {
                 .join(", ");
             transaction.execute(&format!("CREATE TABLE {table} ({definitions})"), [])?;
             if dictionary_layout {
-                transaction.execute(&view_sql(R::NAME, &table, &columns, &stored), [])?;
+                transaction.execute(&view_sql(relation, &table, &columns, &stored), [])?;
             }
         }
         let names = stored
@@ -222,6 +225,7 @@ impl<'a> TableWriter<'a> {
         ))?;
         Ok(Self {
             statement,
+            relation,
             text: String::new(),
         })
     }
@@ -332,7 +336,7 @@ where
     fn write_row(&mut self, (row, time, diff): (R::Tuple, T, i32)) -> Result<(), RuntimeError> {
         if INCREMENTAL && !matches!(diff, -1 | 1) {
             return Err(RuntimeError::SqliteWeight {
-                relation: R::NAME,
+                relation: self.relation.to_owned(),
                 diff,
             });
         }
@@ -415,19 +419,31 @@ mod tests {
 
     struct Rows;
     impl Relation for Rows {
-        const NAME: &'static str = "Rows";
-        const ARITY: usize = 1;
-        const ORDERED: bool = true;
-        const LIMIT: Option<usize> = Some(1);
         type Tuple = (i32,);
         type Loaded = Self::Tuple;
         type Stored = Self::Tuple;
 
-        fn load(row: Self::Tuple) -> Self::Loaded {
+        fn name(&self) -> &str {
+            "Rows"
+        }
+
+        fn arity(&self) -> usize {
+            1
+        }
+
+        fn is_ordered(&self) -> bool {
+            true
+        }
+
+        fn limit(&self) -> Option<usize> {
+            Some(1)
+        }
+
+        fn load(&self, row: Self::Tuple) -> Self::Loaded {
             row
         }
 
-        fn restore(row: &Self::Stored) -> Self::Tuple {
+        fn restore(&self, row: &Self::Stored) -> Self::Tuple {
             *row
         }
     }
@@ -436,7 +452,7 @@ mod tests {
     fn incremental_history_preserves_all_changes_and_resets_on_a_new_run() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rows.sqlite");
-        let emitter = Emitter::<Rows, u32>::new();
+        let emitter = Emitter::<Rows, u32>::new(Rows);
         let worker = emitter.worker();
         let mut outputs = SqliteWriter::default();
         for (time, diff) in [(0, 1), (1, -1)] {
@@ -490,7 +506,7 @@ mod tests {
     fn batch_output_limits_rows_and_loader_reads_only_once_across_workers() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rows.sqlite");
-        let emitter = Emitter::<Rows, ()>::new();
+        let emitter = Emitter::<Rows, ()>::new(Rows);
         let worker = emitter.worker();
         worker.record(&(8,), &(), 1);
         worker.record(&(7,), &(), 1);
@@ -517,7 +533,8 @@ mod tests {
                         .probe();
                     probe
                 });
-                let mut loader = Loader::<Rows, u32, i32>::new(session, 3, index, false).unwrap();
+                let mut loader =
+                    Loader::<Rows, u32, i32>::new(Rows, session, 3, index, false).unwrap();
                 loader.load_sqlite(&path, &["value"], -1).unwrap();
                 loader.close();
                 worker.step_while(|| !probe.done());
@@ -540,7 +557,7 @@ mod tests {
         let path = dir.path().join("rows.sqlite");
         let connection = Connection::open(&path).unwrap();
         connection.execute_batch("CREATE TABLE Rows(value INTEGER); INSERT INTO Rows VALUES (99); CREATE TABLE Untouched(value INTEGER); INSERT INTO Untouched VALUES (42);").unwrap();
-        let emitter = Emitter::<Rows, u32>::new();
+        let emitter = Emitter::<Rows, u32>::new(Rows);
         let worker = emitter.worker();
         worker.record(&(7,), &0, 1);
         worker.publish();
@@ -554,7 +571,7 @@ mod tests {
                         emitter.emit_sqlite::<true>(tx, &["value"], reset, SqliteLayout::Plain)
                     } else {
                         Err(Error::SqliteWeight {
-                            relation: "Other",
+                            relation: "Other".to_owned(),
                             diff: 2,
                         })
                     }
@@ -565,11 +582,8 @@ mod tests {
             panic!("database path context");
         };
         assert!(matches!(
-            *source,
-            Error::SqliteWeight {
-                relation: "Other",
-                diff: 2
-            }
+            &*source,
+            Error::SqliteWeight { relation, diff: 2 } if relation == "Other"
         ));
         assert_eq!(
             connection
@@ -596,17 +610,23 @@ mod tests {
     fn encoding_failure_restores_the_previous_table() {
         struct Unsigned;
         impl Relation for Unsigned {
-            const NAME: &'static str = "Unsigned";
-            const ARITY: usize = 1;
             type Tuple = (u64,);
             type Loaded = Self::Tuple;
             type Stored = Self::Tuple;
 
-            fn load(row: Self::Tuple) -> Self::Loaded {
+            fn name(&self) -> &str {
+                "Unsigned"
+            }
+
+            fn arity(&self) -> usize {
+                1
+            }
+
+            fn load(&self, row: Self::Tuple) -> Self::Loaded {
                 row
             }
 
-            fn restore(row: &Self::Stored) -> Self::Tuple {
+            fn restore(&self, row: &Self::Stored) -> Self::Tuple {
                 *row
             }
         }
@@ -616,7 +636,7 @@ mod tests {
         connection
             .execute_batch("CREATE TABLE Unsigned(value INTEGER); INSERT INTO Unsigned VALUES (99)")
             .unwrap();
-        let emitter = Emitter::<Unsigned, ()>::new();
+        let emitter = Emitter::<Unsigned, ()>::new(Unsigned);
         let worker = emitter.worker();
         worker.record(&(1,), &(), 1);
         worker.record(&(u64::MAX,), &(), 1);
@@ -655,7 +675,7 @@ mod tests {
     fn non_set_weights_are_rejected(#[case] diff: i32) {
         let mut connection = Connection::open_in_memory().unwrap();
         let tx = connection.transaction().unwrap();
-        let emitter = Emitter::<Rows, u32>::new();
+        let emitter = Emitter::<Rows, u32>::new(Rows);
         let worker = emitter.worker();
         worker.record(&(7,), &0, diff);
         worker.publish();
@@ -663,7 +683,7 @@ mod tests {
             .emit_sqlite::<true>(&tx, &["value"], true, SqliteLayout::Plain)
             .unwrap_err();
         assert!(
-            matches!(error, Error::SqliteWeight { relation: "Rows", diff: actual } if actual == diff)
+            matches!(&error, Error::SqliteWeight { relation, diff: actual } if relation == "Rows" && *actual == diff)
         );
     }
 
@@ -709,23 +729,29 @@ mod tests {
     fn dictionary_layout_stores_ids_and_presents_text_through_a_view() {
         struct Named;
         impl Relation for Named {
-            const NAME: &'static str = "Named";
-            const ARITY: usize = 2;
             type Tuple = (Symbol, i32);
             type Loaded = Self::Tuple;
             type Stored = Self::Tuple;
 
-            fn load(row: Self::Tuple) -> Self::Loaded {
+            fn name(&self) -> &str {
+                "Named"
+            }
+
+            fn arity(&self) -> usize {
+                2
+            }
+
+            fn load(&self, row: Self::Tuple) -> Self::Loaded {
                 row
             }
 
-            fn restore(row: &Self::Stored) -> Self::Tuple {
+            fn restore(&self, row: &Self::Stored) -> Self::Tuple {
                 *row
             }
         }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("named.sqlite");
-        let emitter = Emitter::<Named, u32>::new();
+        let emitter = Emitter::<Named, u32>::new(Named);
         let worker = emitter.worker();
         let mut outputs = SqliteWriter::default();
         let texts = ["dict-one", "dict-two"];
@@ -874,23 +900,29 @@ mod tests {
     fn the_plain_layout_refuses_a_symbol_column() {
         struct Named;
         impl Relation for Named {
-            const NAME: &'static str = "Named";
-            const ARITY: usize = 1;
             type Tuple = (Symbol,);
             type Loaded = Self::Tuple;
             type Stored = Self::Tuple;
 
-            fn load(row: Self::Tuple) -> Self::Loaded {
+            fn name(&self) -> &str {
+                "Named"
+            }
+
+            fn arity(&self) -> usize {
+                1
+            }
+
+            fn load(&self, row: Self::Tuple) -> Self::Loaded {
                 row
             }
 
-            fn restore(row: &Self::Stored) -> Self::Tuple {
+            fn restore(&self, row: &Self::Stored) -> Self::Tuple {
                 *row
             }
         }
         let mut connection = Connection::open_in_memory().unwrap();
         let tx = connection.transaction().unwrap();
-        let error = Emitter::<Named, ()>::new()
+        let error = Emitter::<Named, ()>::new(Named)
             .emit_sqlite::<false>(&tx, &["name"], true, SqliteLayout::Plain)
             .unwrap_err();
         assert!(
@@ -907,23 +939,29 @@ mod tests {
     fn a_relation_rewritten_in_the_other_layout_replaces_its_object() {
         struct Count;
         impl Relation for Count {
-            const NAME: &'static str = "Count";
-            const ARITY: usize = 1;
             type Tuple = (i32,);
             type Loaded = Self::Tuple;
             type Stored = Self::Tuple;
 
-            fn load(row: Self::Tuple) -> Self::Loaded {
+            fn name(&self) -> &str {
+                "Count"
+            }
+
+            fn arity(&self) -> usize {
+                1
+            }
+
+            fn load(&self, row: Self::Tuple) -> Self::Loaded {
                 row
             }
 
-            fn restore(row: &Self::Stored) -> Self::Tuple {
+            fn restore(&self, row: &Self::Stored) -> Self::Tuple {
                 *row
             }
         }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("count.sqlite");
-        let emitter = Emitter::<Count, ()>::new();
+        let emitter = Emitter::<Count, ()>::new(Count);
         let kinds = |connection: &Connection| -> Vec<(String, String)> {
             connection
                 .prepare("SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view') ORDER BY name")
@@ -975,21 +1013,27 @@ mod tests {
     fn nullary_output_records_presence_and_retraction() {
         struct Flag;
         impl Relation for Flag {
-            const NAME: &'static str = "Flag";
-            const ARITY: usize = 0;
             type Tuple = ();
             type Loaded = Self::Tuple;
             type Stored = Self::Tuple;
 
-            fn load(row: Self::Tuple) -> Self::Loaded {
+            fn name(&self) -> &str {
+                "Flag"
+            }
+
+            fn arity(&self) -> usize {
+                0
+            }
+
+            fn load(&self, row: Self::Tuple) -> Self::Loaded {
                 row
             }
 
-            fn restore(row: &Self::Stored) -> Self::Tuple {
+            fn restore(&self, row: &Self::Stored) -> Self::Tuple {
                 *row
             }
         }
-        let emitter = Emitter::<Flag, u32>::new();
+        let emitter = Emitter::<Flag, u32>::new(Flag);
         let worker = emitter.worker();
         worker.record(&(), &0, 1);
         worker.record(&(), &1, -1);
