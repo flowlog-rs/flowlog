@@ -54,7 +54,7 @@ impl Compiler {
     }
 }
 
-/// Reports what the workers stopped on, each distinct message once, and
+/// Reports what failed the run, each distinct message once, and
 /// exits with status 1 on any, before output is written.
 fn exit_on_worker_error() -> TokenStream {
     quote! {

@@ -26,7 +26,7 @@ use std::sync::MutexGuard;
 // Failure
 // =============================================================================
 
-/// What this process's workers have stopped on, each message once: a
+/// What failed this process's run, each message once: a
 /// batch worker's startup load that failed or any worker's loop that
 /// reached its recursion limit, recorded by the worker it happened on,
 /// or a shell worker's load or update that failed or a worker that
