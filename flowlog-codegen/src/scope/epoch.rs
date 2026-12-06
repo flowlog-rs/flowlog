@@ -15,6 +15,7 @@ use quote::quote;
 
 use crate::Codegen;
 use crate::CodegenError;
+use crate::ident::ScopeReaders;
 use crate::io::input::Input;
 use crate::tuple_tokens;
 use crate::ty::time::OuterTime;
@@ -88,13 +89,28 @@ impl Codegen {
         // binding already entered without scanning it.
         let mut bindings: Vec<Ident> = Vec::new();
         let mut entered: HashSet<Ident> = HashSet::new();
+        let steps = strata.iter().flat_map(|stratum| {
+            let recursive = if stratum.non_static_relation_bindings().is_empty() {
+                &[][..]
+            } else {
+                stratum.recursive_transformations()
+            };
+            stratum
+                .non_recursive_non_static_transformations()
+                .iter()
+                .chain(recursive)
+        });
+        let readers = ScopeReaders::from_steps(steps);
         let entering = strata
             .iter()
             .flat_map(StratumPlanner::non_static_enter_collections);
         for collection in entering {
-            let binding = self.find_entering_ident(collection.fingerprint());
-            if entered.insert(binding.clone()) {
-                bindings.push(binding);
+            let (rows, arrangement) = self.entering_sources(collection.fingerprint(), &readers);
+            let sources = rows.into_iter().chain(arrangement.cloned());
+            for binding in sources {
+                if entered.insert(binding.clone()) {
+                    bindings.push(binding);
+                }
             }
         }
         // The entered bindings are what the scope takes in from outside, so

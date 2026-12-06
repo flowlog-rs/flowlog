@@ -155,6 +155,45 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_output_alias_shares_the_producer_without_an_extra_operator() {
+        let mut graph = PlanGraph::new(/* incremental */ false);
+        graph.map_join_operator("source".into(), vec![], "arranged".into(), 1);
+        graph.alias_output("rows".into(), "arranged").unwrap();
+        graph.map_join_operator("consumer".into(), vec!["rows".into()], "out".into(), 2);
+        assert_eq!(graph.nodes().len(), 2);
+        assert_eq!(graph.nodes()[1].parents, [0]);
+        assert_eq!(graph.nodes()[1].operators, [crate::Addr(vec![1])]);
+    }
+
+    #[test]
+    fn leaving_a_scope_restores_an_aliased_outer_output() {
+        let mut graph = PlanGraph::new(/* incremental */ false);
+        graph.map_join_operator("outer".into(), vec![], "rows".into(), 1);
+        graph.enter_scope();
+        graph.enter_operator("rows".into(), "rows".into());
+        graph.map_join_operator("inner".into(), vec!["rows".into()], "arranged".into(), 2);
+        graph.alias_output("rows".into(), "arranged").unwrap();
+        graph.map_join_operator("inside".into(), vec!["rows".into()], "inside".into(), 3);
+        graph.leave_scope().unwrap();
+        graph.map_join_operator("outside".into(), vec!["rows".into()], "outside".into(), 4);
+        assert_eq!(graph.nodes()[3].parents, [2]);
+        assert_eq!(graph.nodes()[4].parents, [0]);
+    }
+
+    #[test]
+    fn aliasing_an_unrecorded_output_is_an_internal_error() {
+        let mut graph = PlanGraph::new(/* incremental */ false);
+        let Err(ProfilerError::Internal(error)) = graph.alias_output("rows".into(), "missing")
+        else {
+            panic!("an unrecorded output must be an internal error");
+        };
+        assert_eq!(
+            error.to_string(),
+            "internal compiler error at stage `profiler`: cannot alias unrecorded output \"missing\"",
+        );
+    }
+
     /// A recorded graph serializes and deserializes back to the same nodes.
     #[test]
     fn to_json_string_round_trips_through_serde() {

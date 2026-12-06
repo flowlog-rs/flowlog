@@ -24,12 +24,38 @@
 //! [`Relation::raw_name`]: flowlog_parser::Relation::raw_name
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 
 use flowlog_parser::Atom;
+use flowlog_planner::planner::Transformation;
 use proc_macro2::Ident;
 use quote::format_ident;
 
 use crate::Codegen;
+
+/// The representations read by transformations within a nested scope.
+pub(super) struct ScopeReaders {
+    rows: HashSet<u64>,
+    arrangements: HashSet<u64>,
+}
+
+impl ScopeReaders {
+    pub(super) fn from_steps<'a>(steps: impl IntoIterator<Item = &'a Transformation>) -> Self {
+        let mut readers = Self {
+            rows: HashSet::new(),
+            arrangements: HashSet::new(),
+        };
+        for step in steps {
+            let inputs = if step.is_map() {
+                &mut readers.rows
+            } else {
+                &mut readers.arrangements
+            };
+            inputs.extend(step.input_fingerprints());
+        }
+        readers
+    }
+}
 
 // =============================================================================
 // Naming scheme
@@ -129,22 +155,19 @@ impl Codegen {
             .unwrap_or_else(|| intermediate_ident(fp))
     }
 
-    /// Returns the ident that collection `fp` enters a nested scope as, a
-    /// loop or an incremental engine's `Epoch` scope: its arrangement when
-    /// the outer cache holds one, so the scope never rebuilds it, and its
-    /// rows otherwise.
-    ///
-    /// One ident serves every reader in the scope, because a collection
-    /// read from outside its scope has one binding they read. A relation
-    /// has only rows: its binding's output is its collapse, never keyed.
-    /// A keyed collection has rows too, but only maps read them, and a map
-    /// is in the scope of what it reads.
-    #[must_use]
-    pub(super) fn find_entering_ident(&self, fp: u64) -> Ident {
-        self.outer_fp_to_arrangement
-            .get(&fp)
-            .cloned()
-            .unwrap_or_else(|| self.find_global_ident(fp))
+    /// Returns the row and arrangement bindings read in the nested scope.
+    /// A collection without an arrangement enters as rows, including binding
+    /// seeds and contributors that transformations do not read.
+    pub(super) fn entering_sources(
+        &self,
+        fp: u64,
+        readers: &ScopeReaders,
+    ) -> (Option<Ident>, Option<&Ident>) {
+        let available = self.outer_fp_to_arrangement.get(&fp);
+        let rows =
+            (available.is_none() || readers.rows.contains(&fp)).then(|| self.find_global_ident(fp));
+        let arrangement = available.filter(|_| readers.arrangements.contains(&fp));
+        (rows, arrangement)
     }
 }
 
@@ -190,6 +213,27 @@ mod tests {
     use syn::parse2;
 
     use super::*;
+
+    #[test]
+    fn mixed_readers_enter_both_the_rows_and_the_arrangement() {
+        let mut codegen = crate::test_harness::codegen(".decl R(a:int32)\n.input R\n.output R\n");
+        let fingerprint = 42;
+        let collection = intermediate_ident(fingerprint);
+        let arrangement = arrangement_ident(&collection);
+        codegen
+            .outer_fp_to_arrangement
+            .insert(fingerprint, arrangement.clone());
+        let readers = ScopeReaders {
+            rows: HashSet::from([fingerprint]),
+            arrangements: HashSet::from([fingerprint]),
+        };
+
+        assert_eq!(
+            codegen.entering_sources(fingerprint, &readers),
+            (Some(collection), Some(&arrangement)),
+        );
+    }
+
     use crate::test_harness::codegen;
 
     /// Keyword-named relations get ordinary, valid bindings: the `rel_<N>`

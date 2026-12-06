@@ -27,6 +27,7 @@ use quote::quote;
 
 use crate::Codegen;
 use crate::CodegenError;
+use crate::ident::ScopeReaders;
 use crate::ident::find_local_ident;
 use crate::ty::data::internal_kv_tokens;
 use crate::ty::diff::weight_tokens;
@@ -42,7 +43,7 @@ use crate::ty::time::LoopTime;
 struct Recursion {
     /// The weight every relation binding shares, which picks the loop's time.
     mutability: Mutability,
-    /// `in_X` for each relation or arrangement `X` that enters the loop.
+    /// `in_X` for each collection that enters the loop as rows.
     entered: HashMap<u64, Ident>,
     /// The arrangement cache inside the loop: each entering arrangement as
     /// it entered, then what the bodies arrange.
@@ -157,8 +158,8 @@ impl Codegen {
             plan_graph.enter_scope();
         });
 
-        // Phase 1: enter. An arranged input enters as the arrangement the
-        // prelude left in the outer cache, so the loop never rebuilds it.
+        // Phase 1: enter. The loop can reuse the prelude's arrangement
+        // even when a map inside also reads the same collection's rows.
         let enter_stmts = self.gen_enter(stratum, &mut recursion, plan_graph);
 
         // Phase 2: feedback variables, after the entered bindings so that a
@@ -227,32 +228,31 @@ impl Codegen {
         })
     }
 
-    /// Returns `let in_X = X.enter(inner);` for each collection entering
-    /// the loop of `stratum`, binding it in `recursion`, and binding an
-    /// entering arrangement in the loop's arrangement cache as well.
+    /// Enters the row and arrangement bindings read inside the loop.
     fn gen_enter(
         &self,
         stratum: &StratumPlanner,
         recursion: &mut Recursion,
         plan_graph: &mut Option<PlanGraph>,
     ) -> Vec<TokenStream> {
+        let readers = ScopeReaders::from_steps(stratum.recursive_transformations());
         let mut stmts = Vec::new();
         for collection in stratum.recursion_enter_collections() {
             let fp = collection.fingerprint();
-            let source = self.find_entering_ident(fp);
-            let entered = format_ident!("in_{}", source);
-            // Clone before entering: an outer-scope arrangement shared
-            // across strata through the program-wide cache may be entered
-            // by several recursive blocks. TraceAgent is Rc-backed, so the
-            // clone is cheap.
-            stmts.push(quote! { let #entered = #source.clone().enter(inner); });
-            with_plan_graph(plan_graph, |plan_graph| {
-                plan_graph.enter_operator(source.to_string(), entered.to_string());
-            });
-            if self.outer_fp_to_arrangement.contains_key(&fp) {
-                recursion.arranged.insert(fp, entered.clone());
+            let (rows, arrangement) = self.entering_sources(fp, &readers);
+            for (source, bindings) in [
+                (rows.as_ref(), &mut recursion.entered),
+                (arrangement, &mut recursion.arranged),
+            ] {
+                if let Some(source) = source {
+                    let entered = format_ident!("in_{source}");
+                    stmts.push(quote! { let #entered = #source.clone().enter(inner); });
+                    with_plan_graph(plan_graph, |plan_graph| {
+                        plan_graph.enter_operator(source.to_string(), entered.to_string());
+                    });
+                    bindings.insert(fp, entered);
+                }
             }
-            recursion.entered.insert(fp, entered);
         }
         stmts
     }
