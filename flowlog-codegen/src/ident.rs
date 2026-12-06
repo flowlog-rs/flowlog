@@ -27,6 +27,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 
 use flowlog_parser::Atom;
+use flowlog_planner::planner::Operation;
 use flowlog_planner::planner::Transformation;
 use proc_macro2::Ident;
 use quote::format_ident;
@@ -41,17 +42,26 @@ pub(super) struct ScopeReaders {
 
 impl ScopeReaders {
     pub(super) fn from_steps<'a>(steps: impl IntoIterator<Item = &'a Transformation>) -> Self {
+        let inputs = steps.into_iter().flat_map(|step| {
+            step.input_fingerprints()
+                .into_iter()
+                .map(move |fp| (step.operation(), fp))
+        });
+        Self::from_inputs(inputs)
+    }
+
+    pub(super) fn from_inputs(inputs: impl IntoIterator<Item = (Operation, u64)>) -> Self {
         let mut readers = Self {
             rows: HashSet::new(),
             arrangements: HashSet::new(),
         };
-        for step in steps {
-            let inputs = if step.is_map() {
+        for (operation, fp) in inputs {
+            let readers_for_representation = if operation.is_map() {
                 &mut readers.rows
             } else {
                 &mut readers.arrangements
             };
-            inputs.extend(step.input_fingerprints());
+            readers_for_representation.insert(fp);
         }
         readers
     }
@@ -213,27 +223,6 @@ mod tests {
     use syn::parse2;
 
     use super::*;
-
-    #[test]
-    fn mixed_readers_enter_both_the_rows_and_the_arrangement() {
-        let mut codegen = crate::test_harness::codegen(".decl R(a:int32)\n.input R\n.output R\n");
-        let fingerprint = 42;
-        let collection = intermediate_ident(fingerprint);
-        let arrangement = arrangement_ident(&collection);
-        codegen
-            .outer_fp_to_arrangement
-            .insert(fingerprint, arrangement.clone());
-        let readers = ScopeReaders {
-            rows: HashSet::from([fingerprint]),
-            arrangements: HashSet::from([fingerprint]),
-        };
-
-        assert_eq!(
-            codegen.entering_sources(fingerprint, &readers),
-            (Some(collection), Some(&arrangement)),
-        );
-    }
-
     use crate::test_harness::codegen;
 
     /// Keyword-named relations get ordinary, valid bindings: the `rel_<N>`

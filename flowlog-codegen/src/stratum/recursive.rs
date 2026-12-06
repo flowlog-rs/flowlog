@@ -236,10 +236,25 @@ impl Codegen {
         plan_graph: &mut Option<PlanGraph>,
     ) -> Vec<TokenStream> {
         let readers = ScopeReaders::from_steps(stratum.recursive_transformations());
+        let fingerprints = stratum
+            .recursion_enter_collections()
+            .iter()
+            .map(|collection| collection.fingerprint());
+        self.gen_enter_bindings(fingerprints, &readers, recursion, plan_graph)
+    }
+
+    /// Enters the representations selected for this scope and records their
+    /// local bindings in the corresponding caches.
+    fn gen_enter_bindings(
+        &self,
+        fingerprints: impl IntoIterator<Item = u64>,
+        readers: &ScopeReaders,
+        recursion: &mut Recursion,
+        plan_graph: &mut Option<PlanGraph>,
+    ) -> Vec<TokenStream> {
         let mut stmts = Vec::new();
-        for collection in stratum.recursion_enter_collections() {
-            let fp = collection.fingerprint();
-            let (rows, arrangement) = self.entering_sources(fp, &readers);
+        for fp in fingerprints {
+            let (rows, arrangement) = self.entering_sources(fp, readers);
             for (source, bindings) in [
                 (rows.as_ref(), &mut recursion.entered),
                 (arrangement, &mut recursion.arranged),
@@ -526,8 +541,10 @@ impl Codegen {
 mod tests {
     use flowlog_common::compute_fp;
     use flowlog_parser::DataType;
+    use flowlog_planner::planner::Operation;
     use flowlog_planner::planner::ProgramPlanner;
     use proc_macro2::Span;
+    use rstest::rstest;
 
     use super::*;
     use crate::test_harness::codegen;
@@ -616,6 +633,68 @@ mod tests {
                 compute_fp("r")
             )),
             "{error}"
+        );
+    }
+
+    /// Explicit consumers exercise scope entry without relying on the
+    /// optimizer to choose a layout mismatch for a Datalog rule.
+    // Cases: row read, arrangement read, bindings, row cache, arrangement cache.
+    #[rstest]
+    #[case::arrangement_only(
+        false,
+        true,
+        quote! { let in_source_arr = source_arr.clone().enter(inner); },
+        None,
+        Some("in_source_arr"),
+    )]
+    #[case::both_representations(
+        true,
+        true,
+        quote! {
+            let in_source = source.clone().enter(inner);
+            let in_source_arr = source_arr.clone().enter(inner);
+        },
+        Some("in_source"),
+        Some("in_source_arr"),
+    )]
+    #[case::unused_cached_arrangement(
+        true,
+        false,
+        quote! { let in_source = source.clone().enter(inner); },
+        Some("in_source"),
+        None,
+    )]
+    fn recursive_entry_binds_only_the_representations_read(
+        #[case] reads_rows: bool,
+        #[case] reads_arrangement: bool,
+        #[case] expected: TokenStream,
+        #[case] entered: Option<&str>,
+        #[case] arranged: Option<&str>,
+    ) {
+        let mut codegen = codegen(SELF_RECURSIVE);
+        let fp = compute_fp("source");
+        codegen.global_fp_to_ident.insert(fp, ident("source"));
+        codegen
+            .outer_fp_to_arrangement
+            .insert(fp, ident("source_arr"));
+        let row_input = reads_rows.then_some((Operation::KvToRow, fp));
+        let arrangement_input = reads_arrangement.then_some((Operation::JoinToRow, fp));
+        let readers = ScopeReaders::from_inputs(row_input.into_iter().chain(arrangement_input));
+
+        let mut recursion = Recursion::new(Mutability::Static);
+        let generated: TokenStream = codegen
+            .gen_enter_bindings([fp], &readers, &mut recursion, &mut None)
+            .into_iter()
+            .collect();
+
+        assert_eq!(generated.to_string(), expected.to_string());
+        assert_eq!(
+            recursion.entered,
+            entered.map(|name| (fp, ident(name))).into_iter().collect()
+        );
+        assert_eq!(
+            recursion.arranged,
+            arranged.map(|name| (fp, ident(name))).into_iter().collect()
         );
     }
 
