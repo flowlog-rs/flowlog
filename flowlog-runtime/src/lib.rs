@@ -22,6 +22,7 @@
 //! |--------|---------|
 //! | [`adt`] | Columns of an algebraic data type |
 //! | [`diff`] | Update weights and their arithmetic |
+//! | [`dynamic`] | Relations with columns known only when the program runs |
 //! | [`io`] | Reading relations into the engine, and the helpers around it |
 //! | [`error`] | Runtime I/O and profiling registration errors |
 //! | [`intern`] | Thread-safe string interning pool |
@@ -41,6 +42,7 @@ pub mod adt;
 mod args;
 pub mod arith;
 pub mod diff;
+pub mod dynamic;
 pub mod error;
 mod failure;
 mod init;

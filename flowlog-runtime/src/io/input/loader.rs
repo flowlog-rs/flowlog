@@ -1,8 +1,10 @@
 //! Loading input sources into a relation's dataflow session.
 //!
 //! [`Loader`] binds a [`Relation`] to its session and worker partition.
-//! Readers supply decoded rows; the loader applies weights, stops at the
-//! first error, and names the relation and origin on it.
+//! Text and host readers supply decoded rows; a SQLite row arrives
+//! undecoded, and the loader has the relation decode it. The loader applies
+//! weights, stops at the first error, and names the relation and origin on
+//! it.
 
 use std::fs::File;
 use std::path::Path;
@@ -15,8 +17,9 @@ use crate::error::Origin;
 use crate::error::RuntimeError;
 use crate::io::Relation;
 use crate::io::input::decode::Decode;
+use crate::io::input::decode::Decoder;
 #[cfg(feature = "sqlite")]
-use crate::io::input::decode::sqlite::ReadSqlite;
+use crate::io::input::decode::sqlite::SqliteRow;
 use crate::io::input::decode::text::TextRow;
 use crate::io::input::reader::Reader;
 use crate::io::input::reader::file::FileReader;
@@ -99,7 +102,7 @@ impl<R: Relation, T: Timestamp, D: Semigroup + 'static> Loader<R, T, D> {
     /// already applied are not rolled back.
     pub fn load_file(&mut self, path: &Path, diff: D) -> Result<(), RuntimeError>
     where
-        R::Tuple: for<'l> Decode<TextRow<'l>>,
+        R: for<'text> Decoder<TextRow<'text>>,
     {
         self.read_file(path, diff)
             .map_err(|source| RuntimeError::Load {
@@ -113,7 +116,7 @@ impl<R: Relation, T: Timestamp, D: Semigroup + 'static> Loader<R, T, D> {
     /// [`RuntimeError::Load`].
     fn read_file(&mut self, path: &Path, diff: D) -> Result<(), RuntimeError>
     where
-        R::Tuple: for<'l> Decode<TextRow<'l>>,
+        R: for<'text> Decoder<TextRow<'text>>,
     {
         let Some(mut share) = self.share() else {
             return Ok(());
@@ -126,17 +129,19 @@ impl<R: Relation, T: Timestamp, D: Semigroup + 'static> Loader<R, T, D> {
             relation.arity() == 0,
             relation.input_delimiter(),
             relation.input_has_header(),
+            |row| relation.decode(row),
             share.peers,
             share.index,
         )?;
         ingest(reader, |tuple| share.apply(tuple, diff.clone()))
     }
 
-    /// Loads this worker's share of named SQLite columns, applying `diff` to
-    /// every row. Input must remain unchanged during loading. Reads stop at
-    /// the first database or conversion error, as a [`RuntimeError::Load`]
-    /// naming the relation and `path`, without undoing prior updates.
-    /// Missing databases are errors and are never created.
+    /// Loads this worker's share of named SQLite columns, one per column
+    /// of the relation, applying `diff` to every row. Input must remain
+    /// unchanged during loading. Reads stop at the first database or
+    /// conversion error, as a [`RuntimeError::Load`] naming the relation
+    /// and `path`, without undoing prior updates. Missing databases are
+    /// errors and are never created.
     #[cfg(feature = "sqlite")]
     pub fn load_sqlite(
         &mut self,
@@ -145,27 +150,47 @@ impl<R: Relation, T: Timestamp, D: Semigroup + 'static> Loader<R, T, D> {
         diff: D,
     ) -> Result<(), RuntimeError>
     where
-        R::Tuple: ReadSqlite,
+        R: for<'row, 'stmt> Decoder<SqliteRow<'row, 'stmt>>,
+    {
+        self.read_sqlite(path, columns, diff)
+            .map_err(|source| RuntimeError::Load {
+                relation: self.relation.name().to_owned(),
+                origin: Origin::Database(path.to_path_buf()),
+                source: Box::new(source),
+            })
+    }
+
+    /// [`load_sqlite`](Self::load_sqlite) before its error is wrapped in
+    /// [`RuntimeError::Load`].
+    #[cfg(feature = "sqlite")]
+    fn read_sqlite(&mut self, path: &Path, columns: &[&str], diff: D) -> Result<(), RuntimeError>
+    where
+        R: for<'row, 'stmt> Decoder<SqliteRow<'row, 'stmt>>,
     {
         let uses_ord = self.uses_ord;
         let Some(mut share) = self.share() else {
             return Ok(());
         };
         let relation = share.relation;
-        sqlite::read::<R>(
+        if columns.len() != relation.arity() {
+            return Err(RuntimeError::SqliteSchema(format!(
+                "{} attribute names for {} columns",
+                columns.len(),
+                relation.arity(),
+            )));
+        }
+        sqlite::read(
             relation.name(),
             path,
             columns,
             share.peers,
             share.index,
             uses_ord,
-            |row| share.apply(row, diff.clone()),
+            |row| {
+                share.apply(relation.decode(row)?, diff.clone());
+                Ok(())
+            },
         )
-        .map_err(|source| RuntimeError::Load {
-            relation: relation.name().to_owned(),
-            origin: Origin::Database(path.to_path_buf()),
-            source: Box::new(source),
-        })
     }
 
     /// Applies one `put` on its owning worker with weight `diff`. A nullary
@@ -179,7 +204,7 @@ impl<R: Relation, T: Timestamp, D: Semigroup + 'static> Loader<R, T, D> {
     /// of [`load_file`](Self::load_file).
     pub fn load_put(&mut self, text: &str, ordinal: usize, diff: D) -> Result<(), RuntimeError>
     where
-        R::Tuple: for<'l> Decode<TextRow<'l>>,
+        R: for<'text> Decoder<TextRow<'text>>,
     {
         self.read_put(text, ordinal, diff)
             .map_err(|source| RuntimeError::Load {
@@ -193,15 +218,22 @@ impl<R: Relation, T: Timestamp, D: Semigroup + 'static> Loader<R, T, D> {
     /// [`RuntimeError::Load`].
     fn read_put(&mut self, text: &str, ordinal: usize, diff: D) -> Result<(), RuntimeError>
     where
-        R::Tuple: for<'l> Decode<TextRow<'l>>,
+        R: for<'text> Decoder<TextRow<'text>>,
     {
         let Some(mut share) = self.share() else {
             return Ok(());
         };
-        let delimiter = share.relation.input_delimiter();
+        let relation = share.relation;
+        let delimiter = relation.input_delimiter();
         validate_delimiter(delimiter)?;
-        let Some(mut reader) = PutReader::open(text, ordinal, delimiter, share.peers, share.index)
-        else {
+        let Some(mut reader) = PutReader::open(
+            text,
+            ordinal,
+            delimiter,
+            |row| relation.decode(row),
+            share.peers,
+            share.index,
+        ) else {
             return Ok(());
         };
         if let Some(tuple) = reader.next()? {
@@ -351,6 +383,10 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::dynamic;
+    use crate::dynamic::Kind;
+    use crate::dynamic::Row;
+    use crate::dynamic::Value;
     use crate::error::Position;
     use crate::intern::Symbol;
     use crate::intern::intern;
@@ -563,8 +599,8 @@ mod tests {
         }
     }
 
-    /// Inspect one loader's updates in a local dataflow. Its input
-    /// partition can model any worker without starting the other workers.
+    /// [`deliveries_of`] the default `R`: shorthand for a relation that is
+    /// a unit struct.
     fn deliveries<R>(
         peers: usize,
         index: usize,
@@ -572,7 +608,24 @@ mod tests {
         drive: impl FnOnce(&mut Loader<R, Ts, Diff>) + Send + Sync + 'static,
     ) -> Vec<(R::Loaded, Diff)>
     where
-        R: Relation + Default + 'static,
+        R: Relation + Default + Send + Sync + 'static,
+        R::Loaded: Send,
+    {
+        deliveries_of(R::default(), peers, index, uses_ord, drive)
+    }
+
+    /// Inspect the updates one loader of `relation` delivers in a local
+    /// dataflow. Its input partition can model any worker without starting
+    /// the other workers.
+    fn deliveries_of<R>(
+        relation: R,
+        peers: usize,
+        index: usize,
+        uses_ord: bool,
+        drive: impl FnOnce(&mut Loader<R, Ts, Diff>) + Send + Sync + 'static,
+    ) -> Vec<(R::Loaded, Diff)>
+    where
+        R: Relation + Send + Sync + 'static,
         R::Loaded: Send,
     {
         timely::execute_directly(move |worker| {
@@ -591,7 +644,7 @@ mod tests {
                 probe
             });
             let mut loader =
-                Loader::new(R::default(), session, peers, index, uses_ord).expect("valid worker");
+                Loader::new(relation, session, peers, index, uses_ord).expect("valid worker");
             drive(&mut loader);
             loader.advance_to(1);
             loader.flush();
@@ -696,6 +749,28 @@ mod tests {
             ));
         });
         assert_eq!(got, vec![((1, intern("a"), true, OrderedFloat(0.5)), 1)]);
+    }
+
+    /// The text entry points are bounded on the relation, not on its rows'
+    /// type, so they load a relation whose rows' type decodes nothing.
+    #[test]
+    fn a_dynamic_relation_loads_a_file_and_a_put() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("Dynamic.facts");
+        fs::write(&path, b"1\ta\n").expect("write");
+        let relation =
+            dynamic::Relation::new("Dynamic".to_owned(), vec![Kind::Int32, Kind::String]);
+        let got = deliveries_of(relation, 1, 0, /* uses_ord */ false, move |loader| {
+            loader.load_file(&path, 1).expect("file");
+            loader.load_put("2\tb", 0, 1).expect("put");
+        });
+        assert_eq!(
+            got,
+            vec![
+                (Row::from_iter([Value::Int32(1), Value::String("a")]), 1),
+                (Row::from_iter([Value::Int32(2), Value::String("b")]), 1),
+            ]
+        );
     }
 
     /// A row with cells past the relation's arity is refused, not read down
@@ -876,6 +951,32 @@ mod tests {
             Err(RuntimeError::InvalidWorker { peers: actual_peers, index: actual_index })
                 if actual_peers == peers && actual_index == index
         ));
+    }
+
+    /// The names are one per column of the relation, whatever the database
+    /// holds: the load is refused before the database is opened.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn load_sqlite_refuses_names_that_are_not_one_per_column() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("absent.sqlite");
+        let got = deliveries::<Numbers>(1, 0, /* uses_ord */ false, move |loader| {
+            let error = loader.load_sqlite(&path, &[], 1).expect_err("no names");
+            let (relation, origin, source) = load_parts(error);
+            assert_eq!(
+                (relation.as_str(), origin),
+                ("Numbers", Origin::Database(path.clone()))
+            );
+            assert!(
+                matches!(
+                    &source,
+                    RuntimeError::SqliteSchema(message)
+                        if message == "0 attribute names for 1 columns"
+                ),
+                "got: {source}"
+            );
+        });
+        assert!(got.is_empty());
     }
 
     /// A file, host rows, a put, and an inline fact all give rows as

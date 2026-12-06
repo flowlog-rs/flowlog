@@ -28,7 +28,7 @@ use crate::io::SqliteLayout;
 #[cfg(feature = "sqlite")]
 use crate::io::output::encode::sqlite::EncodeField;
 #[cfg(feature = "sqlite")]
-use crate::io::output::encode::sqlite::EncodeRow;
+use crate::io::output::encode::sqlite::SqliteTable;
 use crate::io::output::sort;
 use crate::io::output::writer::Writer;
 use crate::io::output::writer::file::FileWriter;
@@ -200,14 +200,14 @@ where
         layout: SqliteLayout,
     ) -> Result<(), RuntimeError>
     where
-        R::Tuple: EncodeRow,
+        R: SqliteTable,
         T: EncodeField,
     {
         let relation = self.relation();
-        let writer = TableWriter::new::<R, INCREMENTAL>(
+        let writer = TableWriter::new::<INCREMENTAL>(
             relation.name(),
             transaction,
-            columns,
+            relation.schema(columns)?,
             reset,
             layout,
         )?;
