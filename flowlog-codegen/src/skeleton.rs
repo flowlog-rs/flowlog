@@ -54,10 +54,11 @@ pub struct Skeleton {
     pub has_loops: bool,
     /// Once the inputs of an epoch, or of the run, are in: steps the worker
     /// until the work is done. When profiled, it flushes the profiler's
-    /// metrics periodically and writes their tables as it ends, so a run
-    /// that fails in the loop, and stops before `publish`, still leaves
-    /// its profile; a run that fails before it, loading its inputs, leaves
-    /// none. An incremental engine's work includes its static outputs,
+    /// metrics periodically and writes their tables when the loop completes,
+    /// even after a recorded failure such as a recursion limit or a batch
+    /// input-load error. An incremental startup-load failure stops before
+    /// the loop; a panic during a step bypasses the final write as well.
+    /// An incremental engine's work includes its static outputs,
     /// which complete only once every static input is closed: the frontend
     /// closes them before its first step loop.
     pub step_loop: TokenStream,
