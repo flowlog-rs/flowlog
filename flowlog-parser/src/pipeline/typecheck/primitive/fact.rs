@@ -7,8 +7,8 @@ use crate::ParseError;
 use crate::error::grammar_bug;
 use crate::pipeline::typecheck::env::PrimitiveEnv;
 
-/// Validate each declared fact tuple's column families against its `.decl`
-/// and pin polymorphic literals. Diagnostics cite the fact's head span.
+/// Checks each declared fact tuple's column families against its `.decl`
+/// and pins polymorphic literals. Diagnostics cite the fact's head span.
 pub(super) fn check_and_pin_facts(
     facts: &mut HashMap<String, Vec<InlineFact>>,
     env: &PrimitiveEnv,
@@ -28,16 +28,17 @@ pub(super) fn check_and_pin_facts(
                     found: fact.columns.len(),
                 });
             }
-            for (c, col_ty) in fact.columns.iter_mut().zip(col_types.iter()) {
-                if !c.ty().fits(col_ty) {
+            let typed_columns = fact.columns.iter_mut().zip(col_types.iter());
+            for (constant, col_ty) in typed_columns {
+                if !constant.ty().fits(col_ty) {
                     return Err(ParseError::LiteralColumnMismatch {
                         span: fact.span,
-                        literal: c.to_string(),
+                        literal: constant.to_string(),
                         expected: col_ty.clone(),
                     });
                 }
-                if c.is_polymorphic() {
-                    c.pin(col_ty.clone(), fact.span)?;
+                if constant.is_polymorphic() {
+                    constant.pin(col_ty.clone(), fact.span)?;
                 }
             }
         }

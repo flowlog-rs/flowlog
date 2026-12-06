@@ -11,8 +11,9 @@ use crate::io::output::Output;
 
 /// Returns the incremental `main`: the runtime arguments and output setup,
 /// the startup load, and each persistent worker's part of the session,
-/// which runs what was loaded as its first epoch. The emit fragment runs on
-/// worker 0 after every worker has published an epoch's results.
+/// which runs what was loaded as its first epoch. The emit fragment, then
+/// the loops' warnings, run on worker 0 after every worker has published an
+/// epoch's results.
 pub(super) fn gen_incremental_main(
     skeleton: &Skeleton,
     input: &Input,
@@ -40,6 +41,10 @@ pub(super) fn gen_incremental_main(
         emit: emit_output,
         emit_reads_epoch,
     } = output;
+    // Only a dataflow with loops names them.
+    let capture_loops = skeleton
+        .has_loops
+        .then(|| quote! { let loops = loops.clone(); });
 
     let exit_on_worker_error = super::exit_on_worker_error();
     // The session starts with a preload only if anything was loaded for
@@ -71,13 +76,16 @@ pub(super) fn gen_incremental_main(
                 | CommunicationConfig::ProcessBinary(workers) => *workers,
                 CommunicationConfig::Cluster { threads, .. } => *threads,
             };
-            let broadcast = Broadcast::new(workers);
             let failure = ::flowlog_runtime::Failure::new();
+            let broadcast = Broadcast::new(workers, &failure);
+            let loops = ::flowlog_runtime::Loops::new(recursion_limit, &failure);
 
             #emitters
 
             let timer = Instant::now();
             let guards = ::flowlog_runtime::timely::execute(timely_config, {
+                let failure = failure.clone();
+                #capture_loops
                 #emitter_captures
 
                 move |worker| -> Result<(), ::flowlog_runtime::RuntimeError> {
@@ -118,6 +126,14 @@ pub(super) fn gen_incremental_main(
 
                                 #metrics_write
 
+                                // A loop that failed at its recursion limit,
+                                // on any worker, has recorded it by now: the
+                                // epoch's results are wrong, and the session
+                                // ends with it.
+                                if failure.any() {
+                                    return Ok(());
+                                }
+
                                 #publish
                             }
                             // Timely steps the dataflow to completion after
@@ -144,6 +160,9 @@ pub(super) fn gen_incremental_main(
                             |time_stamp| shell.next_request(time_stamp),
                             |#committed_epoch, made| {
                                 #emit_output
+                                                for warning in loops.warnings() {
+                                    eprintln!("warning: {warning}");
+                                }
                                 println!("{:?}:\tCommitted & executed", made.elapsed());
                             },
                             run_phase,

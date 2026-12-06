@@ -17,7 +17,7 @@ use crate::Codegen;
 use crate::CodegenError;
 use crate::io::input::Input;
 use crate::tuple_tokens;
-use crate::ty::time::Clock;
+use crate::ty::time::OuterTime;
 
 impl Codegen {
     /// Returns the scope an incremental engine nests at `time::Epoch`, as
@@ -40,16 +40,16 @@ impl Codegen {
         let Input {
             declarations: inputs,
             handles,
-        } = self.gen_input(Clock::Epoch, plan_graph);
+        } = self.gen_input(OuterTime::Epoch, plan_graph);
         let strata = self.gen_non_static_strata(strata, plan_graph)?;
-        let inspectors = self.gen_inspectors(Clock::Epoch, plan_graph)?;
+        let inspectors = self.gen_inspectors(OuterTime::Epoch, plan_graph)?;
         try_with_plan_graph(plan_graph, |plan_graph| plan_graph.leave_scope())
             .map_err(|e| CodegenError::internal(format!("recording `Epoch` scope exit: {e}")))?;
 
         // The closure returns the tuple its caller binds, both spelled the
         // same. The probe names its time, as the scope may have no output
         // to infer it from.
-        let epoch = Clock::Epoch.time_tokens();
+        let epoch = OuterTime::Epoch.time_tokens();
         let returned = tuple_tokens(
             handles
                 .iter()
@@ -88,43 +88,13 @@ impl Codegen {
         // binding already entered without scanning it.
         let mut bindings: Vec<Ident> = Vec::new();
         let mut entered: HashSet<Ident> = HashSet::new();
-        let mut row_inputs = HashSet::new();
-        let mut arranged_inputs = HashSet::new();
-        for stratum in strata {
-            let recursive = if stratum.non_static_relation_bindings().is_empty() {
-                &[][..]
-            } else {
-                stratum.recursive_transformations()
-            };
-            let steps = stratum
-                .non_recursive_non_static_transformations()
-                .iter()
-                .chain(recursive);
-            for step in steps {
-                let inputs = if step.is_map() {
-                    &mut row_inputs
-                } else {
-                    &mut arranged_inputs
-                };
-                inputs.extend(step.input_fingerprints());
-            }
-        }
         let entering = strata
             .iter()
             .flat_map(StratumPlanner::non_static_enter_collections);
         for collection in entering {
-            let fp = collection.fingerprint();
-            if row_inputs.contains(&fp) || !arranged_inputs.contains(&fp) {
-                let binding = self.find_global_ident(fp);
-                if entered.insert(binding.clone()) {
-                    bindings.push(binding);
-                }
-            }
-            if arranged_inputs.contains(&fp) {
-                let binding = self.find_entering_ident(fp);
-                if entered.insert(binding.clone()) {
-                    bindings.push(binding);
-                }
+            let binding = self.find_entering_ident(collection.fingerprint());
+            if entered.insert(binding.clone()) {
+                bindings.push(binding);
             }
         }
         // The entered bindings are what the scope takes in from outside, so

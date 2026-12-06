@@ -12,6 +12,7 @@ use crate::plan::steps;
 use crate::plan::steps::Answers;
 use crate::plan::steps::Groups;
 use crate::plan::steps::Merge;
+use crate::plan::steps::TimeOrder;
 
 // =============================================================================
 // PlanGraph: rules, scopes, and the shared node builder
@@ -26,17 +27,6 @@ impl PlanGraph {
         plan_tree_info: Vec<((u64, Option<u64>), u64)>,
     ) {
         self.rules.push(Rule::new(rule_text, plan_tree_info));
-    }
-
-    /// Registers `alias` as another name for a recorded output, without adding
-    /// a node or consuming operator addresses. Leaving the current scope
-    /// restores any producer previously bound to `alias`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an internal error if `output` has not been recorded.
-    pub fn alias_output(&mut self, alias: String, output: &str) -> Result<(), ProfilerError> {
-        self.node_manager.alias_output(alias, output)
     }
 
     /// Switch to the input block.
@@ -199,7 +189,8 @@ impl PlanGraph {
         );
     }
 
-    /// Registers an antijoin by a filter of weight `filter`.
+    /// Registers an antijoin by a filter of weight `filter`, at times
+    /// ordered as `order`.
     pub fn anti_join_operator(
         &mut self,
         name: String,
@@ -207,13 +198,13 @@ impl PlanGraph {
         output_variable_name: String,
         fingerprint: u64,
         filter: Mutability,
-        recursive: bool,
+        order: TimeOrder,
     ) {
         self.push_node(
             name,
             input_variable_names,
             Some(output_variable_name),
-            steps::anti_join(filter, recursive),
+            steps::anti_join(filter, order),
             Some(fingerprint),
         );
     }
@@ -229,19 +220,19 @@ impl PlanGraph {
         fingerprint: u64,
         is_key_only: bool,
         filter: Mutability,
-        recursive: bool,
+        order: TimeOrder,
     ) {
         self.push_node(
             name,
             input_variable_names,
             Some(output_variable_name),
-            steps::anti_join(filter, recursive) + steps::arrange(is_key_only),
+            steps::anti_join(filter, order) + steps::arrange(is_key_only),
             Some(fingerprint),
         );
     }
 
     /// Registers the operator range of a `merge` over rows of weight
-    /// `rows`, inside a loop when `recursive`, producing the collection
+    /// `rows`, at times ordered as `order`, producing the collection
     /// `fingerprint`.
     #[allow(clippy::too_many_arguments)]
     pub fn merge_operator(
@@ -252,13 +243,13 @@ impl PlanGraph {
         output_variable_name: String,
         fingerprint: u64,
         rows: Mutability,
-        recursive: bool,
+        order: TimeOrder,
     ) {
         self.push_node(
             format!("{name}: {rows} {merge}"),
             vec![input_variable_name],
             Some(output_variable_name),
-            steps::merge(merge, rows, recursive),
+            steps::merge(merge, rows, order),
             Some(fingerprint),
         );
     }
@@ -306,8 +297,8 @@ impl PlanGraph {
 
     /// Registers the union of a relation's parts: `lift_count` parts
     /// lifted to the relation's weight, one operator each, `concat_count`
-    /// concatenations, and, with `dedup`, the dedup at that weight, in a
-    /// recursive scope when its flag says so.
+    /// concatenations, and, with `dedup`, the dedup at the weight and
+    /// order it names.
     pub fn union_operator(
         &mut self,
         name: String,
@@ -315,12 +306,10 @@ impl PlanGraph {
         output_variable_name: String,
         lift_count: u32,
         concat_count: u32,
-        dedup: Option<(Mutability, bool)>,
+        dedup: Option<(Mutability, TimeOrder)>,
     ) {
         let (label, dedup) = match dedup {
-            Some((mutability, recursive)) => {
-                ("concat & dedup", steps::dedup(mutability, recursive))
-            }
+            Some((mutability, order)) => ("concat & dedup", steps::dedup(mutability, order)),
             None => ("concat", 0),
         };
         self.push_node(

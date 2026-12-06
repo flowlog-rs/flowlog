@@ -13,7 +13,7 @@ use crate::Codegen;
 use crate::CodegenError;
 use crate::io::input::Input;
 use crate::tuple_tokens;
-use crate::ty::time::Clock;
+use crate::ty::time::OuterTime;
 
 impl Codegen {
     /// Returns the dataflow, whose own scope is at `time::Once`, as the
@@ -38,7 +38,7 @@ impl Codegen {
         let Input {
             declarations: inputs,
             handles,
-        } = self.gen_input(Clock::Once, plan_graph);
+        } = self.gen_input(OuterTime::Once, plan_graph);
         // The unit binds after the static inputs, so its profiler node comes
         // last in the input block and no input's address moves, and before
         // the strata, which read it.
@@ -54,14 +54,14 @@ impl Codegen {
         // stay at `()` and never wake the `Epoch` scope. Last, as only then
         // is every relation's weight final: one whose rules span strata can
         // be static in an early one.
-        let inspectors = self.gen_inspectors(Clock::Once, plan_graph)?;
+        let inspectors = self.gen_inspectors(OuterTime::Once, plan_graph)?;
         if self.program.is_empty() {
             return Ok(TokenStream::new());
         }
 
         // The probe names its time, as the scope may have no output to
         // infer it from.
-        let once = Clock::Once.time_tokens();
+        let once = OuterTime::Once.time_tokens();
         let once_probe = incremental.then(|| {
             quote! { let once_probe = ProbeHandle::<#once>::new(); }
         });

@@ -26,6 +26,7 @@ use crate::declaration::InputDirective;
 use crate::declaration::OutputDirective;
 use crate::declaration::PrintSizeDirective;
 use crate::declaration::Relation;
+use crate::declaration::TypeDecl;
 use crate::error::ParseError;
 use crate::error::grammar_bug;
 use crate::program::InlineFact;
@@ -35,10 +36,10 @@ use crate::types::TypeRegistry;
 /// Parses a source with its includes already resolved and builds its
 /// program.
 ///
-/// A type, a component, or an instance may be named by an item written
-/// before it. A top-level `.decl` may name a type of any instance. Rules
-/// keep their source order, with an instance's rules at its `.init`.
-/// Top-level relations and facts precede those of instances.
+/// A type, a component, or an instance may be named by any item, wherever
+/// the two are written, and a `.type` may name any other, an instance's
+/// included. Rules keep their source order, with an instance's rules at
+/// its `.init`. Top-level relations and facts precede those of instances.
 pub(super) fn assemble(source: &str, file: FileId) -> Result<Program, ParseError> {
     // Step 1: parse, then lower the whole tree to items in one walk.
     let mut pairs = FlowLogParser::parse(Rule::main_grammar, source)
@@ -61,14 +62,15 @@ pub(super) fn assemble(source: &str, file: FileId) -> Result<Program, ParseError
     let mut ordered: Vec<Item> = Vec::new();
 
     // Step 2: take in every item that step 3 does not have to place. A
-    // type, a component, or an instance may be named by an item written
-    // before it, so all three are recorded before step 3 lets anything
-    // refer to them: a type is registered, and a component and an
-    // instance's name go into the tables that expansion reads. A fact, a
-    // directive, or an `.extern fn` depends on none of them and is added
-    // here, which keeps the top-level facts ahead of every instance's: the
-    // order facts load in is the order their strings are interned in. A
-    // top-level `.decl` waits for step 4.
+    // component or an instance may be named by an item written before it,
+    // so both are recorded before step 3 lets anything refer to them: a
+    // component and an instance's name go into the tables that expansion
+    // reads. A type, a fact, a directive, or an `.extern fn` depends on
+    // neither and is added here, which keeps the top-level types and facts
+    // ahead of every instance's: types register in the order they are
+    // added unless one names a later one, and the order facts load in is
+    // the order their strings are interned in. A top-level `.decl` waits
+    // for step 4.
     for item in items {
         match item {
             Item::Type(_)
@@ -107,9 +109,7 @@ pub(super) fn assemble(source: &str, file: FileId) -> Result<Program, ParseError
         }
     }
 
-    // Step 4: add the top-level relations. They come after every instance
-    // because a column may be of an instance's type, yet are placed ahead
-    // of the instances' relations.
+    // Step 4: add the top-level relations, ahead of the instances'.
     assembler.add_top_level_declarations(declarations)?;
 
     // Step 5: check the program as a whole.
@@ -139,9 +139,10 @@ fn lower(root: Node<'_>) -> Result<Vec<Item>, ParseError> {
 
 /// The program under construction. Takes items in with `add` and is
 /// consumed by `finish`, which validates them as a whole.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Assembler {
-    type_registry: TypeRegistry,
+    // Registered together in `finish`: a `.type` may name one added later.
+    types: Vec<TypeDecl>,
     relations: Vec<Relation>,
     rules: Vec<FlowLogRule>,
     udfs: Vec<ExternFn>,
@@ -152,46 +153,26 @@ struct Assembler {
     printsize_directives: Vec<PrintSizeDirective>,
 }
 
-impl Default for Assembler {
-    /// An empty program, whose registry holds the built-in types.
-    fn default() -> Self {
-        Self {
-            type_registry: TypeRegistry::new(),
-            relations: Vec::new(),
-            rules: Vec::new(),
-            udfs: Vec::new(),
-            raw_facts: Vec::new(),
-            input_directives: Vec::new(),
-            output_directives: Vec::new(),
-            printsize_directives: Vec::new(),
-        }
-    }
-}
-
 impl Assembler {
     /// Adds one item whose names are final.
     ///
-    /// A `.type` is registered, and a `.decl` or an `.extern fn` has its
-    /// types looked up, so a `.type` must be added ahead of the items
-    /// that use it. A directive is queued until `finish`, since it may
-    /// name a relation added later.
+    /// No name is looked up yet: `finish` registers the types and resolves
+    /// what names them, and applies the directives, so an item may name a
+    /// type or a relation added after it.
     ///
     /// Errors if the item is an `.init`, a `.comp`, or an `.override`,
-    /// which component expansion must have removed.
+    /// which component expansion must have removed, or an `.extern fn` of
+    /// a name already declared.
     fn add(&mut self, item: Item) -> Result<(), ParseError> {
         match item {
-            Item::Type(decl) => self.type_registry.register(&decl)?,
-            Item::Decl(mut relation) => {
-                relation.resolve(&self.type_registry)?;
-                self.relations.push(relation);
-            }
+            Item::Type(decl) => self.types.push(decl),
+            Item::Decl(relation) => self.relations.push(relation),
             Item::Rule(rule) => self.rules.push(rule),
             Item::Fact(fact) => self.raw_facts.push(fact),
             Item::Input(directive) => self.input_directives.push(directive),
             Item::Output(directive) => self.output_directives.push(directive),
             Item::Printsize(directive) => self.printsize_directives.push(directive),
-            Item::ExternFn(mut ext) => {
-                ext.resolve(&self.type_registry)?;
+            Item::ExternFn(ext) => {
                 if let Some(prior) = self.udfs.iter().find(|udf| udf.name() == ext.name()) {
                     return Err(ParseError::DuplicateExternFn {
                         span: ext.span(),
@@ -211,19 +192,18 @@ impl Assembler {
     /// Adds the top-level relations, ahead of every relation added so far.
     ///
     /// Errors if one says `overridable`, which only a component body
-    /// admits, or names an undeclared attribute type.
+    /// admits.
     fn add_top_level_declarations(
         &mut self,
-        mut declarations: Vec<Relation>,
+        declarations: Vec<Relation>,
     ) -> Result<(), ParseError> {
-        for relation in &mut declarations {
+        for relation in &declarations {
             if let Some(span) = relation.overridable() {
                 return Err(ParseError::OverridableOutsideComp {
                     span,
                     name: relation.raw_name().to_string(),
                 });
             }
-            relation.resolve(&self.type_registry)?;
         }
         self.relations.splice(0..0, declarations);
         Ok(())
@@ -231,6 +211,17 @@ impl Assembler {
 
     /// Normalizes and validates the expanded program before folding raw facts.
     fn finish(mut self) -> Result<Program, ParseError> {
+        // Every type first, so that a relation may name one wherever it
+        // is declared.
+        let mut type_registry = TypeRegistry::new();
+        type_registry.register_all(&self.types)?;
+        for relation in &mut self.relations {
+            relation.resolve(&type_registry)?;
+        }
+        for udf in &mut self.udfs {
+            udf.resolve(&type_registry)?;
+        }
+
         resolve::check_declarations(&self.relations)?;
         resolve::apply_directives(
             &mut self.relations,
@@ -245,7 +236,7 @@ impl Assembler {
         // Before substitution, which turns a cast over a tuple it takes
         // apart into a cast of the field it reads, and needs the cast's
         // resolved target to name that field's type.
-        resolve::resolve_casts(&mut self.rules, &self.type_registry)?;
+        resolve::resolve_type_names(&mut self.rules, &mut self.raw_facts, &type_registry)?;
         substitute::substitute_assignments(&mut self.rules)?;
         resolve::check_references(&self.relations, &self.rules, &self.raw_facts)?;
 
@@ -259,7 +250,7 @@ impl Assembler {
             rules: self.rules,
             udfs: self.udfs,
             facts,
-            type_registry: self.type_registry,
+            type_registry,
         })
     }
 }
@@ -270,9 +261,11 @@ impl Assembler {
 
 #[cfg(test)]
 mod tests {
+    use flowlog_common::Span;
     use rstest::rstest;
 
     use super::*;
+    use crate::DataType;
     use crate::assert_err;
     use crate::error::DirectiveKind;
 
@@ -538,5 +531,95 @@ mod tests {
         .unwrap();
         let heads: Vec<&str> = program.rules().iter().map(|r| r.head().name()).collect();
         assert_eq!(heads, ["a", "c\u{b7}t", "b", "d\u{b7}t"]);
+    }
+
+    /// A type may be named wherever it is declared: at the top level or in
+    /// an instance, before or after the item that names it, by a `.type`
+    /// as by a `.decl`. `R`'s column lowers to the primitive the type it
+    /// names reaches.
+    // Cases: source, the primitive of `R`'s column.
+    #[rstest]
+    #[case::a_top_level_type_names_a_later_one(
+        ".type B <: A\n.type A <: number\n.decl R(x: B)\n.output R",
+        DataType::Int32
+    )]
+    #[case::a_top_level_type_names_an_instance_type(
+        ".comp C { .type Town <: symbol }\n.init cfg = C\n\
+         .type Place = cfg.Town\n.decl R(x: Place)\n.output R",
+        DataType::String
+    )]
+    #[case::an_instance_type_names_an_earlier_instance_type(
+        ".comp B { .type Y <: symbol }\n\
+         .comp A { .type X = b.Y  .decl R(x: X) .output R }\n.init b = B\n.init a = A",
+        DataType::String
+    )]
+    #[case::an_instance_type_names_a_later_instance_type(
+        ".comp B { .type Y <: symbol }\n\
+         .comp A { .type X = b.Y  .decl R(x: X) .output R }\n.init a = A\n.init b = B",
+        DataType::String
+    )]
+    #[case::an_instance_decl_names_a_later_instance_type(
+        ".comp B { .type Y <: symbol }\n\
+         .comp A { .decl R(x: b.Y) .output R }\n.init a = A\n.init b = B",
+        DataType::String
+    )]
+    #[case::a_component_type_names_a_later_one(
+        ".comp C { .type B <: A  .type A <: number  .decl R(x: B) .output R }\n.init c = C",
+        DataType::Int32
+    )]
+    #[case::an_instance_decl_names_a_later_top_level_type(
+        ".comp C { .decl R(x: City) .output R }\n.init c = C\n.type City <: symbol",
+        DataType::String
+    )]
+    #[case::an_instance_type_names_a_later_top_level_type(
+        ".comp C { .type Capital <: City  .decl R(x: Capital) .output R }\n\
+         .init c = C\n.type City <: symbol",
+        DataType::String
+    )]
+    #[case::a_top_level_decl_names_an_instance_type(
+        ".decl R(x: c.Town)\n.output R\n.comp C { .type Town <: symbol }\n.init c = C",
+        DataType::String
+    )]
+    fn a_type_is_named_wherever_it_is_declared(#[case] source: &str, #[case] expected: DataType) {
+        let program = assemble(source, FileId::new(0)).unwrap();
+        let relation = program
+            .relations()
+            .iter()
+            .find(|r| r.raw_name().ends_with('R'));
+        let relation = relation.expect("`R` is declared");
+        assert_eq!(relation.data_type(), [expected]);
+    }
+
+    /// A cycle may run through an instance: the top-level `Top` and the
+    /// instance's `c.T` each name the other.
+    #[test]
+    fn types_in_a_cycle_through_an_instance_are_rejected() {
+        let source = ".comp C { .type T <: Top  .decl R(x: T) .output R }\n\
+                      .init c = C\n.type Top <: c.T";
+        // `.type T <: Top`, the declaration the cycle passes through.
+        let in_component = Span::new(FileId::new(0), 10, 24);
+        assert_err!(
+            assemble(source, FileId::new(0)),
+            ParseError::CircularTypeDecl { name, others, .. }
+                if name == "Top" && *others == [(in_component, "c.T".to_string())]
+        );
+    }
+
+    /// Two instances of one component declare their types at one span, so
+    /// a cycle between them names each by its instance.
+    #[test]
+    fn types_in_a_cycle_between_two_instances_are_named_by_instance() {
+        let source = ".comp C<T> { .type X = T }
+.init a = C<b.X>
+.init b = C<a.X>";
+        // `.type X = T`, declared once and instantiated as `a.X` and `b.X`.
+        let in_component = Span::new(FileId::new(0), 13, 24);
+        assert_err!(
+            assemble(source, FileId::new(0)),
+            ParseError::CircularTypeDecl { span, name, others }
+                if *span == in_component
+                    && name == "a.X"
+                    && *others == [(in_component, "b.X".to_string())]
+        );
     }
 }
