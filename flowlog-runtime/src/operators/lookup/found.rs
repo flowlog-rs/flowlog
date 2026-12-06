@@ -284,8 +284,20 @@ where
                                         },
                                     );
                                     if !answered {
-                                        stopped =
-                                            Some(Stopped::keep(run.len(), &matches, position));
+                                        // With the values outer, those
+                                        // before the position are answered
+                                        // for every row: only the rest are
+                                        // kept, counted from the first.
+                                        let done = match outer {
+                                            Outer::Rows => 0,
+                                            Outer::Values => position.outer,
+                                        };
+                                        position.outer -= done;
+                                        stopped = Some(Stopped::keep(
+                                            run.len(),
+                                            &matches[done..],
+                                            position,
+                                        ));
                                     }
                                     answered
                                 }
@@ -1095,7 +1107,8 @@ mod tests {
 
     /// A key whose answers outrun the fuel yields among them, even within
     /// one row's or one value's, resumes in the order `outer` says, and
-    /// reads the key's values once; the next key then reads its own.
+    /// reads the key's values once; the next key then reads its own. Each
+    /// answer carries its row's weight times its value's, resumed or not.
     // Cases: outer, rows of the key, values of the key.
     #[rstest]
     #[case(Outer::Rows, 4, 4)]
@@ -1130,18 +1143,19 @@ mod tests {
                         Some((data, value))
                     },
                 )
-                .inspect(move |(answer, ..)| seen.borrow_mut().push(*answer))
+                .inspect(move |(answer, _, weight)| seen.borrow_mut().push((*answer, *weight)))
                 .probe_with(&probe);
                 (rows, values)
             });
             // One key at one time, with more answers than the test budget
             // of eight, each value with one update, and after it a key with
-            // one answer.
+            // one answer. Each value weighs its own negative count and each
+            // row two, so an answer given another value's sum shows.
             for value in 100..100 + value_count {
-                values.update((10, value), 1);
+                values.update((10, value), value_weight(value));
             }
             for data in 0..row_count {
-                rows.update((10, data), 1);
+                rows.update((10, data), 2);
             }
             values.update((11, 200), 1);
             rows.update((11, 0), 1);
@@ -1166,17 +1180,58 @@ mod tests {
             usize::try_from(value_count + 1).unwrap(),
             "each key's values were not read exactly once"
         );
-        let mut expected: Vec<(u64, u64)> = match outer {
+        let answer = |data, value| ((data, value), 2 * value_weight(value));
+        let mut expected: Vec<((u64, u64), diff::Mutable)> = match outer {
             Outer::Rows => (0..row_count)
-                .flat_map(|data| (100..100 + value_count).map(move |value| (data, value)))
+                .flat_map(|data| (100..100 + value_count).map(move |value| answer(data, value)))
                 .collect(),
             Outer::Values => (100..100 + value_count)
-                .flat_map(|value| (0..row_count).map(move |data| (data, value)))
+                .flat_map(|value| (0..row_count).map(move |data| answer(data, value)))
                 .collect(),
         };
-        expected.push((0, 200));
+        expected.push(((0, 200), 1));
         // As the operator emits it, across its activations.
         assert_eq!(output, expected);
+    }
+
+    /// Returns the weight the fuel test gives `value` of its first key:
+    /// -2 for 100, -3 for 101, and so on.
+    fn value_weight(value: u64) -> diff::Mutable {
+        98 - diff::Mutable::try_from(value).unwrap()
+    }
+
+    /// Each call passes at most its fuel in answers, in blocks, and the
+    /// next call takes up where it stopped: within a row's values here,
+    /// then within the one row of a longer run.
+    // Cases: rows, values, the blocks each call of eight units passes.
+    #[rstest]
+    #[case(2, 5, vec![vec![(0..1, 0..5), (1..2, 0..3)], vec![(1..2, 3..5)]])]
+    #[case(
+        1,
+        20,
+        vec![vec![(0..1, 0..8)], vec![(0..1, 8..16)], vec![(0..1, 16..20)]],
+    )]
+    #[case(3, 4, vec![vec![(0..2, 0..4)], vec![(2..3, 0..4)]])]
+    fn each_call_answers_no_more_than_its_fuel(
+        #[case] rows: usize,
+        #[case] values: usize,
+        #[case] expected: Vec<Vec<(Range<usize>, Range<usize>)>>,
+    ) {
+        let mut position = Position::default();
+        let mut calls = Vec::new();
+        loop {
+            let mut fuel = 8;
+            let mut blocks = Vec::new();
+            let answered =
+                position.answer(Outer::Rows, rows, values, &mut fuel, |outers, inners| {
+                    blocks.push((outers, inners));
+                });
+            calls.push(blocks);
+            if answered {
+                break;
+            }
+        }
+        assert_eq!(calls, expected);
     }
 
     thread_local! {
