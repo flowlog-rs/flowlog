@@ -321,7 +321,7 @@ fn rewrite_stratum(
         }
         bindings.insert(relation, rewritten);
     }
-    rewrite_steps(
+    let prelude_adapters = rewrite_steps(
         planned.recursive_transformations_mut(),
         stratum,
         StepScope::Recursive,
@@ -388,17 +388,7 @@ fn rewrite_stratum(
                 binding_rewrite::adapt_seed(Arc::clone(upstream.collection()), binding.collapse())?
             {
                 let adapted = Arc::clone(adapter.output());
-                let steps = if adapted.mutability().is_static() {
-                    planned.non_recursive_static_transformations_mut()
-                } else {
-                    planned.non_recursive_non_static_transformations_mut()
-                };
-                if !steps
-                    .iter()
-                    .any(|step| step.output().fingerprint() == adapted.fingerprint())
-                {
-                    steps.push(adapter);
-                }
+                push_prelude_adapter(planned, adapter);
                 Some(adapted)
             } else {
                 Some(Arc::clone(upstream.collection()))
@@ -454,6 +444,13 @@ fn rewrite_stratum(
             entered.insert(collection.fingerprint(), Arc::clone(collection));
         }
     }
+    for adapter in prelude_adapters {
+        let output = adapter.output();
+        if needed.contains(&output.fingerprint()) {
+            entered.insert(output.fingerprint(), Arc::clone(output));
+        }
+        push_prelude_adapter(planned, adapter);
+    }
     for seed in seed_entries {
         entered.insert(seed.fingerprint(), seed);
     }
@@ -488,13 +485,28 @@ fn rewrite_stratum(
     Ok(())
 }
 
+fn push_prelude_adapter(planned: &mut StratumPlanner, adapter: Transformation) {
+    let steps = if adapter.output().mutability().is_static() {
+        planned.non_recursive_static_transformations_mut()
+    } else {
+        planned.non_recursive_non_static_transformations_mut()
+    };
+    if !steps
+        .iter()
+        .any(|step| step.output().fingerprint() == adapter.output().fingerprint())
+    {
+        steps.push(adapter);
+    }
+}
+
 fn rewrite_steps(
     steps: &mut Vec<Transformation>,
     stratum: usize,
     scope: StepScope,
     assignment: &LayoutAssignment,
     outputs: &mut HashMap<u64, RewrittenOutput>,
-) -> Result<(), PlanError> {
+) -> Result<Vec<Transformation>, PlanError> {
+    let mut prelude_adapters = Vec::new();
     let originals = std::mem::take(steps).into_iter().enumerate();
     for (index, original) in originals {
         let location = StepLocation {
@@ -520,7 +532,15 @@ fn rewrite_steps(
                 let (rewritten, adapter) =
                     adapt_input(reader, upstream, &desired, /* keyed */ true)?;
                 if let Some(adapter) = adapter {
-                    steps.push(adapter);
+                    // A map preserves its weight, so adapting an outer input
+                    // with a different weight must happen before the loop.
+                    if scope == StepScope::Recursive
+                        && adapter.output().mutability() != original.output().mutability()
+                    {
+                        prelude_adapters.push(adapter);
+                    } else {
+                        steps.push(adapter);
+                    }
                 }
                 rewritten
             };
@@ -555,7 +575,7 @@ fn rewrite_steps(
     // old reference above, but emit the step once within this execution scope.
     let mut emitted = BTreeSet::new();
     steps.retain(|step| emitted.insert(step.output().fingerprint()));
-    Ok(())
+    Ok(prelude_adapters)
 }
 
 #[cfg(test)]
@@ -1004,17 +1024,25 @@ mod tests {
         }));
     }
 
-    #[test]
-    fn an_outer_arrangement_can_feed_a_join_and_a_layout_adapter_inside_recursion() {
-        let source = "\
-            .decl Seed(k:int32,l:int32)\n.input Seed\n\
+    // Cases: seed mutability modifier, adapter stays inside the loop.
+    #[rstest]
+    #[case::same_weight("", true)]
+    #[case::static_adapter_in_the_prelude(" mutable", false)]
+    fn recursive_layout_adapters_respect_the_loop_weight(
+        #[case] seed_mutability: &str,
+        #[case] inside: bool,
+    ) {
+        let source = format!(
+            "\
+            .decl Seed(k:int32,l:int32){seed_mutability}\n.input Seed\n\
             .decl E(k:int32,l:int32,a:int32,b:int32)\n.input E\n\
             .decl A(k:int32,l:int32)\n.output A\n\
             .decl B(k:int32,l:int32)\n.output B\n\
             A(k,l) :- Seed(k,l).\n\
             A(a,b) :- B(k,l), E(k,l,a,b).\n\
-            B(a,b) :- A(k,l), E(k,l,a,b).\n";
-        let mut plan = program_planner(source).into_strata();
+            B(a,b) :- A(k,l), E(k,l,a,b).\n"
+        );
+        let mut plan = program_planner(&source).into_strata();
         let (stratum, recursive) = plan
             .iter()
             .enumerate()
@@ -1054,7 +1082,7 @@ mod tests {
             );
         }
         prefer_direct_readers(&plan, &mut assignment);
-        let mut outer = initial_inputs(source);
+        let mut outer = initial_inputs(&source);
         for (index, planned) in plan.iter_mut().enumerate() {
             rewrite_stratum(planned, index, &assignment, &mut outer).unwrap();
         }
@@ -1066,16 +1094,29 @@ mod tests {
                 .any(|c| c.fingerprint() == shared)
         );
         let steps = recursive.recursive_transformations();
-        let readers: Vec<_> = steps
+        let layouts = if inside {
+            steps
+        } else {
+            recursive.non_recursive_static_transformations()
+        };
+        let adapter = layouts
             .iter()
-            .filter(|step| step.input_fingerprints().contains(&shared))
-            .collect();
-        assert_eq!(readers.len(), 2);
-        assert!(
-            readers
+            .find(|step| {
+                step.operation() == crate::planner::Operation::KvToKv
+                    && step.input_fingerprints().contains(&shared)
+            })
+            .unwrap();
+        assert_eq!(
+            recursive
+                .recursion_enter_collections()
                 .iter()
-                .any(|step| step.operation() == crate::planner::Operation::KvToKv)
+                .any(|input| input.fingerprint() == adapter.output().fingerprint()),
+            !inside,
         );
-        assert!(readers.iter().any(|step| !step.is_map()));
+        assert!(
+            steps
+                .iter()
+                .any(|step| !step.is_map() && step.input_fingerprints().contains(&shared))
+        );
     }
 }
