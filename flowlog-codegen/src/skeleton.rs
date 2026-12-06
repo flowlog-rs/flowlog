@@ -54,11 +54,12 @@ pub struct Skeleton {
     pub has_loops: bool,
     /// Once the inputs of an epoch, or of the run, are in: steps the worker
     /// until the work is done. When profiled, it flushes the profiler's
-    /// metrics periodically and writes their tables as it ends, so a failed
-    /// run, which stops before `publish`, still leaves its profile. An
-    /// incremental engine's work includes its static outputs, which
-    /// complete only once every static input is closed: the frontend closes
-    /// them before its first step loop.
+    /// metrics periodically and writes their tables as it ends, so a run
+    /// that fails in the loop, and stops before `publish`, still leaves
+    /// its profile; a run that fails before it, loading its inputs, leaves
+    /// none. An incremental engine's work includes its static outputs,
+    /// which complete only once every static input is closed: the frontend
+    /// closes them before its first step loop.
     pub step_loop: TokenStream,
     /// After the step loop: publishes each worker-local emitter's buffered
     /// rows to its emitter.
@@ -228,7 +229,7 @@ mod tests {
 
     /// A frontend checks for a failure only once its step loop ends, so a
     /// profiled step loop that ends by writing the profiler's tables leaves
-    /// a failed run its profile too.
+    /// a run that failed in the loop its profile too.
     // Cases: program, the transaction the tables belong to.
     #[rstest]
     #[case::batch(
