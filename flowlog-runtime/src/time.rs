@@ -44,8 +44,9 @@ pub type Epoch = u32;
 pub type Iteration = u16;
 
 /// Returns the last iteration a loop of `variables` recursive collections
-/// counts. A row still changing in it has no next iteration to reach, so
-/// its loop fails instead of dropping it.
+/// can count. A row still changing in it has no next iteration to reach,
+/// so its loop stops there at the latest; a
+/// [`RecursionLimit`](crate::RecursionLimit) can stop it earlier.
 ///
 /// One iteration per variable stays in reserve below `Iteration::MAX`. A
 /// time a loop holds reaches the loop's other operators across up to that
@@ -307,6 +308,7 @@ mod tests {
     #[rstest]
     #[case(OnceLoop::new((), 0), 7, Some(OnceLoop::new((), 1)))]
     #[case(OnceLoop::new((), 7), 7, None)]
+    #[case(OnceLoop::new((), 0), 0, None)]
     #[case(EpochLoop::new(3, 6), 7, Some(EpochLoop::new(3, 7)))]
     #[case(EpochLoop::new(3, 7), 7, None)]
     #[case((3_u32, 6_u16), 7, Some((3, 7)))]
