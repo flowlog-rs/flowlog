@@ -14,7 +14,6 @@ use flowlog_planner::planner::Operation;
 use flowlog_planner::planner::StratumPlanner;
 use flowlog_planner::planner::Transformation;
 use flowlog_profiler::PlanGraph;
-use flowlog_profiler::try_with_plan_graph;
 use proc_macro2::Ident;
 use proc_macro2::Span;
 use proc_macro2::TokenStream;
@@ -120,7 +119,7 @@ impl Codegen {
 
         let (left, right) = transformation.inputs();
         let (output, flow) = (transformation.output(), transformation.flow());
-        let generated = match (transformation.operation(), right) {
+        match (transformation.operation(), right) {
             (Operation::RowToRow, None) => {
                 self.gen_row_to_row(operator, left, output, flow, plan_graph)
             }
@@ -171,19 +170,7 @@ impl Codegen {
                 "{output} is produced by {operation}, which does not read {} inputs",
                 1 + usize::from(right.is_some())
             ))),
-        }?;
-        if keyed && let Some(arrangement) = arranged_map.get(&output_fp) {
-            let collection = find_local_ident(local_fp_to_ident, output_fp);
-            try_with_plan_graph(plan_graph, |graph| {
-                graph.alias_output(collection.to_string(), &arrangement.to_string())
-            })
-            .map_err(|error| {
-                CodegenError::internal(format!(
-                    "recording collection `{collection}` for arrangement `{arrangement}`: {error}"
-                ))
-            })?;
         }
-        Ok(generated)
     }
 }
 

@@ -24,48 +24,12 @@
 //! [`Relation::raw_name`]: flowlog_parser::Relation::raw_name
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 
 use flowlog_parser::Atom;
-use flowlog_planner::planner::Operation;
-use flowlog_planner::planner::Transformation;
 use proc_macro2::Ident;
 use quote::format_ident;
 
 use crate::Codegen;
-
-/// The representations read by transformations within a nested scope.
-pub(super) struct ScopeReaders {
-    rows: HashSet<u64>,
-    arrangements: HashSet<u64>,
-}
-
-impl ScopeReaders {
-    pub(super) fn from_steps<'a>(steps: impl IntoIterator<Item = &'a Transformation>) -> Self {
-        let inputs = steps.into_iter().flat_map(|step| {
-            step.input_fingerprints()
-                .into_iter()
-                .map(move |fp| (step.operation(), fp))
-        });
-        Self::from_inputs(inputs)
-    }
-
-    pub(super) fn from_inputs(inputs: impl IntoIterator<Item = (Operation, u64)>) -> Self {
-        let mut readers = Self {
-            rows: HashSet::new(),
-            arrangements: HashSet::new(),
-        };
-        for (operation, fp) in inputs {
-            let readers_for_representation = if operation.is_map() {
-                &mut readers.rows
-            } else {
-                &mut readers.arrangements
-            };
-            readers_for_representation.insert(fp);
-        }
-        readers
-    }
-}
 
 // =============================================================================
 // Naming scheme
@@ -165,19 +129,22 @@ impl Codegen {
             .unwrap_or_else(|| intermediate_ident(fp))
     }
 
-    /// Returns the row and arrangement bindings read in the nested scope.
-    /// A collection without an arrangement enters as rows, including binding
-    /// seeds and contributors that transformations do not read.
-    pub(super) fn entering_sources(
-        &self,
-        fp: u64,
-        readers: &ScopeReaders,
-    ) -> (Option<Ident>, Option<&Ident>) {
-        let available = self.outer_fp_to_arrangement.get(&fp);
-        let rows =
-            (available.is_none() || readers.rows.contains(&fp)).then(|| self.find_global_ident(fp));
-        let arrangement = available.filter(|_| readers.arrangements.contains(&fp));
-        (rows, arrangement)
+    /// Returns the ident that collection `fp` enters a nested scope as, a
+    /// loop or an incremental engine's `Epoch` scope: its arrangement when
+    /// the outer cache holds one, so the scope never rebuilds it, and its
+    /// rows otherwise.
+    ///
+    /// One ident serves every reader in the scope, because a collection
+    /// read from outside its scope has one binding they read. A relation
+    /// has only rows: its binding's output is its collapse, never keyed.
+    /// A keyed collection has rows too, but only maps read them, and a map
+    /// is in the scope of what it reads.
+    #[must_use]
+    pub(super) fn find_entering_ident(&self, fp: u64) -> Ident {
+        self.outer_fp_to_arrangement
+            .get(&fp)
+            .cloned()
+            .unwrap_or_else(|| self.find_global_ident(fp))
     }
 }
 
