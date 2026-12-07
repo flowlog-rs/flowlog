@@ -18,6 +18,7 @@ use timely::progress::Timestamp;
 use timely::progress::frontier::AntichainRef;
 
 pub(crate) use self::absent::lookup_absent;
+pub use self::found::Outer;
 pub use self::found::lookup;
 use crate::time::TotalClock;
 
@@ -84,6 +85,7 @@ impl<T: Timestamp> Version<T> for New {
 /// use differential_dataflow::VecCollection;
 /// use flowlog_runtime::diff;
 /// use flowlog_runtime::operators::Old;
+/// use flowlog_runtime::operators::Outer;
 /// use flowlog_runtime::operators::arrange;
 /// use flowlog_runtime::operators::lookup;
 /// use flowlog_runtime::time::EpochLoop;
@@ -93,7 +95,7 @@ impl<T: Timestamp> Version<T> for New {
 ///     values: VecCollection<'scope, EpochLoop, (u64, u64), diff::Mutable>,
 /// ) {
 ///     let values = arrange(values, "Values");
-///     lookup(rows, values, "Lookup", Old, |_, _, _| None::<u64>);
+///     lookup(rows, values, "Lookup", Old, Outer::Rows, |_, _, _| None::<u64>);
 /// }
 /// ```
 #[derive(Debug, Clone, Copy)]

@@ -76,6 +76,23 @@ impl Operation {
         }
     }
 
+    /// Returns `true` for a join of two arrangements on their keys. An
+    /// antijoin is not one.
+    #[must_use]
+    pub fn is_join(self) -> bool {
+        match self {
+            Self::JoinToRow | Self::JoinToKv => true,
+            Self::RowToRow
+            | Self::RowToKv
+            | Self::KvToRow
+            | Self::KvToKv
+            | Self::AntiJoinToRow
+            | Self::AntiJoinToKv
+            | Self::AggregateToRow
+            | Self::AggregateToKv => false,
+        }
+    }
+
     /// Returns `true` if the output needs arranging by key, the shape a
     /// join or an aggregate reads. A row output does not, even when its
     /// layout has no key columns either.
@@ -798,46 +815,47 @@ mod tests {
         }
     }
 
-    // Cases: operation, label, (is_map, need_arrange), held as rows.
+    // Cases: operation, label, (is_map, is_join, need_arrange), held as rows.
     #[rstest]
-    #[case(Operation::RowToRow, "[Row -> Row]", (true, false), Operation::RowToRow)]
-    #[case(Operation::RowToKv, "[Row -> KV]", (true, true), Operation::RowToRow)]
-    #[case(Operation::KvToRow, "[KV -> Row]", (true, false), Operation::KvToRow)]
-    #[case(Operation::KvToKv, "[KV -> KV]", (true, true), Operation::KvToRow)]
-    #[case(Operation::JoinToRow, "[Join -> Row]", (false, false), Operation::JoinToRow)]
-    #[case(Operation::JoinToKv, "[Join -> KV]", (false, true), Operation::JoinToRow)]
+    #[case(Operation::RowToRow, "[Row -> Row]", (true, false, false), Operation::RowToRow)]
+    #[case(Operation::RowToKv, "[Row -> KV]", (true, false, true), Operation::RowToRow)]
+    #[case(Operation::KvToRow, "[KV -> Row]", (true, false, false), Operation::KvToRow)]
+    #[case(Operation::KvToKv, "[KV -> KV]", (true, false, true), Operation::KvToRow)]
+    #[case(Operation::JoinToRow, "[Join -> Row]", (false, true, false), Operation::JoinToRow)]
+    #[case(Operation::JoinToKv, "[Join -> KV]", (false, true, true), Operation::JoinToRow)]
     #[case(
         Operation::AntiJoinToRow,
         "[AntiJoin -> Row]",
-        (false, false),
+        (false, false, false),
         Operation::AntiJoinToRow
     )]
     #[case(
         Operation::AntiJoinToKv,
         "[AntiJoin -> KV]",
-        (false, true),
+        (false, false, true),
         Operation::AntiJoinToRow
     )]
     #[case(
         Operation::AggregateToRow,
         "[Aggregate -> Row]",
-        (false, false),
+        (false, false, false),
         Operation::AggregateToRow
     )]
     #[case(
         Operation::AggregateToKv,
         "[Aggregate -> KV]",
-        (false, true),
+        (false, false, true),
         Operation::AggregateToRow
     )]
     fn an_operation_knows_its_label_and_shapes(
         #[case] operation: Operation,
         #[case] label: &str,
-        #[case] (is_map, need_arrange): (bool, bool),
+        #[case] (is_map, is_join, need_arrange): (bool, bool, bool),
         #[case] rows: Operation,
     ) {
         assert_eq!(operation.to_string(), label);
         assert_eq!(operation.is_map(), is_map);
+        assert_eq!(operation.is_join(), is_join);
         assert_eq!(operation.need_arrange(), need_arrange);
         assert_eq!(operation.unkeyed(), rows);
     }

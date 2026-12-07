@@ -1,0 +1,12 @@
+begin
+insert seed 3
+commit
+begin
+insert seed 3
+insert seed 5
+commit
+begin
+insert seed 1
+insert seed 2
+commit
+quit
