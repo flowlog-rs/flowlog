@@ -3,6 +3,7 @@
 //! groups the rows by time until they can be answered.
 
 use std::collections::VecDeque;
+use std::mem;
 use std::ops::Range;
 
 use differential_dataflow::AsCollection;
@@ -284,15 +285,19 @@ where
                                         },
                                     );
                                     if !answered {
-                                        // With the values outer, those
-                                        // before the position are answered
-                                        // for every row: only the rest are
-                                        // kept, counted from the first.
+                                        // Values no row still needs are not
+                                        // kept, and the position counts from
+                                        // the first kept: with the values
+                                        // outer, those before it; with the
+                                        // rows outer, those its last row has
+                                        // answered, once it stops in it.
                                         let done = match outer {
+                                            Outer::Rows if position.outer + 1 == run.len() => {
+                                                mem::take(&mut position.inner)
+                                            }
                                             Outer::Rows => 0,
-                                            Outer::Values => position.outer,
+                                            Outer::Values => mem::take(&mut position.outer),
                                         };
-                                        position.outer -= done;
                                         stopped = Some(Stopped::keep(
                                             run.len(),
                                             &matches[done..],
