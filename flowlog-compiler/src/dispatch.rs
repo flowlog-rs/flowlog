@@ -37,7 +37,7 @@ pub(crate) fn gen_dispatch(program: &Program) -> TokenStream {
             Mutability::Static => {
                 let refused = quote! {
                     Some(Err(::flowlog_runtime::RuntimeError::StaticRelation {
-                        relation: #raw_name
+                        relation: #raw_name.to_owned()
                     }))
                 };
                 checks.push(quote! { (#name, _) => #refused, });
@@ -46,7 +46,7 @@ pub(crate) fn gen_dispatch(program: &Program) -> TokenStream {
             Mutability::Append => {
                 let refused = quote! {
                     Some(Err(::flowlog_runtime::RuntimeError::AppendRelation {
-                        relation: #raw_name
+                        relation: #raw_name.to_owned()
                     }))
                 };
                 let insert =
@@ -187,13 +187,13 @@ mod tests {
         for expected in [
             quote! {
                 ("fixed", _) => Some(Err(::flowlog_runtime::RuntimeError::StaticRelation {
-                    relation: "Fixed"
+                    relation: "Fixed".to_owned()
                 })),
             },
             quote! {
                 ("grow", ::flowlog_runtime::txn::TxnOp::Insert { .. }) => Some(Ok(())),
                 ("grow", ::flowlog_runtime::txn::TxnOp::Delete { .. }) =>
-                    Some(Err(::flowlog_runtime::RuntimeError::AppendRelation { relation: "Grow" })),
+                    Some(Err(::flowlog_runtime::RuntimeError::AppendRelation { relation: "Grow".to_owned() })),
             },
             quote! { ("edge", _) => Some(Ok(())), },
         ] {
@@ -225,7 +225,7 @@ mod tests {
             },
             quote! {
                 ("edge", ::flowlog_runtime::txn::TxnOp::Delete { .. }) =>
-                    Some(Err(::flowlog_runtime::RuntimeError::AppendRelation { relation: "Edge" })),
+                    Some(Err(::flowlog_runtime::RuntimeError::AppendRelation { relation: "Edge".to_owned() })),
             },
         ] {
             assert!(generated.contains(&expected.to_string()), "{generated}");
@@ -246,7 +246,7 @@ mod tests {
             "#,
         );
         let refused = quote! {
-            ("edge", _) => Some(Err(::flowlog_runtime::RuntimeError::StaticRelation { relation: "Edge" })),
+            ("edge", _) => Some(Err(::flowlog_runtime::RuntimeError::StaticRelation { relation: "Edge".to_owned() })),
         };
         assert!(generated.contains(&refused.to_string()), "{generated}");
         assert!(!generated.contains("in_edge"), "{generated}");

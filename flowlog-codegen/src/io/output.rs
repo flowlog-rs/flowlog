@@ -46,7 +46,7 @@ impl Codegen {
             let emitter = output_emitter_ident(idb.name());
             let marker = relation_marker_ident(idb.name());
             output.emitters.push(quote! {
-                let #emitter = ::flowlog_runtime::io::output::Emitter::<#marker, Ts>::new();
+                let #emitter = ::flowlog_runtime::io::output::Emitter::<#marker, Ts>::new(#marker);
             });
             output
                 .emitter_captures

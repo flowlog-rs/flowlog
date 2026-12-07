@@ -116,7 +116,7 @@ pub enum RuntimeError {
 
     #[cfg(feature = "sqlite")]
     #[error("relation `{relation}` has incremental weight {diff}; expected +1 or -1")]
-    SqliteWeight { relation: &'static str, diff: i32 },
+    SqliteWeight { relation: String, diff: i32 },
 
     #[error("worker index {index} requires nonzero peers and index < peers, got {peers} peers")]
     InvalidWorker { peers: usize, index: usize },
@@ -135,11 +135,11 @@ pub enum RuntimeError {
 
     /// An update to a static relation once its initial load has closed it.
     #[error("relation `{relation}` is static and cannot change after its initial load")]
-    StaticRelation { relation: &'static str },
+    StaticRelation { relation: String },
 
     /// A deletion from an append relation, which accepts insertions only.
     #[error("relation `{relation}` is append and accepts no deletion")]
-    AppendRelation { relation: &'static str },
+    AppendRelation { relation: String },
 
     /// A failed `std::io` call. The caller adds relation or path context.
     #[error(transparent)]
@@ -152,7 +152,7 @@ pub enum RuntimeError {
     /// A failure loading `relation` from `origin`.
     #[error("relation `{relation}` from {origin}: {source}")]
     Load {
-        relation: &'static str,
+        relation: String,
         origin: Origin,
         source: Box<RuntimeError>,
     },
@@ -212,7 +212,7 @@ mod tests {
     #[test]
     fn a_load_error_renders_its_relation_origin_and_cause() {
         let error = RuntimeError::Load {
-            relation: "Edge",
+            relation: "Edge".to_owned(),
             origin: Origin::File(PathBuf::from("Edge.csv")),
             source: Box::new(RuntimeError::Malformed {
                 at: Position::Line(7),

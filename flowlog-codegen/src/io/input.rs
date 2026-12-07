@@ -62,7 +62,7 @@ pub(super) fn gen_inputs_container(program: &Program) -> TokenStream {
             #handle: ::flowlog_runtime::differential_dataflow::input::InputSession<#time, <#marker as ::flowlog_runtime::io::Relation>::Loaded, #weight>
         });
         initializers.push(quote! {
-            #field: ::flowlog_runtime::io::input::Loader::new(#handle, peers, index, uses_ord)?
+            #field: ::flowlog_runtime::io::input::Loader::new(#marker, #handle, peers, index, uses_ord)?
         });
         inline.push(quote! { self.#field.inline_facts(::flowlog_runtime::diff::Weight::one()); });
         match mutability {
@@ -324,7 +324,7 @@ mod tests {
         for expected in [
             quote! { pub in_edge: ::flowlog_runtime::io::input::Loader<Reledge, #time, #weight> },
             quote! { hedge: ::flowlog_runtime::differential_dataflow::input::InputSession<#time, <Reledge as ::flowlog_runtime::io::Relation>::Loaded, #weight> },
-            quote! { in_edge: ::flowlog_runtime::io::input::Loader::new(hedge, peers, index, uses_ord)? },
+            quote! { in_edge: ::flowlog_runtime::io::input::Loader::new(Reledge, hedge, peers, index, uses_ord)? },
         ] {
             assert!(generated.contains(&expected.to_string()), "{generated}");
         }
