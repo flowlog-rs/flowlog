@@ -24,8 +24,7 @@ pub(super) fn gen_batch_main(
         emitter_captures,
         worker_init,
         dataflow,
-        step_loop,
-        publish,
+        step_and_publish,
         ..
     } = skeleton;
     let Input {
@@ -75,13 +74,11 @@ pub(super) fn gen_batch_main(
                     }
 
                     // Closing the inputs, all static in a batch engine, is
-                    // what lets the dataflow drain to fixpoint. A worker
-                    // whose load failed records it before closing them and
-                    // drains like the others, and a loop that fails at its
-                    // recursion limit records it before its time drains, so
-                    // the drain is also the point past which every worker's
-                    // failure is recorded; every worker then returns instead
-                    // of publishing.
+                    // what lets the dataflow drain to fixpoint, so a worker
+                    // whose load failed closes them and drains like the
+                    // others, and returns the error after. It records the
+                    // error first, so the message survives a panic while
+                    // draining.
                     #initialize_inputs
                     #load_inputs
                     if let Err(error) = &loaded {
@@ -90,14 +87,8 @@ pub(super) fn gen_batch_main(
                     inputs.apply_inline_all();
                     inputs.close_static();
 
-                    #step_loop
-
-                    if failure.any() {
-                        return loaded;
-                    }
-
-                    #publish
-                    Ok(())
+                    #step_and_publish
+                    loaded
                 }
             })
             .unwrap_or_else(|error| {

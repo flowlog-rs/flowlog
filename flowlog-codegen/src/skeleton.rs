@@ -22,13 +22,12 @@ use crate::profiling::Profiling;
 /// them: `worker` inside the worker closure, `Ts` from `declarations`,
 /// `loops` for a `dataflow` that [has loops](Self::has_loops), and in an
 /// incremental engine `ProbeHandle` for `dataflow` and the epoch's
-/// `time_stamp` for `step_loop`.
+/// `time_stamp` for `step_and_publish`.
 ///
 /// `loops` is a `flowlog_runtime::Loops` every worker shares, at the run's
-/// recursion limit. A loop still changing at the limit reports into it,
-/// which every worker sees once its `step_loop` ends: as a failure, when
-/// the run failed and `publish` must not follow, or as a warning to pass
-/// on with the results.
+/// recursion limit. A loop still changing at the limit reports into it
+/// before its work is done: as a failure, which fails the run, or as a
+/// warning to pass on with the results.
 pub struct Skeleton {
     /// File-level declarations: `type Ts` when there is a `dataflow`, and the
     /// profiler's plan graph const.
@@ -53,18 +52,14 @@ pub struct Skeleton {
     /// Whether `dataflow` has a loop, and so names `loops`.
     pub has_loops: bool,
     /// Once the inputs of an epoch, or of the run, are in: steps the worker
-    /// until the work is done. When profiled, it flushes the profiler's
-    /// metrics periodically and writes their tables when the loop completes,
-    /// even after a recorded failure such as a recursion limit or a batch
-    /// input-load error. An incremental startup-load failure stops before
-    /// the loop; a panic during a step bypasses the final write as well.
-    /// An incremental engine's work includes its static outputs,
-    /// which complete only once every static input is closed: the frontend
-    /// closes them before its first step loop.
-    pub step_loop: TokenStream,
-    /// After the step loop: publishes each worker-local emitter's buffered
-    /// rows to its emitter.
-    pub publish: TokenStream,
+    /// until the work is done, then publishes each worker-local emitter's
+    /// buffered rows to its emitter, even for a failed run, whose results
+    /// the frontend must not read. When profiled, it flushes the profiler's
+    /// metrics periodically and writes their tables once the work is done.
+    /// An incremental engine's work includes its static outputs, which
+    /// complete only once every static input is closed: the frontend closes
+    /// them before its first step loop.
+    pub step_and_publish: TokenStream,
 }
 
 impl Codegen {
@@ -121,11 +116,11 @@ impl Codegen {
             },
             dataflow,
             has_loops: strata.iter().any(StratumPlanner::is_recursive),
-            step_loop: quote! {
+            step_and_publish: quote! {
                 #steps
                 #metrics_write
+                #(#publishes)*
             },
-            publish: quote! { #(#publishes)* },
         })
     }
 }
@@ -228,31 +223,60 @@ mod tests {
         assert_eq!(dataflow.contains("& loops"), has_loops, "{dataflow}");
     }
 
-    /// A frontend checks for a failure only once its step loop ends, so a
-    /// profiled step loop that ends by writing the profiler's tables leaves
-    /// a run that failed in the loop its profile too.
-    // Cases: program, the transaction the tables belong to.
+    /// Once its work is done, a worker writes its profile, when profiled,
+    /// and publishes its outputs, whether or not the run failed: a run
+    /// that failed stepping still leaves its profile, and its frontend
+    /// reads no result.
+    // Cases: program, profiled, the expected `step_and_publish`.
     #[rstest]
     #[case::batch(
         ".decl E(x: int32)\n.input E\n.decl P(x: int32)\nP(x) :- E(x).\n.output P\n",
-        quote! { 0 },
+        false,
+        quote! {
+            while worker.step() {}
+            local_emitter_p.publish();
+        },
     )]
-    #[case::incremental(APPEND_PROGRAM, quote! { time_stamp - 1 })]
-    fn a_profiled_step_loop_ends_by_writing_the_tables(
+    #[case::profiled_batch(
+        ".decl E(x: int32)\n.input E\n.decl P(x: int32)\nP(x) :- E(x).\n.output P\n",
+        true,
+        quote! {
+            while worker.step() {
+                profiler.flush_if_due(0);
+            }
+            profiler.end_transaction(0);
+            local_emitter_p.publish();
+        },
+    )]
+    #[case::profiled_incremental(
+        APPEND_PROGRAM,
+        true,
+        quote! {
+            while probe.less_than(&time_stamp) || !once_probe.done() {
+                worker.step();
+                profiler.flush_if_due(time_stamp - 1);
+            }
+            profiler.end_transaction(time_stamp - 1);
+            local_emitter_reach.publish();
+            local_emitter_open.publish();
+        },
+    )]
+    fn a_worker_publishes_whether_or_not_the_run_failed(
         #[case] source: &str,
-        #[case] transaction: TokenStream,
+        #[case] profiled: bool,
+        #[case] step_and_publish: TokenStream,
     ) {
         let mut codegen = codegen(source);
-        codegen.config.profile = true;
-        let mut plan_graph = Some(PlanGraph::new(codegen.program.is_incremental()));
+        codegen.config.profile = profiled;
+        let mut plan_graph = profiled.then(|| PlanGraph::new(codegen.program.is_incremental()));
         let planner =
             ProgramPlanner::from_program(&codegen.program, &mut plan_graph).expect("plans");
-        let step_loop = codegen
+        let skeleton = codegen
             .generate(&planner, &mut plan_graph)
-            .expect("generates")
-            .step_loop
-            .to_string();
-        let write = quote! { profiler.end_transaction(#transaction); }.to_string();
-        assert!(step_loop.ends_with(&write), "{step_loop}");
+            .expect("generates");
+        assert_eq!(
+            skeleton.step_and_publish.to_string(),
+            step_and_publish.to_string()
+        );
     }
 }

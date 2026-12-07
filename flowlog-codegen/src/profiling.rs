@@ -26,11 +26,11 @@ pub(crate) struct Profiling {
     /// Part of the skeleton's `worker_init`: binds the worker's `profiler`,
     /// which must be installed before the dataflow is built.
     pub install: TokenStream,
-    /// Inside the skeleton's `step_loop`, once per step: the profiler's
-    /// periodic flush.
+    /// Inside the skeleton's `step_and_publish`, once per step: the
+    /// profiler's periodic flush.
     pub periodic_flush: TokenStream,
-    /// At the end of the skeleton's `step_loop`: the transaction's final
-    /// tables.
+    /// In the skeleton's `step_and_publish`, once the work is done: the
+    /// transaction's final tables.
     pub metrics_write: TokenStream,
 }
 

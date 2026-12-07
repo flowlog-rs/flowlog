@@ -54,15 +54,15 @@ impl Compiler {
     }
 }
 
-/// Reports what the workers stopped on, each distinct message once, and
+/// Reports what failed the run, each distinct message once, and
 /// exits with status 1 on any, before output is written.
 fn exit_on_worker_error() -> TokenStream {
     quote! {
         for result in guards.join() {
             match result {
                 Ok(Ok(())) => {}
-                // A worker may have recorded its error before returning
-                // it, so the others could stop too; the set keeps one copy.
+                // A batch worker records its error before returning it,
+                // too; the set keeps one copy.
                 Ok(Err(error)) => failure.record(error.to_string()),
                 Err(_) => failure.record("a worker thread panicked".to_string()),
             }
@@ -91,8 +91,8 @@ mod tests {
     use super::*;
     use crate::CompileOptions;
 
-    /// The `main` of `source` around a stub skeleton, whose step loop is
-    /// `skeleton_step_loop()`.
+    /// The `main` of `source` around a stub skeleton, whose
+    /// `step_and_publish` is `skeleton_step_and_publish()`.
     fn assemble(source: &str, has_loops: bool) -> String {
         let options = CompileOptions::new(
             "p.dl", None, None, None, None, None, /* check_only */ false,
@@ -105,8 +105,7 @@ mod tests {
             worker_init: TokenStream::new(),
             dataflow: TokenStream::new(),
             has_loops,
-            step_loop: quote! { skeleton_step_loop(); },
-            publish: TokenStream::new(),
+            step_and_publish: quote! { skeleton_step_and_publish(); },
         };
         compiler.assemble(&skeleton, &TokenStream::new())
     }
@@ -124,7 +123,7 @@ mod tests {
         let close = main
             .find("inputs.close_static()")
             .expect("closes the static inputs");
-        let step = main.find("skeleton_step_loop()").expect("steps");
+        let step = main.find("skeleton_step_and_publish()").expect("steps");
         assert!(close < step, "{main}");
     }
 
