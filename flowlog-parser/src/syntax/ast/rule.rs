@@ -14,6 +14,7 @@ use pest::iterators::Pair;
 use super::AggregateExpr;
 use super::Arithmetic;
 use super::Atom;
+use super::AtomArg;
 use super::ComparisonExpr;
 use super::ComparisonOperator;
 use super::Constant;
@@ -303,6 +304,7 @@ impl FlowLogRule {
                     plan_pinned: false,
                 };
                 rule.hoist_aggregates();
+                rule.hoist_patterns();
                 rule.name_placeholders();
                 rule.split_tuple_equalities()?;
                 rules.push(rule);
@@ -381,6 +383,61 @@ fn bind_aggregate(
     *expr.body_mut() = body;
     rhs.push(Predicate::Aggregate(expr));
     var
+}
+
+// =============================================================================
+// Pattern hoisting
+// =============================================================================
+
+impl FlowLogRule {
+    /// Moves every variant pattern out of the body's atoms, those inside
+    /// aggregates included: a fresh variable, `@pat_<n>`, takes the
+    /// argument's place, and a comparison after the atom equates it with
+    /// the pattern. `R($Cst(x))` thus becomes `R(@pat_0), @pat_0 = $Cst(x)`,
+    /// which assignment substitution later reads as a destructure of the
+    /// column, or under a negation as the value to look up.
+    fn hoist_patterns(&mut self) {
+        let mut next_var = 0;
+        self.rhs = hoist_body_patterns(std::mem::take(&mut self.rhs), &mut next_var);
+    }
+}
+
+/// [`FlowLogRule::hoist_patterns`] for `body`.
+fn hoist_body_patterns(body: Vec<Predicate>, next_var: &mut usize) -> Vec<Predicate> {
+    let mut hoisted = Vec::with_capacity(body.len());
+    for mut predicate in body {
+        let mut comparisons = Vec::new();
+        match &mut predicate {
+            Predicate::PositiveAtom(atom) | Predicate::NegativeAtom(atom) => {
+                let span = atom.span();
+                for arg in atom.arguments_mut() {
+                    let var = Variable::Pattern(*next_var);
+                    let pattern = match std::mem::replace(arg, AtomArg::Var(var.clone())) {
+                        AtomArg::Pattern(pattern) => pattern,
+                        other @ (AtomArg::Var(_) | AtomArg::Const(_) | AtomArg::Placeholder) => {
+                            *arg = other;
+                            continue;
+                        }
+                    };
+                    *next_var += 1;
+                    comparisons.push(Predicate::Compare(ComparisonExpr::new(
+                        Arithmetic::var(var),
+                        ComparisonOperator::Equal,
+                        Arithmetic::new(Factor::Variant(pattern), vec![]),
+                        span,
+                    )));
+                }
+            }
+            Predicate::Compare(_) => {}
+            Predicate::Aggregate(aggregate) => {
+                let body = std::mem::take(aggregate.body_mut());
+                *aggregate.body_mut() = hoist_body_patterns(body, next_var);
+            }
+        }
+        hoisted.push(predicate);
+        hoisted.extend(comparisons);
+    }
+    hoisted
 }
 
 // =============================================================================
@@ -1069,6 +1126,22 @@ mod tests {
                  @agg_1 = count : { C(_) }.",
                 "g(1) :- A(x), @agg_0 = count : { B(_) }, x < @agg_0 + 1.",
             ]
+        );
+    }
+
+    /// A pattern leaves its atom for a comparison just after it, under a
+    /// negation and inside an aggregate's braces too, and its `_` is
+    /// named like any other.
+    #[test]
+    fn a_pattern_moves_out_of_its_atom_into_a_comparison() {
+        let rule = parse_rule(
+            "H(x, c) :- A($Cst(x), $Pair(_, y)), !B($Cst(y)), c = count : { C($Cst(x)) }.",
+        );
+        assert_eq!(
+            rule.to_string(),
+            "h(x, c) :- A(@pat_0, @pat_1), @pat_0 = $Cst(x), @pat_1 = $Pair(_, y), \
+             !B(@pat_2), @pat_2 = $Cst(y), \
+             @agg_0 = count : { C(@pat_3), @pat_3 = $Cst(x) }, c = @agg_0."
         );
     }
 

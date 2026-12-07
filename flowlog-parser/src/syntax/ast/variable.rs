@@ -15,6 +15,10 @@ pub enum Variable {
     /// variable nothing else names, so it takes whatever value the field
     /// it faces has. Displays as `_`.
     Anonymous(usize),
+    /// Stands for the atom argument the `n`th variant pattern of its rule
+    /// was written as: `R($Cst(x))` reads `R(@pat_0)` beside
+    /// `@pat_0 = $Cst(x)`. Displays as `@pat_n`.
+    Pattern(usize),
     /// Stands for the answer of the `n`th aggregate hoisted out of its
     /// rule's expressions. Displays as `@agg_n`, which no identifier can
     /// spell.
@@ -45,6 +49,7 @@ impl PartialEq<str> for Variable {
         match self {
             Self::Named(own) => own == name,
             Self::Anonymous(_)
+            | Self::Pattern(_)
             | Self::Aggregate(_)
             | Self::AggregateTarget(_)
             | Self::EquijoinKey(_) => false,
@@ -57,6 +62,7 @@ impl fmt::Display for Variable {
         match self {
             Self::Named(name) => f.write_str(name),
             Self::Anonymous(_) => f.write_str("_"),
+            Self::Pattern(n) => write!(f, "@pat_{n}"),
             Self::Aggregate(n) => write!(f, "@agg_{n}"),
             Self::AggregateTarget(n) => write!(f, "@agg_{n}.target"),
             Self::EquijoinKey(n) => write!(f, "__eqk_{n}"),

@@ -21,6 +21,7 @@ use super::Constant;
 use super::FnCall;
 use super::Variable;
 use super::VariantExpr;
+use super::VariantRead;
 use super::variant::lower_variant;
 use crate::Lexeme;
 use crate::Node;
@@ -193,6 +194,9 @@ pub enum Factor {
         tuple: Box<Arithmetic>,
         index: usize,
     },
+    /// Whether a value is one variant, or one field of it as that variant:
+    /// the inverse of [`Factor::Variant`], which a pattern lowers to.
+    VariantRead(VariantRead),
     /// `_`, a field of a tuple literal. Surface syntax only: rule
     /// construction replaces each by a fresh anonymous variable
     /// (`Arithmetic::name_placeholders`), so no rule holds one.
@@ -218,6 +222,7 @@ impl Factor {
             | Self::Tuple(_)
             | Self::Placeholder
             | Self::TupleProj { .. }
+            | Self::VariantRead(_)
             | Self::Aggregate(_) => false,
         }
     }
@@ -236,6 +241,7 @@ impl Factor {
             | Self::Tuple(_)
             | Self::Placeholder
             | Self::TupleProj { .. }
+            | Self::VariantRead(_)
             | Self::Aggregate(_) => false,
         }
     }
@@ -255,6 +261,7 @@ impl Factor {
             Self::Group(a) => a.vars(),
             Self::Tuple(fields) => fields.iter().flat_map(Arithmetic::vars).collect(),
             Self::TupleProj { tuple, .. } => tuple.vars(),
+            Self::VariantRead(read) => read.value().vars(),
             Self::Aggregate(_) => vec![],
         }
     }
@@ -278,6 +285,7 @@ impl Factor {
                 }
             }
             Self::Group(a) | Self::TupleProj { tuple: a, .. } => a.hoist_aggregates(bind),
+            Self::VariantRead(read) => read.value_mut().hoist_aggregates(bind),
             Self::Tuple(fields) => {
                 for a in fields {
                     a.hoist_aggregates(bind);
@@ -312,6 +320,7 @@ impl Factor {
                 }
             }
             Self::Group(a) | Self::TupleProj { tuple: a, .. } => a.name_placeholders(next),
+            Self::VariantRead(read) => read.value_mut().name_placeholders(next),
             Self::Tuple(fields) => {
                 for a in fields {
                     a.name_placeholders(next);
@@ -354,6 +363,7 @@ impl fmt::Display for Factor {
             }
             Self::Placeholder => write!(f, "_"),
             Self::TupleProj { tuple, index } => write!(f, "({tuple}).{index}"),
+            Self::VariantRead(read) => write!(f, "{read}"),
             Self::Aggregate(agg) => write!(f, "{agg}"),
         }
     }
@@ -593,6 +603,16 @@ impl Arithmetic {
             return None;
         };
         self.rest.is_empty().then_some(fields)
+    }
+
+    /// The variant with fields this expression consists of, when it is a
+    /// lone one with no operators.
+    #[must_use]
+    pub fn as_variant(&self) -> Option<&VariantExpr> {
+        let Factor::Variant(variant) = &self.init else {
+            return None;
+        };
+        self.rest.is_empty().then_some(variant)
     }
 
     /// Replaces each `_` in this expression, in source order, by
@@ -1072,7 +1092,8 @@ mod tests {
 
     /// Each grammar factor kind parses to its variant. Contents are tested
     /// in each variant's own module (`cast.rs`, `fn_call.rs`, `builtin.rs`,
-    /// `variant.rs`, `tuple.rs`); `TupleProj` is absent because it has no surface syntax.
+    /// `variant.rs`, `tuple.rs`); `TupleProj` and `VariantRead` are absent
+    /// because they have no surface syntax.
     #[rstest]
     #[case("x", "var")]
     #[case("1", "const")]
@@ -1098,6 +1119,7 @@ mod tests {
             Factor::Tuple(_) => "tuple",
             Factor::Placeholder => "placeholder",
             Factor::TupleProj { .. } => "tupleproj",
+            Factor::VariantRead(_) => "variantread",
             Factor::Aggregate(_) => "aggregate",
         };
         assert_eq!(kind, expected, "src={src}");

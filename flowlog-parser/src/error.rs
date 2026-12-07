@@ -316,10 +316,6 @@ pub enum ParseError {
         column: String,
     },
 
-    /// `R($B(x))`: a variant with fields as an atom's argument.
-    #[error("`{value}` has fields, which a variant in an atom's argument cannot have yet")]
-    VariantFieldsInAtom { span: Span, value: String },
-
     /// `$B(1, 2)` where the variant `B` declares another number of fields.
     #[error("variant `{variant}` has {expected} field(s) but got {found}")]
     VariantArity {
@@ -327,6 +323,16 @@ pub enum ParseError {
         variant: String,
         expected: usize,
         found: usize,
+    },
+
+    /// `v = $B(x)` or `R($B(x))` where the value matched against the
+    /// variant `B` is not of the type that declares it.
+    #[error("pattern `${variant}` matches a `{expected}` but got `{found}`")]
+    VariantPatternType {
+        span: Span,
+        variant: String,
+        expected: DataType,
+        found: DataType,
     },
 
     /// `$B(x)` where `x` is not of the type the variant `B` declares for
@@ -1192,11 +1198,15 @@ impl Diagnostic for ParseError {
                     "fill the relation from rules of the program instead".into(),
                 ]),
 
-            ParseError::VariantFieldsInAtom { span, value } => base
-                .with_labels(primary_only(*span))
-                .with_notes(vec![format!(
-                    "name the argument and compare it instead: `R(v), v = {value}`"
-                )]),
+            ParseError::VariantPatternType {
+                span,
+                expected,
+                found,
+                ..
+            } => base.with_labels(labels(
+                *span,
+                format!("this is a `{found}`, not a `{expected}`"),
+            )),
 
             ParseError::VariantArity {
                 span,

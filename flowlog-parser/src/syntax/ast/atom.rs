@@ -12,11 +12,13 @@ use flowlog_common::compute_fp;
 use super::Constant;
 use super::Factor;
 use super::Variable;
+use super::VariantExpr;
 use super::variant::lower_variant;
 use crate::Lexeme;
 use crate::Node;
 use crate::Rule;
 use crate::error::ParseError;
+use crate::error::grammar_bug;
 
 /// An argument to an atom: variable, constant, or `_`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -24,6 +26,11 @@ pub enum AtomArg {
     Var(Variable),
     Const(Constant),
     Placeholder,
+    /// `$Cst(x)`, a variant with fields: the column is that variant and
+    /// its fields are as the pattern says. Surface syntax only: rule
+    /// construction moves each into a comparison of its own
+    /// (`FlowLogRule::hoist_patterns`), so no rule holds one.
+    Pattern(VariantExpr),
 }
 
 impl fmt::Display for AtomArg {
@@ -32,6 +39,7 @@ impl fmt::Display for AtomArg {
             Self::Var(v) => write!(f, "{v}"),
             Self::Const(c) => write!(f, "{c}"),
             Self::Placeholder => write!(f, "_"),
+            Self::Pattern(pattern) => write!(f, "{pattern}"),
         }
     }
 }
@@ -67,14 +75,9 @@ impl Lexeme for AtomArg {
             Rule::constant => Self::Const(inner.lower()?),
             Rule::variant => match lower_variant(inner)? {
                 Factor::Const(constant) => Self::Const(constant),
-                // TODO: lower to a pattern that binds its variables once
-                // the planner can match a column against a variant.
-                other => {
-                    return Err(ParseError::VariantFieldsInAtom {
-                        span,
-                        value: other.to_string(),
-                    });
-                }
+                Factor::Variant(pattern) => Self::Pattern(pattern),
+                // `lower_variant` makes one of the two above.
+                other => return Err(grammar_bug(format!("`{other}` lowered from a variant"))),
             },
             Rule::placeholder => Self::Placeholder,
             _ => {
@@ -160,7 +163,7 @@ impl Atom {
     pub fn vars(&self) -> impl Iterator<Item = &Variable> {
         self.arguments.iter().filter_map(|arg| match arg {
             AtomArg::Var(v) => Some(v),
-            AtomArg::Const(_) | AtomArg::Placeholder => None,
+            AtomArg::Const(_) | AtomArg::Placeholder | AtomArg::Pattern(_) => None,
         })
     }
 
@@ -290,14 +293,14 @@ mod tests {
     }
 
     #[rstest]
-    fn a_variant_with_fields_is_no_atom_argument_yet(
+    fn a_variant_with_fields_is_a_pattern(
         #[values(Rule::atom_arg, Rule::call_arg)] start_rule: Rule,
     ) {
-        let node = Node::new(parse_pair(start_rule, "$Cst(x)"), FileId::new(0));
-        assert_err!(
-            node.lower::<AtomArg>(),
-            ParseError::VariantFieldsInAtom { value, .. } if value == "$Cst(x)"
-        );
+        let node = Node::new(parse_pair(start_rule, "$Cst(x, _)"), FileId::new(0));
+        let AtomArg::Pattern(pattern) = node.lower::<AtomArg>().unwrap() else {
+            panic!("expected a pattern");
+        };
+        assert_eq!(pattern.to_string(), "$Cst(x, _)");
     }
 
     #[test]

@@ -1,0 +1,83 @@
+// =============================================================================
+// Suite   : type_enum_match
+// Feature : patterns over algebraic data types: a variant with fields as
+//           an atom's argument, `R($B(x))`, or equated with a column,
+//           `v = $B(x)`, keeps the rows whose value is that variant and
+//           binds its fields
+// Covers  : a field bound to a fresh variable, in an atom and through `=`;
+//           `_` for a field; a constant and an already-bound variable as a
+//           field; a pattern inside a pattern; a field read in arithmetic,
+//           in a comparison, as a join key, in an aggregate and under a
+//           negation; two patterns over one relation
+// =============================================================================
+
+.type Val = Top {} | Cst { v: number } | Pair { a: number, s: symbol }
+.type Wrap = W { inner: Val } | Two { l: Val, r: Val }
+
+.decl Lit(x: symbol, n: number)
+.input Lit(IO="file", filename="Lit.csv", delimiter=",")
+
+.decl Vals(x: symbol, v: Val)
+Vals(x, $Cst(n)) :- Lit(x, n).
+Vals(x, $Pair(n, x)) :- Lit(x, n), n <= 1.
+Vals(x, $Top()) :- Lit(x, 0).
+
+.decl Wrapped(w: Wrap)
+Wrapped($W(v)) :- Vals(_, v).
+Wrapped($Two(v, $Cst(n))) :- Vals(x, v), Lit(x, n), n >= 0.
+
+// R1: a pattern in an atom binds a fresh variable
+.decl Unwrapped(x: symbol, n: number)
+Unwrapped(x, n) :- Vals(x, $Cst(n)).
+.output Unwrapped
+
+// R2: a pattern equated with a column, two fields
+.decl Parts(x: symbol, a: number, s: symbol)
+Parts(x, a, s) :- Vals(x, v), v = $Pair(a, s).
+.output Parts
+
+// R3: `_` for a field, and for every field
+.decl Names(s: symbol)
+Names(s) :- Vals(_, $Pair(_, s)).
+.output Names
+.decl HasPair(x: symbol)
+HasPair(x) :- Vals(x, $Pair(_, _)).
+.output HasPair
+
+// R4: a constant as a field beside a fresh variable
+.decl ZeroPair(s: symbol)
+ZeroPair(s) :- Vals(_, $Pair(0, s)).
+.output ZeroPair
+
+// R5: a pattern inside a pattern
+.decl Inner(n: number)
+Inner(n) :- Wrapped($W($Cst(n))).
+.output Inner
+.decl TwoParts(a: number, n: number)
+TwoParts(a, n) :- Wrapped($Two($Pair(a, _), $Cst(n))).
+.output TwoParts
+
+// R6: a field in arithmetic and in a comparison
+.decl Inverse(x: symbol, q: number)
+Inverse(x, 100 / n) :- Vals(x, $Cst(n)), n != 0.
+.output Inverse
+
+// R7: a field another atom binds is a join key
+.decl SameNumber(x: symbol, y: symbol)
+SameNumber(x, y) :- Vals(x, $Cst(n)), Lit(y, n), x != y.
+.output SameNumber
+
+// R8: a field in an aggregate
+.decl Total(t: number)
+Total(t) :- t = sum n : { Vals(x, $Cst(n)) }.
+.output Total
+
+// R9: a value under a negation
+.decl NoPair(x: symbol)
+NoPair(x) :- Lit(x, n), !Vals(x, $Pair(n, x)).
+.output NoPair
+
+// R10: two patterns over one relation
+.decl Both(x: symbol, d: number)
+Both(x, n - a) :- Vals(x, $Cst(n)), Vals(x, $Pair(a, _)).
+.output Both

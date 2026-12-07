@@ -414,6 +414,7 @@ fn infer_expr(
         | Factor::FnCall(_)
         | Factor::Builtin(_)
         | Factor::Variant(_)
+        | Factor::VariantRead(_)
         | Factor::Group(_)
         | Factor::Placeholder
         | Factor::Tuple(_)
@@ -498,6 +499,7 @@ fn check_factor_casts(
             .iter()
             .try_for_each(|field| check_expr_casts(field, env, bindings)),
         Factor::TupleProj { tuple, .. } => check_expr_casts(tuple, env, bindings),
+        Factor::VariantRead(read) => check_expr_casts(read.value(), env, bindings),
         Factor::Aggregate(aggregate) => Err(grammar_bug(format!(
             "aggregate `{aggregate}` was not hoisted out of its expression"
         ))),
@@ -528,6 +530,7 @@ fn factor_primitive_root(
         | Factor::Tuple(_)
         | Factor::Placeholder
         | Factor::TupleProj { .. }
+        | Factor::VariantRead(_)
         | Factor::Aggregate(_) => None,
     })
 }
