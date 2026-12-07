@@ -375,7 +375,6 @@ fn gen_worker_closure(
         worker_init,
         dataflow,
         step_loop,
-        metrics_write,
         publish,
         ..
     } = skeleton;
@@ -457,8 +456,6 @@ fn gen_worker_closure(
                         inputs.advance_dynamic_to(time_stamp);
                         inputs.flush_dynamic();
                         #step_loop
-
-                        #metrics_write
 
                         // A loop that failed at its recursion limit, on any
                         // worker, has recorded it by now: the epoch's
@@ -837,7 +834,6 @@ mod tests {
             dataflow: TokenStream::new(),
             has_loops: false,
             step_loop: quote! { skeleton_step_loop(); },
-            metrics_write: TokenStream::new(),
             publish: TokenStream::new(),
         };
         let engine =

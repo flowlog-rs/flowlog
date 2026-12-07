@@ -26,7 +26,6 @@ pub(super) fn gen_incremental_main(
         worker_init,
         dataflow,
         step_loop,
-        metrics_write,
         publish,
         ..
     } = skeleton;
@@ -123,8 +122,6 @@ pub(super) fn gen_incremental_main(
                                 inputs.advance_dynamic_to(time_stamp);
                                 inputs.flush_dynamic();
                                 #step_loop
-
-                                #metrics_write
 
                                 // A loop that failed at its recursion limit,
                                 // on any worker, has recorded it by now: the

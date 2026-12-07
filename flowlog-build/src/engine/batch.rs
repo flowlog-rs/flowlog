@@ -167,7 +167,6 @@ fn gen_run_body(
         dataflow,
         has_loops,
         step_loop,
-        metrics_write,
         publish,
         ..
     } = skeleton;
@@ -222,8 +221,6 @@ fn gen_run_body(
                 }
 
                 #publish
-
-                #metrics_write
             }
         })
         .expect("timely::execute failed");
