@@ -501,6 +501,7 @@ dependencies = [
  "rustc-hash",
  "rustyline",
  "serde",
+ "smallvec",
  "tempfile",
  "thiserror",
  "timely",

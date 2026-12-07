@@ -280,6 +280,7 @@ mod tests {
     use super::*;
     use crate::io::Relation;
     use crate::io::SqliteLayout;
+    use crate::io::input::decode::Decode;
     use crate::io::input::reader::sqlite::read;
     use crate::io::output::Emitter;
     use crate::io::output::SqliteWriter;
@@ -435,6 +436,25 @@ mod tests {
         }
     }
 
+    /// Reads `Named` from the database at `path`, each row under the layout
+    /// its table stores it in.
+    fn read_named(path: &Path) -> Result<Vec<(Symbol, i32)>, RuntimeError> {
+        let mut rows = Vec::new();
+        read(
+            "Named",
+            path,
+            &["name", "number"],
+            1,
+            0,
+            /* uses_ord */ false,
+            |row| {
+                rows.push(Decode::decode(row)?);
+                Ok(())
+            },
+        )?;
+        Ok(rows)
+    }
+
     /// The process loads one symbol table, so one test covers what follows
     /// from loading: ids read as symbols from `_R`, a foreign id refused,
     /// the loaded database extended rather than rewritten, the appended ids
@@ -466,11 +486,7 @@ mod tests {
         assert!(is_loaded(&path));
         assert_eq!(loaded_count(), Some(beta.index() + 1));
 
-        let mut rows = Vec::new();
-        read::<Named>("Named", &path, &["name", "number"], 1, 0, false, |row| {
-            rows.push(row)
-        })
-        .unwrap();
+        let mut rows = read_named(&path).unwrap();
         rows.sort();
         assert_eq!(rows, [(alpha, 1), (beta, 2)]);
 
@@ -482,8 +498,7 @@ mod tests {
                 .execute("INSERT INTO _Named VALUES (?, 3)", [unloaded.ordinal()])
                 .unwrap();
         }
-        let error =
-            read::<Named>("Named", &path, &["name", "number"], 1, 0, false, |_| {}).unwrap_err();
+        let error = read_named(&path).unwrap_err();
         assert!(
             matches!(
                 error,
@@ -544,12 +559,7 @@ mod tests {
         // The commit appended the id, so a later load of the database
         // accepts it.
         assert!(numbers_loaded(unloaded));
-        let mut rows = Vec::new();
-        read::<Named>("Named", &path, &["name", "number"], 1, 0, false, |row| {
-            rows.push(row)
-        })
-        .unwrap();
-        assert_eq!(rows, [(unloaded, 4)]);
+        assert_eq!(read_named(&path).unwrap(), [(unloaded, 4)]);
 
         // Only Unix tells a file from one put at its path; see
         // `FileIdentity`.

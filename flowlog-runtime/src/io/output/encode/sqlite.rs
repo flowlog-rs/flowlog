@@ -5,8 +5,13 @@ use rusqlite::Statement;
 use rusqlite::ToSql;
 
 use crate::adt::Adt;
+use crate::dynamic;
+use crate::dynamic::Kind;
+use crate::dynamic::Row;
+use crate::dynamic::Value;
 use crate::error::RuntimeError;
 use crate::intern::Symbol;
+use crate::io::Relation;
 use crate::row::for_each_row;
 use crate::row::row_type;
 
@@ -208,13 +213,104 @@ macro_rules! tuples {
 }
 for_each_row!(tuples);
 
+/// A relation that SQLite output stores as a table.
+// A bound on the relation, for the reason `input::decode::Decoder` is one:
+// a `dynamic::Row` is one type whatever relation holds it, and only its
+// relation has the kinds of its columns.
+pub trait SqliteTable: Relation {
+    /// Returns the table's columns, for a relation whose attributes are
+    /// `names`, or an error unless there is one name per attribute.
+    fn schema(&self, names: &[&str]) -> Result<Vec<(String, Column)>, RuntimeError>;
+
+    /// Binds the values of `row` to the table's insert statement, in column
+    /// order, or returns an error at the first value that cannot be stored.
+    // Takes no `self`: a writer is handed a relation's columns when it
+    // opens, and keeps no relation to ask for each row.
+    fn bind(row: &Self::Tuple, encoder: &mut SqliteEncoder<'_, '_>) -> Result<(), RuntimeError>;
+}
+
+/// A relation of tuples takes both from its tuple's type: the columns from
+/// [`EncodeRow`], the binding from [`EncodeField`].
+impl<R: Relation> SqliteTable for R
+where
+    R::Tuple: EncodeRow,
+{
+    fn schema(&self, names: &[&str]) -> Result<Vec<(String, Column)>, RuntimeError> {
+        R::Tuple::schema(names)
+    }
+
+    #[inline]
+    fn bind(row: &R::Tuple, encoder: &mut SqliteEncoder<'_, '_>) -> Result<(), RuntimeError> {
+        row.write(encoder)
+    }
+}
+
+/// Each column is stored, and each value bound, as a tuple's column of its
+/// kind is.
+impl SqliteTable for dynamic::Relation {
+    fn schema(&self, names: &[&str]) -> Result<Vec<(String, Column)>, RuntimeError> {
+        let kinds = self.kinds();
+        if names.len() != kinds.len() {
+            return Err(RuntimeError::SqliteSchema(format!(
+                "{} attribute names for {} columns",
+                names.len(),
+                kinds.len()
+            )));
+        }
+        let mut columns = Vec::new();
+        for (name, kind) in names.iter().zip(kinds) {
+            match kind {
+                Kind::Int8 => i8::columns(name, &mut columns),
+                Kind::Int16 => i16::columns(name, &mut columns),
+                Kind::Int32 => i32::columns(name, &mut columns),
+                Kind::Int64 => i64::columns(name, &mut columns),
+                Kind::UInt8 => u8::columns(name, &mut columns),
+                Kind::UInt16 => u16::columns(name, &mut columns),
+                Kind::UInt32 => u32::columns(name, &mut columns),
+                Kind::UInt64 => u64::columns(name, &mut columns),
+                Kind::Float32 => OrderedFloat::<f32>::columns(name, &mut columns),
+                Kind::Float64 => OrderedFloat::<f64>::columns(name, &mut columns),
+                Kind::String => String::columns(name, &mut columns),
+                Kind::Symbol => Symbol::columns(name, &mut columns),
+                Kind::Bool => bool::columns(name, &mut columns),
+            }
+        }
+        Ok(columns)
+    }
+
+    fn bind(row: &Row, encoder: &mut SqliteEncoder<'_, '_>) -> Result<(), RuntimeError> {
+        for value in row.values() {
+            match value {
+                Value::Int8(value) => value.write(encoder)?,
+                Value::Int16(value) => value.write(encoder)?,
+                Value::Int32(value) => value.write(encoder)?,
+                Value::Int64(value) => value.write(encoder)?,
+                Value::UInt8(value) => value.write(encoder)?,
+                Value::UInt16(value) => value.write(encoder)?,
+                Value::UInt32(value) => value.write(encoder)?,
+                Value::UInt64(value) => value.write(encoder)?,
+                Value::Float32(value) => value.write(encoder)?,
+                Value::Float64(value) => value.write(encoder)?,
+                // As a `String` binds its text, which this value borrows.
+                Value::String(text) => encoder.bind(text)?,
+                Value::Symbol(symbol) => symbol.write(encoder)?,
+                Value::Bool(value) => value.write(encoder)?,
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
     use rusqlite::Connection;
+    use rusqlite::types::Value as Stored;
 
     use super::*;
     use crate::adt::Sign;
+    use crate::dynamic::EVERY_KIND;
+    use crate::dynamic::EveryType;
     use crate::intern::intern;
     use crate::row::Row13;
 
@@ -344,6 +440,120 @@ mod tests {
                 ("x\0y".to_owned(), intern("next").ordinal()),
                 (String::new(), intern("").ordinal()),
             ]
+        );
+    }
+
+    // --- Dynamic relations ---
+
+    /// One column of every kind, declared by a tuple's types and by a
+    /// dynamic relation's kinds: a table stores the two in the same columns.
+    #[test]
+    fn a_dynamic_relation_has_the_columns_of_the_tuple_of_its_kinds() {
+        let names = [
+            "c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10", "c11", "c12",
+        ];
+        let expected = [
+            ("c0", Column::Integer),
+            ("c1", Column::Integer),
+            ("c2", Column::Integer),
+            ("c3", Column::Integer),
+            ("c4", Column::Integer),
+            ("c5", Column::Integer),
+            ("c6", Column::Integer),
+            ("c7", Column::Integer),
+            ("c8", Column::Real),
+            ("c9", Column::Real),
+            ("c10", Column::Text),
+            ("c11", Column::Symbol),
+            ("c12", Column::Integer),
+        ]
+        .map(|(name, column)| (name.to_owned(), column));
+        assert_eq!(<EveryType as EncodeRow>::schema(&names).unwrap(), expected);
+        let relation = dynamic::Relation::new("Dynamic".to_owned(), EVERY_KIND.to_vec());
+        assert_eq!(relation.schema(&names).unwrap(), expected);
+    }
+
+    /// One value of every kind, held as a tuple and as a dynamic row: each
+    /// binds the values SQLite then stores.
+    // Cases: how the row binds itself to the statement's encoder.
+    #[rstest]
+    #[case::tuple(|encoder: &mut SqliteEncoder<'_, '_>| Row13(
+        -8i8,
+        -16i16,
+        -32i32,
+        -64i64,
+        8u8,
+        16u16,
+        32u32,
+        64u64,
+        OrderedFloat(0.5f32),
+        OrderedFloat(-0.25f64),
+        String::from("text"),
+        intern("symbol"),
+        true,
+    ).write(encoder))]
+    #[case::dynamic_row(|encoder: &mut SqliteEncoder<'_, '_>| <dynamic::Relation as SqliteTable>::bind(
+        &Row::from_iter([
+            Value::Int8(-8),
+            Value::Int16(-16),
+            Value::Int32(-32),
+            Value::Int64(-64),
+            Value::UInt8(8),
+            Value::UInt16(16),
+            Value::UInt32(32),
+            Value::UInt64(64),
+            Value::Float32(OrderedFloat(0.5)),
+            Value::Float64(OrderedFloat(-0.25)),
+            Value::String("text"),
+            Value::Symbol(intern("symbol")),
+            Value::Bool(true),
+        ]),
+        encoder,
+    ))]
+    fn a_dynamic_row_binds_what_the_tuple_of_its_kinds_binds(
+        #[case] bind: impl FnOnce(&mut SqliteEncoder<'_, '_>) -> Result<(), RuntimeError>,
+    ) {
+        let connection = Connection::open_in_memory().unwrap();
+        let mut statement = connection
+            .prepare("SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?")
+            .unwrap();
+
+        bind(&mut SqliteEncoder::new(&mut statement, &mut String::new())).unwrap();
+
+        let mut rows = statement.raw_query();
+        let stored = rows.next().unwrap().unwrap();
+        let bound: Vec<Stored> = (0..13).map(|i| stored.get(i).unwrap()).collect();
+        assert_eq!(
+            bound,
+            vec![
+                Stored::Integer(-8),
+                Stored::Integer(-16),
+                Stored::Integer(-32),
+                Stored::Integer(-64),
+                Stored::Integer(8),
+                Stored::Integer(16),
+                Stored::Integer(32),
+                Stored::Integer(64),
+                Stored::Real(0.5),
+                Stored::Real(-0.25),
+                Stored::Text("text".to_owned()),
+                Stored::Integer(i64::from(intern("symbol").ordinal())),
+                Stored::Integer(1),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_dynamic_relation_needs_one_attribute_name_for_each_kind() {
+        let relation = dynamic::Relation::new("Dynamic".to_owned(), vec![Kind::Int32, Kind::Int32]);
+        let error = relation.schema(&["value"]).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                RuntimeError::SqliteSchema(message)
+                    if message == "1 attribute names for 2 columns"
+            ),
+            "{error}"
         );
     }
 }

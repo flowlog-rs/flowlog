@@ -32,6 +32,9 @@ rustc-hash.workspace = true
 # History stays in memory, so persistent history support is unnecessary.
 rustyline = { version = "19", default-features = false, optional = true }
 serde = { workspace = true }
+# `union` keeps a `dynamic::Row` to its inline bytes and a length; see
+# `INLINE_BYTES` in `src/dynamic.rs`.
+smallvec = { version = "1", features = ["serde", "union"] }
 tempfile.workspace = true
 thiserror.workspace = true
 timely.workspace = true

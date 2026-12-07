@@ -1,15 +1,23 @@
-//! SQLite cell validation and direct conversion into dataflow tuples.
+//! SQLite cell validation and direct conversion into dataflow rows: a tuple
+//! by its columns' types, the row of a [`dynamic::Relation`] by the kinds
+//! the relation holds.
 
 use ordered_float::OrderedFloat;
 use rusqlite::Row as SqlRow;
 use rusqlite::types::ValueRef;
 
 use crate::adt::Adt;
+use crate::dynamic;
+use crate::dynamic::Kind;
+use crate::dynamic::Row;
+use crate::dynamic::Value;
 use crate::error::RuntimeError;
 use crate::intern::Symbol;
 use crate::intern::dictionary;
 use crate::intern::intern;
+use crate::io::SqliteLayout;
 use crate::io::input::decode::Decode;
+use crate::io::input::decode::Decoder;
 use crate::row::for_each_row;
 use crate::row::row_type;
 use crate::row::row_value;
@@ -18,7 +26,6 @@ use crate::row::row_value;
 /// NULL, BLOB, invalid UTF-8, non-finite floats, and numeric overflow
 /// are rejected. Booleans accept only integer 0 or 1.
 pub trait ReadSqlite: Sized {
-    const COLUMNS: usize;
     /// Converts the cells from `column` on, advancing it past them. Under
     /// the dictionary layout (`DICTIONARY`), a symbol column holds ids of
     /// the loaded symbol table instead of text.
@@ -28,14 +35,22 @@ pub trait ReadSqlite: Sized {
     ) -> Result<Self, RuntimeError>;
 }
 
-/// Borrows the current SQLite result until it is converted into an owned tuple.
+/// Borrows the current SQLite result until it is converted into an owned
+/// row.
 #[derive(Debug)]
-pub struct SqliteRow<'row, 'stmt>(pub &'row SqlRow<'stmt>);
+pub struct SqliteRow<'row, 'stmt> {
+    pub(crate) cells: &'row SqlRow<'stmt>,
+    /// The layout of the table the cells are read from.
+    pub(crate) layout: SqliteLayout,
+}
 
 impl<T: ReadSqlite> Decode<SqliteRow<'_, '_>> for T {
     #[inline]
     fn decode(row: &SqliteRow<'_, '_>) -> Result<Self, RuntimeError> {
-        Self::read::<false>(row.0, &mut 0)
+        match row.layout {
+            SqliteLayout::Dictionary => Self::read::<true>(row.cells, &mut 0),
+            SqliteLayout::Plain => Self::read::<false>(row.cells, &mut 0),
+        }
     }
 }
 
@@ -69,7 +84,6 @@ fn refused(column: usize, value: ValueRef<'_>, expected: &'static str) -> Runtim
 macro_rules! integers {
     ($($ty:ty),+ $(,)?) => {$(
         impl ReadSqlite for $ty {
-            const COLUMNS: usize = 1;
             #[inline]
             fn read<const DICTIONARY: bool>(row: &SqlRow<'_>, column: &mut usize) -> Result<Self, RuntimeError> {
                 let (index, value) = cell(row, column)?;
@@ -84,7 +98,6 @@ macro_rules! integers {
 integers!(i8, i16, i32, i64, u8, u16, u32, u64);
 
 impl ReadSqlite for bool {
-    const COLUMNS: usize = 1;
     fn read<const DICTIONARY: bool>(
         row: &SqlRow<'_>,
         column: &mut usize,
@@ -107,7 +120,6 @@ fn text<'a>(row: &'a SqlRow<'_>, column: &mut usize) -> Result<&'a str, RuntimeE
 }
 
 impl ReadSqlite for String {
-    const COLUMNS: usize = 1;
     fn read<const DICTIONARY: bool>(
         row: &SqlRow<'_>,
         column: &mut usize,
@@ -117,7 +129,6 @@ impl ReadSqlite for String {
 }
 
 impl ReadSqlite for Symbol {
-    const COLUMNS: usize = 1;
     fn read<const DICTIONARY: bool>(
         row: &SqlRow<'_>,
         column: &mut usize,
@@ -143,7 +154,6 @@ impl ReadSqlite for Symbol {
 /// A value of an algebraic data type is the text SQLite output stores
 /// for it, `$` and its variant's name, under either layout.
 impl<A: Adt> ReadSqlite for A {
-    const COLUMNS: usize = 1;
     fn read<const DICTIONARY: bool>(
         row: &SqlRow<'_>,
         column: &mut usize,
@@ -162,7 +172,6 @@ impl<A: Adt> ReadSqlite for A {
 macro_rules! floats {
     ($($ty:ty),+ $(,)?) => {$(
         impl ReadSqlite for OrderedFloat<$ty> {
-            const COLUMNS: usize = 1;
             #[inline]
             fn read<const DICTIONARY: bool>(row: &SqlRow<'_>, column: &mut usize) -> Result<Self, RuntimeError> {
                 let (index, value) = cell(row, column)?;
@@ -182,7 +191,6 @@ macro_rules! floats {
 floats!(f32, f64);
 
 impl ReadSqlite for () {
-    const COLUMNS: usize = 0;
     fn read<const DICTIONARY: bool>(
         _row: &SqlRow<'_>,
         _column: &mut usize,
@@ -194,7 +202,6 @@ impl ReadSqlite for () {
 macro_rules! tuples {
     ($([$($row:ident)?] ($($field:ident $source:ident $index:tt),+))+) => {$(
         impl<$($field: ReadSqlite,)+> ReadSqlite for row_type!([$($row)?] $($field),+) {
-            const COLUMNS: usize = 0 $(+ $field::COLUMNS)+;
             #[inline]
             fn read<const DICTIONARY: bool>(row: &SqlRow<'_>, column: &mut usize) -> Result<Self, RuntimeError> {
                 Ok(row_value!([$($row)?] $($field::read::<DICTIONARY>(row, column)?),+))
@@ -204,6 +211,50 @@ macro_rules! tuples {
 }
 for_each_row!(tuples);
 
+/// A row reads one cell per kind the relation holds, in order.
+impl Decoder<SqliteRow<'_, '_>> for dynamic::Relation {
+    fn decode(&self, row: &SqliteRow<'_, '_>) -> Result<Row, RuntimeError> {
+        match row.layout {
+            SqliteLayout::Dictionary => read_kinds::<true>(row.cells, self.kinds()),
+            SqliteLayout::Plain => read_kinds::<false>(row.cells, self.kinds()),
+        }
+    }
+}
+
+/// Reads the cells of `row` as one value per kind of `kinds`, each as a
+/// tuple's column of that kind is read.
+fn read_kinds<const DICTIONARY: bool>(
+    row: &SqlRow<'_>,
+    kinds: &[Kind],
+) -> Result<Row, RuntimeError> {
+    let mut values = Row::default();
+    let mut column = 0;
+    for kind in kinds {
+        values.push(match kind {
+            Kind::Int8 => Value::Int8(i8::read::<DICTIONARY>(row, &mut column)?),
+            Kind::Int16 => Value::Int16(i16::read::<DICTIONARY>(row, &mut column)?),
+            Kind::Int32 => Value::Int32(i32::read::<DICTIONARY>(row, &mut column)?),
+            Kind::Int64 => Value::Int64(i64::read::<DICTIONARY>(row, &mut column)?),
+            Kind::UInt8 => Value::UInt8(u8::read::<DICTIONARY>(row, &mut column)?),
+            Kind::UInt16 => Value::UInt16(u16::read::<DICTIONARY>(row, &mut column)?),
+            Kind::UInt32 => Value::UInt32(u32::read::<DICTIONARY>(row, &mut column)?),
+            Kind::UInt64 => Value::UInt64(u64::read::<DICTIONARY>(row, &mut column)?),
+            Kind::Float32 => {
+                Value::Float32(OrderedFloat::<f32>::read::<DICTIONARY>(row, &mut column)?)
+            }
+            Kind::Float64 => {
+                Value::Float64(OrderedFloat::<f64>::read::<DICTIONARY>(row, &mut column)?)
+            }
+            // Not `String::read`: the cell is already the text, which the
+            // row copies once.
+            Kind::String => Value::String(text(row, &mut column)?),
+            Kind::Symbol => Value::Symbol(Symbol::read::<DICTIONARY>(row, &mut column)?),
+            Kind::Bool => Value::Bool(bool::read::<DICTIONARY>(row, &mut column)?),
+        });
+    }
+    Ok(values)
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
@@ -212,9 +263,20 @@ mod tests {
 
     use super::*;
     use crate::adt::Sign;
+    use crate::dynamic::EVERY_KIND;
+    use crate::dynamic::EveryType;
     use crate::error::RuntimeError as Error;
     use crate::intern::resolve;
     use crate::row::Row13;
+
+    /// A row of a table in the plain layout.
+    #[must_use]
+    fn plain<'row, 'stmt>(cells: &'row SqlRow<'stmt>) -> SqliteRow<'row, 'stmt> {
+        SqliteRow {
+            cells,
+            layout: SqliteLayout::Plain,
+        }
+    }
 
     #[test]
     fn a_row_past_twelve_columns_reads_its_columns_in_order() {
@@ -269,7 +331,7 @@ mod tests {
                 .unwrap();
             let mut rows = statement.query([]).unwrap();
             let row = rows.next().unwrap().unwrap();
-            let decoded = <(String, Symbol)>::decode(&SqliteRow(row)).unwrap();
+            let decoded = <(String, Symbol)>::decode(&plain(row)).unwrap();
             assert!(rows.next().unwrap().is_some());
             decoded
         };
@@ -287,7 +349,7 @@ mod tests {
         let connection = Connection::open_in_memory().unwrap();
         let mut query = connection.prepare("SELECT ?").unwrap();
         let mut rows = query.query([value]).unwrap();
-        let error = <(i8,)>::decode(&SqliteRow(rows.next().unwrap().unwrap())).unwrap_err();
+        let error = <(i8,)>::decode(&plain(rows.next().unwrap().unwrap())).unwrap_err();
         assert!(
             matches!(error, Error::SqliteValue { column: 0, value, expected: "i8" } if value == expected)
         );
@@ -318,7 +380,7 @@ mod tests {
         let connection = Connection::open_in_memory().unwrap();
         let mut query = connection.prepare("SELECT ?").unwrap();
         let mut rows = query.query([value]).unwrap();
-        let error = <(Sign,)>::decode(&SqliteRow(rows.next().unwrap().unwrap())).unwrap_err();
+        let error = <(Sign,)>::decode(&plain(rows.next().unwrap().unwrap())).unwrap_err();
         assert!(
             matches!(error, Error::SqliteValue { column: 0, value, expected: "Sign" } if value == expected)
         );
@@ -331,7 +393,7 @@ mod tests {
         let connection = Connection::open_in_memory().unwrap();
         let mut query = connection.prepare(sql).unwrap();
         let mut rows = query.query([]).unwrap();
-        let error = <(bool,)>::decode(&SqliteRow(rows.next().unwrap().unwrap())).unwrap_err();
+        let error = <(bool,)>::decode(&plain(rows.next().unwrap().unwrap())).unwrap_err();
         assert!(
             matches!(error, Error::SqliteValue { column: 0, expected, .. } if expected == message)
         );
@@ -361,7 +423,7 @@ mod tests {
         let mut statement = connection.prepare("SELECT CAST(X'80' AS TEXT)").unwrap();
         let mut rows = statement.query([]).unwrap();
 
-        let error = <(Symbol,)>::decode(&SqliteRow(rows.next().unwrap().unwrap())).unwrap_err();
+        let error = <(Symbol,)>::decode(&plain(rows.next().unwrap().unwrap())).unwrap_err();
 
         assert!(matches!(error, RuntimeError::SqliteValue {
             column: 0, value, expected: "UTF-8 text"
@@ -377,7 +439,7 @@ mod tests {
         let mut rows = statement.query([]).unwrap();
 
         let error =
-            <(OrderedFloat<f32>,)>::decode(&SqliteRow(rows.next().unwrap().unwrap())).unwrap_err();
+            <(OrderedFloat<f32>,)>::decode(&plain(rows.next().unwrap().unwrap())).unwrap_err();
 
         assert!(matches!(
             error,
@@ -387,5 +449,89 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    // --- Dynamic relations ---
+
+    /// One row of cells read both ways: the relation's kinds pick the widths
+    /// the tuple's types do, and a string is kept whole in each.
+    #[test]
+    fn a_dynamic_row_holds_what_the_tuple_of_its_kinds_holds() {
+        let connection = Connection::open_in_memory().unwrap();
+        let mut statement = connection
+            .prepare("SELECT -8, -16, -32, -64, 8, 16, 32, 64, 0.5, -0.25, ' text ', 'symbol', 1")
+            .unwrap();
+        let mut rows = statement.query([]).unwrap();
+        let cells = rows.next().unwrap().unwrap();
+
+        let tuple = EveryType::decode(&plain(cells)).unwrap();
+        assert_eq!(
+            tuple,
+            Row13(
+                -8,
+                -16,
+                -32,
+                -64,
+                8,
+                16,
+                32,
+                64,
+                OrderedFloat(0.5),
+                OrderedFloat(-0.25),
+                " text ".to_owned(),
+                intern("symbol"),
+                true,
+            )
+        );
+        let relation = dynamic::Relation::new("Dynamic".to_owned(), EVERY_KIND.to_vec());
+        let row = relation.decode(&plain(cells)).unwrap();
+        assert_eq!(
+            row.values().collect::<Vec<_>>(),
+            vec![
+                dynamic::Value::Int8(-8),
+                dynamic::Value::Int16(-16),
+                dynamic::Value::Int32(-32),
+                dynamic::Value::Int64(-64),
+                dynamic::Value::UInt8(8),
+                dynamic::Value::UInt16(16),
+                dynamic::Value::UInt32(32),
+                dynamic::Value::UInt64(64),
+                dynamic::Value::Float32(OrderedFloat(0.5)),
+                dynamic::Value::Float64(OrderedFloat(-0.25)),
+                dynamic::Value::String(" text "),
+                dynamic::Value::Symbol(intern("symbol")),
+                dynamic::Value::Bool(true),
+            ]
+        );
+    }
+
+    /// A dynamic row's symbol is read as its table's layout stores it, so
+    /// each layout refuses the cell the other holds.
+    // Cases: layout, stored value, what the layout reads a symbol from.
+    #[rstest]
+    #[case(SqliteLayout::Plain, Value::Integer(1), "UTF-8 text")]
+    #[case(
+        SqliteLayout::Dictionary,
+        Value::Text("one".to_owned()),
+        "an id of the loaded symbol table"
+    )]
+    fn a_dynamic_symbol_cell_of_the_other_layout_is_refused(
+        #[case] layout: SqliteLayout,
+        #[case] value: Value,
+        #[case] message: &str,
+    ) {
+        let connection = Connection::open_in_memory().unwrap();
+        let mut query = connection.prepare("SELECT ?").unwrap();
+        let mut rows = query.query([value]).unwrap();
+        let relation = dynamic::Relation::new("Dynamic".to_owned(), vec![Kind::Symbol]);
+        let error = relation
+            .decode(&SqliteRow {
+                cells: rows.next().unwrap().unwrap(),
+                layout,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::SqliteValue { column: 0, expected, .. } if expected == message)
+        );
     }
 }

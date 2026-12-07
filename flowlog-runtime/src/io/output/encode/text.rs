@@ -1,6 +1,7 @@
 //! Borrowed text encoding shared by file and stdout writers.
 //!
-//! [`TextEncoder`] writes a row's columns with the supplied separator.
+//! [`TextEncoder`] writes a row's columns with the supplied separator: a
+//! tuple's by their types, a [`Row`]'s by the kind each value carries.
 //! [`EncodeField`] preserves nested tuples. The constant `DEBUG` selects
 //! quoted strings and debug floats; plain strings remain verbatim.
 
@@ -14,6 +15,8 @@ use ordered_float::FloatCore;
 use ordered_float::OrderedFloat;
 
 use crate::adt::Adt;
+use crate::dynamic::Row;
+use crate::dynamic::Value;
 use crate::intern::Symbol;
 use crate::intern::resolve;
 use crate::io::output::encode::Encode;
@@ -63,6 +66,25 @@ impl<W: Write, const DEBUG: bool> Encode<&()> for TextEncoder<'_, W, DEBUG> {
     #[inline]
     fn encode(&mut self, _src: &()) -> Self::Output {
         self.out.write_all(b"True")
+    }
+}
+
+/// A [`Row`] is written as the tuple of its values' types is, and one
+/// without values as the nullary row.
+impl<W: Write, const DEBUG: bool> Encode<&Row> for TextEncoder<'_, W, DEBUG> {
+    type Output = io::Result<()>;
+
+    fn encode(&mut self, src: &Row) -> Self::Output {
+        let mut values = src.values();
+        let Some(first) = values.next() else {
+            return self.out.write_all(b"True");
+        };
+        first.encode_field::<DEBUG, _>(self.out, self.integers)?;
+        for value in values {
+            self.out.write_all(self.separator)?;
+            value.encode_field::<DEBUG, _>(self.out, self.integers)?;
+        }
+        Ok(())
     }
 }
 
@@ -190,6 +212,31 @@ impl<A: Adt> EncodeField for A {
     }
 }
 
+/// A value is written as a tuple's column of its kind is.
+impl EncodeField for Value<'_> {
+    fn encode_field<const DEBUG: bool, W: Write>(
+        &self,
+        out: &mut W,
+        integers: &mut itoa::Buffer,
+    ) -> io::Result<()> {
+        match self {
+            Value::Int8(value) => value.encode_field::<DEBUG, _>(out, integers),
+            Value::Int16(value) => value.encode_field::<DEBUG, _>(out, integers),
+            Value::Int32(value) => value.encode_field::<DEBUG, _>(out, integers),
+            Value::Int64(value) => value.encode_field::<DEBUG, _>(out, integers),
+            Value::UInt8(value) => value.encode_field::<DEBUG, _>(out, integers),
+            Value::UInt16(value) => value.encode_field::<DEBUG, _>(out, integers),
+            Value::UInt32(value) => value.encode_field::<DEBUG, _>(out, integers),
+            Value::UInt64(value) => value.encode_field::<DEBUG, _>(out, integers),
+            Value::Float32(value) => value.encode_field::<DEBUG, _>(out, integers),
+            Value::Float64(value) => value.encode_field::<DEBUG, _>(out, integers),
+            Value::String(text) => text.encode_field::<DEBUG, _>(out, integers),
+            Value::Symbol(symbol) => symbol.encode_field::<DEBUG, _>(out, integers),
+            Value::Bool(value) => value.encode_field::<DEBUG, _>(out, integers),
+        }
+    }
+}
+
 // =============================================================================
 // Tuples
 // =============================================================================
@@ -270,6 +317,7 @@ mod tests {
         "(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)",
         "(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)",
     )]
+    #[case::dynamic_row_without_values(Row::default(), "True", "True")]
     fn row_arity_preserves_column_boundaries<R>(
         #[case] row: R,
         #[case] plain: &str,
@@ -289,6 +337,64 @@ mod tests {
             .encode(&row)
             .expect("debug row");
         assert_eq!(bytes, debug.as_bytes());
+    }
+
+    /// One column of every kind, held as a tuple and as a dynamic row: each
+    /// style writes the two as the same text, a `-0.0` with its sign.
+    // Cases: row.
+    #[rstest]
+    #[case::tuple(Row13(
+        -8i8,
+        -16i16,
+        -32i32,
+        -64i64,
+        8u8,
+        16u16,
+        32u32,
+        64u64,
+        OrderedFloat(0.5f32),
+        OrderedFloat(-0.0f64),
+        String::from("text"),
+        intern("symbol"),
+        true,
+    ))]
+    #[case::dynamic_row(Row::from_iter([
+        Value::Int8(-8),
+        Value::Int16(-16),
+        Value::Int32(-32),
+        Value::Int64(-64),
+        Value::UInt8(8),
+        Value::UInt16(16),
+        Value::UInt32(32),
+        Value::UInt64(64),
+        Value::Float32(OrderedFloat(0.5)),
+        Value::Float64(OrderedFloat(-0.0)),
+        Value::String("text"),
+        Value::Symbol(intern("symbol")),
+        Value::Bool(true),
+    ]))]
+    fn a_dynamic_row_is_written_as_the_tuple_of_its_kinds_is<R>(#[case] row: R)
+    where
+        for<'a, 'r> TextEncoder<'a, Vec<u8>, false>: Encode<&'r R, Output = io::Result<()>>,
+        for<'a, 'r> TextEncoder<'a, Vec<u8>, true>: Encode<&'r R, Output = io::Result<()>>,
+    {
+        let mut bytes = Vec::new();
+        let mut integers = itoa::Buffer::new();
+        TextEncoder::<_, false>::new(&mut bytes, b"\t", &mut integers)
+            .encode(&row)
+            .expect("plain row");
+        assert_eq!(
+            bytes,
+            b"-8\t-16\t-32\t-64\t8\t16\t32\t64\t0.5\t-0\ttext\tsymbol\ttrue"
+        );
+        bytes.clear();
+        TextEncoder::<_, true>::new(&mut bytes, b", ", &mut integers)
+            .encode(&row)
+            .expect("debug row");
+        assert_eq!(
+            bytes,
+            b"-8, -16, -32, -64, 8, 16, 32, 64, 0.5, -0.0, \"text\", \"symbol\", true"
+        );
     }
 
     /// Neither style quotes a variant or gives it parentheses.
