@@ -407,6 +407,7 @@ fn atom_arg_from_value(value: &Arithmetic) -> Option<AtomArg> {
         Factor::FnCall(_)
         | Factor::Builtin(_)
         | Factor::Cast(_)
+        | Factor::Variant(_)
         | Factor::Group(_)
         | Factor::Tuple(_)
         | Factor::Placeholder
@@ -448,6 +449,7 @@ fn written_factor_field(factor: &Factor, index: usize) -> Option<(Factor, usize)
         | Factor::Const(_)
         | Factor::FnCall(_)
         | Factor::Builtin(_)
+        | Factor::Variant(_)
         | Factor::Group(_)
         | Factor::TupleProj { .. }
         | Factor::Placeholder
@@ -470,6 +472,11 @@ fn subst_factor(factor: &mut Factor, var: &Variable, value: &Arithmetic) {
             }
         }
         Factor::Cast(c) => subst_factor(c.inner_mut(), var, value),
+        Factor::Variant(variant) => {
+            for field in variant.fields_mut() {
+                subst_arith(field, var, value);
+            }
+        }
         Factor::Group(a) => subst_arith(a, var, value),
         Factor::Tuple(fields) => {
             for a in fields {

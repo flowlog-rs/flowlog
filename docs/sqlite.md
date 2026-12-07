@@ -41,7 +41,7 @@ own read snapshot.
 | `bool` | INTEGER, exactly 0 or 1 |
 | `f32`, `f64` | REAL; INTEGER input is also accepted with floating-point conversion |
 | `string` | TEXT, preserving whitespace, quotes, line breaks, and embedded NULs |
-| Algebraic data type | TEXT, `$` and the variant's name as declared, e.g. `$Pos`; input matches case and takes no surrounding whitespace |
+| Algebraic data type | TEXT, `$` and the variant's name as declared, then its fields in parentheses if it has any, e.g. `$Pos`, `$Cst(3)`; input reads a type whose variants have no fields, matches case and takes no surrounding whitespace |
 | Output tuple column | Separate scalar columns, e.g. `pair.0`, `pair.1`, `pair.1.0` |
 | Nullary relation or tuple with no scalar leaves | `__flowlog_present` INTEGER, always 1 for each stored row |
 

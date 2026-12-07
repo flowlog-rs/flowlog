@@ -20,6 +20,8 @@ use super::Cast;
 use super::Constant;
 use super::FnCall;
 use super::Variable;
+use super::VariantExpr;
+use super::variant::lower_variant;
 use crate::Lexeme;
 use crate::Node;
 use crate::Rule;
@@ -172,6 +174,9 @@ pub enum Factor {
     Builtin(BuiltinCall),
     /// `as(factor, T)` cast.
     Cast(Box<Cast>),
+    /// `$Variant(e0, ...)`: builds a value of an algebraic data type from
+    /// the fields of its variant.
+    Variant(VariantExpr),
     /// Evaluation boundary from parentheses or operator precedence.
     /// Always multi-term at parse time: single-factor expressions like
     /// `(x)` collapse to the bare factor.
@@ -208,6 +213,7 @@ impl Factor {
             | Self::FnCall(_)
             | Self::Builtin(_)
             | Self::Cast(_)
+            | Self::Variant(_)
             | Self::Group(_)
             | Self::Tuple(_)
             | Self::Placeholder
@@ -225,6 +231,7 @@ impl Factor {
             | Self::FnCall(_)
             | Self::Builtin(_)
             | Self::Cast(_)
+            | Self::Variant(_)
             | Self::Group(_)
             | Self::Tuple(_)
             | Self::Placeholder
@@ -244,6 +251,7 @@ impl Factor {
             Self::FnCall(fc) => fc.vars(),
             Self::Builtin(bc) => bc.vars(),
             Self::Cast(c) => c.inner().vars(),
+            Self::Variant(variant) => variant.vars(),
             Self::Group(a) => a.vars(),
             Self::Tuple(fields) => fields.iter().flat_map(Arithmetic::vars).collect(),
             Self::TupleProj { tuple, .. } => tuple.vars(),
@@ -264,6 +272,11 @@ impl Factor {
                 .iter_mut()
                 .for_each(|a| a.hoist_aggregates(bind)),
             Self::Cast(c) => c.inner_mut().hoist_aggregates(bind),
+            Self::Variant(variant) => {
+                for a in variant.fields_mut() {
+                    a.hoist_aggregates(bind);
+                }
+            }
             Self::Group(a) | Self::TupleProj { tuple: a, .. } => a.hoist_aggregates(bind),
             Self::Tuple(fields) => {
                 for a in fields {
@@ -293,6 +306,11 @@ impl Factor {
                 }
             }
             Self::Cast(c) => c.inner_mut().name_placeholders(next),
+            Self::Variant(variant) => {
+                for a in variant.fields_mut() {
+                    a.name_placeholders(next);
+                }
+            }
             Self::Group(a) | Self::TupleProj { tuple: a, .. } => a.name_placeholders(next),
             Self::Tuple(fields) => {
                 for a in fields {
@@ -318,6 +336,7 @@ impl fmt::Display for Factor {
             Self::FnCall(fc) => write!(f, "{fc}"),
             Self::Builtin(bc) => write!(f, "{bc}"),
             Self::Cast(c) => write!(f, "{c}"),
+            Self::Variant(variant) => write!(f, "{variant}"),
             Self::Group(a) => write!(f, "({a})"),
             // Source form: a one-field tuple keeps the trailing comma that
             // tells `(x,)` from the grouped `(x)`.
@@ -348,6 +367,7 @@ impl Lexeme for Factor {
             Rule::call_expr => parse_call_expr(inner)?,
             Rule::variable => Self::Var(inner.text().into()),
             Rule::constant => Self::Const(inner.lower()?),
+            Rule::variant => lower_variant(inner)?,
             Rule::paren_factor => parse_paren_factor(inner)?,
             Rule::aggregate_expr => Self::Aggregate(Box::new(inner.lower()?)),
             other => return Err(grammar_bug(format!("invalid factor rule: {other:?}"))),
@@ -1052,13 +1072,15 @@ mod tests {
 
     /// Each grammar factor kind parses to its variant. Contents are tested
     /// in each variant's own module (`cast.rs`, `fn_call.rs`, `builtin.rs`,
-    /// `tuple.rs`); `TupleProj` is absent because it has no surface syntax.
+    /// `variant.rs`, `tuple.rs`); `TupleProj` is absent because it has no surface syntax.
     #[rstest]
     #[case("x", "var")]
     #[case("1", "const")]
     #[case("f(x)", "fncall")]
     #[case("ord(x)", "builtin")]
     #[case("as(x, uint32)", "cast")]
+    #[case("$Top()", "const")]
+    #[case("$Cst(x)", "variant")]
     #[case("(a, b)", "tuple")]
     #[case("(a + b)", "group")]
     #[case("count : R(x)", "aggregate")]
@@ -1071,6 +1093,7 @@ mod tests {
             Factor::FnCall(_) => "fncall",
             Factor::Builtin(_) => "builtin",
             Factor::Cast(_) => "cast",
+            Factor::Variant(_) => "variant",
             Factor::Group(_) => "group",
             Factor::Tuple(_) => "tuple",
             Factor::Placeholder => "placeholder",

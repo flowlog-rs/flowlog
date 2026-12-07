@@ -75,6 +75,7 @@ fn check_ord(program: &Program, config: &mut Config) -> Result<(), ParseError> {
             Factor::Builtin(call) if call.op() == BuiltinOperator::Ord => Some(call.span()),
             Factor::Builtin(call) => call.args().iter().find_map(ord_in_expr),
             Factor::Cast(cast) => ord_in_factor(cast.inner()),
+            Factor::Variant(variant) => variant.fields().iter().find_map(ord_in_expr),
             Factor::Group(expr) => ord_in_expr(expr),
             Factor::Tuple(fields) => fields.iter().find_map(ord_in_expr),
             Factor::TupleProj { tuple, .. } => ord_in_expr(tuple),

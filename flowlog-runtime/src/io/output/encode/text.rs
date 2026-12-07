@@ -176,8 +176,9 @@ impl EncodeField for () {
     }
 }
 
-/// A value without fields is `$` and its variant's name, with no
-/// parentheses, as Souffle writes one to a file.
+/// A value is written as it displays itself, which is as Souffle writes
+/// one to a file: `$Top`, `$Cst(3)`. `DEBUG` changes nothing: the type's
+/// `Display` has one form, in which a string field is its text alone.
 impl<A: Adt> EncodeField for A {
     #[inline]
     fn encode_field<const DEBUG: bool, W: Write>(
@@ -185,8 +186,7 @@ impl<A: Adt> EncodeField for A {
         out: &mut W,
         _integers: &mut itoa::Buffer,
     ) -> io::Result<()> {
-        out.write_all(b"$")?;
-        out.write_all(self.variant().as_bytes())
+        write!(out, "{self}")
     }
 }
 

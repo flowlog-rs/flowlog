@@ -1,7 +1,9 @@
 //! Arithmetic expression signatures for FlowLog Datalog programs.
 
 use std::fmt;
+use std::sync::Arc;
 
+use flowlog_parser::AdtType;
 use flowlog_parser::Arithmetic;
 use flowlog_parser::ArithmeticOperator;
 use flowlog_parser::BuiltinOperator;
@@ -27,6 +29,13 @@ pub(crate) enum FactorPos {
         op: BuiltinOperator,
         args: Vec<ArithmeticPos>,
     },
+    /// Construction of the value of `adt` whose variant is `variant`,
+    /// from one expression per field (`$Variant(e0, ...)`).
+    Variant {
+        adt: Arc<AdtType>,
+        variant: String,
+        fields: Vec<ArithmeticPos>,
+    },
     /// Parenthesised sub-expression, preserving its grouping.
     Group(Box<ArithmeticPos>),
     /// Tuple construction `(e0, e1, ...)` (one column). Only constructs
@@ -49,6 +58,7 @@ impl FactorPos {
             FactorPos::Const(_)
             | FactorPos::FnCall { .. }
             | FactorPos::Builtin { .. }
+            | FactorPos::Variant { .. }
             | FactorPos::Group(_)
             | FactorPos::Tuple { .. }
             | FactorPos::TupleProj { .. } => None,
@@ -56,7 +66,8 @@ impl FactorPos {
     }
 
     /// Returns all argument signatures referenced in this factor
-    /// (including nested in FnCall / Builtin / Tuple / TupleProj args).
+    /// (including nested in FnCall / Builtin / Variant / Tuple / TupleProj
+    /// args).
     pub(crate) fn signatures(&self) -> Vec<&AtomArgumentSignature> {
         match self {
             FactorPos::Var(sig) => vec![sig],
@@ -65,7 +76,9 @@ impl FactorPos {
                 args.iter().flat_map(|a| a.signatures()).collect()
             }
             FactorPos::Group(a) => a.signatures(),
-            FactorPos::Tuple { fields } => fields.iter().flat_map(|a| a.signatures()).collect(),
+            FactorPos::Variant { fields, .. } | FactorPos::Tuple { fields } => {
+                fields.iter().flat_map(|a| a.signatures()).collect()
+            }
             FactorPos::TupleProj { tuple, .. } => tuple.signatures(),
         }
     }
@@ -87,6 +100,15 @@ impl FactorPos {
                 op: *op,
                 args: args.iter().map(|a| a.map_factors(f)).collect(),
             },
+            FactorPos::Variant {
+                adt,
+                variant,
+                fields,
+            } => FactorPos::Variant {
+                adt: Arc::clone(adt),
+                variant: variant.clone(),
+                fields: fields.iter().map(|a| a.map_factors(f)).collect(),
+            },
             FactorPos::Group(a) => FactorPos::Group(Box::new(a.map_factors(f))),
             FactorPos::Tuple { fields } => FactorPos::Tuple {
                 fields: fields.iter().map(|a| a.map_factors(f)).collect(),
@@ -99,7 +121,7 @@ impl FactorPos {
     }
 
     /// Transforms every variable in this factor using `f`, recursing into
-    /// FnCall / Builtin / Tuple / TupleProj args.
+    /// FnCall / Builtin / Variant / Tuple / TupleProj args.
     pub(crate) fn map_vars(&self, f: &impl Fn(&AtomArgumentSignature) -> FactorPos) -> FactorPos {
         match self {
             FactorPos::Var(sig) => f(sig),
@@ -111,6 +133,15 @@ impl FactorPos {
             FactorPos::Builtin { op, args } => FactorPos::Builtin {
                 op: *op,
                 args: args.iter().map(|a| a.map_vars(f)).collect(),
+            },
+            FactorPos::Variant {
+                adt,
+                variant,
+                fields,
+            } => FactorPos::Variant {
+                adt: Arc::clone(adt),
+                variant: variant.clone(),
+                fields: fields.iter().map(|a| a.map_vars(f)).collect(),
             },
             FactorPos::Group(a) => FactorPos::Group(Box::new(a.map_vars(f))),
             FactorPos::Tuple { fields } => FactorPos::Tuple {
@@ -144,6 +175,16 @@ impl fmt::Display for FactorPos {
                     .collect::<Vec<_>>()
                     .join(", ");
                 write!(f, "{op}({args_str})")
+            }
+            FactorPos::Variant {
+                variant, fields, ..
+            } => {
+                let fields_str = fields
+                    .iter()
+                    .map(ArithmeticPos::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(f, "${variant}({fields_str})")
             }
             FactorPos::Group(a) => write!(f, "({a})"),
             FactorPos::Tuple { fields } => {
@@ -218,9 +259,9 @@ impl ArithmeticPos {
             var_signatures: &[AtomArgumentSignature],
             var_id: &mut usize,
         ) -> Result<FactorPos, CatalogError> {
-            // Both `FnCall` and `Builtin` carry their args as
+            // `FnCall`, `Builtin` and `Variant` carry their args as
             // `Vec<Arithmetic>` and consume `num_vars` signatures per arg
-            // in source order. Walk once, reuse for both arms.
+            // in source order. Walk once, reuse for each arm.
             let map_call_args = |args: &[Arithmetic],
                                  var_id: &mut usize|
              -> Result<Vec<ArithmeticPos>, CatalogError> {
@@ -252,6 +293,18 @@ impl ArithmeticPos {
                     op: bc.op(),
                     args: map_call_args(bc.args(), var_id)?,
                 },
+                Factor::Variant(variant) => {
+                    let adt = variant.adt().map_err(|unresolved| {
+                        CatalogError::internal(format!(
+                            "variant `{variant}` reached planning without its type: {unresolved}"
+                        ))
+                    })?;
+                    FactorPos::Variant {
+                        adt: Arc::clone(adt),
+                        variant: variant.variant().to_string(),
+                        fields: map_call_args(variant.fields(), var_id)?,
+                    }
+                }
                 // Cast is identity at runtime: strip the wrapper and
                 // map the inner factor directly. The typechecker has
                 // already validated subtype compatibility by this point.

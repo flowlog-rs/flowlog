@@ -280,12 +280,64 @@ pub enum ParseError {
     )]
     AdtSubtypeDecl { span: Span, name: String },
 
-    /// `.type T = A { x: number }`: a variant that declares fields.
-    #[error("variant `{variant}` of `{name}` has fields, which a variant cannot hold yet")]
-    AdtVariantFields {
+    /// `.type T = A { x: U }` where field type `U` is undeclared.
+    #[error("variant `{variant}` field `{field}` references unknown type `{field_type}`")]
+    AdtFieldUnknownType {
         span: Span,
-        name: String,
         variant: String,
+        field: String,
+        field_type: String,
+    },
+
+    /// `.type T = A { x: (a: number) }`: a variant's field that is a
+    /// tuple, written in place or by the name of a tuple type.
+    #[error("variant `{variant}` field `{field}` is a tuple, which a variant cannot hold yet")]
+    AdtFieldTuple {
+        span: Span,
+        variant: String,
+        field: String,
+    },
+
+    /// `.type T = Nil {} | Cons { head: number, tail: T }`: a variant
+    /// with a field of its own type.
+    #[error(
+        "algebraic data type `{name}` is recursive; recursive algebraic data types are not supported yet"
+    )]
+    RecursiveAdt { span: Span, name: String },
+
+    /// An `.input` relation holds an algebraic data type one of whose
+    /// variants has fields, alone or inside another type.
+    #[error(
+        "column `{column}` of the input `{relation}` holds an algebraic data type with fields, which cannot be read yet"
+    )]
+    AdtFieldsInput {
+        span: Span,
+        relation: String,
+        column: String,
+    },
+
+    /// `R($B(x))`: a variant with fields as an atom's argument.
+    #[error("`{value}` has fields, which a variant in an atom's argument cannot have yet")]
+    VariantFieldsInAtom { span: Span, value: String },
+
+    /// `$B(1, 2)` where the variant `B` declares another number of fields.
+    #[error("variant `{variant}` has {expected} field(s) but got {found}")]
+    VariantArity {
+        span: Span,
+        variant: String,
+        expected: usize,
+        found: usize,
+    },
+
+    /// `$B(x)` where `x` is not of the type the variant `B` declares for
+    /// the field at `index`, counted from 0.
+    #[error("variant `{variant}` field {index} expects `{expected}` but got `{found}`")]
+    VariantFieldType {
+        span: Span,
+        variant: String,
+        index: usize,
+        expected: DataType,
+        found: DataType,
     },
 
     /// An instantiated component declares an algebraic data type. A
@@ -1117,9 +1169,54 @@ impl Diagnostic for ParseError {
                     "`<:` names one parent; define the data type with `=`".into(),
                 ]),
 
-            ParseError::AdtVariantFields { span, variant, .. } => base
+            ParseError::AdtFieldUnknownType {
+                span, field_type, ..
+            } => base.with_labels(primary_only(*span)).with_notes(vec![format!(
+                "either use a built-in primitive or declare `{field_type}` with a `.type`"
+            )]),
+
+            ParseError::AdtFieldTuple { span, .. } => base
                 .with_labels(primary_only(*span))
-                .with_notes(vec![format!("declare the variant as `{variant} {{}}`")]),
+                .with_notes(vec![
+                    "a field is a primitive, a subtype or union of one, or another algebraic data type"
+                        .into(),
+                ]),
+
+            ParseError::RecursiveAdt { span, name } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![format!("a field of this variant is a `{name}` itself")]),
+
+            ParseError::AdtFieldsInput { span, .. } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![
+                    "fill the relation from rules of the program instead".into(),
+                ]),
+
+            ParseError::VariantFieldsInAtom { span, value } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![format!(
+                    "name the argument and compare it instead: `R(v), v = {value}`"
+                )]),
+
+            ParseError::VariantArity {
+                span,
+                variant,
+                expected,
+                found,
+            } => base.with_labels(labels(
+                *span,
+                format!("`{variant}` has {expected} field(s), got {found}"),
+            )),
+
+            ParseError::VariantFieldType {
+                span,
+                expected,
+                found,
+                ..
+            } => base.with_labels(labels(
+                *span,
+                format!("expected `{expected}`, got `{found}`"),
+            )),
 
             ParseError::AdtInComponent { span, .. } => base
                 .with_labels(primary_only(*span))

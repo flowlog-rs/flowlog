@@ -28,7 +28,7 @@ pub(crate) fn assemble(pipeline: &Pipeline) -> io::Result<String> {
     let declarations = &pipeline.skeleton.declarations;
     let rel_module = gen_public_rel_module(&pipeline.program);
     // Public, so that the host can name the type of a row's column.
-    let adt_module = gen_adt_types(&pipeline.program).map(|adts| {
+    let adt_module = gen_adt_types(&pipeline.program, config.str_intern_enabled()).map(|adts| {
         quote! {
             pub mod adt {
                 #adts

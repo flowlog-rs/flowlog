@@ -504,7 +504,7 @@ mod tests {
             .output R
         ";
         let program = assembled(src).expect("assembles");
-        assert_eq!(program.type_registry.variant_type("Neg"), None);
+        assert_eq!(program.type_registry.variant_adt("Neg"), None);
     }
 
     /// A *bare* member type declared by a concrete subtype resolves in an

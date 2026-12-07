@@ -135,8 +135,11 @@ impl Constant {
     /// Gives a variant constant the algebraic data type `registry` holds
     /// its variant under. No-op on every other constant.
     ///
-    /// Errors with [`ParseError::UnknownVariant`] at `span` if no type
-    /// declares the variant.
+    /// # Errors
+    ///
+    /// Returns [`ParseError::UnknownVariant`] at `span` if no type
+    /// declares the variant, and [`ParseError::VariantArity`] if the
+    /// variant has fields, which a constant gives none of.
     pub(crate) fn resolve_variant(
         &mut self,
         registry: &TypeRegistry,
@@ -145,12 +148,25 @@ impl Constant {
         if self.ty != DataType::VariantLit {
             return Ok(());
         }
-        self.ty = registry
-            .variant_type(&self.text)
+        let adt = registry
+            .variant_adt(&self.text)
             .ok_or_else(|| ParseError::UnknownVariant {
                 span,
                 variant: self.text.clone(),
             })?;
+        // The registry found the type by this variant, so the type has it.
+        let expected = adt
+            .variant(&self.text)
+            .map_or(0, |variant| variant.fields().len());
+        if expected != 0 {
+            return Err(ParseError::VariantArity {
+                span,
+                variant: self.text.clone(),
+                expected,
+                found: 0,
+            });
+        }
+        self.ty = DataType::Adt(adt);
         Ok(())
     }
 }
@@ -237,8 +253,7 @@ fn decimal_spelling(text: &str, span: Span) -> Result<String, ParseError> {
 impl Lexeme for Constant {
     /// Lowers a `constant` node into its pre-typecheck form: numbers keep
     /// their spelling under a polymorphic family type, hexadecimal
-    /// integers becoming decimal; strings decode their escapes; a variant
-    /// keeps its name, its type not yet looked up.
+    /// integers becoming decimal; strings decode their escapes.
     fn from_parsed_rule(node: Node) -> Result<Self, ParseError> {
         let inner = node.children().next_any("constant value")?;
         Ok(match inner.rule() {
@@ -250,10 +265,6 @@ impl Lexeme for Constant {
             Rule::string => {
                 let text = decode_string(inner.text(), inner.span())?;
                 Self::new(DataType::String, text)
-            }
-            Rule::variant_constant => {
-                let variant = inner.children().next_any("variant name")?;
-                Self::new(DataType::VariantLit, variant.text())
             }
             Rule::boolean => match inner.text() {
                 s @ ("True" | "False") => Self::new(DataType::Bool, s),
@@ -392,14 +403,6 @@ mod tests {
     #[case(Constant::new(DataType::VariantLit, "Pos"), "$Pos()")]
     fn display_uses_datalog_syntax(#[case] c: Constant, #[case] expected: &str) {
         assert_eq!(c.to_string(), expected);
-    }
-
-    #[rstest]
-    #[case::tight("$Pos()")]
-    #[case::spaced("$ Pos ( )")]
-    fn variant_constant_lowers_to_its_name_unresolved(#[case] src: &str) {
-        let c: Constant = parse_node(Rule::constant, src);
-        assert_eq!(c, Constant::new(DataType::VariantLit, "Pos"));
     }
 
     /// Lowering a `constant` node decodes string escapes. The decode
