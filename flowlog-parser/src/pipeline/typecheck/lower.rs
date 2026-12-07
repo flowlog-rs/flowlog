@@ -81,6 +81,7 @@ fn lower_factor(factor: &mut Factor) {
             }
         }
         Factor::TupleProj { tuple, .. } => lower_expr(tuple),
+        Factor::VariantRead(read) => lower_expr(read.value_mut()),
         // Rule construction hoisted every aggregate into a binding and
         // named every placeholder.
         Factor::Placeholder | Factor::Aggregate(_) => {}

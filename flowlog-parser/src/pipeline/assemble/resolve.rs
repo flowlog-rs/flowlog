@@ -277,7 +277,9 @@ fn resolve_predicate_names(
                 for arg in atom.arguments_mut() {
                     match arg {
                         AtomArg::Const(constant) => constant.resolve_variant(registry, span)?,
-                        AtomArg::Var(_) | AtomArg::Placeholder => {}
+                        // Rule construction moved every pattern into a
+                        // comparison.
+                        AtomArg::Var(_) | AtomArg::Placeholder | AtomArg::Pattern(_) => {}
                     }
                 }
             }
@@ -381,6 +383,7 @@ fn resolve_factor_names(
             .iter_mut()
             .try_for_each(|a| resolve_arith_names(a, registry)),
         Factor::TupleProj { tuple, .. } => resolve_arith_names(tuple, registry),
+        Factor::VariantRead(read) => resolve_arith_names(read.value_mut(), registry),
     }
 }
 
@@ -686,6 +689,7 @@ mod tests {
     #[case::some_for_a_variant_without_fields("O(x, $Pos(x)) :- K(x, _).", "Pos", 0, 1)]
     #[case::none_for_a_variant_with_fields("O(x, s) :- K(x, s), W(w), w != $W().", "W", 1, 0)]
     #[case::in_a_value_nothing_reads("O(x, s) :- K(x, s), unread = $W(s, s).", "W", 1, 2)]
+    #[case::in_a_pattern("O(x, s) :- K(x, s), W($W(s, s)).", "W", 1, 2)]
     fn a_variant_given_another_number_of_arguments_is_rejected(
         #[case] clause: &str,
         #[case] of: &str,

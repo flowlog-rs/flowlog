@@ -1191,7 +1191,8 @@ impl CanonicalForm {
                 | FactorPos::Builtin { .. }
                 | FactorPos::Variant { .. }
                 | FactorPos::Tuple { .. }
-                | FactorPos::TupleProj { .. } => None,
+                | FactorPos::TupleProj { .. }
+                | FactorPos::VariantRead { .. } => None,
             })
         };
         let filters = self

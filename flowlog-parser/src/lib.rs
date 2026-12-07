@@ -47,6 +47,8 @@ pub use ast::HeadArg;
 pub use ast::Predicate;
 pub use ast::Variable;
 pub use ast::VariantExpr;
+pub use ast::VariantPart;
+pub use ast::VariantRead;
 pub use declaration::Attribute;
 pub use declaration::ExternFn;
 pub use declaration::InputSource;

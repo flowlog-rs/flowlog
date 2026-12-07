@@ -9,6 +9,7 @@ use flowlog_parser::AdtType;
 use flowlog_parser::ArithmeticOperator;
 use flowlog_parser::BuiltinOperator;
 use flowlog_parser::Constant;
+use flowlog_parser::VariantPart;
 
 use crate::catalog::ArithmeticPos;
 use crate::catalog::AtomArgumentSignature;
@@ -55,6 +56,16 @@ pub enum FactorArgument {
         tuple: Box<ArithmeticArgument>,
         index: usize,
     },
+
+    /// What a pattern reads of `value`, a value of `adt`: whether it is
+    /// the variant `name`, a boolean, or one field of it as that variant.
+    /// A field is read only of a row whose value is the variant.
+    VariantRead {
+        value: Box<ArithmeticArgument>,
+        adt: Arc<AdtType>,
+        name: String,
+        part: VariantPart,
+    },
 }
 
 impl FactorArgument {
@@ -99,6 +110,17 @@ impl FactorArgument {
                 tuple: Box::new(ArithmeticArgument::from_arithmetic_pos(tuple, column)?),
                 index: *index,
             },
+            FactorPos::VariantRead {
+                value,
+                adt,
+                name,
+                part,
+            } => Self::VariantRead {
+                value: Box::new(ArithmeticArgument::from_arithmetic_pos(value, column)?),
+                adt: Arc::clone(adt),
+                name: name.clone(),
+                part: *part,
+            },
         })
     }
 
@@ -119,6 +141,7 @@ impl FactorArgument {
                 .flat_map(|a| a.transformation_arguments())
                 .collect(),
             Self::TupleProj { tuple, .. } => tuple.transformation_arguments(),
+            Self::VariantRead { value, .. } => value.transformation_arguments(),
         }
     }
 }
@@ -140,6 +163,12 @@ impl fmt::Display for FactorArgument {
             Self::Group(inner) => write!(f, "({inner})"),
             Self::Tuple { fields } => write!(f, "[{}]", list(fields)),
             Self::TupleProj { tuple, index } => write!(f, "({tuple}).{index}"),
+            Self::VariantRead {
+                value, name, part, ..
+            } => match part {
+                VariantPart::Is => write!(f, "({value}) is ${name}"),
+                VariantPart::Field(index) => write!(f, "({value}).${name}.{index}"),
+            },
         }
     }
 }

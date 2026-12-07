@@ -474,7 +474,9 @@ fn push_use_sites<'rule>(
                         AtomArg::Var(var) => {
                             sites.entry(var).or_default().push(UseSite::Column(column));
                         }
-                        AtomArg::Const(_) | AtomArg::Placeholder => {}
+                        // Rule construction moved every pattern into a
+                        // comparison.
+                        AtomArg::Const(_) | AtomArg::Placeholder | AtomArg::Pattern(_) => {}
                     }
                 }
             }
@@ -648,6 +650,7 @@ impl WidthSearch<'_> {
                 self.ask_exprs(typed_fields.map(|(i, field)| (field, types.get(i))))
             }
             Factor::TupleProj { tuple, .. } => self.ask_expr(tuple, None),
+            Factor::VariantRead(read) => self.ask_expr(read.value(), None),
             Factor::Const(_) | Factor::Placeholder | Factor::Aggregate(_) => Ok(None),
         }
     }

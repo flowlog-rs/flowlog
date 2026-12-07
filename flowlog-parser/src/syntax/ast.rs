@@ -14,6 +14,7 @@
 //!     |               | Builtin (builtin) | Cast (cast)
 //!     |               | Variant(VariantExpr) (variant) | Group
 //!     |               | Tuple | Placeholder | TupleProj
+//!     |               | VariantRead
 //!     |               | Aggregate(AggregateExpr)
 //!     `-- Aggregate: AggregateExpr (aggregation), binding its var
 //!         |-- target: Arithmetic
@@ -62,3 +63,5 @@ pub use predicate::Predicate;
 pub use rule::FlowLogRule;
 pub use variable::Variable;
 pub use variant::VariantExpr;
+pub use variant::VariantPart;
+pub use variant::VariantRead;
