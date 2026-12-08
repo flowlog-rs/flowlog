@@ -488,7 +488,6 @@ impl Transformation {
             right,
             output,
             flow,
-            input_consumer: self.input_consumer,
         };
         rebuilt.output = Arc::new(rebuilt.output.renamed(rebuilt.content_fingerprint()));
         rebuilt
