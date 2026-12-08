@@ -169,6 +169,12 @@ impl Codegen {
 
         // Phase 2: feedback variables, after the entered bindings so that a
         // variable shadows the entered binding of its own relation.
+        // Their physical types must be known before the bodies can record
+        // the types of the contributors that will fill them.
+        let bindings = stratum.relation_bindings().values();
+        for binding in bindings {
+            self.record_collapse_type(binding)?;
+        }
         let variable_stmts = self.gen_variables(stratum, &mut recursion, plan_graph)?;
 
         // Phase 3: the bodies, over the entered bindings and the variables.
@@ -640,6 +646,7 @@ fn lookup_input(step: &Transformation, settled: &HashSet<u64>) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use flowlog_common::compute_fp;
+    use flowlog_parser::DataType;
     use flowlog_planner::planner::ProgramPlanner;
     use proc_macro2::Span;
     use rstest::rstest;
@@ -760,6 +767,46 @@ mod tests {
         };
         let statements: TokenStream = statements.into_iter().collect();
         assert_eq!(statements.to_string(), expected.to_string());
+    }
+
+    #[test]
+    fn feedback_types_are_registered_before_the_recursive_body_is_generated() {
+        let mut codegen = codegen(
+            ".decl R(a:int32,b:symbol,c:int64)\n.input R\n.output R\n\
+             R(a+1,b,c) :- R(a,b,c), a < 2.\n",
+        );
+        codegen.config.str_intern = false;
+        let plan = ProgramPlanner::from_program(&codegen.program, &mut None).unwrap();
+        let stratum = plan
+            .strata()
+            .iter()
+            .find(|stratum| stratum.is_recursive())
+            .unwrap();
+        let collapse = stratum.relation_bindings()[&compute_fp("r")].collapse();
+
+        // Declarations initially populate the registry. Remove that entry so
+        // only the recursive generator can supply the feedback variable's type.
+        assert!(
+            codegen
+                .global_fp_to_type
+                .remove(&collapse.fingerprint())
+                .is_some()
+        );
+        let generated = codegen.gen_recursion(stratum, &mut None).unwrap();
+
+        assert_eq!(
+            codegen.find_global_type(collapse.fingerprint()).unwrap(),
+            &(
+                Vec::new(),
+                vec![DataType::Int32, DataType::String, DataType::Int64],
+            ),
+        );
+        let expected = quote! {
+            let (recursive_rel_0_r_var, recursive_rel_0_r) =
+                Variable::<_, (i32, String, i64), ::flowlog_runtime::diff::Static>::new
+        };
+        let generated = generated.to_string();
+        assert!(generated.contains(&expected.to_string()), "{generated}");
     }
 
     /// Declares the static graph `Arc` and set `Block`, the mutable graph

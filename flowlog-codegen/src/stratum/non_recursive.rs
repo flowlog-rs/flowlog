@@ -56,6 +56,7 @@ impl Codegen {
     ) -> Result<Vec<TokenStream>, CodegenError> {
         let mut flows = Vec::new();
         for binding in bindings {
+            self.record_collapse_type(binding)?;
             // Rebinding must retain earlier inputs and results, at their
             // original weight until the union lifts them.
             let parts: Vec<(Ident, Mutability)> = binding
@@ -82,5 +83,77 @@ impl Codegen {
             });
         }
         Ok(flows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use flowlog_common::compute_fp;
+    use flowlog_parser::DataType;
+    use flowlog_planner::planner::ArithmeticArgument;
+    use flowlog_planner::planner::Constraints;
+    use flowlog_planner::planner::FactorArgument;
+    use flowlog_planner::planner::ProgramPlanner;
+    use flowlog_planner::planner::TransformationArgument;
+    use flowlog_planner::planner::TransformationFlow;
+
+    use super::*;
+    use crate::test_harness::codegen;
+
+    /// Binding mutation belongs to the planner, so an existing reversed
+    /// projection supplies the collapse while the export restores its input.
+    #[test]
+    fn a_nonrecursive_binding_registers_its_collapse_before_export() {
+        let mut codegen = codegen(
+            ".decl R(n:int32,label:symbol,amount:int64)\n.input R\n\
+             .decl S(amount:int64,label:symbol,n:int32)\n.printsize S\n\
+             S(amount,label,n) :- R(n,label,amount).",
+        );
+        let plan = ProgramPlanner::from_program(&codegen.program, &mut None).unwrap();
+        let relation = compute_fp("r");
+        let projection = plan
+            .strata()
+            .iter()
+            .flat_map(StratumPlanner::non_recursive_static_transformations)
+            .find(|step| step.unary_input().fingerprint() == relation)
+            .unwrap();
+        let collapse = Arc::clone(projection.output());
+        let binding = RelationBinding::Dedup {
+            input_seed: None,
+            input_contributors: vec![Arc::clone(&collapse)],
+            collapse: Arc::clone(&collapse),
+            flow: TransformationFlow::KVToKV {
+                key: Arc::new(Vec::new()),
+                value: Arc::new(
+                    [2, 1, 0]
+                        .into_iter()
+                        .map(|index| ArithmeticArgument {
+                            init: FactorArgument::Var(TransformationArgument::KV((false, index))),
+                            rest: Vec::new(),
+                        })
+                        .collect(),
+                ),
+                constraints: Constraints::new(Vec::new(), Vec::new()),
+                compares: Vec::new(),
+            },
+            output: Arc::clone(projection.unary_input()),
+        };
+
+        codegen.gen_bindings(&[&binding], &mut None).unwrap();
+
+        assert_eq!(
+            codegen.find_global_type(collapse.fingerprint()).unwrap(),
+            &(
+                Vec::new(),
+                vec![DataType::Int64, DataType::String, DataType::Int32]
+            ),
+        );
+        assert_eq!(
+            codegen.find_global_type(relation).unwrap(),
+            &(
+                Vec::new(),
+                vec![DataType::Int32, DataType::String, DataType::Int64]
+            ),
+        );
     }
 }

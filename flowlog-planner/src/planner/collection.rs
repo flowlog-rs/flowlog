@@ -13,7 +13,6 @@ use flowlog_parser::Relation;
 use crate::catalog::AtomArgumentSignature;
 use crate::planner::CanonicalForm;
 use crate::planner::KeyValueLayout;
-use crate::planner::PlanError;
 use crate::planner::TransformationArgument;
 
 /// Represents a data collection with key-value structure.
@@ -127,15 +126,15 @@ impl Collection {
     /// collection, which holds that relation's columns: at a column's
     /// declared position, its key or value slot as `KV((is_key, index))`.
     ///
-    /// # Errors
-    ///
-    /// Returns an internal error if a held position is not a plain column
+    /// Returns `None` if a held position is not a plain column
     /// of the relation, or the collection does not hold each declared
     /// column exactly once.
-    pub(crate) fn relation_layout(
-        &self,
-        arity: usize,
-    ) -> Result<Vec<TransformationArgument>, PlanError> {
+    #[must_use]
+    pub fn relation_layout(&self, arity: usize) -> Option<Vec<TransformationArgument>> {
+        let (key_count, value_count) = self.arity();
+        if arity != key_count + value_count {
+            return None;
+        }
         let mut slots: Vec<Option<TransformationArgument>> = vec![None; arity];
         let key = self.kv_layout.key().iter().enumerate();
         let value = self.kv_layout.value().iter().enumerate();
@@ -149,22 +148,12 @@ impl Collection {
                 .then(|| position.init().as_var_signature())
                 .flatten()
                 .map(AtomArgumentSignature::argument_id);
-            let Some(slot) = column
+            let slot = column
                 .and_then(|column| slots.get_mut(column))
-                .filter(|slot| slot.is_none())
-            else {
-                return Err(PlanError::internal(format!(
-                    "{self} holds {position} where one of {arity} relation columns, \
-                     each once, is expected"
-                )));
-            };
+                .filter(|slot| slot.is_none())?;
             *slot = Some(TransformationArgument::KV((is_key, index)));
         }
-        slots.into_iter().collect::<Option<_>>().ok_or_else(|| {
-            PlanError::internal(format!(
-                "{self} does not hold every one of its relation's {arity} columns"
-            ))
-        })
+        slots.into_iter().collect()
     }
 
     /// This collection held as rows: the same columns, keys first, with no
@@ -260,6 +249,12 @@ mod tests {
         assert_eq!(held(key, value).relation_layout(3).unwrap(), expected);
     }
 
+    #[test]
+    fn a_relation_layout_rejects_an_arity_too_large_to_allocate() {
+        let collection = held(vec![column(0)], vec![column(1), column(2)]);
+        assert_eq!(collection.relation_layout(usize::MAX), None);
+    }
+
     // Cases: held value that is not each of three columns once.
     #[rstest]
     #[case::repeated(vec![column(0), column(0), column(1)])]
@@ -273,9 +268,6 @@ mod tests {
     fn a_relation_layout_rejects_a_collection_not_holding_each_column_once(
         #[case] value: Vec<ArithmeticPos>,
     ) {
-        let error = held(Vec::new(), value)
-            .relation_layout(3)
-            .expect_err("not each of three columns once");
-        assert!(matches!(error, PlanError::Internal(_)), "{error}");
+        assert_eq!(held(Vec::new(), value).relation_layout(3), None);
     }
 }

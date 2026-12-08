@@ -11,6 +11,7 @@ use flowlog_parser::DataType;
 use flowlog_planner::planner::ArithmeticArgument;
 use flowlog_planner::planner::FactorArgument;
 use flowlog_planner::planner::ProgramPlanner;
+use flowlog_planner::planner::RelationBinding;
 use flowlog_planner::planner::TransformationArgument;
 use flowlog_planner::planner::TransformationFlow;
 use proc_macro2::Ident;
@@ -59,6 +60,45 @@ impl Codegen {
             self.global_fp_to_type
                 .insert(relation.fingerprint(), (Vec::new(), types));
         }
+        Ok(())
+    }
+
+    /// Registers the binding's physical collapse row type in its stored
+    /// column order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error if the binding has no relation declaration
+    /// or its collapse does not hold each declared column once as a row.
+    pub(crate) fn record_collapse_type(
+        &mut self,
+        binding: &RelationBinding,
+    ) -> Result<(), CodegenError> {
+        let relation = binding.output().fingerprint();
+        let collapse = binding.collapse();
+        let declaration = self
+            .program
+            .relation_by_fingerprint(relation)
+            .ok_or_else(|| {
+                CodegenError::internal(format!(
+                    "collapse 0x{:016x} has no declaration for relation 0x{relation:016x}",
+                    collapse.fingerprint(),
+                ))
+            })?;
+        let layout = collapse
+            .relation_layout(declaration.arity())
+            .filter(|_| collapse.arity().0 == 0)
+            .ok_or_else(|| {
+                CodegenError::internal(format!(
+                    "collapse 0x{:016x} does not hold each column of relation `{}` exactly \
+                     once as a row",
+                    collapse.fingerprint(),
+                    declaration.raw_name(),
+                ))
+            })?;
+        let types = loaded_types(declaration, Some(&layout))?;
+        self.global_fp_to_type
+            .insert(collapse.fingerprint(), (Vec::new(), types));
         Ok(())
     }
 
@@ -402,6 +442,7 @@ fn wide_row_ident(width: usize) -> Ident {
 mod tests {
     use std::sync::Arc;
 
+    use flowlog_common::compute_fp;
     use flowlog_parser::ArithmeticOperator;
     use flowlog_parser::Constant;
     use flowlog_planner::planner::Constraints;
@@ -417,6 +458,49 @@ mod tests {
             init,
             rest: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_keyed_collapse_reports_its_relation_and_fingerprint() {
+        let mut cg = codegen(
+            ".decl Source(x: int32, y: int32)\n.input Source\n\
+             .decl Filter(x: int32)\n.input Filter\n\
+             .decl Out(x: int32, y: int32)\n.printsize Out\n\
+             Out(x, y) :- Source(x, y), Filter(x).",
+        );
+        let plan = ProgramPlanner::from_program(&cg.program, &mut None).unwrap();
+        let stratum = &plan.strata()[0];
+        let source = compute_fp("source");
+        let collapse = stratum
+            .non_recursive_static_transformations()
+            .iter()
+            .find(|step| {
+                step.is_unary() && step.need_arrange() && step.unary_input().fingerprint() == source
+            })
+            .unwrap()
+            .output();
+        assert_eq!(
+            collapse.relation_layout(2),
+            Some(vec![KV((true, 0)), KV((false, 0))]),
+        );
+
+        let binding = &stratum.relation_bindings()[&compute_fp("out")];
+        let binding = RelationBinding::Dedup {
+            input_seed: None,
+            input_contributors: Vec::new(),
+            collapse: Arc::clone(collapse),
+            flow: binding.flow().clone(),
+            output: Arc::clone(binding.output()),
+        };
+        let CodegenError::Internal(error) = cg.record_collapse_type(&binding).unwrap_err();
+        let fingerprint = collapse.fingerprint();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "internal compiler error at stage `codegen`: collapse 0x{fingerprint:016x} does not \
+                 hold each column of relation `Out` exactly once as a row"
+            ),
+        );
     }
 
     // --- Type inference ---
