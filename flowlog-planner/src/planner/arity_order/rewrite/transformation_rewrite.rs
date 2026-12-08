@@ -58,8 +58,9 @@ pub(in crate::planner::arity_order) enum JoinOrientation {
 ///
 /// # Errors
 ///
-/// Returns an internal error for an incompatible shape, mismatched key orders,
-/// an unsupported side exchange, or an expression referring to an absent slot.
+/// Returns an internal error for an incompatible shape, a replacement input
+/// that disagrees with its permutation, mismatched key orders, an unsupported
+/// side exchange, or an expression referring to an absent slot.
 pub(in crate::planner::arity_order) fn rewrite(
     original: &Transformation,
     left: &InputRewrite,
@@ -139,7 +140,7 @@ pub(in crate::planner::arity_order) fn rewrite(
     Ok(original.rebuilt(new_left, new_right, output, flow))
 }
 
-/// Establishes shape and join-key invariants before expressions are indexed.
+/// Checks shapes, input layouts, and join key orders before remapping slots.
 fn validate(
     original: &Transformation,
     left: &InputRewrite,
@@ -179,6 +180,15 @@ fn validate(
                 rewritten_input.collection,
                 rewritten_input.collection.canonical(),
                 expected.canonical(),
+            )));
+        }
+        if rewritten_input.collection.kv_layout() != expected.kv_layout() {
+            return Err(PlanError::internal(format!(
+                "layout rewrite input {} has physical layout {}, but its declared permutation \
+                 requires {}",
+                rewritten_input.collection,
+                rewritten_input.collection.kv_layout(),
+                expected.kv_layout(),
             )));
         }
     }
@@ -316,6 +326,48 @@ mod tests {
             rewritten.output().fingerprint(),
             original.output().fingerprint()
         );
+    }
+
+    #[test]
+    fn rejects_matching_canonical_form_with_unpermuted_physical_columns() {
+        let columns = [column(0, 0), column(0, 1), column(0, 2)];
+        let input_layout = KeyValueLayout::new(Vec::new(), columns.to_vec());
+        let info = TransformationInfo::kv_to_kv(
+            compute_fp("R"),
+            "R".to_string(),
+            "projected R".to_string(),
+            /* is_row_input */ true,
+            input_layout.clone(),
+            KeyValueLayout::new(Vec::new(), vec![columns[0].clone()]),
+            KvPredicates::default(),
+        );
+        let original =
+            Transformation::from_info(&info, &mut HashMap::new(), &|_| Some(Mutability::Static))
+                .unwrap();
+        let old_input = original.unary_input();
+        let permutation = LayoutPermutation::try_new(vec![], vec![2, 0, 1]).unwrap();
+        let expected = old_input
+            .permuted(permutation.key(), permutation.value())
+            .unwrap();
+        let replacement = Collection::new(
+            old_input.fingerprint(),
+            "replacement R".to_string(),
+            input_layout,
+            expected.canonical().clone(),
+            Mutability::Static,
+        );
+        let input = InputRewrite::try_new(Arc::new(replacement), permutation).unwrap();
+
+        let error = rewrite(
+            &original,
+            &input,
+            None,
+            &LayoutPermutation::identity((0, 1)),
+            JoinOrientation::Original,
+        )
+        .unwrap_err();
+        assert!(matches!(error, PlanError::Internal(_)));
+        assert!(error.to_string().contains("has physical layout"));
     }
 
     #[test]
