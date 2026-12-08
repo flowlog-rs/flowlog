@@ -331,7 +331,6 @@ fn gen_new_body(
 
         let worker_thread = ::std::thread::spawn({
             let broadcast = broadcast.clone();
-            let failure = failure.clone();
             #capture_loops
             #(#slot_clones_for_thread)*
             #emitter_captures
@@ -374,9 +373,7 @@ fn gen_worker_closure(
     let Skeleton {
         worker_init,
         dataflow,
-        step_loop,
-        metrics_write,
-        publish,
+        step_and_publish,
         ..
     } = skeleton;
 
@@ -456,18 +453,7 @@ fn gen_worker_closure(
                     Phase::Run(time_stamp) => {
                         inputs.advance_dynamic_to(time_stamp);
                         inputs.flush_dynamic();
-                        #step_loop
-
-                        #metrics_write
-
-                        // A loop that failed at its recursion limit, on any
-                        // worker, has recorded it by now: the epoch's
-                        // results are wrong, and the session ends with it.
-                        if failure.any() {
-                            return Ok(());
-                        }
-
-                        #publish
+                        #step_and_publish
                     }
                     Phase::Close(time_stamp) => {
                         inputs.close_dynamic();
@@ -559,9 +545,8 @@ fn gen_commit_body(
         #(#nullary_stage_moves)*
 
         self.epoch += 1;
-        // Returns once every worker has run the epoch and, unless a loop
-        // failed at its recursion limit, published its results; a loop
-        // that returned at it has reported by then.
+        // Returns once every worker has run the epoch and published its
+        // results; a loop at its recursion limit has reported by then.
         self.broadcast.commit();
 
         // Workers have finished reading, so committed host rows need not
@@ -836,16 +821,14 @@ mod tests {
             worker_init: TokenStream::new(),
             dataflow: TokenStream::new(),
             has_loops: false,
-            step_loop: quote! { skeleton_step_loop(); },
-            metrics_write: TokenStream::new(),
-            publish: TokenStream::new(),
+            step_and_publish: quote! { skeleton_step_and_publish(); },
         };
         let engine =
             gen_lib_incremental_engine(&program, /* uses_ord */ false, &skeleton).to_string();
         let close = engine
             .find("inputs . close_static ()")
             .expect("closes the static inputs");
-        let step = engine.find("skeleton_step_loop ()").expect("steps");
+        let step = engine.find("skeleton_step_and_publish ()").expect("steps");
         assert!(close < step, "{engine}");
     }
 }

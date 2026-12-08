@@ -1,0 +1,25 @@
+// ============================================================================
+// Suite   : append_reach_static
+// Feature : reachability from an append seed over a static graph. The loop
+//           runs at the lexicographic time and looks its variable up in the
+//           static edges, so each epoch extends the last one's fixpoint.
+// Covers  : a seed that reaches a cycle, a repeated seed, a new seed whose
+//           paths converge on nodes already reached, across epochs
+// ============================================================================
+
+.decl Seed(node: int32) append
+.input Seed(IO="command", delimiter=",")
+
+.decl Edge(src: int32, dst: int32)
+Edge(1, 2).
+Edge(2, 3).
+Edge(3, 4).
+Edge(4, 2).
+Edge(5, 3).
+Edge(5, 6).
+
+.decl Reach(node: int32)
+Reach(n) :- Seed(n).
+Reach(d) :- Reach(s), Edge(s, d).
+.output Reach
+.printsize Reach
