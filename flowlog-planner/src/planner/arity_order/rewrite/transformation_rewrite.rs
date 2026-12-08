@@ -166,6 +166,22 @@ fn validate(
             output.arity(),
         )));
     }
+    let inputs = std::iter::once((old_left, left)).chain(old_right.zip(right));
+    for (original_input, rewritten_input) in inputs {
+        let expected = original_input.permuted(
+            rewritten_input.permutation.key(),
+            rewritten_input.permutation.value(),
+        )?;
+        if rewritten_input.collection.canonical() != expected.canonical() {
+            return Err(PlanError::internal(format!(
+                "layout rewrite input {} has canonical form {}, but its declared permutation \
+                 requires {}",
+                rewritten_input.collection,
+                rewritten_input.collection.canonical(),
+                expected.canonical(),
+            )));
+        }
+    }
     let is_join = match original.operation() {
         Operation::JoinToRow | Operation::JoinToKv => true,
         Operation::RowToRow
