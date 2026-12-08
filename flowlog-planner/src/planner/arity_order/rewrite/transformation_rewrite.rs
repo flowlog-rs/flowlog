@@ -65,8 +65,9 @@ pub(in crate::planner::arity_order) enum JoinOrientation {
 /// # Errors
 ///
 /// Returns an internal error for an incompatible shape, a replacement input
-/// that disagrees with its permutation, mismatched key orders, an unsupported
-/// side exchange, or an expression referring to an absent slot.
+/// that changes mutability or disagrees with its permutation, mismatched key
+/// orders, an unsupported side exchange, or an expression referring to an
+/// absent slot.
 pub(in crate::planner::arity_order) fn rewrite(
     original: &Transformation,
     left: &InputRewrite,
@@ -146,7 +147,7 @@ pub(in crate::planner::arity_order) fn rewrite(
     Ok(original.rebuilt(new_left, new_right, output, flow))
 }
 
-/// Checks shapes, input layouts, and join key orders before remapping slots.
+/// Checks input compatibility and join key orders before remapping slots.
 fn validate(
     original: &Transformation,
     left: &InputRewrite,
@@ -195,6 +196,15 @@ fn validate(
                 rewritten_input.collection,
                 rewritten_input.collection.kv_layout(),
                 expected.kv_layout(),
+            )));
+        }
+        let actual_mutability = rewritten_input.collection.mutability();
+        let expected_mutability = original_input.mutability();
+        if actual_mutability != expected_mutability {
+            return Err(PlanError::internal(format!(
+                "layout rewrite input {} has mutability {actual_mutability}, expected \
+                 {expected_mutability}",
+                rewritten_input.collection,
             )));
         }
     }
@@ -374,6 +384,46 @@ mod tests {
         .unwrap_err();
         assert!(matches!(error, PlanError::Internal(_)));
         assert!(error.to_string().contains("has physical layout"));
+    }
+
+    #[test]
+    fn rejects_replacement_with_different_mutability() {
+        let layout = KeyValueLayout::new(Vec::new(), vec![column(0, 0)]);
+        let info = TransformationInfo::kv_to_kv(
+            compute_fp("R"),
+            "R".to_string(),
+            "R copy".to_string(),
+            /* is_row_input */ true,
+            layout.clone(),
+            layout,
+            KvPredicates::default(),
+        );
+        let original =
+            Transformation::from_info(&info, &mut HashMap::new(), &|_| Some(Mutability::Static))
+                .unwrap();
+        let old_input = original.unary_input();
+        let replacement = Collection::new(
+            old_input.fingerprint(),
+            "R".to_string(),
+            old_input.kv_layout().clone(),
+            old_input.canonical().clone(),
+            Mutability::Mutable,
+        );
+        let input =
+            InputRewrite::try_new(Arc::new(replacement), LayoutPermutation::identity((0, 1)))
+                .unwrap();
+
+        let error = rewrite(
+            &original,
+            &input,
+            None,
+            &LayoutPermutation::identity((0, 1)),
+            JoinOrientation::Original,
+        )
+        .unwrap_err();
+        assert!(matches!(error, PlanError::Internal(_)));
+        let message = error.to_string();
+        assert!(message.contains("has mutability mutable, expected static"));
     }
 
     #[test]
