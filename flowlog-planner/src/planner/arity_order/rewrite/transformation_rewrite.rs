@@ -13,6 +13,12 @@ use crate::planner::TransformationFlow;
 
 /// A reader's new collection reference and the old slots it now contains.
 /// Reader-local argument signatures remain local when its producer is renamed.
+///
+/// The replacement must refer to a producer that emits the declared column
+/// order in the representation the reader expects. A layout with no key
+/// columns can describe either rows or an arrangement keyed by the empty
+/// tuple. A relation can keep its fingerprint across a layout change when
+/// its producer and readers agree on the new order.
 #[derive(Clone, Debug)]
 pub(in crate::planner::arity_order) struct InputRewrite {
     collection: Arc<Collection>,
