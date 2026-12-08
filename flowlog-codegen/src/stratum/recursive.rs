@@ -171,7 +171,8 @@ impl Codegen {
         // variable shadows the entered binding of its own relation.
         // Their physical types must be known before the bodies can record
         // the types of the contributors that will fill them.
-        for binding in stratum.relation_bindings().values() {
+        let bindings = stratum.relation_bindings().values();
+        for binding in bindings {
             self.record_collapse_type(binding)?;
         }
         let variable_stmts = self.gen_variables(stratum, &mut recursion, plan_graph)?;
