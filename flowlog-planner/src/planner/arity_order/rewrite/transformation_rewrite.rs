@@ -148,13 +148,22 @@ fn validate(
     orientation: JoinOrientation,
 ) -> Result<(), PlanError> {
     let (old_left, old_right) = original.inputs();
-    if old_left.arity() != left.permutation.arity()
-        || old_right.map(|input| input.arity()) != right.map(|input| input.permutation.arity())
+    let expected_inputs = (old_left.arity(), old_right.map(|input| input.arity()));
+    let supplied_inputs = (
+        left.permutation.arity(),
+        right.map(|input| input.permutation.arity()),
+    );
+    let flow_arity = (original.flow().key().len(), original.flow().value().len());
+    if expected_inputs != supplied_inputs
         || original.output().arity() != output.arity()
-        || original.output().arity() != (original.flow().key().len(), original.flow().value().len())
+        || original.output().arity() != flow_arity
     {
         return Err(PlanError::internal(format!(
-            "layout rewrite changes the input or output arity of {original}",
+            "layout rewrite of {original} expects input arities {expected_inputs:?} and output \
+             arity {:?} (flow {flow_arity:?}), but got input permutations {supplied_inputs:?} \
+             and output permutation {:?}",
+            original.output().arity(),
+            output.arity(),
         )));
     }
     let is_join = match original.operation() {
