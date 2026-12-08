@@ -87,9 +87,11 @@ impl Codegen {
             })?;
         let layout = collapse
             .relation_layout(declaration.arity())
+            .filter(|_| collapse.arity().0 == 0)
             .ok_or_else(|| {
                 CodegenError::internal(format!(
-                    "collapse 0x{:016x} does not hold each column of relation `{}` exactly once",
+                    "collapse 0x{:016x} does not hold each column of relation `{}` exactly \
+                     once as a row",
                     collapse.fingerprint(),
                     declaration.raw_name(),
                 ))
