@@ -85,6 +85,14 @@ pub(crate) fn input_dedup(mutability: Mutability) -> u32 {
     }
 }
 
+/// Operators from a join on no key run as a range lookup (excluding the
+/// output's arrangement): the lookup (a `binary_frontier`), after the
+/// AsCollection that copies its rows out of their arrangement when they
+/// are `copied`, as rows that are not streamed are.
+pub(crate) fn range_lookup(copied: bool) -> u32 {
+    if copied { 2 * ONE } else { ONE }
+}
+
 /// Operators in `operators::antijoin` (excluding arrangement) with a filter of
 /// weight `filter`, at times ordered as `order`, in build order.
 ///
@@ -315,6 +323,17 @@ mod tests {
     }
 
     // Cases: filter, order, operators.
+    // Cases: copied, operators.
+    #[rstest]
+    #[case(false, 1)]
+    #[case(true, 2)]
+    fn range_lookup_operators_follow_whether_its_rows_are_copied(
+        #[case] copied: bool,
+        #[case] expected: u32,
+    ) {
+        assert_eq!(range_lookup(copied), expected);
+    }
+
     #[rstest]
     #[case(Mutability::Static, TimeOrder::Total, 1)]
     #[case(Mutability::Static, TimeOrder::Partial, 1)]

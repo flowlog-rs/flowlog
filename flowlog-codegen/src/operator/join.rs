@@ -1,13 +1,16 @@
 //! Joins: the operators over two arrangements, a join on their keys or an
 //! antijoin keeping what the filter side lacks, and the pieces only they
 //! assemble. A join with a streamed input looks its pairs up in the other
-//! input's arrangement instead. A join's output is rows or keyed as its
+//! input's arrangement instead, and so does a join on no key whose
+//! comparisons hold a settled input's values in a range, which looks up
+//! only the values inside. A join's output is rows or keyed as its
 //! [`Operator`] says; a keyed output is arranged for the joins that read
 //! it.
 
 use std::collections::HashMap;
 
 use flowlog_planner::planner::Collection;
+use flowlog_planner::planner::ComparisonExprArgument;
 use flowlog_planner::planner::TransformationFlow;
 use flowlog_profiler::PlanGraph;
 use flowlog_profiler::with_plan_graph;
@@ -24,8 +27,11 @@ use crate::Codegen;
 use crate::CodegenError;
 use crate::expr::param::join_params;
 use crate::expr::param::kv_params;
+use crate::expr::range::End;
+use crate::expr::range::Range;
 use crate::ident::arrangement_ident;
 use crate::ident::find_local_ident;
+use crate::ty::data::KvTypes;
 use crate::ty::time::time_order;
 
 impl Codegen {
@@ -39,6 +45,12 @@ impl Codegen {
     /// the order the join would. The analysis that streams it guarantees
     /// the other input is settled: every update at the loop's least time,
     /// which every pair sees, so the lookup finds all that the join would.
+    ///
+    /// A join on no key whose comparisons hold a settled input's values in
+    /// a range looks each pair of the other input up in that range, where
+    /// the join would pair it with every value; see
+    /// [`Codegen::join_range`]. The pairs are read as they are streamed,
+    /// or out of their arrangement.
     pub(super) fn gen_join(
         &mut self,
         operator: Operator<'_>,
@@ -66,20 +78,10 @@ impl Codegen {
             name,
             literal,
             arrange,
+            settled,
             si,
             ..
         } = operator;
-
-        with_plan_graph(plan_graph, |plan_graph| {
-            let inputs = vec![l.to_string(), r.to_string()];
-            let fp = output.fingerprint();
-            if arrange.is_some() {
-                let arr = arrangement_ident(&out).to_string();
-                plan_graph.map_join_arrange_operator(name, inputs, arr, fp, output.is_k_only());
-            } else {
-                plan_graph.map_join_operator(name, inputs, out.to_string(), fp);
-            }
-        });
 
         let (jn_k, jn_lv, jn_rv) = join_params(flow.key(), flow.value(), flow.compares());
         let left_type = self.find_global_type(left.fingerprint())?.clone();
@@ -94,45 +96,189 @@ impl Codegen {
         let pred = self.join_compare_predicate(flow.compares(), si, &left_type, &right_type)?;
         let body = join_body_tokens(pred, out_expr);
 
+        // Every update of a settled input is visible to every pair of the
+        // other: outside a loop a static collection is settled, and inside
+        // one only those the loop's analysis found so.
+        let is_settled = |side| {
+            let input = match side {
+                Side::Left => left,
+                Side::Right => right,
+            };
+            match settled {
+                Some(settled) => settled.contains(&input.fingerprint()),
+                None => input.mutability().is_static(),
+            }
+        };
+        let (key_arity, _) = left.arity();
+        let range = if key_arity == 0 {
+            self.join_range(flow.compares(), is_settled, si, &left_type, &right_type)?
+        } else {
+            None
+        };
+        // A range lookup's rows are the pairs of the side without the
+        // points, streamed when that side is the one looked up.
+        let range = range.map(|range| {
+            let rows = match range.points {
+                Side::Left => Side::Right,
+                Side::Right => Side::Left,
+            };
+            (range, looked_up == Some(rows))
+        });
+
+        with_plan_graph(plan_graph, |plan_graph| {
+            let inputs = vec![l.to_string(), r.to_string()];
+            let fp = output.fingerprint();
+            let arranged = arrange.is_some().then(|| output.is_k_only());
+            let variable = match arranged {
+                Some(_) => arrangement_ident(&out).to_string(),
+                None => out.to_string(),
+            };
+            match (&range, arranged) {
+                (Some((_, streamed)), arranged) => plan_graph.range_lookup_operator(
+                    name, inputs, variable, fp, /* copied */ !streamed, arranged,
+                ),
+                (None, Some(key_only)) => {
+                    plan_graph.map_join_arrange_operator(name, inputs, variable, fp, key_only);
+                }
+                (None, None) => plan_graph.map_join_operator(name, inputs, variable, fp),
+            }
+        });
+
         let arrange_stmt = register_arrangement(arranged_map, output, &out, arrange.as_deref());
         // A lookup hands its closure the streamed pair's value before the
         // arranged one's, whichever side of the join each is on, and emits
         // a key's pairs in the join's order, its left input's outer, so the
-        // steps reading them meet the order a join would give them.
-        let step = match looked_up {
-            None => quote! {
-                ::flowlog_runtime::operators::join(
-                    #l.clone(),
-                    #r.clone(),
-                    #literal,
-                    |#jn_k, #jn_lv, #jn_rv| { #body },
-                )
-            },
-            Some(Side::Left) => quote! {
-                ::flowlog_runtime::operators::lookup(
-                    #l.clone(),
-                    #r.clone(),
-                    #literal,
-                    ::flowlog_runtime::operators::New,
-                    ::flowlog_runtime::operators::Outer::Rows,
-                    |#jn_k, #jn_lv, #jn_rv| { #body },
-                )
-            },
-            Some(Side::Right) => quote! {
-                ::flowlog_runtime::operators::lookup(
-                    #r.clone(),
-                    #l.clone(),
-                    #literal,
-                    ::flowlog_runtime::operators::New,
-                    ::flowlog_runtime::operators::Outer::Values,
-                    |#jn_k, #jn_rv, #jn_lv| { #body },
-                )
+        // steps reading them meet the order a join would give them. A range
+        // lookup emits them row by row.
+        let step = match range {
+            Some((
+                RangeLookup {
+                    points: Side::Right,
+                    point,
+                    bounds,
+                },
+                streamed,
+            )) => {
+                let rows = range_rows(&l, streamed);
+                quote! {
+                    ::flowlog_runtime::operators::lookup_range(
+                        #rows,
+                        #r.clone(),
+                        #literal,
+                        ::flowlog_runtime::operators::New,
+                        |rv| #point,
+                        |lv| #bounds,
+                        |#jn_k, #jn_lv, #jn_rv| { #body },
+                    )
+                }
+            }
+            Some((
+                RangeLookup {
+                    points: Side::Left,
+                    point,
+                    bounds,
+                },
+                streamed,
+            )) => {
+                let rows = range_rows(&r, streamed);
+                quote! {
+                    ::flowlog_runtime::operators::lookup_range(
+                        #rows,
+                        #l.clone(),
+                        #literal,
+                        ::flowlog_runtime::operators::New,
+                        |lv| #point,
+                        |rv| #bounds,
+                        |#jn_k, #jn_rv, #jn_lv| { #body },
+                    )
+                }
+            }
+            None => match looked_up {
+                None => quote! {
+                    ::flowlog_runtime::operators::join(
+                        #l.clone(),
+                        #r.clone(),
+                        #literal,
+                        |#jn_k, #jn_lv, #jn_rv| { #body },
+                    )
+                },
+                Some(Side::Left) => quote! {
+                    ::flowlog_runtime::operators::lookup(
+                        #l.clone(),
+                        #r.clone(),
+                        #literal,
+                        ::flowlog_runtime::operators::New,
+                        ::flowlog_runtime::operators::Outer::Rows,
+                        |#jn_k, #jn_lv, #jn_rv| { #body },
+                    )
+                },
+                Some(Side::Right) => quote! {
+                    ::flowlog_runtime::operators::lookup(
+                        #r.clone(),
+                        #l.clone(),
+                        #literal,
+                        ::flowlog_runtime::operators::New,
+                        ::flowlog_runtime::operators::Outer::Values,
+                        |#jn_k, #jn_rv, #jn_lv| { #body },
+                    )
+                },
             },
         };
         Ok(quote! {
             let #out = #step;
             #arrange_stmt
         })
+    }
+
+    /// Returns the range lookup that stands for a join on no key filtered
+    /// by `compares`, and `None` when no side that `is_settled` has an
+    /// integer expression that the comparisons bound.
+    ///
+    /// The lookup answers a pair with the points inside its bounds, in time
+    /// that grows with them, where the join pairs it with every value of
+    /// the other side and lets the comparisons drop most. It is the whole
+    /// join only when every update of the points' side is visible to every
+    /// pair, which `is_settled` must guarantee of a side it admits.
+    // Integers only: their order is the comparison's. An interned string
+    // orders by its key but compares by its text, and the other types wait
+    // for a program that needs them.
+    //
+    // TODO: stream the pairs' keying when only range lookups read it, as
+    // a loop streams a variable's; until then the arrangement the join
+    // read is still built, and the pairs are copied out of it.
+    fn join_range(
+        &mut self,
+        compares: &[ComparisonExprArgument],
+        is_settled: impl Fn(Side) -> bool,
+        string_intern: bool,
+        left_type: &KvTypes,
+        right_type: &KvTypes,
+    ) -> Result<Option<RangeLookup>, CodegenError> {
+        let Some(range) = Range::of(compares, is_settled) else {
+            return Ok(None);
+        };
+        let point_type = self.infer_expr_type(range.point, left_type, Some(right_type))?;
+        if !point_type.is_integer() {
+            return Ok(None);
+        }
+        let point = self.join_arithmetic(range.point, string_intern, left_type, right_type)?;
+        let mut bound = |end: Option<End<'_>>| -> Result<TokenStream, CodegenError> {
+            let Some(End { expr, inclusive }) = end else {
+                return Ok(quote! { ::std::ops::Bound::Unbounded });
+            };
+            let expr = self.join_arithmetic(expr, string_intern, left_type, right_type)?;
+            Ok(if inclusive {
+                quote! { ::std::ops::Bound::Included(#expr) }
+            } else {
+                quote! { ::std::ops::Bound::Excluded(#expr) }
+            })
+        };
+        let (lower, upper) = (bound(range.lower)?, bound(range.upper)?);
+        Ok(Some(RangeLookup {
+            points: range.points,
+            point,
+            bounds: quote! { (#lower, #upper) },
+        }))
     }
 
     /// Returns the antijoin keeping the pairs of the `right` arrangement
@@ -198,6 +344,29 @@ impl Codegen {
             );
             #arrange_stmt
         })
+    }
+}
+
+/// The closures of a range lookup, each reading its side's value as `lv`
+/// or `rv`.
+struct RangeLookup {
+    /// The side whose values hold the point.
+    points: Side,
+    /// The point of a value of that side.
+    point: TokenStream,
+    /// The `(lower, upper)` bounds a pair of the other side gives the
+    /// point.
+    bounds: TokenStream,
+}
+
+/// Returns the pairs a range lookup reads as its rows from `input`: a
+/// collection when `streamed`, else an arrangement, whose pairs are
+/// copied out.
+fn range_rows(input: &Ident, streamed: bool) -> TokenStream {
+    if streamed {
+        quote! { #input.clone() }
+    } else {
+        quote! { #input.clone().as_collection(|key, value| (key.clone(), value.clone())) }
     }
 }
 
@@ -274,5 +443,47 @@ mod tests {
             .collect();
 
         assert_eq!(antijoins, [expected]);
+    }
+
+    /// Declares static blocks and addresses, and a mutable copy of each.
+    const RANGES: &str = ".decl Block(beg: int32, end: int32)\n.input Block\n\
+                          .decl Addr(a: int32)\n.input Addr\n\
+                          .decl Span(beg: int32, end: int32) mutable\n\
+                          .input Span(IO=\"command\")\n\
+                          .decl Live(a: int32) mutable\n\
+                          .input Live(IO=\"command\")\n\
+                          .decl Out(x: int32, y: int32)\n.output Out\n";
+
+    /// A join on no key becomes a range lookup when its comparisons order
+    /// one side's values against a settled side's: a static relation, or
+    /// in a loop one that enters it. It stays a join when neither side is
+    /// settled, when it has a key, and when no comparison orders the sides.
+    // Cases: rules, range lookups in the dataflow.
+    #[rstest]
+    #[case::static_sides("Out(beg, a) :- Block(beg, end), Addr(a), beg <= a, a < end.", 1)]
+    #[case::one_end("Out(beg, a) :- Block(beg, _), Addr(a), a > beg + 2.", 1)]
+    #[case::mutable_rows("Out(beg, a) :- Span(beg, end), Addr(a), beg <= a, a < end.", 1)]
+    #[case::a_loops_rows(
+        "Out(beg, end) :- Block(beg, end), beg = 1.\n\
+         Out(beg2, end2) :- Out(beg, end), Block(beg2, end2), beg < beg2, beg2 <= end.",
+        1
+    )]
+    #[case::mutable_sides("Out(beg, a) :- Span(beg, end), Live(a), beg <= a, a < end.", 0)]
+    #[case::keyed("Out(end, end2) :- Block(beg, end), Block(beg, end2), end < end2.", 0)]
+    #[case::unordered("Out(beg, a) :- Block(beg, _), Addr(a), beg != a.", 0)]
+    fn a_join_on_no_key_looks_up_the_range_its_comparisons_bound(
+        #[case] rules: &str,
+        #[case] expected: usize,
+    ) {
+        let mut codegen = codegen(&format!("{RANGES}{rules}\n"));
+        let planner = ProgramPlanner::from_program(&codegen.program, &mut None).expect("plans");
+        let dataflow = codegen
+            .generate(&planner, &mut None)
+            .expect("generates")
+            .dataflow
+            .to_string();
+        let lookups = dataflow.matches(":: operators :: lookup_range").count();
+
+        assert_eq!(lookups, expected, "{dataflow}");
     }
 }

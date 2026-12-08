@@ -181,13 +181,12 @@ impl Codegen {
         // A variable keyed only for joins with settled arrangements is
         // streamed into lookups there, rather than arranged.
         let steps = stratum.recursive_transformations();
+        let settled = settled(stratum, &recursion.arranged);
+        let variables = recursion.variables.keys().copied().collect();
         let in_loop = Loop {
             time,
-            streamed: streamed_outputs(
-                steps,
-                &settled(stratum, &recursion.arranged),
-                &recursion.variables.keys().copied().collect(),
-            ),
+            streamed: streamed_outputs(steps, &settled, &variables),
+            settled,
         };
         let body_stmts: Vec<TokenStream> = steps
             .iter()

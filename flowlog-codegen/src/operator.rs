@@ -53,6 +53,9 @@ struct Operator<'a> {
     /// The inner time of the loop the step runs in, or `None` outside any
     /// loop, where the step runs at its outer time.
     loop_time: Option<LoopTime>,
+    /// The settled arrangements of the loop the step runs in, or `None`
+    /// outside any loop, where every static collection is settled.
+    settled: Option<&'a HashSet<u64>>,
     /// Whether string columns are interned.
     si: bool,
     /// The binding of every collection in scope: the global ones outside
@@ -64,6 +67,10 @@ struct Operator<'a> {
 pub(crate) struct Loop {
     /// The loop's inner time.
     pub(crate) time: LoopTime,
+    /// The arrangements entering the loop that are settled: static, so
+    /// every update of one sits at the loop's least time, which every
+    /// time in the loop sees.
+    pub(crate) settled: HashSet<u64>,
     /// The keyings of rows among the bodies' outputs that are streamed
     /// rather than arranged: every step reading one joins it with a
     /// settled arrangement, so looks up its pairs there instead.
@@ -71,8 +78,8 @@ pub(crate) struct Loop {
 }
 
 /// A side of a join.
-#[derive(Clone, Copy)]
-enum Side {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Side {
     Left,
     Right,
 }
@@ -147,6 +154,7 @@ impl Codegen {
             looked_up,
             name,
             loop_time: in_loop.map(|in_loop| in_loop.time),
+            settled: in_loop.map(|in_loop| &in_loop.settled),
             si: self.config.str_intern_enabled(),
             local_fp_to_ident,
         };
