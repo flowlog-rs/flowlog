@@ -383,6 +383,60 @@ pub(crate) fn internal_column_tokens(dt: &DataType, string_intern: bool) -> Toke
     }
 }
 
+/// Returns the least value of a column's internal Rust type
+/// ([`internal_column_tokens`]) in that type's order: no value of the
+/// column is before it, so a row that holds it is no later than any row
+/// that agrees with it on the columns ahead. Returns `None` for a type
+/// whose least value is not written here: an algebraic data type, or a
+/// tuple holding one.
+///
+/// # Panics
+///
+/// Panics on an unpinned literal type; see [`user_column_tokens`].
+// TODO: write an algebraic data type's least value once its variants
+// have fields, which the least must give too: the first variant the type
+// declares, each field at its own least. Until then a join on no key
+// that bounds a column beside one is not looked up by range.
+#[must_use]
+pub(crate) fn least_column_tokens(dt: &DataType, string_intern: bool) -> Option<TokenStream> {
+    let least = match dt {
+        // `OrderedFloat` orders every number after negative infinity, and
+        // NaN last.
+        DataType::Float32 => {
+            quote! { ::flowlog_runtime::ordered_float::OrderedFloat(f32::NEG_INFINITY) }
+        }
+        DataType::Float64 => {
+            quote! { ::flowlog_runtime::ordered_float::OrderedFloat(f64::NEG_INFINITY) }
+        }
+        DataType::String if string_intern => quote! { ::flowlog_runtime::intern::Symbol::MIN },
+        DataType::String => quote! { String::new() },
+        DataType::Bool => quote! { false },
+        DataType::FixedTuple(fields) => {
+            let fields: Option<Vec<TokenStream>> = fields
+                .iter()
+                .map(|field| least_column_tokens(field, string_intern))
+                .collect();
+            row_tokens(fields?)
+        }
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64 => {
+            let integer = user_column_tokens(dt);
+            quote! { #integer::MIN }
+        }
+        DataType::Adt(_) => return None,
+        DataType::IntLit | DataType::FloatLit | DataType::VariantLit => {
+            unreachable!("unpinned literal type reached codegen; the typechecker pins all literals")
+        }
+    };
+    Some(least)
+}
+
 /// Returns `cols` as a tuple: `()`, `(T,)`, or `(T1, T2, ...)`. A single
 /// column keeps its trailing comma, since `(T)` is a parenthesized `T`, not
 /// a 1-tuple.
@@ -641,9 +695,9 @@ mod tests {
         );
     }
 
-    /// The enum is its own internal and user type, alone and in a tuple.
-    #[test]
-    fn an_adt_column_lowers_to_its_enum_in_the_adt_module() {
+    /// Returns the columns of `R(s: Sign, t: Tagged)`: an algebraic data
+    /// type, and a tuple holding one. Only a program's types build one.
+    fn adt_columns() -> Vec<DataType> {
         let source = ".type Sign = Neg {} | Pos {}\n.type Tagged = (s: Sign, n: int32)\n\
                       .decl K(x: int32)\nK(1).\n\
                       .decl R(s: Sign, t: Tagged)\nR($Pos(), t) :- K(x), t = ($Neg(), x).\n\
@@ -651,10 +705,70 @@ mod tests {
         let program = codegen(source).program;
         let relations = program.relations();
         let r = relations.iter().find(|relation| relation.name() == "r");
-        let columns = r.expect("`R` is declared").data_type();
+        r.expect("`R` is declared").data_type()
+    }
+
+    /// The enum is its own internal and user type, alone and in a tuple.
+    #[test]
+    fn an_adt_column_lowers_to_its_enum_in_the_adt_module() {
+        let columns = adt_columns();
         let expected = quote! { (adt::Sign, (adt::Sign, i32)) }.to_string();
         assert_eq!(internal_tuple_tokens(&columns, true).to_string(), expected);
         assert_eq!(user_tuple_tokens(&columns).to_string(), expected);
+    }
+
+    // Cases: column, string_intern, least value.
+    #[rstest]
+    #[case::signed(DataType::Int8, false, quote! { i8::MIN })]
+    #[case::unsigned(DataType::UInt64, false, quote! { u64::MIN })]
+    #[case::float(
+        DataType::Float32,
+        false,
+        quote! { ::flowlog_runtime::ordered_float::OrderedFloat(f32::NEG_INFINITY) }
+    )]
+    #[case::bool(DataType::Bool, false, quote! { false })]
+    #[case::string(DataType::String, false, quote! { String::new() })]
+    #[case::interned_string(
+        DataType::String,
+        true,
+        quote! { ::flowlog_runtime::intern::Symbol::MIN }
+    )]
+    #[case::tuple(
+        DataType::FixedTuple(vec![DataType::Bool, DataType::String]),
+        true,
+        quote! { (false, ::flowlog_runtime::intern::Symbol::MIN) }
+    )]
+    #[case::tuple_past_the_widest(
+        DataType::FixedTuple(vec![DataType::Bool; 13]),
+        false,
+        quote! {
+            ::flowlog_runtime::row::Row13(
+                false, false, false, false, false, false, false, false, false, false, false,
+                false, false
+            )
+        }
+    )]
+    fn a_column_has_the_least_value_of_its_internal_type(
+        #[case] column: DataType,
+        #[case] string_intern: bool,
+        #[case] expected: TokenStream,
+    ) {
+        let least = least_column_tokens(&column, string_intern);
+        assert_eq!(
+            least.map(|least| least.to_string()),
+            Some(expected.to_string())
+        );
+    }
+
+    /// Alone and in a tuple.
+    #[test]
+    fn an_adt_column_has_no_least_value_written() {
+        let columns = adt_columns();
+        let written: Vec<bool> = columns
+            .iter()
+            .map(|column| least_column_tokens(column, true).is_some())
+            .collect();
+        assert_eq!(written, [false, false]);
     }
 
     // Cases: columns, string_intern, copy.

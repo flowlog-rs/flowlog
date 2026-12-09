@@ -13,7 +13,10 @@ use flowlog_parser::DataType;
 use flowlog_planner::planner::ArithmeticArgument;
 use flowlog_planner::planner::Collection;
 use flowlog_planner::planner::ComparisonExprArgument;
+use flowlog_planner::planner::End;
 use flowlog_planner::planner::FactorArgument;
+use flowlog_planner::planner::Range;
+use flowlog_planner::planner::Side;
 use flowlog_planner::planner::TransformationFlow;
 use flowlog_profiler::PlanGraph;
 use flowlog_profiler::with_plan_graph;
@@ -22,7 +25,6 @@ use proc_macro2::TokenStream;
 use quote::quote;
 
 use super::Operator;
-use super::Side;
 use super::arranged_input;
 use super::keyed_output;
 use super::register_arrangement;
@@ -30,12 +32,13 @@ use crate::Codegen;
 use crate::CodegenError;
 use crate::expr::param::join_params;
 use crate::expr::param::kv_params;
-use crate::expr::range::End;
-use crate::expr::range::Range;
 use crate::ident::arrangement_ident;
 use crate::ident::find_local_ident;
 use crate::ty::data::KvTypes;
+use crate::ty::data::least_column_tokens;
 use crate::ty::data::row_is_copy;
+use crate::ty::data::row_tokens;
+use crate::ty::data::user_column_tokens;
 use crate::ty::time::time_order;
 
 impl Codegen {
@@ -122,11 +125,8 @@ impl Codegen {
         // A range lookup's rows are the pairs of the side without the
         // points, streamed when that side is the one looked up.
         let range = range.map(|range| {
-            let rows = match range.points {
-                Side::Left => Side::Right,
-                Side::Right => Side::Left,
-            };
-            (range, looked_up == Some(rows))
+            let streamed = looked_up == Some(range.points.other());
+            (range, streamed)
         });
 
         with_plan_graph(plan_graph, |plan_graph| {
@@ -158,7 +158,6 @@ impl Codegen {
             Some((
                 RangeLookup {
                     points: Side::Right,
-                    point,
                     bounds,
                 },
                 streamed,
@@ -170,7 +169,6 @@ impl Codegen {
                         #r.clone(),
                         #literal,
                         ::flowlog_runtime::operators::New,
-                        |rv| #point,
                         |lv| #bounds,
                         |#jn_k, #jn_lv, #jn_rv| { #body },
                     )
@@ -179,7 +177,6 @@ impl Codegen {
             Some((
                 RangeLookup {
                     points: Side::Left,
-                    point,
                     bounds,
                 },
                 streamed,
@@ -191,7 +188,6 @@ impl Codegen {
                         #l.clone(),
                         #literal,
                         ::flowlog_runtime::operators::New,
-                        |lv| #point,
                         |rv| #bounds,
                         |#jn_k, #jn_rv, #jn_lv| { #body },
                     )
@@ -235,17 +231,35 @@ impl Codegen {
     }
 
     /// Returns the range lookup that stands for a join on no key filtered
-    /// by `compares`, and `None` when no side that `is_settled` has an
-    /// integer expression that the comparisons bound.
+    /// by `compares`, and `None` when there is none to emit: the
+    /// comparisons bound no column of a side that `is_settled`
+    /// ([`Range::of`]), or the column they bound is not an integer, is
+    /// not the first of its side's values, or sits beside a column whose
+    /// least value is not written ([`least_column_tokens`]).
     ///
-    /// The lookup answers a pair with the points inside its bounds, in time
+    /// The lookup answers a pair with the values within its bounds, in time
     /// that grows with them, where the join pairs it with every value of
     /// the other side and lets the comparisons drop most. It is the whole
     /// join only when every update of the points' side is visible to every
     /// pair, which `is_settled` must guarantee of a side it admits.
-    // Integers only: their order is the comparison's. An interned string
-    // orders by its key but compares by its text, and the other types wait
-    // for a program that needs them.
+    ///
+    /// An arrangement keeps a key's values in their own order, their
+    /// first column before any other, and the planner puts a range's
+    /// point first. So a bound on the point is a bound on the values, at
+    /// the least value with that point, whose other columns are each
+    /// their type's least: over values `(end, beg)`, `end >= 5` is
+    /// `(end, beg) >= (5, i32::MIN)`. The bounds may admit a value the
+    /// comparisons reject, which the join's filter still drops.
+    // A cursor seeks a whole value, never one column of it, so the lookup
+    // is given whole values to seek, each other column at its least.
+    // Keying the arrangement by the point instead would seek the point
+    // alone, with no least to write, but keys are spread over the workers
+    // by their hash, so a row would have to look its range up on every
+    // worker.
+    //
+    // Integers only: their order is the comparison's, and each has a next
+    // one. An interned string orders by its key but compares by its text,
+    // and the other types wait for a program that needs them.
     //
     // TODO: stream the pairs' keying when only range lookups read it, as
     // a loop streams a variable's; until then the arrangement the join
@@ -261,30 +275,71 @@ impl Codegen {
         let Some(range) = Range::of(compares, is_settled) else {
             return Ok(None);
         };
-        let point_type = self.infer_expr_type(range.point, left_type, Some(right_type))?;
+        let (_, values) = match range.points {
+            Side::Left => left_type,
+            Side::Right => right_type,
+        };
+        // A point the planner did not put first has values out of its
+        // order, and stays with the join.
+        let Some((point_type, rest)) = values.split_first().filter(|_| range.point == 0) else {
+            return Ok(None);
+        };
         if !point_type.is_integer() {
             return Ok(None);
         }
-        // Each expression lands where its context delimits it, a closure's
-        // body or a call's argument, so a group keeps no parentheses there.
-        let point = ungrouped(range.point);
-        let point = self.join_arithmetic(point, string_intern, left_type, right_type)?;
-        let mut bound = |end: Option<End<'_>>| -> Result<TokenStream, CodegenError> {
-            let Some(End { expr, inclusive }) = end else {
-                return Ok(quote! { ::std::ops::Bound::Unbounded });
-            };
-            let expr = ungrouped(expr);
-            let expr = self.join_arithmetic(expr, string_intern, left_type, right_type)?;
-            Ok(if inclusive {
-                quote! { ::std::ops::Bound::Included(#expr) }
-            } else {
-                quote! { ::std::ops::Bound::Excluded(#expr) }
-            })
+        let beside: Option<Vec<TokenStream>> = rest
+            .iter()
+            .map(|column| least_column_tokens(column, string_intern))
+            .collect();
+        let Some(beside) = beside else {
+            return Ok(None);
         };
-        let (lower, upper) = (bound(range.lower)?, bound(range.upper)?);
+        let integer = user_column_tokens(point_type);
+        let least_at =
+            |point: TokenStream| row_tokens(std::iter::once(point).chain(beside.clone()));
+        // Each expression lands as a call's argument or a row's field,
+        // which delimits it, so a group keeps no parentheses there.
+        let mut end_tokens = |end: End<'_>| {
+            self.join_arithmetic(ungrouped(end.expr), string_intern, left_type, right_type)
+        };
+        // A point after an excluded lower end is at least the next one,
+        // and the greatest integer, which has none, bounds itself: no
+        // point is after it, and the filter drops those equal to it.
+        let lower = match range.lower {
+            None => quote! { ::std::ops::Bound::Unbounded },
+            Some(end) => {
+                let expr = end_tokens(end)?;
+                let point = if end.inclusive {
+                    expr
+                } else {
+                    quote! { #integer::saturating_add(#expr, 1) }
+                };
+                let value = least_at(point);
+                quote! { ::std::ops::Bound::Included(#value) }
+            }
+        };
+        // A point up to an included upper end is before the next one,
+        // and every point is up to the greatest integer.
+        let upper = match range.upper {
+            None => quote! { ::std::ops::Bound::Unbounded },
+            Some(end) => {
+                let expr = end_tokens(end)?;
+                if end.inclusive {
+                    let value = least_at(quote! { point });
+                    quote! {
+                        match #integer::checked_add(#expr, 1) {
+                            Some(point) => ::std::ops::Bound::Excluded(#value),
+                            None => ::std::ops::Bound::Unbounded,
+                        }
+                    }
+                } else {
+                    let value = least_at(expr);
+                    quote! { ::std::ops::Bound::Excluded(#value) }
+                }
+            }
+        };
         Ok(Some(RangeLookup {
             points: range.points,
-            point,
             bounds: quote! { (#lower, #upper) },
         }))
     }
@@ -355,21 +410,19 @@ impl Codegen {
     }
 }
 
-/// The closures of a range lookup, each reading its side's value as `lv`
-/// or `rv`.
+/// A range lookup's side and closure body.
 struct RangeLookup {
     /// The side whose values hold the point.
     points: Side,
-    /// The point of a value of that side.
-    point: TokenStream,
-    /// The `(lower, upper)` bounds a pair of the other side gives the
-    /// point.
+    /// The `(lower, upper)` bounds a pair of the other side, read as `lv`
+    /// or `rv`, gives the values of that side.
     bounds: TokenStream,
 }
 
 /// Returns the pairs a range lookup reads as its rows from `input`: a
 /// collection when `streamed`, else an arrangement on no key, whose
 /// pairs are copied out, their values of the types `values`.
+#[must_use]
 fn range_rows(
     input: &Ident,
     streamed: bool,
@@ -484,7 +537,9 @@ mod tests {
     /// A join on no key becomes a range lookup when its comparisons order
     /// one side's values against a settled side's: a static relation, or
     /// in a loop one that enters it. It stays a join when neither side is
-    /// settled, when it has a key, and when no comparison orders the sides.
+    /// settled, when it has a key, when no comparison orders the sides,
+    /// when the point is no integer, and when a column beside the point
+    /// has no least value written.
     // Cases: rules, range lookups in the dataflow.
     #[rstest]
     #[case::static_sides("Out(beg, a) :- Block(beg, end), Addr(a), beg <= a, a < end.", 1)]
@@ -498,44 +553,91 @@ mod tests {
     #[case::mutable_sides("Out(beg, a) :- Span(beg, end), Live(a), beg <= a, a < end.", 0)]
     #[case::keyed("Out(end, end2) :- Block(beg, end), Block(beg, end2), end < end2.", 0)]
     #[case::unordered("Out(beg, a) :- Block(beg, _), Addr(a), beg != a.", 0)]
+    #[case::a_float_point(
+        ".decl Low(beg: int32, lo: f32)\n.input Low\n\
+         .decl Heat(t: f32)\n.input Heat\n\
+         Out(beg, beg) :- Low(beg, lo), Heat(t), lo <= t.",
+        0
+    )]
+    #[case::an_adt_beside_the_point(
+        ".type Sign = Neg {} | Pos {}\n\
+         .decl Signed(a: int32, s: Sign)\nSigned(a, $Pos()) :- Addr(a).\n\
+         .decl Marked(beg: int32, s: Sign)\n.output Marked\n\
+         Marked(beg, s) :- Block(beg, end), Signed(a, s), beg <= a, a < end.",
+        0
+    )]
     fn a_join_on_no_key_looks_up_the_range_its_comparisons_bound(
         #[case] rules: &str,
         #[case] expected: usize,
     ) {
-        let mut codegen = codegen(&format!("{RANGES}{rules}\n"));
-        let planner = ProgramPlanner::from_program(&codegen.program, &mut None).expect("plans");
-        let dataflow = codegen
-            .generate(&planner, &mut None)
-            .expect("generates")
-            .dataflow
-            .to_string();
+        let dataflow = dataflow_of(rules);
         let lookups = dataflow.matches(":: operators :: lookup_range").count();
 
         assert_eq!(lookups, expected, "{dataflow}");
     }
 
-    /// A range lookup's rows leave their arrangement copied, not cloned,
-    /// when their columns are `Copy`, and a grouped point is a closure's
-    /// body without its parentheses: generated code is built with warnings
-    /// denied.
+    /// Generated code is built with warnings denied, and cloning a `Copy`
+    /// row raises one.
+    // Cases: rules, how a row leaves its arrangement.
+    #[rstest]
+    #[case::copy_rows("Out(beg, a) :- Block(beg, _), Addr(a), a > beg + 2.", "* value")]
+    #[case::other_rows(
+        ".decl Named(beg: int32, end: int32, name: string)\n.input Named\n\
+         .decl Hit(name: string, a: int32)\n.output Hit\n\
+         Hit(name, a) :- Named(beg, end, name), Addr(a), beg <= a, a < end.",
+        "value . clone ()"
+    )]
+    fn a_range_lookup_copies_copy_rows_and_clones_the_others(
+        #[case] rules: &str,
+        #[case] row: &str,
+    ) {
+        let dataflow = dataflow_of(rules);
+        let rows = format!(". as_collection (| & () , value | (() , {row}))");
+
+        assert!(dataflow.contains(&rows), "{dataflow}");
+    }
+
+    /// Parentheses around a call's whole argument raise a warning, and
+    /// generated code is built with warnings denied.
     #[test]
-    fn a_range_lookup_copies_its_rows_and_ungroups_its_point() {
-        let rules = "Out(beg, a) :- Block(beg, _), Addr(a), a > (beg + 2).";
-        let mut codegen = codegen(&format!("{RANGES}{rules}\n"));
-        let planner = ProgramPlanner::from_program(&codegen.program, &mut None).expect("plans");
-        let dataflow = codegen
-            .generate(&planner, &mut None)
-            .expect("generates")
-            .dataflow
-            .to_string();
+    fn a_range_lookup_ungroups_its_ends() {
+        let dataflow = dataflow_of("Out(beg, a) :- Block(beg, _), Addr(a), a > (beg + 2).");
 
         assert!(
-            dataflow.contains(". as_collection (| & () , value | (() , * value))"),
+            dataflow.contains(
+                "saturating_add (:: flowlog_runtime :: arith :: add (lv . 0 , 2i32) , 1)"
+            ),
             "{dataflow}"
         );
+    }
+
+    /// `end` is the second column of `Block` and the first of its values,
+    /// which the lookup bounds by the least value at each end's point: the
+    /// one after an excluded lower end, and the one after an included
+    /// upper end.
+    #[test]
+    fn a_range_lookup_bounds_the_values_at_their_leading_point() {
+        let dataflow =
+            dataflow_of("Out(beg, end) :- Addr(a), Block(beg, end), a < end, end <= a + 8.");
+
         assert!(
-            dataflow.contains("| lv | :: flowlog_runtime :: arith :: add (lv . 0 , 2i32) ,"),
+            dataflow.contains("\"Arrange: V:(V1, V0) <- Block\""),
             "{dataflow}"
         );
+        let lower = ":: std :: ops :: Bound :: Included ((i32 :: saturating_add (lv . 0 , 1) , \
+                     i32 :: MIN))";
+        assert!(dataflow.contains(lower), "{dataflow}");
+        let upper = "match i32 :: checked_add (:: flowlog_runtime :: arith :: add (lv . 0 , 8i32) , \
+                     1) { Some (point) => :: std :: ops :: Bound :: Excluded ((point , i32 :: MIN)) , \
+                     None => :: std :: ops :: Bound :: Unbounded , }";
+        assert!(dataflow.contains(upper), "{dataflow}");
+    }
+
+    /// Returns the dataflow generated for [`RANGES`] with `rules`.
+    fn dataflow_of(rules: &str) -> String {
+        let mut codegen = codegen(&format!("{RANGES}{rules}\n"));
+        let planner = ProgramPlanner::from_program(&codegen.program, &mut None).expect("plans");
+        let generated = codegen.generate(&planner, &mut None).expect("generates");
+        generated.dataflow.to_string()
     }
 }

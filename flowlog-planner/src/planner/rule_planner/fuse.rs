@@ -8,6 +8,10 @@
 //! through the transformation pipeline, and that a collection only maps read
 //! is written as rows.
 //!
+//! Between fusing the maps and propagating the layouts, the column a
+//! range lookup seeks by moves to the front of its input's values, in
+//! every join on no key.
+//!
 //! Recommended rules when reasoning about fusion order:
 //! 1. Always apply base filters before any further operations.
 //! 2. Always perform possible comparisons before any semijoins.
@@ -29,6 +33,8 @@ use crate::catalog::ComparisonExprPos;
 use crate::catalog::KvPredicates;
 use crate::planner::KeyValueLayout;
 use crate::planner::PlanError;
+use crate::planner::Range;
+use crate::planner::Side;
 use crate::planner::TransformationInfo;
 
 /// Ordered consumer indices alongside their key/value index selections.
@@ -50,6 +56,10 @@ impl RulePlanner {
             self.transformation_infos_dump()
         );
         self.fuse_map(original_atom_fp)?;
+        // A join has its comparisons only once the maps are fused into
+        // it, and its input layouts reach its producers next, so the
+        // points are led between the two.
+        self.lead_range_points();
         self.fuse_kv_layout(original_atom_fp)?;
         // `fuse_kv_layout` refreshes only the infos something reads.
         self.refresh_fingerprints(original_atom_fp)?;
@@ -189,6 +199,54 @@ impl RulePlanner {
         // After removing fused maps, rebuild the producer-consumer
         self.rebuild_producer_consumer(original_atom_fp)?;
         Ok(())
+    }
+
+    /// Moves the column a range lookup seeks by to the front of its
+    /// input's values, in every join on no key: for
+    /// `A(x), B(tag, y), x < y` the join reads `B` as `(y, tag)`, not
+    /// `(tag, y)`. That column is the point of the range the join's
+    /// comparisons hold the input in ([`Range::of`]). The other columns
+    /// keep their order, and a join on a key, or one whose comparisons
+    /// give no range, is left as it is.
+    ///
+    /// Reshapes the joins without refreshing them, so their fingerprints
+    /// are stale until [`Self::refresh_fingerprints`] runs.
+    // An arrangement keeps a key's values sorted, their first column
+    // deciding first, so an input read with its point first is sorted by
+    // the point, and a lookup seeks a bound where it would otherwise read
+    // and sort all of the input's values. Both inputs are ordered,
+    // whichever a range lookup comes to read: which side is settled in a
+    // loop is known only once code is generated. The layout also names
+    // the arrangement, so an input ordered for its point no longer shares
+    // one with a step that reads the same columns in another order.
+    fn lead_range_points(&mut self) {
+        for info in &mut self.transformation_infos {
+            let flow = info.flow();
+            let (left, right) = match info {
+                TransformationInfo::JoinToKV {
+                    left_input_kv_layout,
+                    right_input_kv_layout,
+                    ..
+                } => (left_input_kv_layout, right_input_kv_layout),
+                TransformationInfo::KVToKV { .. }
+                | TransformationInfo::AntiJoinToKV { .. }
+                | TransformationInfo::AggregateToKV { .. } => continue,
+            };
+            if !left.key().is_empty() {
+                continue;
+            }
+            let inputs = [(Side::Left, left), (Side::Right, right)];
+            for (side, layout) in inputs {
+                let Some(range) = Range::of(flow.compares(), |points| points == side) else {
+                    continue;
+                };
+                // The flow numbers a side's value columns as this layout
+                // holds them, so the point is one of them.
+                let mut value = layout.value().to_vec();
+                value[..=range.point].rotate_right(1);
+                *layout = KeyValueLayout::new(layout.key().to_vec(), value);
+            }
+        }
     }
 
     /// Fuse correct key-value layout requirements from downstream transformation infos
@@ -827,5 +885,73 @@ mod tests {
             .find(|t| t.output_name() == collection)
             .expect("the collection survives fuse");
         assert_eq!(info.is_row_output(), rows);
+    }
+
+    /// Returns the layouts the join of `rule` reads its inputs in once
+    /// the rule is fused, the left one first, each column as its atom and
+    /// argument. `rule` reads `A(a0, a1, a2)` and `B(b0, b1)` and has a
+    /// head of five columns.
+    fn join_inputs(rule: &str) -> [String; 2] {
+        let source = format!(
+            ".decl A(a0: int32, a1: int32, a2: int32)\n.input A\n\
+             .decl B(b0: int32, b1: int32)\n.input B\n\
+             .decl Out(v: int32, w: int32, x: int32, y: int32, z: int32)\n.output Out\n\
+             {rule}\n"
+        );
+        let (mut planner, mut catalog) = rule_planner(&source);
+        planner
+            .plan_body(&mut catalog, &mut Optimizer::new())
+            .expect("the body plans");
+        planner
+            .fuse(catalog.original_atom_fingerprints())
+            .expect("the plan fuses");
+        let join = planner
+            .transformation_infos()
+            .iter()
+            .find(|info| matches!(info, TransformationInfo::JoinToKV { .. }))
+            .expect("the rule joins its two atoms");
+        let (left, right) = join.input_kv_layout();
+        let right = right.expect("a join reads a right input");
+        [left.to_string(), right.to_string()]
+    }
+
+    // Cases: rule, left input, right input.
+    #[rstest]
+    #[case::each_side_has_a_point(
+        "Out(a0, a1, a2, b0, b1) :- A(a0, a1, a2), B(b0, b1), a1 < b1.",
+        "key:(), value:(0.1, 0.0, 0.2)",
+        "key:(), value:(1.1, 1.0)"
+    )]
+    #[case::one_side_has_a_point(
+        "Out(a0, a1, a2, b0, b1) :- A(a0, a1, a2), B(b0, b1), a2 < b0 + b1.",
+        "key:(), value:(0.2, 0.0, 0.1)",
+        "key:(), value:(1.0, 1.1)"
+    )]
+    fn a_join_on_no_key_reads_each_input_with_its_point_first(
+        #[case] rule: &str,
+        #[case] left: &str,
+        #[case] right: &str,
+    ) {
+        assert_eq!(join_inputs(rule), [left, right]);
+    }
+
+    // Cases: rule, left input, right input.
+    #[rstest]
+    #[case::that_bounds_no_point(
+        "Out(a0, a1, a2, b0, b1) :- A(a0, a1, a2), B(b0, b1), a1 != b1.",
+        "key:(), value:(0.0, 0.1, 0.2)",
+        "key:(), value:(1.0, 1.1)"
+    )]
+    #[case::on_a_key(
+        "Out(a0, a1, a2, a0, b1) :- A(a0, a1, a2), B(a0, b1), a2 < b1.",
+        "key:(0.0), value:(0.1, 0.2)",
+        "key:(1.0), value:(1.1)"
+    )]
+    fn any_other_join_reads_its_inputs_in_their_order(
+        #[case] rule: &str,
+        #[case] left: &str,
+        #[case] right: &str,
+    ) {
+        assert_eq!(join_inputs(rule), [left, right]);
     }
 }

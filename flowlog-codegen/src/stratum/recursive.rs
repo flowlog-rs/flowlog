@@ -182,7 +182,7 @@ impl Codegen {
         // streamed into lookups there, rather than arranged.
         let steps = stratum.recursive_transformations();
         let settled = settled(stratum, &recursion.arranged);
-        let variables = recursion.variables.keys().copied().collect();
+        let variables: HashSet<u64> = recursion.variables.keys().copied().collect();
         let in_loop = Loop {
             time,
             streamed: streamed_outputs(steps, &settled, &variables),

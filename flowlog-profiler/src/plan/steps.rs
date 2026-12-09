@@ -89,6 +89,7 @@ pub(crate) fn input_dedup(mutability: Mutability) -> u32 {
 /// output's arrangement): the lookup (a `binary_frontier`), after the
 /// AsCollection that copies its rows out of their arrangement when they
 /// are `copied`, as rows that are not streamed are.
+#[must_use]
 pub(crate) fn range_lookup(copied: bool) -> u32 {
     if copied { 2 * ONE } else { ONE }
 }
@@ -322,7 +323,6 @@ mod tests {
         assert_eq!(merge(kind, rows, order), expected);
     }
 
-    // Cases: filter, order, operators.
     // Cases: copied, operators.
     #[rstest]
     #[case(false, 1)]
@@ -334,6 +334,7 @@ mod tests {
         assert_eq!(range_lookup(copied), expected);
     }
 
+    // Cases: filter, order, operators.
     #[rstest]
     #[case(Mutability::Static, TimeOrder::Total, 1)]
     #[case(Mutability::Static, TimeOrder::Partial, 1)]

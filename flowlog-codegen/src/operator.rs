@@ -12,6 +12,7 @@ use std::collections::HashSet;
 
 use flowlog_planner::planner::Collection;
 use flowlog_planner::planner::Operation;
+use flowlog_planner::planner::Side;
 use flowlog_planner::planner::StratumPlanner;
 use flowlog_planner::planner::Transformation;
 use flowlog_profiler::PlanGraph;
@@ -75,13 +76,6 @@ pub(crate) struct Loop {
     /// rather than arranged: every step reading one joins it with a
     /// settled arrangement, so looks up its pairs there instead.
     pub(crate) streamed: HashSet<u64>,
-}
-
-/// A side of a join.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Side {
-    Left,
-    Right,
 }
 
 impl Codegen {

@@ -1,8 +1,8 @@
 // ============================================================================
 // Suite   : join_range
 // Feature : joins on no key whose comparisons bound one side's values:
-//           both ends, one end, a computed bound, and a loop's rows
-//           against a static relation's points
+//           both ends, one end, a computed bound, a loop's rows against
+//           a static relation's points, and ends at the greatest integer
 // ============================================================================
 
 .decl Block(id: int32, beg: int32, end: int32)
@@ -27,3 +27,15 @@ Beyond(id, a) :- Block(id, _, end), Addr(a), a > (end + 2).
 Reached(id, beg, end) :- Block(id, beg, end), id = 1.
 Reached(id2, beg2, end2) :- Reached(_, beg, end), Block(id2, beg2, end2), beg < beg2, beg2 <= end.
 .output Reached
+
+.decl Limit(lo: int32, hi: int32)
+.input Limit(IO="file", filename="Limit.csv", delimiter=",")
+
+.decl Named(a: int32, name: string)
+.input Named(IO="file", filename="Named.csv", delimiter=",")
+
+// Ends at the greatest integer, which no point is beyond and every point
+// is up to, against points that keep a name beside them.
+.decl Capped(lo: int32, hi: int32, name: string)
+Capped(lo, hi, name) :- Limit(lo, hi), Named(a, name), lo < a, a <= hi.
+.output Capped

@@ -1,76 +1,86 @@
 //! Ranges: [`Range::of`] reads a join's comparisons as a range lookup,
-//! where each pair of one side, the rows, bounds an expression over the
-//! other side's values, the point, from below, from above, or both.
+//! where each pair of one side, the rows, bounds a value column of the
+//! other side, the point, from below, from above, or both.
 
 use flowlog_parser::ArithmeticOperator;
 use flowlog_parser::ComparisonOperator;
-use flowlog_planner::planner::ArithmeticArgument;
-use flowlog_planner::planner::ComparisonExprArgument;
-use flowlog_planner::planner::FactorArgument;
-use flowlog_planner::planner::TransformationArgument;
 
-use crate::operator::Side;
+use crate::planner::ArithmeticArgument;
+use crate::planner::ComparisonExprArgument;
+use crate::planner::FactorArgument;
+use crate::planner::TransformationArgument;
+
+/// A side of a join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+}
+
+impl Side {
+    /// Returns the other side.
+    #[must_use]
+    pub fn other(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+}
 
 /// One end of a range: the rows' expression the point is compared with,
 /// and whether a point equal to it is inside.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct End<'a> {
-    pub(crate) expr: &'a ArithmeticArgument,
-    pub(crate) inclusive: bool,
+pub struct End<'compares> {
+    pub expr: &'compares ArithmeticArgument,
+    pub inclusive: bool,
 }
 
-/// The range of `point`, an expression over the values of the `points`
-/// side, that each pair of the other side matches. At least one end is
-/// bounded.
+/// The range of the `point`th value column of the `points` side that
+/// each pair of the other side matches. At least one end is bounded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Range<'a> {
-    pub(crate) points: Side,
-    pub(crate) point: &'a ArithmeticArgument,
-    pub(crate) lower: Option<End<'a>>,
-    pub(crate) upper: Option<End<'a>>,
+pub struct Range<'compares> {
+    pub points: Side,
+    pub point: usize,
+    pub lower: Option<End<'compares>>,
+    pub upper: Option<End<'compares>>,
 }
 
-impl<'a> Range<'a> {
+impl<'compares> Range<'compares> {
     /// Returns the range `compares` hold a point of an `allowed` side in:
     /// one bounded at both ends when there is one, else the first bounded
-    /// at one. A comparison counts when it orders an expression over one
-    /// side's values against an expression over the other's, both of
-    /// which [`is_eager`]; the first comparison to bound an end of a
+    /// at one. A comparison counts when it orders a value column of one
+    /// side against an expression over the other side's values that can
+    /// be evaluated ahead of the join's other comparisons: one that cannot
+    /// fail and calls nothing. The first comparison to bound an end of a
     /// point names that end, and any further one stays a filter, as every
     /// comparison does.
     #[must_use]
-    pub(crate) fn of(
-        compares: &'a [ComparisonExprArgument],
+    pub fn of(
+        compares: &'compares [ComparisonExprArgument],
         allowed: impl Fn(Side) -> bool,
     ) -> Option<Self> {
-        let mut ranges: Vec<Range<'a>> = Vec::new();
+        let mut ranges: Vec<Range<'compares>> = Vec::new();
         for compare in compares {
             let Some(order) = Order::of(compare.operator()) else {
                 continue;
             };
-            let (left, right) = (compare.left(), compare.right());
-            if !is_eager(left) || !is_eager(right) {
-                continue;
-            }
-            let (Some(left_side), Some(right_side)) = (side(left), side(right)) else {
-                continue;
-            };
-            if left_side == right_side {
-                continue;
-            }
-            // `left < right` bounds `left` from above and `right` from
-            // below, so each comparison has two readings.
             let (smaller, larger) = if order.left_is_smaller {
-                ((left, left_side), (right, right_side))
+                (compare.left(), compare.right())
             } else {
-                ((right, right_side), (left, left_side))
+                (compare.right(), compare.left())
             };
+            // `smaller < larger` bounds `smaller` from above and `larger`
+            // from below, so each comparison has two readings.
             let readings = [
-                (smaller, larger.0, /* upper */ true),
-                (larger, smaller.0, /* upper */ false),
+                (smaller, larger, /* upper */ true),
+                (larger, smaller, /* upper */ false),
             ];
-            for ((point, points), expr, upper) in readings {
-                if !allowed(points) {
+            for (point, expr, upper) in readings {
+                let Some((points, point)) = column(point) else {
+                    continue;
+                };
+                if !allowed(points) || !is_eager(expr) || side(expr) != Some(points.other()) {
                     continue;
                 }
                 let end = Some(End {
@@ -137,14 +147,14 @@ impl Order {
 }
 
 /// Returns `true` if `expr` can be evaluated ahead of the comparisons it
-/// stands in, for a value they may never pair: it cannot fail, and calls
+/// stands in, for a row they may never pair: it cannot fail, and calls
 /// nothing.
-// A range's ends are evaluated for each row and its point for each value,
-// where the join evaluates a comparison's operands only for a pair, and
-// only once the comparisons before it hold. So `x != 0, y < 10 / x` must
-// not divide for the row `x = 0`. Division and remainder panic on a zero
-// divisor; the other operators wrap. A call may fail too, or cost what
-// the comparisons before it were there to spare.
+// A range's ends are evaluated for each row, where the join evaluates a
+// comparison's operands only for a pair, and only once the comparisons
+// before it hold. So `x != 0, y < 10 / x` must not divide for the row
+// `x = 0`. Division and remainder panic on a zero divisor; the other
+// operators wrap. A call may fail too, or cost what the comparisons
+// before it were there to spare.
 #[must_use]
 fn is_eager(expr: &ArithmeticArgument) -> bool {
     let total = |operator: &ArithmeticOperator| match operator {
@@ -172,6 +182,35 @@ fn is_eager(expr: &ArithmeticArgument) -> bool {
     eager(expr.init()) && rest.all(|(operator, factor)| total(operator) && eager(factor))
 }
 
+/// Returns the side and the value column `expr` is, and `None` when it is
+/// anything but one value column.
+// A point is a column its side stores, never an expression over one. A
+// range lookup seeks its bounds in the order an arrangement keeps a
+// side's values in, which only the stored columns decide. Reading all of
+// a side's values and sorting them by a computed point would admit one,
+// at a read of the whole side for every group of rows, which a loop pays
+// each round. So a comparison whose point is computed bounds no point:
+// `x <= limit - 2` bounds none of `limit`'s side, and where that side is
+// the only settled one the join pairs every row with every value.
+// Turning the comparison around, to bound the stored `limit` by `x + 2`,
+// would change it: arithmetic wraps, so the two differ wherever one of
+// them overflows, as `limit - 2` does for an unsigned `limit` under 2.
+//
+// TODO: let a computed point bound a range by storing it as a leading
+// value column of its side, the way a join on a computed key stores its
+// key as a shadow column, so that the comparison reads a stored column.
+#[must_use]
+fn column(expr: &ArithmeticArgument) -> Option<(Side, usize)> {
+    let (FactorArgument::Var(argument), []) = (expr.init(), expr.rest()) else {
+        return None;
+    };
+    match *argument {
+        TransformationArgument::Jn((true, false, column)) => Some((Side::Left, column)),
+        TransformationArgument::Jn((false, false, column)) => Some((Side::Right, column)),
+        TransformationArgument::Jn((_, true, _)) | TransformationArgument::KV(_) => None,
+    }
+}
+
 /// Returns the side whose values `expr` reads, and `None` when it reads
 /// both sides, the key, or no column at all.
 #[must_use]
@@ -190,16 +229,18 @@ fn side(expr: &ArithmeticArgument) -> Option<Side> {
 
 #[cfg(test)]
 mod tests {
-    use flowlog_planner::planner::ProgramPlanner;
     use rstest::rstest;
 
     use super::*;
-    use crate::test_harness::codegen;
+    use crate::optimizer::Optimizer;
+    use crate::planner::TransformationInfo;
+    use crate::test_harness::rule_planner;
 
     /// Returns the range that `Out(a0, b0) :- A(a0, a1, a2), B(b0, b1),
     /// <conditions>.` holds a point of an `allowed` side in, as `side point
-    /// in interval`, where `A` is the join's left side. Only the planner
-    /// builds the comparisons [`Range::of`] reads, so the rule is planned.
+    /// in interval`, where `A` is the join's left side. A join carries
+    /// its comparisons once its rule is fused, which also puts each
+    /// side's point first among its values.
     fn range_of(conditions: &str, allowed: &[Side]) -> Option<String> {
         let source = format!(
             ".decl A(a0: int32, a1: int32, a2: int32)\n.input A\n\
@@ -207,17 +248,20 @@ mod tests {
              .decl Out(x: int32, y: int32)\n.output Out\n\
              Out(a0, b0) :- A(a0, a1, a2), B(b0, b1), {conditions}.\n"
         );
-        let codegen = codegen(&source);
-        let plan = ProgramPlanner::from_program(&codegen.program, &mut None).expect("plans");
-        let steps = plan
-            .strata()
+        let (mut planner, mut catalog) = rule_planner(&source);
+        planner
+            .plan_body(&mut catalog, &mut Optimizer::new())
+            .expect("the body plans");
+        planner
+            .fuse(catalog.original_atom_fingerprints())
+            .expect("the plan fuses");
+        let join = planner
+            .transformation_infos()
             .iter()
-            .flat_map(|stratum| stratum.non_recursive_static_transformations());
-        let compares = steps
-            .map(|step| step.flow().compares())
-            .find(|compares| !compares.is_empty())
-            .expect("the join carries the conditions");
-        let range = Range::of(compares, |side| allowed.contains(&side))?;
+            .find(|info| matches!(info, TransformationInfo::JoinToKV { .. }))
+            .expect("the rule joins its two atoms");
+        let flow = join.flow();
+        let range = Range::of(flow.compares(), |side| allowed.contains(&side))?;
         let lower = match range.lower {
             None => "(..".to_owned(),
             Some(End { expr, inclusive }) => format!("{}{expr}", if inclusive { '[' } else { '(' }),
@@ -236,16 +280,16 @@ mod tests {
 
     // Cases: conditions, allowed sides, range.
     #[rstest]
-    #[case::both_ends("a1 <= b0, b0 < a2", BOTH, "Right RV0 in [LV1, LV2)")]
-    #[case::both_ends_in_either_order("b0 < a2, a1 <= b0", BOTH, "Right RV0 in [LV1, LV2)")]
+    #[case::both_ends("a1 <= b0, b0 < a2", BOTH, "Right 0 in [LV0, LV2)")]
+    #[case::both_ends_in_either_order("b0 < a2, a1 <= b0", BOTH, "Right 0 in [LV2, LV0)")]
     #[case::both_ends_before_an_earlier_single(
         "a0 > b1, a1 <= b0, b0 < a2",
         BOTH,
-        "Right RV0 in [LV1, LV2)"
+        "Right 0 in [LV1, LV2)"
     )]
-    #[case::one_end("a0 > b1", BOTH, "Right RV1 in (.., LV0)")]
-    #[case::the_allowed_side("a0 > b1", &[Side::Left], "Left LV0 in (RV1, ..)")]
-    #[case::computed_operands("a1 + 1 <= b0 * 2", BOTH, "Left LV1 + 1 in (.., RV0 * 2]")]
+    #[case::one_end("a0 > b1", BOTH, "Right 0 in (.., LV0)")]
+    #[case::the_allowed_side("a0 > b1", &[Side::Left], "Left 0 in (RV0, ..)")]
+    #[case::a_computed_bound("a1 + 1 <= b0", BOTH, "Right 0 in [LV1 + 1, ..)")]
     fn comparisons_between_the_sides_bound_a_point(
         #[case] conditions: &str,
         #[case] allowed: &[Side],
@@ -257,10 +301,11 @@ mod tests {
     // Cases: conditions, allowed sides.
     #[rstest]
     #[case::not_an_ordering("a0 != b0", BOTH)]
-    #[case::operands_that_mix_the_sides("a0 + b0 < a1 * b1", BOTH)]
-    #[case::a_bound_that_divides("b0 < 10 / a0", BOTH)]
-    #[case::a_point_that_takes_a_remainder("b0 % 2 < a0", BOTH)]
-    #[case::a_grouped_division("b0 < (a1 / a0) + 1", BOTH)]
+    #[case::a_bound_that_mixes_the_sides("b0 < a1 + b1", BOTH)]
+    #[case::a_computed_point("a1 - 2 >= b0", &[Side::Left])]
+    #[case::a_bound_that_divides("b0 < 10 / a0", &[Side::Right])]
+    #[case::a_bound_that_takes_a_remainder("a0 < b0 % 2", &[Side::Left])]
+    #[case::a_grouped_division("b0 < (a1 / a0) + 1", &[Side::Right])]
     #[case::no_allowed_side("a0 > b1", &[])]
     fn other_comparisons_bound_no_point(#[case] conditions: &str, #[case] allowed: &[Side]) {
         assert_eq!(range_of(conditions, allowed), None);
