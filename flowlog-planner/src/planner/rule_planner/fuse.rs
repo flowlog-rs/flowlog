@@ -58,8 +58,8 @@ impl RulePlanner {
         self.fuse_map(original_atom_fp)?;
         // A join has its comparisons only once the maps are fused into
         // it, and its input layouts reach its producers next, so the
-        // points are led between the two.
-        self.lead_range_points();
+        // points are put first between the two.
+        self.put_range_points_first();
         self.fuse_kv_layout(original_atom_fp)?;
         // `fuse_kv_layout` refreshes only the infos something reads.
         self.refresh_fingerprints(original_atom_fp)?;
@@ -219,7 +219,7 @@ impl RulePlanner {
     // loop is known only once code is generated. The layout also names
     // the arrangement, so an input ordered for its point no longer shares
     // one with a step that reads the same columns in another order.
-    fn lead_range_points(&mut self) {
+    fn put_range_points_first(&mut self) {
         for info in &mut self.transformation_infos {
             let flow = info.flow();
             let (left, right) = match info {
