@@ -23,14 +23,14 @@ use crate::planner::TransformationFlow;
 ///
 /// Inputs must be reconnected before the binding is installed in the plan.
 /// When collapse and output are shared, the exported layout changes too and
-/// its readers must be remapped. A lattice's merge column follows its
-/// original column through the permutation.
+/// its readers must be remapped. Lattice and choice bindings track their
+/// merge column and domain columns through the permutation. Choice compares
+/// its remaining columns in the rewritten row order.
 ///
 /// # Errors
 ///
-/// Returns an internal error if the permutation changes a choice's order,
-/// disagrees with the collapse layout, or cannot remap the export or merge
-/// column.
+/// Returns an internal error if the permutation disagrees with the collapse
+/// layout or cannot remap an export, merge, or domain column.
 pub(super) fn rewrite(
     mut binding: RelationBinding,
     permutation: &LayoutPermutation,
@@ -39,14 +39,6 @@ pub(super) fn rewrite(
 ) -> Result<RelationBinding, PlanError> {
     let old_collapse = binding.collapse();
     let identity = LayoutPermutation::identity(old_collapse.arity());
-    if matches!(binding, RelationBinding::Choice { .. }) && *permutation != identity {
-        return Err(PlanError::internal(format!(
-            "choice binding {relation:#018x} must retain its comparison order, but got key order \
-             {:?} and value order {:?}",
-            permutation.key(),
-            permutation.value(),
-        )));
-    }
     let mut new_collapse = old_collapse.permuted(permutation.key(), permutation.value())?;
     let exports_collapse = old_collapse == binding.output();
     if !exports_collapse && *permutation != identity {
@@ -58,8 +50,18 @@ pub(super) fn rewrite(
             permutation,
         )));
     }
-    if let RelationBinding::Lattice { merge_index, .. } = &mut binding {
-        *merge_index = permutation.remap_slot(/* is_key */ false, *merge_index)?;
+    match &mut binding {
+        RelationBinding::Dedup { .. } => {}
+        RelationBinding::Lattice { merge_index, .. } => {
+            *merge_index = permutation.remap_slot(/* is_key */ false, *merge_index)?;
+        }
+        RelationBinding::Choice { domain, .. } => {
+            for slot in domain.iter_mut() {
+                *slot = permutation.remap_slot(/* is_key */ false, *slot)?;
+            }
+            // Choice merge consumes key fields in physical row order.
+            domain.sort_unstable();
+        }
     }
     match &mut binding {
         RelationBinding::Dedup {
@@ -378,24 +380,43 @@ mod tests {
     }
 
     #[test]
-    fn a_choice_reports_the_rejected_permutation() {
-        let output = declared_row(Mutability::Static);
+    fn a_choice_remaps_its_domain_when_reordering_keys_and_values() {
+        let program = program(
+            ".decl R(k: int32, a: symbol, l: int64, b: int32) choice-domain (k, l)\n\
+             .input R\n.output R\n",
+        );
+        let output = Arc::new(Collection::from_relation(
+            &program.relations()[0],
+            Mutability::Static,
+        ));
         let relation = output.fingerprint();
         let original = RelationBinding::Choice {
             input_seed: None,
             input_contributors: Vec::new(),
-            domain: vec![0],
+            domain: vec![0, 2],
             collapse: Arc::clone(&output),
-            flow: row_export(&[0, 1, 2]),
+            flow: row_export(&[0, 1, 2, 3]),
             output,
         };
-        let permutation = LayoutPermutation::try_new(vec![], vec![1, 0, 2]).unwrap();
-        let error = rewrite(original, &permutation, 0, relation).unwrap_err();
+        let permutation = LayoutPermutation::try_new(vec![], vec![2, 0, 3, 1]).unwrap();
+        let rewritten = rewrite(original, &permutation, 0, relation).unwrap();
+        let RelationBinding::Choice {
+            collapse, domain, ..
+        } = rewritten
+        else {
+            panic!("rewrite must preserve the choice binding");
+        };
 
-        assert!(matches!(error, PlanError::Internal(_)));
-        let message = error.to_string();
-        assert!(message.contains("must retain its comparison order"));
-        assert!(message.contains("key order [] and value order [1, 0, 2]"));
+        assert_eq!(domain, [0, 1]);
+        assert_eq!(
+            collapse.relation_layout(4).unwrap(),
+            [
+                TransformationArgument::KV((false, 1)),
+                TransformationArgument::KV((false, 3)),
+                TransformationArgument::KV((false, 0)),
+                TransformationArgument::KV((false, 2)),
+            ],
+        );
     }
 
     #[test]
