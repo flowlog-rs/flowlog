@@ -13,9 +13,9 @@ atom may drop the braces. The aggregate is an expression and may appear
 wherever a value may, in a head argument, a comparison or arithmetic:
 
 ```text
-Deg(x, c) :- Node(x), c = count : { Edge(x, _) }.
-Deg(x, count : Edge(x, _)) :- Node(x).
-Hub(x) :- Node(x), count : { Edge(x, _) } > 10.
+Deg(x, c) :- Node(x), c = count : { Edge(x, y) }.
+Deg(x, count : Edge(x, y)) :- Node(x).
+Hub(x) :- Node(x), count : { Edge(x, y) } > 10.
 ```
 
 The front end hoists every aggregate into a binding of a fresh variable,
