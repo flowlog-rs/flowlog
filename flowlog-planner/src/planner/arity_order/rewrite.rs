@@ -36,7 +36,7 @@ pub(super) use transformation_rewrite::JoinOrientation;
 type AdapterSources = HashMap<(u64, bool), Arc<Collection>>;
 
 /// Records the location of a producer's sole join reader, when it has one.
-type JoinReaders = HashMap<u64, Option<LayoutLocation>>;
+pub(super) type JoinReaders = HashMap<u64, Option<LayoutLocation>>;
 
 #[derive(Default)]
 struct RewriteState {
@@ -52,27 +52,37 @@ struct RewriteLayouts<'a> {
 }
 
 impl RewriteLayouts<'_> {
-    /// A private keying in the same prelude can emit its join's layout directly.
     fn output(&self, location: StepLocation, producer: &Transformation) -> LayoutPermutation {
-        let output = producer.output();
-        let choice = if producer.operation() == Operation::RowToKv
-            && location.scope != StepScope::Recursive
-            && let Some(Some(reader @ LayoutLocation::TransformationInput { step, .. })) =
-                self.join_readers.get(&output.fingerprint())
-            && step.stratum == location.stratum
-            && step.scope == location.scope
-        {
-            *reader
-        } else {
-            LayoutLocation::Transformation(location)
-        };
-        self.assignment.layout(choice, output.arity())
+        let choice = output_layout_location(location, producer, self.join_readers);
+        self.assignment.layout(choice, producer.output().arity())
+    }
+}
+
+/// A private keying in the same prelude can emit its join's layout directly.
+pub(super) fn output_layout_location(
+    location: StepLocation,
+    producer: &Transformation,
+    join_readers: &JoinReaders,
+) -> LayoutLocation {
+    if producer.operation() == Operation::RowToKv
+        && location.scope != StepScope::Recursive
+        && let Some(Some(reader @ LayoutLocation::TransformationInput { step, .. })) =
+            join_readers.get(&producer.output().fingerprint())
+        && step.stratum == location.stratum
+        && step.scope == location.scope
+    {
+        *reader
+    } else {
+        LayoutLocation::Transformation(location)
     }
 }
 
 /// Applies choices in evaluation order without rebuilding stratification,
 /// sharing or mutability. An error aborts planning; the partially rewritten
 /// plan must not be reused.
+///
+/// Keep input adapter elision and reuse in sync with `CostEvaluator::score`.
+/// Each retained input adapter must contribute exactly one conversion cost.
 pub(in crate::planner::arity_order) fn apply(
     plan: &mut [StratumPlanner],
     program: &Program,
@@ -136,7 +146,7 @@ fn scoped_transformations(planned: &StratumPlanner) -> [(StepScope, &[Transforma
     ]
 }
 
-fn join_readers(plan: &[StratumPlanner]) -> JoinReaders {
+pub(super) fn join_readers(plan: &[StratumPlanner]) -> JoinReaders {
     let mut readers = JoinReaders::new();
     for (stratum, planned) in plan.iter().enumerate() {
         for (scope, steps) in scoped_transformations(planned) {

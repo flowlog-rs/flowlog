@@ -57,9 +57,18 @@ impl CostTerm<'_> {
     /// Resolves the immediate input scan and the selected output layout.
     #[must_use]
     pub(super) fn analyze(&self, choice: &LayoutAssignment) -> Option<ScanOrder> {
+        if !self
+            .inputs
+            .iter()
+            .copied()
+            .chain(std::iter::once(self.output))
+            .all(|source| layout_arity_matches(choice, source))
+        {
+            return None;
+        }
         let row = match self.site {
             SortSite::Transformation(_) => {
-                let Source::Transformation { location, step } = self.output else {
+                let Source::Transformation { location, step, .. } = self.output else {
                     return None;
                 };
                 scan_step(choice, location, step, &self.inputs, &mut 0)?
@@ -96,22 +105,7 @@ impl CostTerm<'_> {
                 let Source::BindingCollapse { binding, .. } = self.output else {
                     return None;
                 };
-                let source = self.inputs[0];
-                if input == 0
-                    && binding.input_seed().is_some()
-                    && seed_adapter(binding, source, self.output, choice)?.required
-                {
-                    let mut row = sorted_row(choice, self.output, &mut 0);
-                    // The adapter sorts the complete row before reduction
-                    // extracts its grouping key.
-                    row.order = selected_slots(choice, self.output)
-                        .into_iter()
-                        .filter_map(|slot| row.fields[slot])
-                        .collect();
-                    row
-                } else {
-                    sorted_row(choice, source, &mut 0)
-                }
+                binding_input_row(binding, self.inputs[0], self.output, input, choice)?
             }
             SortSite::BindingExport { .. } => {
                 let Source::BindingOutput { binding, .. } = self.output else {
@@ -128,12 +122,40 @@ impl CostTerm<'_> {
                 )?
             }
         };
+        let slots = if self.dedup_before_choice {
+            selected_slots(choice, self.output)
+        } else {
+            sorting_slots(choice, self.output, self.sort_columns)
+        };
         Some(ScanOrder {
             row,
+            slots,
+            output: self.output.layout(),
+        })
+    }
+
+    /// Resolves the reduction that follows an analyzed whole-row dedup.
+    #[must_use]
+    pub(super) fn choice_reduction(&self, choice: &LayoutAssignment) -> Option<ScanOrder> {
+        self.dedup_before_choice.then(|| ScanOrder {
+            row: physical_row(choice, self.output),
             slots: sorting_slots(choice, self.output, self.sort_columns),
             output: self.output.layout(),
         })
     }
+}
+
+fn layout_arity_matches(choice: &LayoutAssignment, source: Source<'_>) -> bool {
+    let arity = source.arity();
+    let valid = |location| {
+        choice
+            .layouts
+            .get(&location)
+            .is_none_or(|permutation| permutation.arity() == arity)
+    };
+    source.layout().is_none_or(valid)
+        && (!matches!(source, Source::InputView { .. })
+            || source.producer_layout().is_none_or(valid))
 }
 
 // =============================================================================
@@ -222,6 +244,33 @@ impl Row {
             .get(if key { slot } else { key_width + slot })
             .copied()
     }
+}
+
+fn binding_input_row(
+    binding: &RelationBinding,
+    source: Source<'_>,
+    target: Source<'_>,
+    input: usize,
+    choice: &LayoutAssignment,
+) -> Option<Row> {
+    if input != 0 || binding.input_seed().is_none() {
+        return Some(sorted_row(choice, source, &mut 0));
+    }
+    let adapter = seed_adapter(binding, source, target, choice)?;
+    if !adapter.required {
+        return Some(adapter.row);
+    }
+
+    Some(physical_row(choice, target))
+}
+
+fn physical_row(choice: &LayoutAssignment, source: Source<'_>) -> Row {
+    let mut row = sorted_row(choice, source, &mut 0);
+    row.order = selected_slots(choice, source)
+        .into_iter()
+        .filter_map(|slot| row.fields[slot])
+        .collect();
+    row
 }
 
 /// An optional seed sort, with fields indexed by original collapse slots.
@@ -563,6 +612,7 @@ fn project(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     use flowlog_common::compute_fp;
     use rstest::rstest;
@@ -774,6 +824,90 @@ mod tests {
         let reduction = reduction_cost.analyze(&choice).unwrap();
         assert_eq!(adapter.permutation().unwrap(), adapter_sort);
         assert_eq!(reduction.permutation().unwrap(), reduction_sort);
+    }
+
+    #[test]
+    fn an_aligned_seed_uses_the_original_collapse_slots_for_its_scan() {
+        let plan = program_planner(
+            ".decl E(a:int32,b:int32)\n.input E\n\
+             .decl Out(a:int32,b:int32)\n.input Out\n.printsize Out\n\
+             Out(a,b) :- E(a,b).",
+        );
+        let relation = compute_fp("out");
+        let inputs = [compute_fp("e"), relation]
+            .map(|fp| (fp, plan.input_layout(fp).unwrap().to_vec()))
+            .into_iter()
+            .collect();
+        let mut strata = plan.into_strata();
+        let RelationBinding::Dedup {
+            collapse, output, ..
+        } = strata[0]
+            .relation_bindings_mut()
+            .get_mut(&relation)
+            .unwrap()
+        else {
+            panic!("Out is a dedup binding");
+        };
+        // Give the native collapse a different slot numbering from its seed.
+        *collapse = Arc::new(collapse.permuted(&[], &[1, 0]).unwrap());
+        *output = Arc::clone(collapse);
+
+        let costs = prepare_costs(&strata, &inputs).unwrap();
+        let mut choice = LayoutAssignment::default();
+        choice.layouts.insert(
+            LayoutLocation::BindingCollapse {
+                stratum: 0,
+                relation,
+            },
+            LayoutPermutation::try_new(vec![], vec![1, 0]).unwrap(),
+        );
+        let adapter = costs
+            .iter()
+            .find(|cost| matches!(cost.site, SortSite::SeedAdapter { .. }))
+            .unwrap()
+            .analyze(&choice)
+            .unwrap();
+        assert!(adapter.slots.is_empty());
+        let reduction = costs
+            .iter()
+            .find(|cost| matches!(cost.site, SortSite::BindingInput { input: 0, .. }))
+            .unwrap()
+            .analyze(&choice)
+            .unwrap();
+        assert_eq!(reduction.permutation().unwrap(), [0, 1]);
+    }
+
+    #[test]
+    fn conversion_analysis_rejects_a_wrong_arity_for_any_input_view_layout() {
+        let plan = program_planner(
+            ".decl E(a:int32,b:int32)\n.input E\n\
+             .decl Out(a:int32,b:int32)\n.printsize Out\n\
+             Out(a,b) :- E(a,b).",
+        );
+        let e = compute_fp("e");
+        let inputs = BTreeMap::from([(e, plan.input_layout(e).unwrap().to_vec())]);
+        let costs = prepare_costs(plan.strata(), &inputs).unwrap();
+        let cost = costs
+            .iter()
+            .find(|cost| matches!(cost.site, SortSite::BindingInput { input: 0, .. }))
+            .unwrap();
+        let input = cost.inputs[0];
+        let locations = [
+            cost.output.layout(),
+            input.layout(),
+            input.producer_layout(),
+        ];
+        for location in locations.map(Option::unwrap) {
+            let mut choice = LayoutAssignment::default();
+            choice.layouts.insert(
+                location,
+                LayoutPermutation::try_new(vec![], vec![2, 0, 1]).unwrap(),
+            );
+            assert!(
+                cost.analyze(&choice).is_none(),
+                "invalid arity at {location:?}"
+            );
+        }
     }
 
     // Cases: producer order, required order, adapter sort, reduction sort.
