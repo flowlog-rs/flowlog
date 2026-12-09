@@ -1,7 +1,9 @@
 //! Joins: the operators over two arrangements, a join on their keys or an
 //! antijoin keeping what the filter side lacks, and the pieces only they
-//! assemble. A join's output is rows or keyed as its [`Operator`] says; a
-//! keyed output is arranged for the joins that read it.
+//! assemble. A join with a streamed input looks its pairs up in the other
+//! input's arrangement instead. A join's output is rows or keyed as its
+//! [`Operator`] says; a keyed output is arranged for the joins that read
+//! it.
 
 use std::collections::HashMap;
 
@@ -14,6 +16,7 @@ use proc_macro2::TokenStream;
 use quote::quote;
 
 use super::Operator;
+use super::Side;
 use super::arranged_input;
 use super::keyed_output;
 use super::register_arrangement;
@@ -23,11 +26,19 @@ use crate::expr::param::join_params;
 use crate::expr::param::kv_params;
 use crate::ident::arrangement_ident;
 use crate::ident::find_local_ident;
+use crate::ty::time::time_order;
 
 impl Codegen {
     /// Returns the join of the arrangements of `left` and `right` on their
     /// keys into `output` by `flow`, as rows or keyed as `operator` says,
     /// and the arrangement of a keyed output.
+    ///
+    /// An input `operator` has looked up is streamed, not arranged: the
+    /// join instead looks each of its pairs up in the other input's
+    /// arrangement, as of the pair's time, and emits each key's pairs in
+    /// the order the join would. The analysis that streams it guarantees
+    /// the other input is settled: every update at the loop's least time,
+    /// which every pair sees, so the lookup finds all that the join would.
     pub(super) fn gen_join(
         &mut self,
         operator: Operator<'_>,
@@ -37,12 +48,23 @@ impl Codegen {
         arranged_map: &mut HashMap<u64, Ident>,
         plan_graph: &mut Option<PlanGraph>,
     ) -> Result<TokenStream, CodegenError> {
-        let (l, r) = arranged_inputs(operator.local_fp_to_ident, arranged_map, left, right)?;
-        let out = find_local_ident(operator.local_fp_to_ident, output.fingerprint());
+        let local = operator.local_fp_to_ident;
+        let looked_up = operator.looked_up;
+        let (l, r) = match looked_up {
+            None => arranged_inputs(local, arranged_map, left, right)?,
+            Some(Side::Left) => (
+                find_local_ident(local, left.fingerprint()),
+                arranged_input(local, arranged_map, right)?,
+            ),
+            Some(Side::Right) => (
+                arranged_input(local, arranged_map, left)?,
+                find_local_ident(local, right.fingerprint()),
+            ),
+        };
+        let out = find_local_ident(local, output.fingerprint());
         let Operator {
             name,
             literal,
-            keyed,
             arrange,
             si,
             ..
@@ -63,7 +85,7 @@ impl Codegen {
         let left_type = self.find_global_type(left.fingerprint())?.clone();
         let right_type = self.find_global_type(right.fingerprint())?.clone();
         let value = self.join_projection(flow.value(), si, &left_type, &right_type)?;
-        let out_expr = if keyed {
+        let out_expr = if arrange.is_some() {
             let key = self.join_projection(flow.key(), si, &left_type, &right_type)?;
             keyed_output(output, key, value)
         } else {
@@ -72,15 +94,43 @@ impl Codegen {
         let pred = self.join_compare_predicate(flow.compares(), si, &left_type, &right_type)?;
         let body = join_body_tokens(pred, out_expr);
 
-        let arrange_stmt =
-            register_arrangement(arranged_map, output, &out, arrange.as_deref(), plan_graph)?;
+        let arrange_stmt = register_arrangement(arranged_map, output, &out, arrange.as_deref());
+        // A lookup hands its closure the streamed pair's value before the
+        // arranged one's, whichever side of the join each is on, and emits
+        // a key's pairs in the join's order, its left input's outer, so the
+        // steps reading them meet the order a join would give them.
+        let step = match looked_up {
+            None => quote! {
+                ::flowlog_runtime::operators::join(
+                    #l.clone(),
+                    #r.clone(),
+                    #literal,
+                    |#jn_k, #jn_lv, #jn_rv| { #body },
+                )
+            },
+            Some(Side::Left) => quote! {
+                ::flowlog_runtime::operators::lookup(
+                    #l.clone(),
+                    #r.clone(),
+                    #literal,
+                    ::flowlog_runtime::operators::New,
+                    ::flowlog_runtime::operators::Outer::Rows,
+                    |#jn_k, #jn_lv, #jn_rv| { #body },
+                )
+            },
+            Some(Side::Right) => quote! {
+                ::flowlog_runtime::operators::lookup(
+                    #r.clone(),
+                    #l.clone(),
+                    #literal,
+                    ::flowlog_runtime::operators::New,
+                    ::flowlog_runtime::operators::Outer::Values,
+                    |#jn_k, #jn_rv, #jn_lv| { #body },
+                )
+            },
+        };
         Ok(quote! {
-            let #out = ::flowlog_runtime::operators::join(
-                #l.clone(),
-                #r.clone(),
-                #literal,
-                |#jn_k, #jn_lv, #jn_rv| { #body },
-            );
+            let #out = #step;
             #arrange_stmt
         })
     }
@@ -103,12 +153,12 @@ impl Codegen {
         let Operator {
             name,
             literal,
-            keyed,
             arrange,
-            recursive,
+            loop_time,
             si,
             ..
         } = operator;
+        let order = time_order(loop_time);
 
         with_plan_graph(plan_graph, |plan_graph| {
             let inputs = vec![l.to_string(), r.to_string()];
@@ -117,10 +167,9 @@ impl Codegen {
             if arrange.is_some() {
                 let arr = arrangement_ident(&out).to_string();
                 let k_only = output.is_k_only();
-                plan_graph
-                    .anti_join_arrange_operator(name, inputs, arr, fp, k_only, filter, recursive);
+                plan_graph.anti_join_arrange_operator(name, inputs, arr, fp, k_only, filter, order);
             } else {
-                plan_graph.anti_join_operator(name, inputs, out.to_string(), fp, filter, recursive);
+                plan_graph.anti_join_operator(name, inputs, out.to_string(), fp, filter, order);
             }
         });
 
@@ -129,7 +178,7 @@ impl Codegen {
         let (anti_k, anti_v) = kv_params(flow.key(), flow.value(), flow.compares(), None);
         let input_type = self.find_global_type(right.fingerprint())?.clone();
         let value = self.kv_projection(flow.value(), si, &input_type)?;
-        let out_expr = if keyed {
+        let out_expr = if arrange.is_some() {
             keyed_output(
                 output,
                 self.kv_projection(flow.key(), si, &input_type)?,
@@ -139,8 +188,7 @@ impl Codegen {
             value
         };
 
-        let arrange_stmt =
-            register_arrangement(arranged_map, output, &out, arrange.as_deref(), plan_graph)?;
+        let arrange_stmt = register_arrangement(arranged_map, output, &out, arrange.as_deref());
         Ok(quote! {
             let #out = ::flowlog_runtime::operators::antijoin(
                 #l.clone(),
@@ -174,5 +222,57 @@ fn join_body_tokens(pred: Option<TokenStream>, out: TokenStream) -> TokenStream 
     match pred {
         Some(pred) => quote! { if #pred { Some( #out ) } else { None } },
         None => quote! { Some( #out ) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use flowlog_planner::planner::ProgramPlanner;
+    use flowlog_profiler::PlanGraph;
+    use rstest::rstest;
+
+    use crate::test_harness::codegen;
+
+    /// Declares a mutable graph and a mutable set of blocked nodes, and
+    /// reaches every edge's target; each case adds one more rule, which
+    /// loops if it reads `Reach`.
+    const PROGRAM: &str = ".decl Edge(x: int32, y: int32) mutable\n\
+                           .input Edge(IO=\"command\")\n\
+                           .decl Blocked(x: int32) mutable\n\
+                           .input Blocked(IO=\"command\")\n\
+                           .decl Reach(x: int32)\n.output Reach\n\
+                           Reach(y) :- Edge(x, y).\n";
+
+    /// An antijoin whose filter grows dedups what it keeps at its time's
+    /// order: in a mutable loop the order is partial, which costs one more
+    /// operator than the total order outside a loop. An antijoin whose
+    /// output a later join reads also arranges it, here key-only, for two
+    /// more.
+    // Cases: rule, operators of its only antijoin.
+    #[rstest]
+    #[case::in_a_mutable_loop("Reach(y) :- Reach(x), Edge(x, y), !Blocked(y).", 10)]
+    #[case::outside_a_loop("Reach(y) :- Edge(x, y), !Blocked(y).", 9)]
+    #[case::arranged_in_a_mutable_loop(
+        "Reach(z) :- Reach(y), Edge(x, y), !Blocked(x), Edge(y, z).",
+        12
+    )]
+    #[case::arranged_outside_a_loop("Reach(z) :- Edge(x, y), !Blocked(x), Edge(y, z).", 11)]
+    fn an_antijoin_dedups_at_its_times_order(#[case] rule: &str, #[case] expected: usize) {
+        let mut codegen = codegen(&format!("{PROGRAM}{rule}\n"));
+        let mut plan_graph = Some(PlanGraph::new(/* incremental */ true));
+        let planner =
+            ProgramPlanner::from_program(&codegen.program, &mut plan_graph).expect("plans");
+        codegen
+            .generate(&planner, &mut plan_graph)
+            .expect("generates");
+        let antijoins: Vec<usize> = plan_graph
+            .expect("recorded")
+            .nodes()
+            .iter()
+            .filter(|node| node.name.starts_with("AntiJoin"))
+            .map(|node| node.operators.len())
+            .collect();
+
+        assert_eq!(antijoins, [expected]);
     }
 }

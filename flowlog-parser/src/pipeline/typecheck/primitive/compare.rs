@@ -9,25 +9,26 @@ use crate::pipeline::typecheck::primitive::Bindings;
 use crate::pipeline::typecheck::primitive::expr::infer_expr;
 use crate::pipeline::typecheck::primitive::expr::pin_expr;
 
-/// Check a body comparison's operand types and pin their literals to the
+/// Checks a body comparison's operand types and pins their literals to the
 /// shared concrete type. `match` / `contains` require string operands;
 /// ordering operators require an ordered type; a value comparison requires the
 /// two sides to unify.
-pub(super) fn check_and_pin_compare(
-    cmp: &mut ComparisonExpr,
+pub(super) fn check_and_pin_comparison(
+    comparison: &mut ComparisonExpr,
     bindings: &Bindings,
     udfs: &UdfSigs,
 ) -> Result<(), ParseError> {
-    let left = infer_expr(cmp.left(), bindings, udfs)?;
-    let right = infer_expr(cmp.right(), bindings, udfs)?;
-    let op = cmp.operator().clone();
-    let span = cmp.span();
+    let left = infer_expr(comparison.left(), bindings, udfs)?;
+    let right = infer_expr(comparison.right(), bindings, udfs)?;
+    let op = comparison.operator().clone();
+    let span = comparison.span();
 
     // String constraints (`match`/`contains`) take two string operands and
     // produce a bool. The operands are still pinned: a computed operand such
     // as `substr(s, i, i + 1)` carries integer literals of its own.
     if op.is_string_constraint() {
-        for kind in [&left, &right].into_iter().flatten() {
+        let operand_kinds = [&left, &right].into_iter().flatten();
+        for kind in operand_kinds {
             if !matches!(kind, DataType::String) {
                 return Err(ParseError::ComparisonOpNotAllowed {
                     span,
@@ -36,19 +37,19 @@ pub(super) fn check_and_pin_compare(
                 });
             }
         }
-        pin_expr(cmp.left_mut(), &DataType::String, bindings, udfs)?;
-        pin_expr(cmp.right_mut(), &DataType::String, bindings, udfs)?;
+        pin_expr(comparison.left_mut(), &DataType::String, bindings, udfs)?;
+        pin_expr(comparison.right_mut(), &DataType::String, bindings, udfs)?;
         return Ok(());
     }
 
-    if let (Some(l), Some(r)) = (&left, &right)
-        && l.merge(r).is_none()
+    if let (Some(left), Some(right)) = (&left, &right)
+        && left.merge(right).is_none()
     {
         return Err(ParseError::ComparisonTypeMismatch {
             span,
             op,
-            left: l.defaulted(),
-            right: r.defaulted(),
+            left: left.defaulted(),
+            right: right.defaulted(),
         });
     }
 
@@ -67,13 +68,13 @@ pub(super) fn check_and_pin_compare(
     // Pin: both sides unify to the same concrete type. Fall back to the
     // family's representative width when both sides are polymorphic.
     let target = match (&left, &right) {
-        (Some(l), Some(r)) => l.merge(r).map(|k| k.defaulted()),
-        (Some(k), None) | (None, Some(k)) => Some(k.defaulted()),
+        (Some(left), Some(right)) => left.merge(right).map(|kind| kind.defaulted()),
+        (Some(kind), None) | (None, Some(kind)) => Some(kind.defaulted()),
         (None, None) => None,
     };
-    if let Some(t) = target {
-        pin_expr(cmp.left_mut(), &t, bindings, udfs)?;
-        pin_expr(cmp.right_mut(), &t, bindings, udfs)?;
+    if let Some(target) = target {
+        pin_expr(comparison.left_mut(), &target, bindings, udfs)?;
+        pin_expr(comparison.right_mut(), &target, bindings, udfs)?;
     }
     Ok(())
 }

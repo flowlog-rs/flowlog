@@ -7,7 +7,7 @@
 //! into the binary, as the `ops.json` worker 0 writes out.
 //!
 //! [`Codegen::gen_profiling`] returns the fragments as a [`Profiling`],
-//! one per [`Skeleton`](crate::Skeleton) field they go into.
+//! which says where in the [`Skeleton`](crate::Skeleton) each one goes.
 
 use flowlog_profiler::PlanGraph;
 use proc_macro2::TokenStream;
@@ -26,10 +26,11 @@ pub(crate) struct Profiling {
     /// Part of the skeleton's `worker_init`: binds the worker's `profiler`,
     /// which must be installed before the dataflow is built.
     pub install: TokenStream,
-    /// Inside the skeleton's `step_loop`, once per step: the profiler's
-    /// periodic flush.
+    /// Inside the skeleton's `step_and_publish`, once per step: the
+    /// profiler's periodic flush.
     pub periodic_flush: TokenStream,
-    /// After the step loop: the transaction's final tables.
+    /// In the skeleton's `step_and_publish`, once the work is done: the
+    /// transaction's final tables.
     pub metrics_write: TokenStream,
 }
 

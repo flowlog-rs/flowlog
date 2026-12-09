@@ -1,0 +1,14 @@
+// ============================================================================
+// Suite   : recursive_same_generation
+// Feature : same generation: the recursive rule reads the loop's variable
+//           between two reads of a static relation, so the variable is the
+//           right input of the rule's first join.
+// ============================================================================
+
+.decl Arc(src: int32, dst: int32)
+.input Arc(IO="file", filename="Arc.csv", delimiter=",")
+
+.decl SG(x: int32, y: int32)
+SG(x, y) :- Arc(p, x), Arc(p, y), x != y.
+SG(x, y) :- Arc(a, x), SG(a, b), Arc(b, y).
+.output SG

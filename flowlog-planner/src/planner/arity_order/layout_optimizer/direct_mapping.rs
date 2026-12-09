@@ -188,6 +188,7 @@ pub(super) fn coupled_targets(costs: &[CostTerm<'_>]) -> BTreeMap<LayoutTarget, 
             stratum,
             relation,
             binding,
+            ..
         } = cost.output
         else {
             continue;
@@ -230,7 +231,7 @@ impl Mapping {
             outputs: targets(cost.output).collect(),
             join: None,
         };
-        if let Source::Transformation { location, step } = cost.output
+        if let Source::Transformation { location, step, .. } = cost.output
             && matches!(step.operation(), Operation::JoinToRow | Operation::JoinToKv)
         {
             mapping.join = Some(location);

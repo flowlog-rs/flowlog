@@ -24,6 +24,7 @@ use crate::declaration::ExternFn;
 use crate::declaration::InputSource;
 use crate::declaration::Mutability;
 use crate::declaration::Relation;
+use crate::types::AdtType;
 use crate::types::TypeRegistry;
 
 // =============================================================================
@@ -248,6 +249,15 @@ impl Program {
         self.facts.contains_key(relation_name)
     }
 
+    // --- Types ---
+
+    /// Every algebraic data type the program declares, in declaration
+    /// order, whether or not a relation holds it.
+    #[must_use]
+    pub fn adts(&self) -> Vec<&AdtType> {
+        self.type_registry.adts()
+    }
+
     // --- UDFs ---
 
     /// External UDF declarations.
@@ -258,14 +268,6 @@ impl Program {
     }
 
     // --- Internal ---
-
-    /// Split-borrow of the registry (shared) and rules (mutable): going
-    /// through a method lets the borrow checker see the two fields are
-    /// disjoint.
-    #[inline]
-    pub(crate) fn registry_and_rules_mut(&mut self) -> (&TypeRegistry, &mut [FlowLogRule]) {
-        (&self.type_registry, &mut self.rules)
-    }
 
     #[inline]
     pub(crate) fn is_edb_relation(&self, rel: &Relation) -> bool {

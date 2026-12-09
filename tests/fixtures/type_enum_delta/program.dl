@@ -1,0 +1,15 @@
+// =============================================================================
+// Suite   : type_enum_delta
+// Feature : a mutable input with a column of an algebraic data type
+// Covers  : a variant read from a command's tuple, written as output writes
+//           it; a delete that names a variant
+// =============================================================================
+
+.type Sign = Neg {} | Zer {} | Pos {}
+
+.decl Reading(x: symbol, s: Sign) mutable
+.input Reading(IO="command", delimiter=",")
+
+.decl NonZero(x: symbol, s: Sign)
+NonZero(x, s) :- Reading(x, s), s != $Zer().
+.output NonZero
