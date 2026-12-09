@@ -396,6 +396,14 @@ fn rewrite_stratum(
                     StepScope::NonStatic => planned.non_recursive_non_static_transformations_mut(),
                     StepScope::Recursive => planned.recursive_transformations_mut(),
                 };
+                if scope != StepScope::Recursive
+                    && let Some(source) = visible_producer(contributor.fingerprint())
+                {
+                    let key = (adapter.output().fingerprint(), scope == StepScope::Static);
+                    adapter_sources
+                        .entry(key)
+                        .or_insert_with(|| Arc::clone(&source.collection));
+                }
                 if !steps
                     .iter()
                     .any(|step| step.output().fingerprint() == adapter.output().fingerprint())
