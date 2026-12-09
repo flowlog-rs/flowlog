@@ -18,7 +18,7 @@ Inside(id, a) :- Block(id, beg, end), Addr(a), beg <= a, a < end.
 
 // One end, strict, against a computed bound.
 .decl Beyond(id: int32, a: int32)
-Beyond(id, a) :- Block(id, _, end), Addr(a), a > end + 2.
+Beyond(id, a) :- Block(id, _, end), Addr(a), a > (end + 2).
 .output Beyond
 
 // Each block that starts inside a reached block is reached: the loop's

@@ -350,8 +350,6 @@ where
                             }
                             stopped = None;
                             group.answered += run.len();
-                            // A row costs a unit too, matched or not.
-                            fuel = fuel.saturating_sub(run.len());
                         }
                         drop(session);
                         pending.ready.pop_front();
@@ -382,10 +380,11 @@ trait Answers<D, C: Cursor> {
     fn order(&self, matches: &mut [(C::Val<'_>, C::Diff)]);
 
     /// Passes the unanswered answers of `rows`, a run with one key that
-    /// matches `values` values, to `answer`, at a unit of `fuel` each.
-    /// `value` yields the value at a position, with its sum. Returns
-    /// `true` once every answer is passed, or `false`, with `position` at
-    /// the next, if the fuel ran out first.
+    /// matches `values` values, to `answer`, at a unit of `fuel` each and
+    /// one more for each row, matched or not. `value` yields the value at
+    /// a position, with its sum. Returns `true` once every answer is
+    /// passed, or `false`, with `position` at the next, if the fuel ran
+    /// out first.
     #[must_use]
     fn answer<'value, 'sum, K, R>(
         &self,
@@ -418,10 +417,16 @@ impl<D, C: Cursor> Answers<D, C> for Outer {
         fuel: &mut usize,
         mut answer: impl FnMut(&((K, D), R), C::Val<'value>, &'sum C::Diff),
     ) -> bool {
-        position.answer(*self, rows.len(), values, fuel, |outers, inners| {
+        let answered = position.answer(*self, rows.len(), values, fuel, |outers, inners| {
             let values = |range: Range<usize>| range.map(&value);
             answer_block(*self, rows, outers, inners, values, &mut answer);
-        })
+        });
+        // The rows are charged once the run is answered, however many
+        // calls that takes: until then the answers alone spend the fuel.
+        if answered {
+            *fuel = fuel.saturating_sub(rows.len());
+        }
+        answered
     }
 
     // With the values outer, the values before the position are answered
@@ -492,6 +497,10 @@ where
                 position.inner = end - inside.start;
                 return false;
             }
+            // Each row is charged as it is done, so a run of rows whose
+            // bounds hold no point, searched all the same, still yields:
+            // a lookup on no key has all its rows in one run.
+            *fuel = fuel.saturating_sub(1);
             *position = Position {
                 outer: position.outer + 1,
                 inner: 0,
@@ -993,6 +1002,58 @@ mod tests {
                 (2, 5),
             ]
         );
+    }
+
+    /// Twenty rows with one key, none with a point inside its bounds, cost
+    /// a unit each against a fuel of eight: the lookup yields among them
+    /// though it answers nothing.
+    #[test]
+    fn rows_whose_ranges_hold_no_point_still_spend_the_fuel() {
+        let (done, yielded, output) = timely::execute_directly(|worker| {
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let searched = Rc::new(Cell::new(0));
+            let probe = Handle::new();
+            let (mut rows, mut values) = worker.dataflow::<Once, _, _>(|scope| {
+                let (rows, rc) = scope.new_collection::<(u64, u64), diff::Static>();
+                let (values, vc) = scope.new_collection::<(u64, u64), diff::Static>();
+                let seen = Rc::clone(&seen);
+                let searched = Rc::clone(&searched);
+                lookup_range(
+                    rc,
+                    arrange(vc, "Values"),
+                    "Lookup",
+                    New,
+                    |&value| value,
+                    move |&data| {
+                        searched.set(searched.get() + 1);
+                        (Bound::Excluded(data), Bound::Unbounded)
+                    },
+                    |_, &data, &value| Some((data, value)),
+                )
+                .inspect(move |(pair, ..)| seen.borrow_mut().push(*pair))
+                .probe_with(&probe);
+                (rows, values)
+            });
+            values.update((10, 0), diff::Static);
+            for data in 0..20 {
+                rows.update((10, data), diff::Static);
+            }
+            rows.close();
+            values.close();
+            let mut yielded = false;
+            let done = (0..1_000).any(|_| {
+                worker.step();
+                yielded |= (1..20).contains(&searched.get());
+                probe.done()
+            });
+            (done, yielded, seen.take())
+        });
+        assert!(done, "lookup did not finish within 1,000 scheduler steps");
+        assert!(
+            yielded,
+            "all rows were searched without returning control to the worker"
+        );
+        assert_eq!(output, vec![]);
     }
 
     // Cases: lower, upper, positions of the points 1, 3, 3, 5 inside.

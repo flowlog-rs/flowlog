@@ -9,8 +9,11 @@
 
 use std::collections::HashMap;
 
+use flowlog_parser::DataType;
+use flowlog_planner::planner::ArithmeticArgument;
 use flowlog_planner::planner::Collection;
 use flowlog_planner::planner::ComparisonExprArgument;
+use flowlog_planner::planner::FactorArgument;
 use flowlog_planner::planner::TransformationFlow;
 use flowlog_profiler::PlanGraph;
 use flowlog_profiler::with_plan_graph;
@@ -32,6 +35,7 @@ use crate::expr::range::Range;
 use crate::ident::arrangement_ident;
 use crate::ident::find_local_ident;
 use crate::ty::data::KvTypes;
+use crate::ty::data::row_is_copy;
 use crate::ty::time::time_order;
 
 impl Codegen {
@@ -159,7 +163,7 @@ impl Codegen {
                 },
                 streamed,
             )) => {
-                let rows = range_rows(&l, streamed);
+                let rows = range_rows(&l, streamed, &left_type.1, si);
                 quote! {
                     ::flowlog_runtime::operators::lookup_range(
                         #rows,
@@ -180,7 +184,7 @@ impl Codegen {
                 },
                 streamed,
             )) => {
-                let rows = range_rows(&r, streamed);
+                let rows = range_rows(&r, streamed, &right_type.1, si);
                 quote! {
                     ::flowlog_runtime::operators::lookup_range(
                         #rows,
@@ -261,11 +265,15 @@ impl Codegen {
         if !point_type.is_integer() {
             return Ok(None);
         }
-        let point = self.join_arithmetic(range.point, string_intern, left_type, right_type)?;
+        // Each expression lands where its context delimits it, a closure's
+        // body or a call's argument, so a group keeps no parentheses there.
+        let point = ungrouped(range.point);
+        let point = self.join_arithmetic(point, string_intern, left_type, right_type)?;
         let mut bound = |end: Option<End<'_>>| -> Result<TokenStream, CodegenError> {
             let Some(End { expr, inclusive }) = end else {
                 return Ok(quote! { ::std::ops::Bound::Unbounded });
             };
+            let expr = ungrouped(expr);
             let expr = self.join_arithmetic(expr, string_intern, left_type, right_type)?;
             Ok(if inclusive {
                 quote! { ::std::ops::Bound::Included(#expr) }
@@ -360,14 +368,33 @@ struct RangeLookup {
 }
 
 /// Returns the pairs a range lookup reads as its rows from `input`: a
-/// collection when `streamed`, else an arrangement, whose pairs are
-/// copied out.
-fn range_rows(input: &Ident, streamed: bool) -> TokenStream {
+/// collection when `streamed`, else an arrangement on no key, whose
+/// pairs are copied out, their values of the types `values`.
+fn range_rows(
+    input: &Ident,
+    streamed: bool,
+    values: &[DataType],
+    string_intern: bool,
+) -> TokenStream {
     if streamed {
-        quote! { #input.clone() }
-    } else {
-        quote! { #input.clone().as_collection(|key, value| (key.clone(), value.clone())) }
+        return quote! { #input.clone() };
     }
+    let value = if row_is_copy(values, string_intern) {
+        quote! { *value }
+    } else {
+        quote! { value.clone() }
+    };
+    quote! { #input.clone().as_collection(|&(), value| ((), #value)) }
+}
+
+/// Returns the expression `expr` groups, when it is a group alone, else
+/// `expr`.
+#[must_use]
+fn ungrouped(mut expr: &ArithmeticArgument) -> &ArithmeticArgument {
+    while let (FactorArgument::Group(inner), []) = (expr.init(), expr.rest()) {
+        expr = inner;
+    }
+    expr
 }
 
 /// Returns the arrangements of a join's `left` and `right` inputs, or an
@@ -485,5 +512,30 @@ mod tests {
         let lookups = dataflow.matches(":: operators :: lookup_range").count();
 
         assert_eq!(lookups, expected, "{dataflow}");
+    }
+
+    /// A range lookup's rows leave their arrangement copied, not cloned,
+    /// when their columns are `Copy`, and a grouped point is a closure's
+    /// body without its parentheses: generated code is built with warnings
+    /// denied.
+    #[test]
+    fn a_range_lookup_copies_its_rows_and_ungroups_its_point() {
+        let rules = "Out(beg, a) :- Block(beg, _), Addr(a), a > (beg + 2).";
+        let mut codegen = codegen(&format!("{RANGES}{rules}\n"));
+        let planner = ProgramPlanner::from_program(&codegen.program, &mut None).expect("plans");
+        let dataflow = codegen
+            .generate(&planner, &mut None)
+            .expect("generates")
+            .dataflow
+            .to_string();
+
+        assert!(
+            dataflow.contains(". as_collection (| & () , value | (() , * value))"),
+            "{dataflow}"
+        );
+        assert!(
+            dataflow.contains("| lv | :: flowlog_runtime :: arith :: add (lv . 0 , 2i32) ,"),
+            "{dataflow}"
+        );
     }
 }
