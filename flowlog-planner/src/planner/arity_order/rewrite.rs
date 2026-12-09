@@ -13,6 +13,7 @@ use upstream_rewrite::adapt_input;
 use upstream_rewrite::resolve_upstream_output;
 
 use crate::planner::Collection;
+use crate::planner::Operation;
 use crate::planner::PlanError;
 use crate::planner::StratumPlanner;
 use crate::planner::Transformation;
@@ -35,10 +36,38 @@ pub(super) use transformation_rewrite::JoinOrientation;
 /// The upstream producer for each adapter fingerprint and static/epoch placement.
 type AdapterSources = HashMap<(u64, bool), Arc<Collection>>;
 
+/// Records the location of a producer's sole join reader, when it has one.
+type JoinReaders = HashMap<u64, Option<LayoutLocation>>;
+
 #[derive(Default)]
 struct RewriteState {
     outputs: HashMap<u64, RewrittenOutput>,
     emitted_adapters: AdapterSources,
+    join_readers: JoinReaders,
+}
+
+struct RewriteLayouts<'a> {
+    assignment: &'a LayoutAssignment,
+    join_readers: &'a JoinReaders,
+}
+
+impl RewriteLayouts<'_> {
+    /// A private keying in the same prelude can emit its join's layout directly.
+    fn output(&self, location: StepLocation, producer: &Transformation) -> LayoutPermutation {
+        let output = producer.output();
+        let choice = if producer.operation() == Operation::RowToKv
+            && location.scope != StepScope::Recursive
+            && let Some(Some(reader @ LayoutLocation::TransformationInput { step, .. })) =
+                self.join_readers.get(&output.fingerprint())
+            && step.stratum == location.stratum
+            && step.scope == location.scope
+        {
+            *reader
+        } else {
+            LayoutLocation::Transformation(location)
+        };
+        self.assignment.layout(choice, output.arity())
+    }
 }
 
 /// Applies choices in evaluation order without rebuilding stratification,
@@ -51,7 +80,10 @@ pub(in crate::planner::arity_order) fn apply(
     assignment: &LayoutAssignment,
     plan_graph: &mut Option<PlanGraph>,
 ) -> Result<(), PlanError> {
-    let mut state = RewriteState::default();
+    let mut state = RewriteState {
+        join_readers: join_readers(plan),
+        ..RewriteState::default()
+    };
     for relation in program.edbs() {
         let original = Collection::from_relation(relation, relation.input_mutability());
         let location = LayoutLocation::Input(relation.fingerprint());
@@ -88,6 +120,57 @@ pub(in crate::planner::arity_order) fn apply(
         replace_rule_plans(plan, &rule_contributors, graph)?;
     }
     Ok(())
+}
+
+fn scoped_transformations(planned: &StratumPlanner) -> [(StepScope, &[Transformation]); 3] {
+    [
+        (
+            StepScope::Static,
+            planned.non_recursive_static_transformations(),
+        ),
+        (
+            StepScope::NonStatic,
+            planned.non_recursive_non_static_transformations(),
+        ),
+        (StepScope::Recursive, planned.recursive_transformations()),
+    ]
+}
+
+fn join_readers(plan: &[StratumPlanner]) -> JoinReaders {
+    let mut readers = JoinReaders::new();
+    for (stratum, planned) in plan.iter().enumerate() {
+        for (scope, steps) in scoped_transformations(planned) {
+            for (index, step) in steps.iter().enumerate() {
+                let location = StepLocation {
+                    stratum,
+                    scope,
+                    index,
+                };
+                let (left, right) = step.inputs();
+                let inputs = std::iter::once(left).chain(right).enumerate();
+                for (input, collection) in inputs {
+                    let reader =
+                        step.operation()
+                            .is_join()
+                            .then_some(LayoutLocation::TransformationInput {
+                                step: location,
+                                input,
+                            });
+                    readers
+                        .entry(collection.fingerprint())
+                        .and_modify(|sole| *sole = None)
+                        .or_insert(reader);
+                }
+            }
+        }
+        for binding in planned.relation_bindings().values() {
+            let seed = binding.input_seed().map(Collection::fingerprint);
+            for fingerprint in binding.input_contributor_fingerprints().chain(seed) {
+                readers.insert(fingerprint, None);
+            }
+        }
+    }
+    readers
 }
 
 /// A rule head's position among its relation's shared contributors. Rewriting
@@ -191,30 +274,24 @@ fn rewrite_stratum(
     state: &mut RewriteState,
 ) -> Result<(), PlanError> {
     let outer = &mut state.outputs;
+    let layouts = RewriteLayouts {
+        assignment,
+        join_readers: &state.join_readers,
+    };
     let mut adapter_sources = AdapterSources::new();
-    let producer_scopes: HashMap<_, _> = [
-        (
-            StepScope::Static,
-            planned.non_recursive_static_transformations(),
-        ),
-        (
-            StepScope::NonStatic,
-            planned.non_recursive_non_static_transformations(),
-        ),
-        (StepScope::Recursive, planned.recursive_transformations()),
-    ]
-    .into_iter()
-    .flat_map(|(scope, steps)| {
-        steps
-            .iter()
-            .map(move |step| (step.output().fingerprint(), scope))
-    })
-    .collect();
+    let producer_scopes: HashMap<_, _> = scoped_transformations(planned)
+        .into_iter()
+        .flat_map(|(scope, steps)| {
+            steps
+                .iter()
+                .map(move |step| (step.output().fingerprint(), scope))
+        })
+        .collect();
     rewrite_steps(
         planned.non_recursive_static_transformations_mut(),
         stratum,
         StepScope::Static,
-        assignment,
+        &layouts,
         outer,
         None,
         &mut adapter_sources,
@@ -223,7 +300,7 @@ fn rewrite_stratum(
         planned.non_recursive_non_static_transformations_mut(),
         stratum,
         StepScope::NonStatic,
-        assignment,
+        &layouts,
         outer,
         None,
         &mut adapter_sources,
@@ -264,7 +341,7 @@ fn rewrite_stratum(
         planned.recursive_transformations_mut(),
         stratum,
         StepScope::Recursive,
-        assignment,
+        &layouts,
         &mut inner,
         Some(outer),
         &mut adapter_sources,
@@ -486,11 +563,12 @@ fn rewrite_steps(
     steps: &mut Vec<Transformation>,
     stratum: usize,
     scope: StepScope,
-    assignment: &LayoutAssignment,
+    layouts: &RewriteLayouts<'_>,
     outputs: &mut HashMap<u64, RewrittenOutput>,
     outer: Option<&HashMap<u64, RewrittenOutput>>,
     adapter_sources: &mut AdapterSources,
 ) -> Result<Vec<Transformation>, PlanError> {
+    let assignment = layouts.assignment;
     let mut prelude_adapters = Vec::new();
     let originals = std::mem::take(steps).into_iter().enumerate();
     for (index, original) in originals {
@@ -547,10 +625,7 @@ fn rewrite_steps(
             };
             inputs.push(rewritten);
         }
-        let permutation = assignment.layout(
-            LayoutLocation::Transformation(location),
-            original.output().arity(),
-        );
+        let permutation = layouts.output(location, &original);
         let orientation = if assignment.is_swapped(location) {
             JoinOrientation::Swapped
         } else {
@@ -611,21 +686,7 @@ mod tests {
                 permutation.clone(),
             );
         }
-        let steps = [
-            (
-                StepScope::Static,
-                plan[stratum].non_recursive_static_transformations(),
-            ),
-            (
-                StepScope::NonStatic,
-                plan[stratum].non_recursive_non_static_transformations(),
-            ),
-            (
-                StepScope::Recursive,
-                plan[stratum].recursive_transformations(),
-            ),
-        ];
-        for (scope, steps) in steps {
+        for (scope, steps) in scoped_transformations(&plan[stratum]) {
             let steps = steps.iter().enumerate();
             for (index, step) in steps {
                 if binding
@@ -1213,6 +1274,86 @@ mod tests {
                     .any(|input| input.fingerprint() == adapted),
                 enters_epoch
             );
+        }
+    }
+
+    // Cases: later consumer, expected adapter.
+    #[rstest]
+    #[case::single_reader("", false)]
+    #[case::later_reader(
+        ".decl B(k:int32,l:int32,a:int32,b:int32)\n.output B\n\
+         B(k,l,a,b) :- A(k,l,_,_), E(k,l,a,b).",
+        true
+    )]
+    fn a_row_to_kv_absorbs_its_only_join_readers_layout(
+        #[case] later_rule: &str,
+        #[case] expect_adapter: bool,
+    ) {
+        let source = format!(
+            ".decl Seed(k:int32,l:int32)\n.input Seed\n\
+             .decl E(k:int32,l:int32,a:int32,b:int32)\n.input E\n\
+             .decl A(k:int32,l:int32,a:int32,b:int32)\n.output A\n\
+             A(k,l,a,b) :- Seed(k,l), E(k,l,a,b).\n{later_rule}"
+        );
+        let program = flowlog_parser::test_harness::program(&source);
+        let mut plan = crate::planner::ProgramPlanner::from_program(&program, &mut None)
+            .unwrap()
+            .into_strata();
+        let e = compute_fp("e");
+        let keys_e = |step: &Transformation| {
+            step.operation() == Operation::RowToKv && step.unary_input().fingerprint() == e
+        };
+        let (index, producer) = plan[0]
+            .non_recursive_static_transformations()
+            .iter()
+            .enumerate()
+            .find(|(_, step)| keys_e(step))
+            .expect("the first stratum keys E");
+        let original = producer.output().fingerprint();
+        for stratum in &plan {
+            assert!(stratum.non_recursive_transformations().any(|step| {
+                step.operation().is_join() && step.input_fingerprints().contains(&original)
+            }));
+        }
+        assert_eq!(plan.len(), if expect_adapter { 2 } else { 1 });
+        let mut expected_keys = producer.flow().key().to_vec();
+        if expect_adapter {
+            expected_keys.reverse();
+        }
+        let mut assignment = LayoutAssignment::default();
+        assignment.layouts.insert(
+            LayoutLocation::Transformation(StepLocation {
+                stratum: 0,
+                scope: StepScope::Static,
+                index,
+            }),
+            LayoutPermutation::try_new(vec![1, 0], vec![0, 1]).unwrap(),
+        );
+        apply(
+            &mut plan,
+            &program,
+            &mut BTreeMap::new(),
+            &assignment,
+            &mut None,
+        )
+        .unwrap();
+
+        let steps = plan[0].non_recursive_static_transformations();
+        let producer = steps.iter().find(|step| keys_e(step)).unwrap();
+        assert_eq!(producer.flow().key().as_slice(), expected_keys.as_slice());
+        let output = producer.output().fingerprint();
+        let adapter = steps.iter().find(|step| {
+            step.operation() == Operation::KvToKv && step.unary_input().fingerprint() == output
+        });
+        assert_eq!(adapter.is_some(), expect_adapter);
+        let join_input = adapter.map_or(output, |step| step.output().fingerprint());
+        assert!(steps.iter().any(|step| {
+            step.operation().is_join() && step.input_fingerprints().contains(&join_input)
+        }));
+        if let Some(later) = plan.get(1) {
+            assert!(later.non_recursive_transformations().any(|step| {
+                step.operation().is_join() && step.input_fingerprints().contains(&join_input)
+            }));
         }
     }
 }
