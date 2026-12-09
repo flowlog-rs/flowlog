@@ -611,12 +611,95 @@ mod tests {
     use std::sync::Arc;
 
     use flowlog_common::compute_fp;
+    use flowlog_parser::test_harness::program;
     use rstest::rstest;
 
     use super::super::super::rewrite::LayoutPermutation;
+    use super::super::calc_cost::CostEvaluator;
     use super::super::calc_cost::prepare_costs;
     use super::*;
+    use crate::planner::ProgramPlanner;
     use crate::test_harness::program_planner;
+
+    const JOIN_SCAN: &str = "\
+        .decl L(k:int32,x:int32)\n.input L\n\
+        .decl R(k:int32,y:int32)\n.input R\n\
+        .decl Out(k:int32,x:int32,y:int32)\n.output Out\n\
+        Out(k,x,y) :- L(k,x), R(k,y).";
+
+    // Cases: program, operation, join swapped, completed scan order, score.
+    #[rstest]
+    #[case::join(JOIN_SCAN, Operation::JoinToRow, false, &[0, 1, 2], 0)]
+    #[case::swapped_join(JOIN_SCAN, Operation::JoinToRow, true, &[0, 2, 1], 2)]
+    #[case::antijoin(
+        ".decl Data(k:int32,b:int32,c:int32)\n.input Data\n\
+         .decl Ban(k:int32)\n.input Ban\n\
+         .decl Out(c:int32,b:int32,k:int32)\n.output Out\n\
+         Out(c,b,k) :- Data(k,b,c), !Ban(k).",
+        Operation::AntiJoinToRow, false, &[2, 1, 0], 8,
+    )]
+    #[case::grouped_aggregate(
+        ".decl Edge(k:int32,v:int32)\n.input Edge\n\
+         .decl Node(k:int32)\n.input Node\n\
+         .decl Out(n:int32,k:int32)\n.output Out\n\
+         Out(n,k) :- Node(k), n = sum v : Edge(k,v).",
+        Operation::AggregateToRow, false, &[1, 0], 1,
+    )]
+    #[case::ungrouped_aggregate(
+        ".decl Edge(k:int32,v:int32)\n.input Edge\n\
+         .decl Out(n:int32)\n.output Out\n\
+         Out(n) :- n = sum v : Edge(_,v).",
+        Operation::AggregateToRow, false, &[0], 0,
+    )]
+    #[case::computed_and_constant_output(
+        ".decl R(a:int32,b:int32)\n.input R\n\
+         .decl Out(fixed:int32,total:int32,a:int32)\n.output Out\n\
+         Out(7,a+b,a) :- R(a,b).",
+        Operation::RowToRow, false, &[2, 0, 1], 6,
+    )]
+    fn transformation_cost_uses_the_operation_scan_order(
+        #[case] source: &str,
+        #[case] operation: Operation,
+        #[case] swapped: bool,
+        #[case] permutation: &[usize],
+        #[case] expected_score: u128,
+    ) {
+        let program = program(source);
+        let plan = ProgramPlanner::from_program(&program, &mut None).unwrap();
+        let inputs = program
+            .edbs()
+            .into_iter()
+            .map(|relation| {
+                let fingerprint = relation.fingerprint();
+                (
+                    fingerprint,
+                    plan.input_layout(fingerprint).unwrap().to_vec(),
+                )
+            })
+            .collect();
+        let costs = prepare_costs(plan.strata(), &inputs).unwrap();
+        let mut matching = costs.iter().filter_map(|cost| match cost.output {
+            Source::Transformation { step, location, .. } if step.operation() == operation => {
+                Some((location, cost))
+            }
+            _ => None,
+        });
+        let (location, cost) = matching.next().unwrap();
+        assert!(matching.next().is_none());
+        let mut choice = LayoutAssignment::default();
+        if swapped {
+            choice.swapped_joins.insert(location);
+        }
+        assert_eq!(
+            cost.analyze(&choice).unwrap().permutation().unwrap(),
+            permutation
+        );
+        let mut evaluator = CostEvaluator::new(usize::MAX);
+        assert_eq!(
+            evaluator.score(std::slice::from_ref(cost), &choice),
+            Some(expected_score)
+        );
+    }
 
     /// Projection completion is private scan metadata; the numeric inversion
     /// model only sees the completed permutation.
