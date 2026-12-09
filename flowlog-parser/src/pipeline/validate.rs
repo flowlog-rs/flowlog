@@ -13,6 +13,10 @@
 //! - no two SQLite outputs of one database are named `X` and `_X`, and
 //!   none is named `_SymbolTable`.
 //!
+//! It also warns on a `count` whose braces hold a `_` but name no variable
+//! of their own: one is always 0 or 1, as a `_` never tells two matches
+//! apart.
+//!
 //! Covers every rule, loop-block rules included. The variable checks rely
 //! on `assemble`'s substitution pass having already eliminated `x = expr`
 //! assignments but those a negated atom reads: after it, positive body
@@ -21,8 +25,13 @@
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 
+use tracing::warn;
+
 use crate::OutputSink;
 use crate::Relation;
+use crate::ast::AggregateExpr;
+use crate::ast::AggregationOperator;
+use crate::ast::AtomArg;
 use crate::ast::FlowLogRule;
 use crate::ast::Predicate;
 use crate::ast::Variable;
@@ -30,8 +39,8 @@ use crate::error::ParseError;
 use crate::error::UnsafePredicateKind;
 use crate::program::Program;
 
-/// Rejects semantically broken rules and declarations; see the module docs
-/// for the checks.
+/// Rejects semantically broken rules and declarations, and warns on a
+/// `count` that is always 0 or 1; see the module docs for the checks.
 pub(crate) fn validate(program: &Program) -> Result<(), ParseError> {
     for rule in program.rules() {
         // Aggregates first: a head variable bound only inside one is better
@@ -59,7 +68,8 @@ pub(crate) fn validate(program: &Program) -> Result<(), ParseError> {
 /// aggregate shares with the rest of the rule is fixed outside it, so a
 /// body around it must bind it: the rule's or an enclosing aggregate's.
 /// One local to the aggregate must be bound by its own body. The target
-/// must read a local variable, else it has one value per group.
+/// must read a local variable, else it has one value per group. Warns on
+/// a `count` that is always 0 or 1 ([`counts_at_most_one_match`]).
 ///
 /// `outside_body` holds the variables the rule mentions outside `body`, and
 /// `enclosing` those the bodies around the aggregates bind, `body` included.
@@ -134,6 +144,14 @@ fn check_aggregate_vars_bound(
             }
         }
 
+        if counts_at_most_one_match(aggregate, &outside) {
+            warn!(
+                "Count is always 0 or 1 (`{aggregate}`): its braces name no variable of their \
+                 own, and `_` never tells two matches apart. Name the columns to count rows; \
+                 Souffle counts rows for a lone atom.\n  Rule: {rule}"
+            );
+        }
+
         // The target sits outside the nested aggregates' braces, so a
         // variable it reads is one they share.
         if let Some(target) = aggregate.target() {
@@ -144,6 +162,40 @@ fn check_aggregate_vars_bound(
         check_aggregate_vars_bound(rule, aggregate.body(), &outside, &nested_enclosing)?;
     }
     Ok(())
+}
+
+/// Returns `true` if `aggregate` is a `count` whose braces hold a `_` in an
+/// atom but name no variable of their own: every variable of their atoms
+/// is in `outside`, the variables mentioned outside the aggregate, so is
+/// fixed per group. As a `_` never tells two matches apart, the count is
+/// then 0 or 1. Braces with no `_` are not reported: they test for one
+/// row, as a count in Souffle does too. Nor is another operator, whose
+/// `_`s beside a variable of the target are the distinct-value idiom:
+/// `sum y : T(x, y, _)` adds each `y` once.
+fn counts_at_most_one_match(aggregate: &AggregateExpr, outside: &HashSet<&Variable>) -> bool {
+    match aggregate.operator() {
+        AggregationOperator::Count => {}
+        AggregationOperator::Min
+        | AggregationOperator::Max
+        | AggregationOperator::Sum
+        | AggregationOperator::Mean => return false,
+    }
+    let mut placeholder = false;
+    // A nested aggregate answers once per binding of the variables it
+    // shares, so only an atom names a variable of the braces' own.
+    for predicate in aggregate.body() {
+        let Predicate::PositiveAtom(atom) = predicate else {
+            continue;
+        };
+        for arg in atom.arguments() {
+            match arg {
+                AtomArg::Var(var) if !outside.contains(var) => return false,
+                AtomArg::Var(_) | AtomArg::Const(_) => {}
+                AtomArg::Placeholder => placeholder = true,
+            }
+        }
+    }
+    placeholder
 }
 
 /// Adds every variable `predicate` mentions to `out`; for an aggregate, its
@@ -275,6 +327,7 @@ fn check_sqlite_outputs_distinct(program: &Program) -> Result<(), ParseError> {
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
+    use tracing_test::traced_test;
 
     use super::*;
     use crate::assert_err;
@@ -385,6 +438,83 @@ mod tests {
             validated(&format!("{AGGREGATE_DECLS}{rule}\n")),
             ParseError::UnboundAggregateVariable { var, .. } if var == expected
         );
+    }
+
+    // --- Counts of at most one match ---
+    //
+    // `traced_test` comes before `rstest`, so it instruments the body the
+    // cases share. It scopes the log by test function, so the cases of one
+    // table share a log: a case that warns looks for its own aggregate, and
+    // one that must not warn can be failed by a sibling that does.
+
+    /// A three-column relation, for the distinct-value idiom `T(x, y, _)`.
+    const TRIPLE_DECL: &str = "\
+        .decl T(x: int32, y: int32, z: int32)\n\
+        .input T(IO=\"file\", filename=\"T.csv\", delimiter=\",\")\n";
+
+    /// A count whose braces hold a `_` but name no variable of their own is
+    /// 0 or 1, so it warns, naming the aggregate.
+    // Cases: rule, aggregate.
+    #[traced_test]
+    #[rstest]
+    #[case(
+        "Deg(x, c) :- Node(x), c = count : { Edge(x, _) }.",
+        "@agg_0 = count : { Edge(x, _) }"
+    )]
+    #[case(
+        "Total(c) :- c = count : { Edge(_, _) }.",
+        "@agg_0 = count : { Edge(_, _) }"
+    )]
+    #[case(
+        "Total(c) :- c = count : { Node(x), count : Edge(_, x) > 1 }.",
+        "@agg_1 = count : { Edge(_, x) }"
+    )]
+    fn a_count_whose_braces_name_no_variable_of_their_own_warns(
+        #[case] rule: &str,
+        #[case] expected: &str,
+    ) {
+        validated(&format!("{AGGREGATE_DECLS}{rule}\n")).unwrap();
+        assert!(logs_contain(&format!(
+            "Count is always 0 or 1 (`{expected}`)"
+        )));
+    }
+
+    /// A count whose braces name a variable of their own counts its
+    /// distinct values, a `_` beside it included, so it does not warn.
+    // Cases: rule.
+    #[traced_test]
+    #[rstest]
+    #[case("Deg(x, c) :- Node(x), c = count : { Edge(x, y) }.")]
+    #[case("Deg(x, c) :- Node(x), c = count : T(x, y, _).")]
+    #[case("Deg(x, c) :- Node(x), c = count : { Edge(x, z), Edge(z, _) }.")]
+    fn a_count_whose_braces_name_a_variable_of_their_own_does_not_warn(#[case] rule: &str) {
+        validated(&format!("{AGGREGATE_DECLS}{TRIPLE_DECL}{rule}\n")).unwrap();
+        assert!(!logs_contain("Count is always 0 or 1"));
+    }
+
+    /// Braces with no `_` test for one row, as a count in Souffle does too,
+    /// so they do not warn.
+    #[test]
+    #[traced_test]
+    fn a_count_whose_braces_hold_no_placeholder_does_not_warn() {
+        let rule = "Deg(x, c) :- Node(x), c = count : { Edge(x, 1) }.";
+        validated(&format!("{AGGREGATE_DECLS}{rule}\n")).unwrap();
+        assert!(!logs_contain("Count is always 0 or 1"));
+    }
+
+    /// Another operator folds a target: a `_` beside the target's variables
+    /// is the distinct-value idiom, and min and max answer alike however
+    /// many matches repeat a value. None warns.
+    // Cases: rule.
+    #[traced_test]
+    #[rstest]
+    #[case("Deg(x, s) :- Node(x), s = sum y : T(x, y, _).")]
+    #[case("Deg(x, m) :- Node(x), m = min y : T(x, y, _).")]
+    #[case("Deg(x, m) :- Node(x), m = max y : T(x, y, _).")]
+    #[case("Deg(x, m) :- Node(x), m = min 1 : Edge(x, _).")]
+    fn an_aggregate_other_than_count_does_not_warn(#[case] rule: &str) {
+        validated(&format!("{AGGREGATE_DECLS}{TRIPLE_DECL}{rule}\n")).unwrap();
+        assert!(!logs_contain("Count is always 0 or 1"));
     }
 
     // --- Head variables ---

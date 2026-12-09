@@ -453,6 +453,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tracing",
+ "tracing-test",
 ]
 
 [[package]]
