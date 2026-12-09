@@ -1337,4 +1337,30 @@ mod tests {
                 .all(|collection| collection.mutability().is_static())
         );
     }
+
+    #[test]
+    fn epoch_enters_include_only_externally_produced_static_collections() {
+        let mut stratum = plan_first_stratum(
+            ".decl E(x:int32)\n.input E\n\
+             .decl A(x:int32)\n.output A\n\
+             A(x) :- E(x).",
+        )
+        .unwrap();
+        let producer = stratum.non_recursive_static_transformations.pop().unwrap();
+        let input = compute_fp("e");
+        let mut reader = producer.clone();
+        reader.swap_input(input, producer.output());
+
+        // Normal classification puts both static maps outside the epoch.
+        stratum.non_recursive_non_static_transformations =
+            vec![producer, reader.fingerprinted(&HashMap::new())];
+        stratum.build_non_static_enter_collections();
+
+        let entering: Vec<_> = stratum
+            .non_static_enter_collections()
+            .iter()
+            .map(|collection| collection.fingerprint())
+            .collect();
+        assert_eq!(entering, [input]);
+    }
 }
