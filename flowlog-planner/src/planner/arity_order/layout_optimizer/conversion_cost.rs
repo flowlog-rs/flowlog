@@ -39,16 +39,23 @@ pub(super) enum SortSite {
         relation: u64,
         input: usize,
     },
+    /// Groups a binding's union after whole-row deduplication.
+    BindingReduction {
+        stratum: usize,
+        relation: u64,
+    },
     BindingExport {
         stratum: usize,
         relation: u64,
     },
 }
 
-/// Mutable reductions arrange payload columns after their grouping key;
-/// Static and Append reductions carry payloads in weights instead.
+/// Mutable reductions arrange payload columns after their grouping key.
+/// Static and Append reductions carry payloads in weights.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SortColumns {
+    /// Uses the selected whole-row order before grouping.
+    Physical,
     All,
     GroupKey,
 }
@@ -107,6 +114,7 @@ impl CostTerm<'_> {
                 };
                 binding_input_row(binding, self.inputs[0], self.output, input, choice)?
             }
+            SortSite::BindingReduction { .. } => physical_row(choice, self.inputs[0]),
             SortSite::BindingExport { .. } => {
                 let Source::BindingOutput { binding, .. } = self.output else {
                     return None;
@@ -122,23 +130,8 @@ impl CostTerm<'_> {
                 )?
             }
         };
-        let slots = if self.dedup_before_choice {
-            selected_slots(choice, self.output)
-        } else {
-            sorting_slots(choice, self.output, self.sort_columns)
-        };
         Some(ScanOrder {
             row,
-            slots,
-            output: self.output.layout(),
-        })
-    }
-
-    /// Resolves the reduction that follows an analyzed whole-row dedup.
-    #[must_use]
-    pub(super) fn choice_reduction(&self, choice: &LayoutAssignment) -> Option<ScanOrder> {
-        self.dedup_before_choice.then(|| ScanOrder {
-            row: physical_row(choice, self.output),
             slots: sorting_slots(choice, self.output, self.sort_columns),
             output: self.output.layout(),
         })
@@ -416,19 +409,22 @@ fn sorting_slots(
     source: Source<'_>,
     columns: SortColumns,
 ) -> Vec<usize> {
-    let mut slots = grouping_slots(choice, source);
     match columns {
-        SortColumns::All if slots.len() < source.arity().0 + source.arity().1 => {
-            let remaining = selected_slots(choice, source);
-            for slot in remaining {
-                if !slots.contains(&slot) {
-                    slots.push(slot);
+        SortColumns::Physical => selected_slots(choice, source),
+        SortColumns::GroupKey => grouping_slots(choice, source),
+        SortColumns::All => {
+            let mut slots = grouping_slots(choice, source);
+            if slots.len() < source.arity().0 + source.arity().1 {
+                let remaining = selected_slots(choice, source);
+                for slot in remaining {
+                    if !slots.contains(&slot) {
+                        slots.push(slot);
+                    }
                 }
             }
+            slots
         }
-        SortColumns::All | SortColumns::GroupKey => {}
     }
-    slots
 }
 
 #[must_use]
@@ -709,6 +705,7 @@ mod tests {
                 | SortSite::InputAdapter(_)
                 | SortSite::SeedAdapter { .. }
                 | SortSite::BindingInput { .. }
+                | SortSite::BindingReduction { .. }
                 | SortSite::BindingExport { .. } => None,
             })
             .max()
