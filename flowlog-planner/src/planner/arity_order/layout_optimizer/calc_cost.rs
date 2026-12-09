@@ -386,24 +386,6 @@ impl CostEvaluator {
         Some(total)
     }
 
-    /// Scores the operators and bindings of a plan after layout rewrite.
-    /// Returns an internal error if a producer cannot be resolved.
-    pub(super) fn score_rewritten_plan(
-        &mut self,
-        plan: &[StratumPlanner],
-        input_layouts: &BTreeMap<u64, Vec<TransformationArgument>>,
-    ) -> Result<Option<u128>, PlanError> {
-        let mut costs = prepare_costs(plan, input_layouts)?;
-        // Materialized adapters already appear as transformations.
-        costs.retain(|cost| {
-            !matches!(
-                cost.site,
-                SortSite::InputAdapter(_) | SortSite::SeedAdapter { .. }
-            )
-        });
-        Ok(self.score(&costs, &LayoutAssignment::default()))
-    }
-
     fn score_permutation(&mut self, permutation: &[usize]) -> Option<u128> {
         if let Some(&value) = self.cache.get(permutation) {
             return Some(value);
@@ -731,8 +713,17 @@ mod tests {
             .iter()
             .filter(|step| step.operation() == Operation::RowToRow);
         assert_eq!(maps.count(), 1);
+
+        let mut costs = prepare_costs(&strata, &inputs).unwrap();
+        // Materialized adapters already appear as transformations.
+        costs.retain(|cost| {
+            !matches!(
+                cost.site,
+                SortSite::InputAdapter(_) | SortSite::SeedAdapter { .. }
+            )
+        });
         assert_eq!(
-            evaluator.score_rewritten_plan(&strata, &inputs).unwrap(),
+            evaluator.score(&costs, &LayoutAssignment::default()),
             Some(8)
         );
     }
