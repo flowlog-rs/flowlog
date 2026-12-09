@@ -338,6 +338,46 @@ mod tests {
     }
 
     #[test]
+    fn an_identity_rewrite_preserves_a_distinct_collapse_and_its_export() {
+        let original = binding_with_permuted_collapse();
+        let collapse = Arc::clone(original.collapse());
+        let output = Arc::clone(original.output());
+        let permutation = LayoutPermutation::identity((0, 3));
+        let rewritten = rewrite(original, &permutation, 0, output.fingerprint()).unwrap();
+
+        assert_eq!(rewritten.collapse().fingerprint(), collapse.fingerprint());
+        assert_eq!(rewritten.collapse().kv_layout(), collapse.kv_layout());
+        assert_eq!(rewritten.flow(), &row_export(&[1, 2, 0]));
+        assert!(Arc::ptr_eq(rewritten.output(), &output));
+    }
+
+    #[test]
+    fn a_choice_accepts_identity_and_preserves_its_domain_and_export() {
+        let output = declared_row(Mutability::Static);
+        let relation = output.fingerprint();
+        let original = RelationBinding::Choice {
+            input_seed: None,
+            input_contributors: Vec::new(),
+            domain: vec![0],
+            collapse: Arc::clone(&output),
+            flow: row_export(&[0, 1, 2]),
+            output: Arc::clone(&output),
+        };
+        let permutation = LayoutPermutation::identity((0, 3));
+        let rewritten = rewrite(original, &permutation, 0, relation).unwrap();
+
+        assert_eq!(rewritten.collapse().fingerprint(), relation);
+        assert_eq!(rewritten.collapse().kv_layout(), output.kv_layout());
+        assert_eq!(rewritten.output().fingerprint(), relation);
+        assert!(Arc::ptr_eq(rewritten.collapse(), rewritten.output()));
+        assert_eq!(rewritten.flow(), &row_export(&[0, 1, 2]));
+        let RelationBinding::Choice { domain, .. } = rewritten else {
+            panic!("rewrite must preserve the choice binding");
+        };
+        assert_eq!(domain, [0]);
+    }
+
+    #[test]
     fn a_choice_reports_the_rejected_permutation() {
         let output = declared_row(Mutability::Static);
         let relation = output.fingerprint();
