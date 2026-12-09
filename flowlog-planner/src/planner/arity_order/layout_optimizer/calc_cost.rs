@@ -410,61 +410,71 @@ impl<'plan> CostTerm<'plan> {
         adapter: &AdapterKey<'plan>,
         permutation: &[usize],
     ) -> Option<u64> {
-        let Source::Transformation {
-            location,
-            layout,
-            step,
-        } = self.inputs[0]
-        else {
-            return None;
-        };
         // Reuse across strata follows the original producer.
-        if location.stratum != stratum {
+        let source = self.inputs[0];
+        if !matches!(source, Source::Transformation { location, .. } if location.stratum == stratum)
+        {
             return None;
         }
-        let TransformationFlow::KVToKV {
-            key,
-            value,
-            constraints,
-            compares,
-        } = step.flow()
-        else {
-            return None;
-        };
-        let produced = choice.layout(layout, step.output().arity());
-        let selected_layout = |layout: &'plan KeyValueLayout| {
-            let key: Vec<_> = produced
-                .key()
-                .iter()
-                .map(|&slot| &layout.key()[slot])
-                .collect();
-            let value: Vec<_> = produced
-                .value()
-                .iter()
-                .map(|&slot| &layout.value()[slot])
-                .collect();
-            (key, value)
-        };
-        let key: Vec<_> = produced.key().iter().map(|&slot| &key[slot]).collect();
-        let value: Vec<_> = produced.value().iter().map(|&slot| &value[slot]).collect();
-        let input = step.unary_input();
-        // The same original input in this scope gets the same slot remap.
-        // Compare the selected map outputs before applying that shared remap.
-        let producer = (
-            location.stratum,
-            location.scope,
-            step.operation(),
-            (input.fingerprint(), input.kv_layout()),
-            (key, value, constraints, compares),
-            selected_layout(step.output().kv_layout()),
-        );
+        let (producer, produced) = selected_map_key(source, choice)?;
         Some(compute_fp((
             producer,
             adapter.keyed,
-            selected_layout(adapter.reader_layout),
+            selected_columns(adapter.reader_layout.key(), produced.key()),
+            selected_columns(adapter.reader_layout.value(), produced.value()),
             permutation,
         )))
     }
+}
+
+/// Identifies map outputs eligible to coalesce in the same rewrite scope.
+fn selected_map_key(
+    source: Source<'_>,
+    choice: &LayoutAssignment,
+) -> Option<(u64, LayoutPermutation)> {
+    let Source::Transformation {
+        location,
+        layout,
+        step,
+    } = source
+    else {
+        return None;
+    };
+    let TransformationFlow::KVToKV {
+        key,
+        value,
+        constraints,
+        compares,
+    } = step.flow()
+    else {
+        return None;
+    };
+    let produced = choice.layout(layout, step.output().arity());
+    let input = step.unary_input();
+    let output = step.output().kv_layout();
+    // Maps of the same original input in this scope share the input slot
+    // remap. Their selected expressions can be compared before that remap.
+    let fingerprint = compute_fp((
+        location.stratum,
+        location.scope,
+        step.operation(),
+        (input.fingerprint(), input.kv_layout()),
+        (
+            selected_columns(key, produced.key()),
+            selected_columns(value, produced.value()),
+            constraints,
+            compares,
+        ),
+        (
+            selected_columns(output.key(), produced.key()),
+            selected_columns(output.value(), produced.value()),
+        ),
+    ));
+    Some((fingerprint, produced))
+}
+
+fn selected_columns<'a, T>(columns: &'a [T], order: &[usize]) -> Vec<&'a T> {
+    order.iter().map(|&slot| &columns[slot]).collect()
 }
 
 /// Every score consumes work, including an observation or normalization.
@@ -506,14 +516,19 @@ impl CostEvaluator {
         self.remaining_work -= work;
         self.evaluations += 1;
         let mut total = 0_u128;
-        // Keep input adapter reuse in sync with rewrite::apply, including
-        // when same-scope maps coalesce before their adapters are emitted.
+        // Keep map and input adapter reuse in sync with rewrite::apply.
+        let mut maps = HashSet::new();
         let mut adapters = HashSet::new();
         let mut coalesced_adapters = HashSet::new();
         for cost in costs {
             let permutation = cost.analyze(choice)?.permutation()?;
             let value = self.score_permutation(&permutation)?;
             if value == 0 {
+                continue;
+            }
+            if matches!(cost.site, SortSite::Transformation(_))
+                && selected_map_key(cost.output, choice).is_some_and(|(key, _)| !maps.insert(key))
+            {
                 continue;
             }
             if let Some((stratum, key)) = cost.adapter_key(choice) {
@@ -727,14 +742,15 @@ mod tests {
         assert_eq!(emitted_adapters.count(), emitted);
     }
 
-    // Cases: B's producer order, emitted adapters, adapter score.
+    // Cases: B's producer order, emitted maps per kind, projection score, adapter score.
     #[rstest]
-    #[case::coalesced(vec![2, 1, 0], 1, 6)]
-    #[case::distinct(vec![1, 0, 2], 2, 12)]
-    fn adapter_charges_follow_coalesced_map_outputs(
+    #[case::coalesced(vec![2, 1, 0], 1, 40, 6)]
+    #[case::distinct(vec![1, 0, 2], 2, 80, 12)]
+    fn conversion_charges_follow_coalesced_map_outputs(
         #[case] b_order: Vec<usize>,
         #[case] emitted: usize,
-        #[case] expected: u128,
+        #[case] projection_score: u128,
+        #[case] adapter_score: u128,
     ) {
         let program = program(
             ".decl R(k:int32,a:int32,b:int32)\n.input R\n\
@@ -756,6 +772,10 @@ mod tests {
         let mut choice = LayoutAssignment::default();
         let [a, b] = ["a", "b"].map(compute_fp);
         let costs = prepare_costs(&strata, &inputs).unwrap();
+        let projections: Vec<_> = costs.iter().filter(|cost| {
+            matches!(cost.output, Source::Transformation { step, .. } if step.operation() == Operation::RowToRow)
+        }).cloned().collect();
+        assert_eq!(projections.len(), 2);
         let adapters: Vec<_> = costs.into_iter().filter(|cost| {
             matches!(cost.site, SortSite::InputAdapter(LayoutLocation::BindingContributor { relation, .. })
                 if [a, b].contains(&relation))
@@ -790,16 +810,28 @@ mod tests {
             choice.layouts.insert(contributor, target);
         }
         let mut evaluator = CostEvaluator::new(usize::MAX);
-        assert_eq!(evaluator.score(&adapters, &choice), Some(expected));
+        assert_eq!(
+            evaluator.score(&projections, &choice),
+            Some(projection_score)
+        );
+        assert_eq!(evaluator.score(&adapters, &choice), Some(adapter_score));
 
         apply(&mut strata, &program, &mut inputs, &choice, &mut None).unwrap();
-        let adapters = strata[0]
+        let maps = strata[0]
             .non_recursive_static_transformations()
             .iter()
-            .filter(|step| {
-                step.operation() == Operation::RowToRow && step.unary_input().arity() == (0, 3)
-            });
-        assert_eq!(adapters.count(), emitted);
+            .filter(|step| step.operation() == Operation::RowToRow);
+        assert_eq!(
+            maps.clone()
+                .filter(|step| step.unary_input().arity() == (0, 4))
+                .count(),
+            emitted
+        );
+        assert_eq!(
+            maps.filter(|step| step.unary_input().arity() == (0, 3))
+                .count(),
+            emitted
+        );
     }
 
     // Cases: available scoring work, conversion score.

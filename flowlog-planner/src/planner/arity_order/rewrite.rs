@@ -81,8 +81,8 @@ pub(super) fn output_layout_location(
 /// sharing or mutability. An error aborts planning; the partially rewritten
 /// plan must not be reused.
 ///
-/// Keep input adapter elision and reuse in sync with `CostEvaluator::score`.
-/// Each retained input adapter must contribute exactly one conversion cost.
+/// Keep map and input adapter reuse in sync with `CostEvaluator::score`.
+/// Each retained map or input adapter must contribute one conversion cost.
 pub(in crate::planner::arity_order) fn apply(
     plan: &mut [StratumPlanner],
     program: &Program,
