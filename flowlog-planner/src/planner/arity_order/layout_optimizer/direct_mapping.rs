@@ -23,14 +23,16 @@ pub(super) enum Neighbor {
 
 impl Neighbor {
     /// Requests upstream columns in target order, or target columns in scan
-    /// order. Columns with no direct lineage leave upstream orders unchanged.
+    /// order. Only columns with direct lineage contribute to upstream requests.
     #[must_use]
     pub(super) fn requested_columns(
         self,
-        cost: &CostTerm<'_>,
+        // Supplies the column correspondence used to form the request.
+        // Conversion scores are evaluated separately.
+        conversion: &CostTerm<'_>,
         choice: &LayoutAssignment,
     ) -> Option<Vec<Column>> {
-        let scan = cost.analyze(choice)?;
+        let scan = conversion.analyze(choice)?;
         Some(match self {
             Self::Downstream => scan.source_columns(),
             Self::Upstream => scan.target_columns(),
@@ -162,15 +164,27 @@ pub(super) enum Target {
 /// Couples only consumer requirements: binary keys follow the left input,
 /// and binding contributors follow their own collapse. These are
 /// disjoint boundaries, so the dependencies have no chains.
+///
+/// # Panics
+///
+/// Panics in debug builds if a target is registered twice or its owner
+/// itself follows another target.
 #[must_use]
 pub(super) fn coupled_targets(costs: &[CostTerm<'_>]) -> BTreeMap<LayoutTarget, LayoutTarget> {
     let mut coupled = BTreeMap::new();
+    let mut couple = |dependent, owner| {
+        let previous = coupled.insert(dependent, owner);
+        debug_assert!(
+            previous.is_none(),
+            "layout target {dependent:?} already has owner {previous:?} while registering {owner:?}"
+        );
+    };
     for cost in costs {
         if let Source::Transformation { step, .. } = cost.output
             && !step.is_unary()
             && let [Some(left), Some(right)] = [cost.inputs[0].layout(), cost.inputs[1].layout()]
         {
-            coupled.insert(
+            couple(
                 LayoutTarget {
                     output: right,
                     part: LayoutPart::Key,
@@ -198,12 +212,21 @@ pub(super) fn coupled_targets(costs: &[CostTerm<'_>]) -> BTreeMap<LayoutTarget, 
         }
         if let Some(output) = cost.inputs[0].layout() {
             let collapse = LayoutLocation::BindingCollapse { stratum, relation };
-            coupled.extend(
-                LayoutTarget::for_output(output)
-                    .into_iter()
-                    .zip(LayoutTarget::for_output(collapse)),
-            );
+            let parts = LayoutTarget::for_output(output)
+                .into_iter()
+                .zip(LayoutTarget::for_output(collapse));
+            for (dependent, owner) in parts {
+                couple(dependent, owner);
+            }
         }
+    }
+    #[cfg(debug_assertions)]
+    for (dependent, owner) in &coupled {
+        debug_assert!(
+            !coupled.contains_key(owner),
+            "layout target {dependent:?} follows {owner:?}, which follows {:?}",
+            coupled[owner]
+        );
     }
     coupled
 }
@@ -335,7 +358,7 @@ mod tests {
         assert_eq!(mapping.join, Some(join));
         assert!(mapping.inputs.contains(&Target::Join(join)));
         let output_targets =
-            LayoutTarget::for_output(cost.output.layout().unwrap()).map(Target::Layout);
+            LayoutTarget::for_output(LayoutLocation::Transformation(join)).map(Target::Layout);
         for output in output_targets {
             assert!(!mapping.inputs.contains(&output));
         }
