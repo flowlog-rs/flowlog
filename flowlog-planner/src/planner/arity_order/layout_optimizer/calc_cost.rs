@@ -105,13 +105,14 @@ pub(super) fn prepare_costs<'plan>(
                 scope,
                 &join_readers,
                 &mut available,
+                None,
                 &mut costs,
             )?;
         }
         if planned.is_recursive() && planned.recursion_leave_bindings().next().is_none() {
             continue;
         }
-        let mut recursive = available.clone();
+        let mut recursive = BTreeMap::new();
         for collection in planned.recursion_feedback_collections() {
             let (&relation, binding) = planned
                 .relation_bindings()
@@ -140,6 +141,7 @@ pub(super) fn prepare_costs<'plan>(
             StepScope::Recursive,
             &join_readers,
             &mut recursive,
+            Some(&available),
             &mut costs,
         )?;
         // Codegen selects the recursive clock from the loop body's mutability.
@@ -175,7 +177,7 @@ pub(super) fn prepare_costs<'plan>(
                 feedback: false,
             };
             if let Some(seed) = binding.input_seed() {
-                let source = lookup_source(&available, seed.fingerprint())?;
+                let source = lookup_source(&available, None, seed.fingerprint())?;
                 costs.push(CostTerm::new(
                     SortSite::SeedAdapter { stratum, relation },
                     vec![source],
@@ -196,7 +198,8 @@ pub(super) fn prepare_costs<'plan>(
             let offset = usize::from(binding.input_seed().is_some());
             let contributors = binding.input_contributors().iter().enumerate();
             for (input, contributor) in contributors {
-                let source = lookup_source(&recursive, contributor.fingerprint())?;
+                let source =
+                    lookup_source(&recursive, Some(&available), contributor.fingerprint())?;
                 let location = LayoutLocation::BindingContributor {
                     stratum,
                     relation,
@@ -271,6 +274,7 @@ fn prepare_transformations<'plan>(
     scope: StepScope,
     join_readers: &JoinReaders,
     available: &mut BTreeMap<u64, Source<'plan>>,
+    outer_producers: Option<&BTreeMap<u64, Source<'plan>>>,
     costs: &mut Vec<CostTerm<'plan>>,
 ) -> Result<(), PlanError> {
     let steps = steps.iter().enumerate();
@@ -281,9 +285,17 @@ fn prepare_transformations<'plan>(
             index,
         };
         let (left, right) = step.inputs();
-        let mut inputs = vec![lookup_source(available, left.fingerprint())?];
+        let mut inputs = vec![lookup_source(
+            available,
+            outer_producers,
+            left.fingerprint(),
+        )?];
         if let Some(right) = right {
-            inputs.push(lookup_source(available, right.fingerprint())?);
+            inputs.push(lookup_source(
+                available,
+                outer_producers,
+                right.fingerprint(),
+            )?);
         }
         if !step.is_map() {
             let readers = std::iter::once(left.as_ref()).chain(right.map(|reader| reader.as_ref()));
