@@ -20,7 +20,9 @@ use super::Source;
 use super::conversion_cost::SortColumns;
 use super::conversion_cost::SortSite;
 use super::utils::lookup_source;
+use crate::planner::FactorArgument;
 use crate::planner::KeyValueLayout;
+use crate::planner::Operation;
 use crate::planner::PlanError;
 use crate::planner::RelationBinding;
 use crate::planner::StratumPlanner;
@@ -351,6 +353,32 @@ enum AdapterProducer {
     BindingOutput(*const RelationBinding),
 }
 
+impl AdapterProducer {
+    fn of(source: Source<'_>) -> Option<Self> {
+        Some(match source {
+            Source::Input { relation, .. } => Self::Native(LayoutLocation::Input(relation)),
+            Source::Transformation { location, .. } => {
+                Self::Native(LayoutLocation::Transformation(location))
+            }
+            Source::BindingCollapse {
+                stratum,
+                relation,
+                feedback,
+                ..
+            } => {
+                let collapse = LayoutLocation::BindingCollapse { stratum, relation };
+                if feedback {
+                    Self::Feedback(collapse)
+                } else {
+                    Self::Native(collapse)
+                }
+            }
+            Source::BindingOutput { binding } => Self::BindingOutput(std::ptr::from_ref(binding)),
+            Source::Unit | Source::InputView { .. } => return None,
+        })
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct AdapterKey<'plan> {
     producer: AdapterProducer,
@@ -367,31 +395,7 @@ impl<'plan> CostTerm<'plan> {
         else {
             return None;
         };
-        let producer = match self.inputs[0] {
-            Source::Input { relation, .. } => {
-                AdapterProducer::Native(LayoutLocation::Input(relation))
-            }
-            Source::Transformation { location, .. } => {
-                AdapterProducer::Native(LayoutLocation::Transformation(location))
-            }
-            Source::BindingCollapse {
-                stratum,
-                relation,
-                feedback,
-                ..
-            } => {
-                let collapse = LayoutLocation::BindingCollapse { stratum, relation };
-                if feedback {
-                    AdapterProducer::Feedback(collapse)
-                } else {
-                    AdapterProducer::Native(collapse)
-                }
-            }
-            Source::BindingOutput { binding } => {
-                AdapterProducer::BindingOutput(std::ptr::from_ref(binding))
-            }
-            Source::Unit | Source::InputView { .. } => return None,
-        };
+        let producer = AdapterProducer::of(self.inputs[0])?;
         let (stratum, keyed) = match location {
             LayoutLocation::TransformationInput { step, .. } => (step.stratum, true),
             LayoutLocation::BindingContributor { stratum, .. } => (stratum, false),
@@ -436,6 +440,76 @@ impl<'plan> CostTerm<'plan> {
             selected_columns(adapter.reader_layout.value(), produced.value()),
             permutation,
         )))
+    }
+
+    /// Identifies a native row permutation in the same terms as an input adapter.
+    fn row_projection_key(&self, location: StepLocation, order: &LayoutPermutation) -> Option<u64> {
+        let Source::Transformation { step, .. } = self.output else {
+            return None;
+        };
+        let input = step.unary_input();
+        if step.operation() != Operation::RowToRow
+            || input.arity().0 != 0
+            || input.arity() != step.output().arity()
+        {
+            return None;
+        }
+        let TransformationFlow::KVToKV {
+            key,
+            value,
+            constraints,
+            compares,
+        } = step.flow()
+        else {
+            return None;
+        };
+        if !key.is_empty() || !constraints.is_empty() || !compares.is_empty() {
+            return None;
+        }
+        let reader_layout = input.kv_layout();
+        let output = step.output().kv_layout();
+        let slots = order
+            .value()
+            .iter()
+            .map(|&column| {
+                let expr = value.get(column)?;
+                let FactorArgument::Var(TransformationArgument::KV((false, slot))) = expr.init
+                else {
+                    return None;
+                };
+                (expr.rest.is_empty()
+                    && reader_layout.value().get(slot)? == &output.value()[column])
+                    .then_some(slot)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let key = AdapterKey {
+            producer: AdapterProducer::of(self.inputs[0])?,
+            keyed: false,
+            reader_layout,
+            desired: LayoutPermutation::try_new(Vec::new(), slots).ok()?,
+        };
+        Some(compute_fp((location.stratum, location.scope, key)))
+    }
+
+    /// Identifies a contributor adapter in the scope where it is emitted.
+    fn contributor_projection_key(&self, stratum: usize, key: &AdapterKey<'_>) -> Option<u64> {
+        let (
+            SortSite::InputAdapter(LayoutLocation::BindingContributor { .. }),
+            Source::InputView { reader, .. },
+        ) = (self.site, self.output)
+        else {
+            return None;
+        };
+        let scope = if let Source::Transformation { location, .. } = self.inputs[0]
+            && location.stratum == stratum
+        {
+            location.scope
+        } else if reader.mutability().is_static() {
+            StepScope::Static
+        } else {
+            StepScope::NonStatic
+        };
+        Some(compute_fp((stratum, scope, key)))
     }
 }
 
@@ -530,6 +604,7 @@ impl CostEvaluator {
         let mut total = 0_u128;
         // Keep map and input adapter reuse in sync with rewrite::apply.
         let mut maps = HashSet::new();
+        let mut row_projections = HashSet::new();
         let mut adapters = HashSet::new();
         let mut coalesced_adapters = HashSet::new();
         for cost in costs {
@@ -538,12 +613,14 @@ impl CostEvaluator {
             if value == 0 {
                 continue;
             }
-            if matches!(cost.site, SortSite::Transformation(_))
-                && selected_map_key(cost.output, choice).is_some_and(|(key, _)| !maps.insert(key))
+            let projection = if let SortSite::Transformation(location) = cost.site
+                && let Some((key, order)) = selected_map_key(cost.output, choice)
             {
-                continue;
-            }
-            if let Some((stratum, key)) = cost.adapter_key(choice) {
+                if !maps.insert(key) {
+                    continue;
+                }
+                cost.row_projection_key(location, &order)
+            } else if let Some((stratum, key)) = cost.adapter_key(choice) {
                 if adapters.contains(&key)
                     || cost
                         .coalesced_adapter_key(choice, stratum, &key, &permutation)
@@ -551,7 +628,14 @@ impl CostEvaluator {
                 {
                     continue;
                 }
+                let projection = cost.contributor_projection_key(stratum, &key);
                 adapters.insert(key);
+                projection
+            } else {
+                None
+            };
+            if projection.is_some_and(|key| !row_projections.insert(key)) {
+                continue;
             }
             total = total.checked_add(value)?;
         }
@@ -844,6 +928,81 @@ mod tests {
                 .count(),
             emitted
         );
+    }
+
+    // Cases: B's output order, physically emitted maps, map and adapter score.
+    #[rstest]
+    #[case::same_projection(vec![0, 1, 2], 1, 8)]
+    #[case::different_projection(vec![1, 0, 2], 2, 14)]
+    fn a_local_native_projection_and_adapter_share_a_charge(
+        #[case] b_order: Vec<usize>,
+        #[case] emitted: usize,
+        #[case] score: u128,
+    ) {
+        let program = program(
+            ".decl R(x:int32,y:int32)\n.input R\n\
+             .decl S(y:int32,z:int32)\n.input S\n\
+             .decl A(x:int32,y:int32,z:int32)\n.printsize A\n\
+             .decl B(z:int32,y:int32,x:int32)\n.printsize B\n\
+             A(x,y,z) :- R(x,y), S(y,z).\n\
+             B(z,y,x) :- R(x,y), S(y,z).",
+        );
+        let plan = ProgramPlanner::from_program(&program, &mut None).unwrap();
+        let mut inputs = BTreeMap::from(["r", "s"].map(|name| {
+            let relation = compute_fp(name);
+            (relation, plan.input_layout(relation).unwrap().to_vec())
+        }));
+        let mut strata = plan.into_strata();
+        let [a, b] = ["a", "b"].map(compute_fp);
+        let contributor = |relation| LayoutLocation::BindingContributor {
+            stratum: 0,
+            relation,
+            contributor: 0,
+        };
+        let costs = prepare_costs(&strata, &inputs).unwrap();
+        let maps: Vec<_> = costs
+            .into_iter()
+            .filter(|cost| {
+                cost.site == SortSite::InputAdapter(contributor(a))
+                    || matches!(cost.output, Source::Transformation { step, .. }
+                        if step.operation() == Operation::RowToRow)
+            })
+            .collect();
+        let [native, adapter] = maps.as_slice() else {
+            panic!("expected a native map and A's input adapter");
+        };
+        assert!(matches!(native.site, SortSite::Transformation(_)));
+        assert_eq!(adapter.site, SortSite::InputAdapter(contributor(a)));
+        let mut choice = LayoutAssignment::default();
+        let b_layout = LayoutPermutation::try_new(vec![], b_order).unwrap();
+        choice
+            .layouts
+            .insert(native.output.layout().unwrap(), b_layout.clone());
+        for (relation, layout) in [
+            (
+                a,
+                LayoutPermutation::try_new(vec![], vec![2, 1, 0]).unwrap(),
+            ),
+            (b, b_layout),
+        ] {
+            choice.layouts.insert(contributor(relation), layout.clone());
+            choice.layouts.insert(
+                LayoutLocation::BindingCollapse {
+                    stratum: 0,
+                    relation,
+                },
+                layout,
+            );
+        }
+        let mut evaluator = CostEvaluator::new(usize::MAX);
+        assert_eq!(evaluator.score(&maps, &choice), Some(score));
+
+        apply(&mut strata, &program, &mut inputs, &choice, &mut None).unwrap();
+        let rewritten_maps = strata[0]
+            .non_recursive_static_transformations()
+            .iter()
+            .filter(|step| step.operation() == Operation::RowToRow);
+        assert_eq!(rewritten_maps.count(), emitted);
     }
 
     // Cases: available scoring work, conversion score.
