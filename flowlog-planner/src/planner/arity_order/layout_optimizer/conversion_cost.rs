@@ -11,12 +11,14 @@ use super::super::layout_plan::StepLocation;
 use super::super::rewrite::LayoutPermutation;
 use super::Source;
 use super::calc_cost::CostTerm;
+use crate::catalog::FactorPos;
 use crate::planner::FactorArgument;
 use crate::planner::Operation;
 use crate::planner::RelationBinding;
 use crate::planner::Transformation;
 use crate::planner::TransformationArgument;
 use crate::planner::TransformationFlow;
+use crate::planner::canonical::CanonicalForm;
 
 /// One original field position in a native layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,27 +41,44 @@ pub(super) enum SortSite {
         relation: u64,
         input: usize,
     },
+    /// Groups a binding's union after whole-row deduplication.
+    BindingReduction {
+        stratum: usize,
+        relation: u64,
+    },
     BindingExport {
         stratum: usize,
         relation: u64,
     },
 }
 
-/// Mutable reductions arrange payload columns after their grouping key;
-/// Static and Append reductions carry payloads in weights instead.
+/// Mutable reductions arrange payload columns after their grouping key.
+/// Static and Append reductions carry payloads in weights.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SortColumns {
+    /// Uses the selected whole-row order before grouping.
+    Physical,
     All,
     GroupKey,
 }
 
-impl CostTerm<'_> {
+impl<'plan> CostTerm<'plan> {
     /// Resolves the immediate input scan and the selected output layout.
     #[must_use]
-    pub(super) fn analyze(&self, choice: &LayoutAssignment) -> Option<ScanOrder> {
+    pub(super) fn analyze(&self, choice: &LayoutAssignment) -> Option<ScanOrder<'plan>> {
+        if !self
+            .inputs
+            .iter()
+            .copied()
+            .chain(std::iter::once(self.output))
+            .all(|source| layout_arity_matches(choice, source))
+        {
+            return None;
+        }
+        let mut contributor = None;
         let row = match self.site {
             SortSite::Transformation(_) => {
-                let Source::Transformation { location, step } = self.output else {
+                let Source::Transformation { location, step, .. } = self.output else {
                     return None;
                 };
                 scan_step(choice, location, step, &self.inputs, &mut 0)?
@@ -74,6 +93,7 @@ impl CostTerm<'_> {
                     row: sorted_row(choice, self.inputs[0], &mut 0),
                     slots,
                     output: self.output.layout(),
+                    contributor: None,
                 });
             }
             SortSite::SeedAdapter { .. } => {
@@ -90,6 +110,7 @@ impl CostTerm<'_> {
                     row: adapter.row,
                     slots,
                     output: self.output.layout(),
+                    contributor: None,
                 });
             }
             SortSite::BindingInput { input, .. } => {
@@ -97,22 +118,20 @@ impl CostTerm<'_> {
                     return None;
                 };
                 let source = self.inputs[0];
-                if input == 0
-                    && binding.input_seed().is_some()
-                    && seed_adapter(binding, source, self.output, choice)?.required
+                if let Source::InputView {
+                    location: LayoutLocation::BindingContributor { .. },
+                    reader,
+                    ..
+                } = source
                 {
-                    let mut row = sorted_row(choice, self.output, &mut 0);
-                    // The adapter sorts the complete row before reduction
-                    // extracts its grouping key.
-                    row.order = selected_slots(choice, self.output)
-                        .into_iter()
-                        .filter_map(|slot| row.fields[slot])
-                        .collect();
-                    row
-                } else {
-                    sorted_row(choice, source, &mut 0)
+                    let form = reader.canonical();
+                    if (form.key().len(), form.value().len()) == reader.arity() {
+                        contributor = Some(form);
+                    }
                 }
+                binding_input_row(binding, source, self.output, input, choice)?
             }
+            SortSite::BindingReduction { .. } => physical_row(choice, self.inputs[0]),
             SortSite::BindingExport { .. } => {
                 let Source::BindingOutput { binding, .. } = self.output else {
                     return None;
@@ -132,8 +151,22 @@ impl CostTerm<'_> {
             row,
             slots: sorting_slots(choice, self.output, self.sort_columns),
             output: self.output.layout(),
+            contributor,
         })
     }
+}
+
+fn layout_arity_matches(choice: &LayoutAssignment, source: Source<'_>) -> bool {
+    let arity = source.arity();
+    let valid = |location| {
+        choice
+            .layouts
+            .get(&location)
+            .is_none_or(|permutation| permutation.arity() == arity)
+    };
+    source.layout().is_none_or(valid)
+        && (!matches!(source, Source::InputView { .. })
+            || source.producer_layout().is_none_or(valid))
 }
 
 // =============================================================================
@@ -142,28 +175,33 @@ impl CostTerm<'_> {
 
 /// One resolved scan supports both scoring and alignment queries.
 #[derive(Debug)]
-pub(super) struct ScanOrder {
+pub(super) struct ScanOrder<'plan> {
     row: Row,
     slots: Vec<usize>,
     output: Option<LayoutLocation>,
+    contributor: Option<&'plan CanonicalForm>,
 }
 
-impl ScanOrder {
+impl ScanOrder<'_> {
     /// Completes a projection by appending dropped scan coordinates in their
     /// original order. Constants and repeated coordinates add no dimensions.
     #[must_use]
     pub(super) fn permutation(&self) -> Option<Vec<usize>> {
-        let mut seen = vec![false; self.row.order.len()];
+        let coordinates = self
+            .contributor
+            .and_then(|form| self.row.contributor_coordinates(form));
+        let (fields, order) = coordinates
+            .as_ref()
+            .map_or((&self.row.fields, &self.row.order), |(fields, order)| {
+                (fields, order)
+            });
+        let mut seen = vec![false; order.len()];
         let mut permutation = Vec::with_capacity(seen.len());
         for &slot in &self.slots {
-            let Some(coordinate) = self.row.fields.get(slot).copied()? else {
+            let Some(coordinate) = fields.get(slot).copied()? else {
                 continue;
             };
-            let position = self
-                .row
-                .order
-                .iter()
-                .position(|&field| field == coordinate)?;
+            let position = order.iter().position(|&field| field == coordinate)?;
             if !seen[position] {
                 seen[position] = true;
                 permutation.push(position);
@@ -216,12 +254,82 @@ struct Row {
 }
 
 impl Row {
+    /// Collapses known copies and literals within one contributor's scan.
+    fn contributor_coordinates(
+        &self,
+        form: &CanonicalForm,
+    ) -> Option<(Vec<Option<usize>>, Vec<usize>)> {
+        let mut variables = BTreeMap::new();
+        let mut aliases = BTreeMap::new();
+        let expressions = form.key().iter().chain(form.value());
+        for (&field, expression) in self.fields.iter().zip(expressions) {
+            let Some(field) = field else {
+                continue;
+            };
+            if let Some(variable) = expression.plain_var() {
+                let representative = *variables.entry(variable).or_insert(field);
+                if representative != field {
+                    aliases.insert(field, Some(representative));
+                }
+            } else if expression.rest().is_empty()
+                && matches!(expression.init(), FactorPos::Const(_))
+            {
+                aliases.insert(field, None);
+            }
+        }
+        if aliases.is_empty() {
+            return None;
+        }
+        let resolve = |field| aliases.get(&field).copied().unwrap_or(Some(field));
+        let fields = self
+            .fields
+            .iter()
+            .map(|field| field.and_then(resolve))
+            .collect();
+        // A repeated value occupies the position of its first physical read.
+        let mut seen = BTreeSet::new();
+        let order = self
+            .order
+            .iter()
+            .filter_map(|&field| resolve(field))
+            .filter(|&field| seen.insert(field))
+            .collect();
+        Some((fields, order))
+    }
+
     #[must_use]
     fn slot(&self, key_width: usize, key: bool, slot: usize) -> Option<Option<usize>> {
         self.fields
             .get(if key { slot } else { key_width + slot })
             .copied()
     }
+}
+
+fn binding_input_row(
+    binding: &RelationBinding,
+    source: Source<'_>,
+    target: Source<'_>,
+    input: usize,
+    choice: &LayoutAssignment,
+) -> Option<Row> {
+    if input != 0 || binding.input_seed().is_none() {
+        return Some(sorted_row(choice, source, &mut 0));
+    }
+    let adapter = seed_adapter(binding, source, target, choice)?;
+    if !adapter.required {
+        return Some(adapter.row);
+    }
+
+    Some(physical_row(choice, target))
+}
+
+fn physical_row(choice: &LayoutAssignment, source: Source<'_>) -> Row {
+    let mut row = sorted_row(choice, source, &mut 0);
+    row.order = selected_slots(choice, source)
+        .into_iter()
+        .filter_map(|slot| row.fields[slot])
+        .collect();
+    row
 }
 
 /// An optional seed sort, with fields indexed by original collapse slots.
@@ -367,19 +475,22 @@ fn sorting_slots(
     source: Source<'_>,
     columns: SortColumns,
 ) -> Vec<usize> {
-    let mut slots = grouping_slots(choice, source);
     match columns {
-        SortColumns::All if slots.len() < source.arity().0 + source.arity().1 => {
-            let remaining = selected_slots(choice, source);
-            for slot in remaining {
-                if !slots.contains(&slot) {
-                    slots.push(slot);
+        SortColumns::Physical => selected_slots(choice, source),
+        SortColumns::GroupKey => grouping_slots(choice, source),
+        SortColumns::All => {
+            let mut slots = grouping_slots(choice, source);
+            if slots.len() < source.arity().0 + source.arity().1 {
+                let remaining = selected_slots(choice, source);
+                for slot in remaining {
+                    if !slots.contains(&slot) {
+                        slots.push(slot);
+                    }
                 }
             }
+            slots
         }
-        SortColumns::All | SortColumns::GroupKey => {}
     }
-    slots
 }
 
 #[must_use]
@@ -563,14 +674,98 @@ fn project(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     use flowlog_common::compute_fp;
+    use flowlog_parser::test_harness::program;
     use rstest::rstest;
 
     use super::super::super::rewrite::LayoutPermutation;
+    use super::super::calc_cost::CostEvaluator;
     use super::super::calc_cost::prepare_costs;
     use super::*;
+    use crate::planner::ProgramPlanner;
     use crate::test_harness::program_planner;
+
+    const JOIN_SCAN: &str = "\
+        .decl L(k:int32,x:int32)\n.input L\n\
+        .decl R(k:int32,y:int32)\n.input R\n\
+        .decl Out(k:int32,x:int32,y:int32)\n.output Out\n\
+        Out(k,x,y) :- L(k,x), R(k,y).";
+
+    // Cases: program, operation, join swapped, completed scan order, score.
+    #[rstest]
+    #[case::join(JOIN_SCAN, Operation::JoinToRow, false, &[0, 1, 2], 0)]
+    #[case::swapped_join(JOIN_SCAN, Operation::JoinToRow, true, &[0, 2, 1], 2)]
+    #[case::antijoin(
+        ".decl Data(k:int32,b:int32,c:int32)\n.input Data\n\
+         .decl Ban(k:int32)\n.input Ban\n\
+         .decl Out(c:int32,b:int32,k:int32)\n.output Out\n\
+         Out(c,b,k) :- Data(k,b,c), !Ban(k).",
+        Operation::AntiJoinToRow, false, &[2, 1, 0], 8,
+    )]
+    #[case::grouped_aggregate(
+        ".decl Edge(k:int32,v:int32)\n.input Edge\n\
+         .decl Node(k:int32)\n.input Node\n\
+         .decl Out(n:int32,k:int32)\n.output Out\n\
+         Out(n,k) :- Node(k), n = sum v : Edge(k,v).",
+        Operation::AggregateToRow, false, &[1, 0], 1,
+    )]
+    #[case::ungrouped_aggregate(
+        ".decl Edge(k:int32,v:int32)\n.input Edge\n\
+         .decl Out(n:int32)\n.output Out\n\
+         Out(n) :- n = sum v : Edge(_,v).",
+        Operation::AggregateToRow, false, &[0], 0,
+    )]
+    #[case::computed_and_constant_output(
+        ".decl R(a:int32,b:int32)\n.input R\n\
+         .decl Out(fixed:int32,total:int32,a:int32)\n.output Out\n\
+         Out(7,a+b,a) :- R(a,b).",
+        Operation::RowToRow, false, &[2, 0, 1], 6,
+    )]
+    fn transformation_cost_uses_the_operation_scan_order(
+        #[case] source: &str,
+        #[case] operation: Operation,
+        #[case] swapped: bool,
+        #[case] permutation: &[usize],
+        #[case] expected_score: u128,
+    ) {
+        let program = program(source);
+        let plan = ProgramPlanner::from_program(&program, &mut None).unwrap();
+        let inputs = program
+            .edbs()
+            .into_iter()
+            .map(|relation| {
+                let fingerprint = relation.fingerprint();
+                (
+                    fingerprint,
+                    plan.input_layout(fingerprint).unwrap().to_vec(),
+                )
+            })
+            .collect();
+        let costs = prepare_costs(plan.strata(), &inputs).unwrap();
+        let mut matching = costs.iter().filter_map(|cost| match cost.output {
+            Source::Transformation { step, location, .. } if step.operation() == operation => {
+                Some((location, cost))
+            }
+            _ => None,
+        });
+        let (location, cost) = matching.next().unwrap();
+        assert!(matching.next().is_none());
+        let mut choice = LayoutAssignment::default();
+        if swapped {
+            choice.swapped_joins.insert(location);
+        }
+        assert_eq!(
+            cost.analyze(&choice).unwrap().permutation().unwrap(),
+            permutation
+        );
+        let mut evaluator = CostEvaluator::new(usize::MAX);
+        assert_eq!(
+            evaluator.score(std::slice::from_ref(cost), &choice),
+            Some(expected_score)
+        );
+    }
 
     /// Projection completion is private scan metadata; the numeric inversion
     /// model only sees the completed permutation.
@@ -593,8 +788,52 @@ mod tests {
             },
             slots: (0..fields.len()).collect(),
             output: Some(LayoutLocation::Input(0)),
+            contributor: None,
         };
         assert_eq!(scan.permutation().unwrap(), expected);
+    }
+
+    // Cases: head, input columns, candidate order, grouping order, score.
+    #[rstest]
+    #[case::copies("x,x,x", "x,_,_", &[0, 1, 2], &[0], 0)]
+    #[case::constants("0,x,0", "x,_,_", &[0, 1, 2], &[0], 0)]
+    #[case::independent("x,v,y", "x,v,y", &[0, 1, 2], &[0, 2, 1], 2)]
+    #[case::reordered_copy("x,x,y", "x,_,y", &[1, 2, 0], &[1, 0], 1)]
+    fn binding_contributors_score_only_independent_scan_coordinates(
+        #[case] head: &str,
+        #[case] body: &str,
+        #[case] order: &[usize],
+        #[case] permutation: &[usize],
+        #[case] expected: u128,
+    ) {
+        let plan = program_planner(&format!(
+            ".decl Cand(x:int32,v:int32,y:int32)\n.input Cand\n\
+             .decl Dist(a:int32,v:min<int32>,b:int32)\n.printsize Dist\n\
+             Dist({head}) :- Cand({body})."
+        ));
+        let cand = compute_fp("cand");
+        let inputs = BTreeMap::from([(cand, plan.input_layout(cand).unwrap().to_vec())]);
+        let costs = prepare_costs(plan.strata(), &inputs).unwrap();
+        let cost = costs
+            .iter()
+            .find(|cost| matches!(cost.site, SortSite::BindingInput { .. }))
+            .unwrap();
+        let layout = LayoutPermutation::try_new(Vec::new(), order.to_vec()).unwrap();
+        let mut choice = LayoutAssignment::default();
+        for source in [cost.inputs[0], cost.output] {
+            choice
+                .layouts
+                .insert(source.layout().unwrap(), layout.clone());
+        }
+        assert_eq!(
+            cost.analyze(&choice).unwrap().permutation().unwrap(),
+            permutation
+        );
+        let mut evaluator = CostEvaluator::new(usize::MAX);
+        assert_eq!(
+            evaluator.score(std::slice::from_ref(cost), &choice),
+            Some(expected)
+        );
     }
 
     /// Target columns distinguish values stored in weights from values in
@@ -659,6 +898,7 @@ mod tests {
                 | SortSite::InputAdapter(_)
                 | SortSite::SeedAdapter { .. }
                 | SortSite::BindingInput { .. }
+                | SortSite::BindingReduction { .. }
                 | SortSite::BindingExport { .. } => None,
             })
             .max()
@@ -774,6 +1014,90 @@ mod tests {
         let reduction = reduction_cost.analyze(&choice).unwrap();
         assert_eq!(adapter.permutation().unwrap(), adapter_sort);
         assert_eq!(reduction.permutation().unwrap(), reduction_sort);
+    }
+
+    #[test]
+    fn an_aligned_seed_uses_the_original_collapse_slots_for_its_scan() {
+        let plan = program_planner(
+            ".decl E(a:int32,b:int32)\n.input E\n\
+             .decl Out(a:int32,b:int32)\n.input Out\n.printsize Out\n\
+             Out(a,b) :- E(a,b).",
+        );
+        let relation = compute_fp("out");
+        let inputs = [compute_fp("e"), relation]
+            .map(|fp| (fp, plan.input_layout(fp).unwrap().to_vec()))
+            .into_iter()
+            .collect();
+        let mut strata = plan.into_strata();
+        let RelationBinding::Dedup {
+            collapse, output, ..
+        } = strata[0]
+            .relation_bindings_mut()
+            .get_mut(&relation)
+            .unwrap()
+        else {
+            panic!("Out is a dedup binding");
+        };
+        // Give the native collapse a different slot numbering from its seed.
+        *collapse = Arc::new(collapse.permuted(&[], &[1, 0]).unwrap());
+        *output = Arc::clone(collapse);
+
+        let costs = prepare_costs(&strata, &inputs).unwrap();
+        let mut choice = LayoutAssignment::default();
+        choice.layouts.insert(
+            LayoutLocation::BindingCollapse {
+                stratum: 0,
+                relation,
+            },
+            LayoutPermutation::try_new(vec![], vec![1, 0]).unwrap(),
+        );
+        let adapter = costs
+            .iter()
+            .find(|cost| matches!(cost.site, SortSite::SeedAdapter { .. }))
+            .unwrap()
+            .analyze(&choice)
+            .unwrap();
+        assert!(adapter.slots.is_empty());
+        let reduction = costs
+            .iter()
+            .find(|cost| matches!(cost.site, SortSite::BindingInput { input: 0, .. }))
+            .unwrap()
+            .analyze(&choice)
+            .unwrap();
+        assert_eq!(reduction.permutation().unwrap(), [0, 1]);
+    }
+
+    #[test]
+    fn conversion_analysis_rejects_a_wrong_arity_for_any_input_view_layout() {
+        let plan = program_planner(
+            ".decl E(a:int32,b:int32)\n.input E\n\
+             .decl Out(a:int32,b:int32)\n.printsize Out\n\
+             Out(a,b) :- E(a,b).",
+        );
+        let e = compute_fp("e");
+        let inputs = BTreeMap::from([(e, plan.input_layout(e).unwrap().to_vec())]);
+        let costs = prepare_costs(plan.strata(), &inputs).unwrap();
+        let cost = costs
+            .iter()
+            .find(|cost| matches!(cost.site, SortSite::BindingInput { input: 0, .. }))
+            .unwrap();
+        let input = cost.inputs[0];
+        let locations = [
+            cost.output.layout(),
+            input.layout(),
+            input.producer_layout(),
+        ];
+        for location in locations.map(Option::unwrap) {
+            let mut choice = LayoutAssignment::default();
+            choice.layouts.insert(
+                location,
+                LayoutPermutation::try_new(vec![], vec![2, 0, 1]).unwrap(),
+            );
+            assert!(
+                cost.analyze(&choice).is_none(),
+                "invalid arity at {location:?}"
+            );
+        }
     }
 
     // Cases: producer order, required order, adapter sort, reduction sort.

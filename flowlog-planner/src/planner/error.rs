@@ -33,6 +33,21 @@ pub(crate) enum PlanError {
         rule_span: Span,
     },
 
+    /// A rule reads the lattice value of `relation`, which its own
+    /// recursive stratum derives, at the atom `read_span` covers, and uses
+    /// it at `use_span` outside a lattice column of its head and outside a
+    /// comparison, while it may still improve.
+    #[error(
+        "lattice value of `{relation}` is used inside its own recursion, where it may still \
+         improve"
+    )]
+    LatticeValueUseInRecursion {
+        relation: String,
+        read_span: Span,
+        use_span: Span,
+        rule_span: Span,
+    },
+
     /// `choice`, a relation with a choice domain declared at
     /// `choice_span`, and `lattice`, a lattice relation declared at
     /// `lattice_span`, feed back into one recursion over append or mutable
@@ -96,6 +111,30 @@ impl Diagnostic for PlanError {
                             .into(),
                     ])
             }
+            PlanError::LatticeValueUseInRecursion {
+                relation,
+                read_span,
+                use_span,
+                rule_span,
+            } => {
+                let labels = [
+                    primary_label(*use_span)
+                        .map(|l| l.with_message("uses a value that may still improve")),
+                    secondary_label(*read_span).map(|l| {
+                        l.with_message(format!("reads the lattice value of `{relation}`"))
+                    }),
+                    secondary_label(*rule_span).map(|l| l.with_message("in this recursive rule")),
+                ];
+                CsDiagnostic::error()
+                    .with_message(self.to_string())
+                    .with_labels(labels.into_iter().flatten().collect())
+                    .with_notes(vec![
+                        "inside its recursion a lattice value may go only into a lattice column \
+                         of the head, declared as in `d: min<T>`, or a comparison; a rule after \
+                         the recursion reads the final value and may use it anywhere"
+                            .into(),
+                    ])
+            }
             PlanError::ChoiceBesideLatticeInChangingRecursion {
                 choice_span,
                 lattice_span,
@@ -137,6 +176,7 @@ impl Diagnostic for PlanError {
     fn is_internal(&self) -> bool {
         match self {
             PlanError::AggregateInRecursion { .. }
+            | PlanError::LatticeValueUseInRecursion { .. }
             | PlanError::ChoiceBesideLatticeInChangingRecursion { .. }
             | PlanError::RowTooWide { .. } => false,
             PlanError::Internal(_) => true,
@@ -189,6 +229,26 @@ mod tests {
         assert_eq!(labels.len(), 2);
         assert_eq!(labels[0].message, "`R` changes every round");
         assert_eq!(labels[1].message, "in this recursive rule");
+    }
+
+    /// The use of the lattice value gets the primary label; the atom that
+    /// reads it and the enclosing rule get the secondary ones.
+    #[test]
+    fn lattice_value_use_in_recursion_labels_the_use_the_read_and_the_rule() {
+        let mut sm = SourceMap::new();
+        let file = sm.add("test.dl".into(), "S(n, d) :- L(n, d), S(n, _).".into());
+        let err = PlanError::LatticeValueUseInRecursion {
+            relation: "L".into(),
+            read_span: Span::new(file, 11, 18),
+            use_span: Span::new(file, 0, 7),
+            rule_span: Span::new(file, 0, 28),
+        };
+        assert!(!err.is_internal());
+        let labels = err.to_diagnostic().labels;
+        assert_eq!(labels.len(), 3);
+        assert_eq!(labels[0].message, "uses a value that may still improve");
+        assert_eq!(labels[1].message, "reads the lattice value of `L`");
+        assert_eq!(labels[2].message, "in this recursive rule");
     }
 
     /// A rule too wide to plan is the user's to fix, not an ICE, and its

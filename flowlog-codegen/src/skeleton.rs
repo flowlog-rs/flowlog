@@ -19,9 +19,15 @@ use crate::profiling::Profiling;
 /// says in the frontend's own `main` or engine.
 ///
 /// The fragments name what the frontend must have in scope where it splices
-/// them: `worker` inside the worker closure, `Ts` from `declarations`, and
-/// in an incremental engine `ProbeHandle` for `dataflow` and the epoch's
-/// `time_stamp` for `step_loop` and `metrics_write`.
+/// them: `worker` inside the worker closure, `Ts` from `declarations`,
+/// `loops` for a `dataflow` that [has loops](Self::has_loops), and in an
+/// incremental engine `ProbeHandle` for `dataflow` and the epoch's
+/// `time_stamp` for `step_and_publish`.
+///
+/// `loops` is a `flowlog_runtime::Loops` every worker shares, at the run's
+/// recursion limit. A loop still changing at the limit reports into it
+/// before its work is done: as a failure, which fails the run, or as a
+/// warning to pass on with the results.
 pub struct Skeleton {
     /// File-level declarations: `type Ts` when there is a `dataflow`, and the
     /// profiler's plan graph const.
@@ -43,18 +49,17 @@ pub struct Skeleton {
     /// its own outputs: `once_probe` probes the static ones, and `probe`
     /// the rest. Empty when the program has none of them to build.
     pub dataflow: TokenStream,
+    /// Whether `dataflow` has a loop, and so names `loops`.
+    pub has_loops: bool,
     /// Once the inputs of an epoch, or of the run, are in: steps the worker
-    /// until the work is done, flushing profiler metrics periodically when
-    /// profiled. An incremental engine's work includes its static outputs,
-    /// which complete only once every static input is closed: the frontend
-    /// closes them before its first step loop.
-    pub step_loop: TokenStream,
-    /// After the step loop: writes the profiler's metrics; empty without
-    /// profiling.
-    pub metrics_write: TokenStream,
-    /// After the step loop: publishes each worker-local emitter's buffered
-    /// rows to its emitter.
-    pub publish: TokenStream,
+    /// until the work is done, then publishes each worker-local emitter's
+    /// buffered rows to its emitter, even for a failed run, whose results
+    /// the frontend must not read. When profiled, it flushes the profiler's
+    /// metrics periodically and writes their tables once the work is done.
+    /// An incremental engine's work includes its static outputs, which
+    /// complete only once every static input is closed: the frontend closes
+    /// them before its first step loop.
+    pub step_and_publish: TokenStream,
 }
 
 impl Codegen {
@@ -85,7 +90,7 @@ impl Codegen {
         // complete: `probe` tells for the `Epoch` scope's, and `once_probe`
         // for the `Once` scope's, which the first epoch completes. A batch
         // engine runs to completion instead.
-        let step_loop = if self.program.is_incremental() {
+        let steps = if self.program.is_incremental() {
             quote! {
                 while probe.less_than(&time_stamp) || !once_probe.done() {
                     worker.step();
@@ -110,9 +115,12 @@ impl Codegen {
                 #(#local_emitters)*
             },
             dataflow,
-            step_loop,
-            metrics_write,
-            publish: quote! { #(#publishes)* },
+            has_loops: strata.iter().any(StratumPlanner::is_recursive),
+            step_and_publish: quote! {
+                #steps
+                #metrics_write
+                #(#publishes)*
+            },
         })
     }
 }
@@ -120,6 +128,7 @@ impl Codegen {
 #[cfg(test)]
 mod tests {
     use flowlog_planner::planner::ProgramPlanner;
+    use flowlog_profiler::PlanGraph;
     use proc_macro2::TokenStream;
     use quote::quote;
     use rstest::rstest;
@@ -156,7 +165,7 @@ mod tests {
             ":: flowlog_runtime :: operators :: arrange (",
             ":: flowlog_runtime :: operators :: arrange_self (",
             ":: flowlog_runtime :: time :: LexLoop",
-            "Vec < ((i32 , i32) , _ , :: flowlog_runtime :: diff :: Append)",
+            "Variable :: < _ , (i32 , i32) , :: flowlog_runtime :: diff :: Append >",
         ] {
             assert!(dataflow.contains(expected), "{expected}\n{dataflow}");
         }
@@ -190,5 +199,84 @@ mod tests {
             skeleton.dataflow
         );
         assert_eq!(skeleton.declarations.to_string(), declarations.to_string());
+    }
+
+    /// Only a dataflow with a loop names `loops`, so only for one does the
+    /// frontend pass it in.
+    // Cases: program, has loops.
+    #[rstest]
+    #[case::recursive(APPEND_PROGRAM, true)]
+    #[case::non_recursive(
+        ".decl E(x: int32)\n.input E\n.decl P(x: int32)\nP(x) :- E(x).\n.output P\n",
+        false
+    )]
+    #[case::recursion_pruned(
+        ".decl A(x: int32)\nA(x) :- A(x).\n.decl B(x: int32)\n.input B\n.output B\n",
+        false
+    )]
+    fn only_a_dataflow_with_a_loop_names_loops(#[case] source: &str, #[case] has_loops: bool) {
+        let mut codegen = codegen(source);
+        let planner = ProgramPlanner::from_program(&codegen.program, &mut None).expect("plans");
+        let skeleton = codegen.generate(&planner, &mut None).expect("generates");
+        assert_eq!(skeleton.has_loops, has_loops);
+        let dataflow = skeleton.dataflow.to_string();
+        assert_eq!(dataflow.contains("& loops"), has_loops, "{dataflow}");
+    }
+
+    /// Once its work is done, a worker writes its profile, when profiled,
+    /// and publishes its outputs, whether or not the run failed: a run
+    /// that failed stepping still leaves its profile, and its frontend
+    /// reads no result.
+    // Cases: program, profiled, the expected `step_and_publish`.
+    #[rstest]
+    #[case::batch(
+        ".decl E(x: int32)\n.input E\n.decl P(x: int32)\nP(x) :- E(x).\n.output P\n",
+        false,
+        quote! {
+            while worker.step() {}
+            local_emitter_p.publish();
+        },
+    )]
+    #[case::profiled_batch(
+        ".decl E(x: int32)\n.input E\n.decl P(x: int32)\nP(x) :- E(x).\n.output P\n",
+        true,
+        quote! {
+            while worker.step() {
+                profiler.flush_if_due(0);
+            }
+            profiler.end_transaction(0);
+            local_emitter_p.publish();
+        },
+    )]
+    #[case::profiled_incremental(
+        APPEND_PROGRAM,
+        true,
+        quote! {
+            while probe.less_than(&time_stamp) || !once_probe.done() {
+                worker.step();
+                profiler.flush_if_due(time_stamp - 1);
+            }
+            profiler.end_transaction(time_stamp - 1);
+            local_emitter_reach.publish();
+            local_emitter_open.publish();
+        },
+    )]
+    fn a_worker_publishes_whether_or_not_the_run_failed(
+        #[case] source: &str,
+        #[case] profiled: bool,
+        #[case] step_and_publish: TokenStream,
+    ) {
+        let mut codegen = codegen(source);
+        codegen.config.profile = profiled;
+        let mut plan_graph = profiled.then(|| PlanGraph::new(codegen.program.is_incremental()));
+        let planner =
+            ProgramPlanner::from_program(&codegen.program, &mut plan_graph).expect("plans");
+        let skeleton = codegen
+            .generate(&planner, &mut plan_graph)
+            .expect("generates");
+        assert_eq!(
+            skeleton.step_and_publish.to_string(),
+            step_and_publish.to_string()
+        );
     }
 }

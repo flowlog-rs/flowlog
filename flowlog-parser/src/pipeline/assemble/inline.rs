@@ -12,6 +12,8 @@ mod scope;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+use flowlog_common::MAX_INSTANTIATION_DEPTH;
+
 use self::inherit::find_component;
 use self::inherit::flatten;
 use self::inherit::lineage;
@@ -22,6 +24,7 @@ use self::scope::rewrite_rule;
 use crate::Item;
 use crate::declaration::CompDecl;
 use crate::declaration::InitDecl;
+use crate::declaration::TypeDeclKind;
 use crate::error::ParseError;
 
 // =============================================================================
@@ -42,8 +45,10 @@ use crate::error::ParseError;
 ///
 /// Errors if the instance or one nested in it names an unknown component
 /// or gives it the wrong number of type arguments, if a component
-/// inherits from itself or misuses `.override`, or if a rule or directive
-/// refers to a relation through a name that is no instance.
+/// instantiates itself without end, if instances nest more than
+/// [`MAX_INSTANTIATION_DEPTH`] deep, if a component inherits from itself
+/// or misuses `.override`, or if a rule or directive refers to a relation
+/// through a name that is no instance.
 pub(super) fn expand(
     init: InitDecl,
     components: &mut HashMap<String, CompDecl>,
@@ -63,18 +68,40 @@ pub(super) fn expand(
         enclosing_decls: &no_decls,
     };
     let mut items = Vec::new();
-    expand_instance(&top_level, init, components, &mut items)?;
+    expand_instance(&top_level, init, components, &mut Vec::new(), &mut items)?;
     Ok(items)
 }
 
 /// Expands an instance written in the scope `parent`, appending its items
-/// to `items`.
+/// to `items`. `path` holds the `.init`s this one is nested in, the
+/// top-level one first.
 fn expand_instance(
     parent: &Scope<'_>,
     init: InitDecl,
     components: &mut HashMap<String, CompDecl>,
+    path: &mut Vec<InitDecl>,
     items: &mut Vec<Item>,
 ) -> Result<(), ParseError> {
+    let root = path.first().map_or(init.span, |top| top.span);
+    // What an instance nests follows from its component and its type
+    // arguments as written. One that repeats an instance it is nested in
+    // therefore nests itself again, without end.
+    let repeats = |outer: &InitDecl| outer.comp == init.comp && outer.args == init.args;
+    if path.iter().any(repeats) {
+        return Err(ParseError::CircularInstantiation {
+            span: init.span,
+            root,
+            name: init.comp,
+        });
+    }
+    if path.len() >= MAX_INSTANTIATION_DEPTH {
+        return Err(ParseError::InstantiationTooDeep {
+            span: init.span,
+            root,
+            name: init.comp,
+        });
+    }
+    path.push(init.clone());
     let prefix = qualify(parent.prefix, &init.instance);
     let comp = find_component(components, &init.comp, init.args.len(), init.span)?.clone();
     let env: HashMap<String, String> = comp.type_params.iter().cloned().zip(init.args).collect();
@@ -93,6 +120,16 @@ fn expand_instance(
                 local_decls.insert(relation.name().to_string());
             }
             Item::Type(decl) => {
+                // A variant is named without its type, so each instance
+                // would declare the same variants again. Qualifying a
+                // variant by its instance, as Souffle's `$c.Variant()`
+                // does, is not built yet.
+                if matches!(decl.kind(), TypeDeclKind::Adt(_)) {
+                    return Err(ParseError::AdtInComponent {
+                        span: decl.span(),
+                        name: decl.name().to_string(),
+                    });
+                }
                 local_types.insert(decl.name().to_lowercase());
             }
             Item::Init(nested) => {
@@ -145,9 +182,10 @@ fn expand_instance(
     // name their types. Alias parents still follow declaration order.
     for item in &body {
         if let Item::Init(nested) = item {
-            expand_instance(&scope, nested.clone(), components, items)?;
+            expand_instance(&scope, nested.clone(), components, path, items)?;
         }
     }
+    path.pop();
     for item in &body {
         if let Item::Type(decl) = item {
             let mut decl = decl.clone();
@@ -225,9 +263,13 @@ fn qualify_members(
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
+    use super::*;
     use crate::DataType;
     use crate::Lattice;
     use crate::Program;
+    use crate::assert_err;
     use crate::declaration::Relation;
     use crate::test_harness::assembled;
 
@@ -256,6 +298,88 @@ mod tests {
         let program = assembled(src).expect("assembles");
         assert_eq!(
             find_relation(&program, "w\u{b7}c\u{b7}r").data_type(),
+            vec![DataType::Int32]
+        );
+    }
+
+    /// A chain of `depth` components, each instantiating the next, and an
+    /// `.init` of the first.
+    fn nested(depth: usize) -> String {
+        let mut src = String::new();
+        for level in 1..depth {
+            src.push_str(&format!(
+                ".comp C{level} {{ .init next = C{} }}\n",
+                level + 1
+            ));
+        }
+        src.push_str(&format!(
+            ".comp C{depth} {{ .decl R(x: number) .output R }}\n"
+        ));
+        src.push_str(".init c = C1\n");
+        src
+    }
+
+    #[test]
+    fn instances_may_nest_up_to_the_limit() {
+        assembled(&nested(100)).expect("assembles");
+    }
+
+    #[test]
+    fn instances_nested_past_the_limit_are_rejected() {
+        assert_err!(
+            assembled(&nested(101)),
+            ParseError::InstantiationTooDeep { .. }
+        );
+    }
+
+    /// The `.init` that closes the cycle sits in a component's body, which
+    /// every instance shares, so the error also carries the top-level
+    /// `.init` the expansion started from. The `.init` the cycle repeats,
+    /// `.init l = Loop` at byte 47, is a different one here.
+    #[test]
+    fn a_circular_instantiation_names_the_top_level_init_it_came_from() {
+        let src = ".comp Loop { .init next = Loop }\n.comp Outer { .init l = Loop }\n\
+                   .init a = Outer\n.init b = Outer";
+        let Err(ParseError::CircularInstantiation { span, root, .. }) = assembled(src) else {
+            panic!("`Loop` instantiates itself");
+        };
+        // Byte offsets at which `.init next = Loop` and `.init a = Outer`
+        // start.
+        assert_eq!((span.start(), root.start()), (13, 64));
+    }
+
+    /// A component that instantiates itself with the arguments it was
+    /// given would expand without end, however it comes back to itself.
+    // Cases: the components, the `.init` that starts the expansion.
+    #[rstest]
+    #[case::directly(".comp Loop { .init next = Loop }", ".init l = Loop")]
+    #[case::through_another_component(
+        ".comp A { .init b = B } .comp B { .init a = A }",
+        ".init a = A"
+    )]
+    #[case::through_an_inherited_init(
+        ".comp B<T> { .init next = C<T> } .comp C<X> : B<Mine> { .type Mine = X }",
+        ".init c = C<number>"
+    )]
+    fn a_component_that_instantiates_itself_is_rejected(#[case] comps: &str, #[case] init: &str) {
+        assert_err!(
+            assembled(&format!("{comps}\n{init}")),
+            ParseError::CircularInstantiation { .. }
+        );
+    }
+
+    /// A component may instantiate itself when that comes to an end: `w`
+    /// is a `W<W, Leaf>`, `w.c` a `W<Leaf, Leaf>`, and `w.c.c` a `Leaf`.
+    #[test]
+    fn a_component_instantiating_itself_to_an_end_is_accepted() {
+        let src = "
+            .comp Leaf<A, B> { .decl R(x: number) .output R }
+            .comp W<C, D> { .init c = C<D, D> }
+            .init w = W<W, Leaf>
+        ";
+        let program = assembled(src).expect("assembles");
+        assert_eq!(
+            find_relation(&program, "w\u{b7}c\u{b7}c\u{b7}r").data_type(),
             vec![DataType::Int32]
         );
     }
@@ -352,6 +476,37 @@ mod tests {
         assert_eq!(r.data_type(), vec![DataType::String, DataType::Int32]);
     }
 
+    /// Each instance would declare the type's variants again, and a
+    /// variant is named without its type.
+    #[test]
+    fn an_adt_declared_in_an_instantiated_component_is_rejected() {
+        let src = "
+            .comp C {
+              .type Sign = Neg {} | Pos {}
+              .decl R(s: Sign)
+              .output R
+            }
+            .init c = C
+        ";
+        assert_err!(
+            assembled(src),
+            ParseError::AdtInComponent { name, .. } if name == "Sign"
+        );
+    }
+
+    /// A component no `.init` names is not expanded, so its body declares
+    /// nothing, whatever it holds.
+    #[test]
+    fn an_adt_declared_in_a_component_never_instantiated_is_not_reached() {
+        let src = "
+            .comp C { .type Sign = Neg {} | Pos {} }
+            .decl R(x: number)
+            .output R
+        ";
+        let program = assembled(src).expect("assembles");
+        assert_eq!(program.type_registry.variant_type("Neg"), None);
+    }
+
     /// A *bare* member type declared by a concrete subtype resolves in an
     /// inherited base-component `.decl`. Inheritance flattens the base body and
     /// the subtype's `.type` into one comp body, so the subtype's alias is
@@ -372,6 +527,53 @@ mod tests {
         let program = assembled(src).expect("assembles");
         let r = find_relation(&program, "c\u{b7}contextrequest");
         assert_eq!(r.data_type(), vec![DataType::String, DataType::String]);
+    }
+
+    /// A relation a component declares does not take over a type's name
+    /// there: `City` in a type position still names the type declared
+    /// outside, whichever kind of type reference it is.
+    // Cases: the component's declarations of `P`.
+    #[rstest]
+    #[case::attribute(".decl P(x: City)")]
+    #[case::alias(".type Place = City  .decl P(x: Place)")]
+    #[case::subtype(".type Capital <: City  .decl P(x: Capital)")]
+    #[case::union_member(".type Place = City | Town  .decl P(x: Place)")]
+    fn a_local_relation_does_not_shadow_a_type(#[case] declarations: &str) {
+        let src = format!(
+            "
+            .type City <: symbol
+            .type Town <: symbol
+            .comp C {{ .decl City(x: number)  {declarations}  .output P }}
+            .init c = C
+            "
+        );
+        let program = assembled(&src).expect("assembles");
+        assert_eq!(
+            find_relation(&program, "c\u{b7}p").data_type(),
+            vec![DataType::String]
+        );
+        assert_eq!(
+            find_relation(&program, "c\u{b7}city").data_type(),
+            vec![DataType::Int32]
+        );
+    }
+
+    /// A parent's type argument reaches the members of a union the parent
+    /// declares, as it reaches an alias's parent type.
+    #[test]
+    fn a_parents_type_argument_binds_a_union_member() {
+        let src = "
+            .type City <: symbol
+            .type Town <: symbol
+            .comp Base<T> { .type Place = T | Town  .decl P(x: Place) }
+            .comp Derived : Base<City> { .decl D(x: number) .output D }
+            .init d = Derived
+        ";
+        let program = assembled(src).expect("assembles");
+        assert_eq!(
+            find_relation(&program, "d\u{b7}p").data_type(),
+            vec![DataType::String]
+        );
     }
 
     /// A rule inside one component may reference a relation of a *sibling*

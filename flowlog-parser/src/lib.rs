@@ -75,6 +75,7 @@ pub(crate) use syntax::grammar::span_of;
 pub(crate) use syntax::item::Item;
 pub(crate) use syntax::lexeme::Lexeme;
 pub(crate) use syntax::node::Node;
+pub use types::AdtType;
 pub use types::DataType;
 pub(crate) use types::TypeId;
 pub(crate) use types::TypeRegistry;

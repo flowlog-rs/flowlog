@@ -48,8 +48,9 @@ at most 37 points-to facts per context.
   second stamp for the reduce to read.
 - **Beside a lattice.** A choice and a lattice relation may not feed back
   into one recursion over append or mutable input
-  (`ChoiceBesideLatticeInChangingRecursion`); a static loop may hold both.
-  See [Semantics](#semantics) for why.
+  (`ChoiceBesideLatticeInChangingRecursion`); a static loop may hold both,
+  though the choice takes no value of the lattice there. See
+  [Semantics](#semantics) for why.
 - **Inputs.** A relation with rules chooses among the rows its input
   loads too, beside those its rules derive. An input-only relation is not
   merged: its loaded rows pass as they are, as a lattice relation's do.
@@ -205,13 +206,16 @@ With `Src(s)` and edges `s->a` of weight 10, `s->b` of weight 1 and
 | 4 | `Dist(a, 2)`, through `b` |
 
 A static loop's lattice cannot retract, so `Pick(a, 10)`, made at round 3,
-stands, and the loop ends with `Dist(a, 2)` beside `Pick(a, 10)`. A mutable
-loop's lattice retracts `Dist(a, 10)` at round 4, the candidate `(a, 10)`
-goes with it, and `a` picks again: `Pick(a, 2)`. Both converge, to
-different answers. The choice fixes a key at its first round while the
-lattice still improves the value it chose from, so the planner rejects a
-choice and a lattice that feed back into one recursion over changing
-input (`ChoiceBesideLatticeInChangingRecursion`).
+would stand beside `Dist(a, 2)`. A mutable loop's lattice retracts
+`Dist(a, 10)` at round 4, the candidate `(a, 10)` goes with it, and `a`
+picks again: `Pick(a, 2)`. Both converge, to different answers. The choice
+fixes a key at its first round while the lattice still improves the value
+it chose from, so the planner rejects a choice and a lattice that feed
+back into one recursion over changing input
+(`ChoiceBesideLatticeInChangingRecursion`). This program is rejected over
+static input too, as `Pick` takes `Dist`'s value into a column that is not
+a lattice column
+([Lattice relations](lattice.md#reading-a-value-inside-its-loop)).
 
 A negation of a relation of the recursion breaks the argument too, as it
 retracts what it derived once the negated row arrives. It does so without

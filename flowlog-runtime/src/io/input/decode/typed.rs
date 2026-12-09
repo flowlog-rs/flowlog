@@ -6,6 +6,7 @@
 use ordered_float::FloatCore;
 use ordered_float::OrderedFloat;
 
+use crate::adt::Adt;
 use crate::error::RuntimeError;
 use crate::intern::Symbol;
 use crate::intern::intern;
@@ -38,6 +39,13 @@ macro_rules! copy_fields {
 }
 
 copy_fields!(i8, i16, i32, i64, u8, u16, u32, u64, bool);
+
+impl<A: Adt> DecodeField<A> for A {
+    #[inline]
+    fn decode_field(field: &A) -> Self {
+        *field
+    }
+}
 
 impl DecodeField<String> for String {
     #[inline]
@@ -104,6 +112,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::adt::Sign;
     use crate::row::Row13;
 
     #[rstest]
@@ -122,6 +131,11 @@ mod tests {
         T: Copy + Debug + PartialEq + DecodeField<T>,
     {
         assert_eq!(T::decode_field(&field), field);
+    }
+
+    #[test]
+    fn a_variant_field_preserves_its_value() {
+        assert_eq!(Sign::decode_field(&Sign::Neg), Sign::Neg);
     }
 
     #[test]

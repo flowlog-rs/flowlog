@@ -271,6 +271,7 @@ fn belongs_to_phase(
         SortSite::SeedAdapter { stratum, .. } | SortSite::BindingExport { stratum, .. } => {
             (stratum, false)
         }
+        SortSite::BindingReduction { stratum, .. } => (stratum, true),
         SortSite::InputAdapter(LayoutLocation::BindingContributor { stratum, .. })
         | SortSite::BindingInput { stratum, .. } => {
             let inside_loop = match cost.inputs[0].producer_layout() {

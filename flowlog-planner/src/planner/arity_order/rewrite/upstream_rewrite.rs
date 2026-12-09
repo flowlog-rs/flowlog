@@ -18,17 +18,21 @@ use crate::planner::TransformationArgument;
 use crate::planner::TransformationFlow;
 
 /// A producer's replacement and its original slots in their new order.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(super) struct RewrittenOutput {
     pub(super) collection: Arc<Collection>,
     pub(super) permutation: LayoutPermutation,
 }
 
-/// Resolves the producer while preserving the reader's local column names.
-/// Returns an internal error when the producer is missing or changes shape.
+/// Applies the chosen producer's layout while preserving the reader's local
+/// column names. The unit input uses its own layout.
+///
+/// # Errors
+/// Returns an internal error if a non-unit input has no producer or its
+/// producer changes arity.
 pub(super) fn resolve_upstream_output(
     reader: &Collection,
-    outputs: &HashMap<u64, RewrittenOutput>,
+    source: Option<&RewrittenOutput>,
 ) -> Result<InputRewrite, PlanError> {
     if reader.fingerprint() == Atom::unit_fingerprint() {
         return InputRewrite::try_new(
@@ -36,7 +40,7 @@ pub(super) fn resolve_upstream_output(
             LayoutPermutation::identity(reader.arity()),
         );
     }
-    let source = outputs.get(&reader.fingerprint()).ok_or_else(|| {
+    let source = source.ok_or_else(|| {
         PlanError::internal(format!(
             "layout rewrite cannot resolve upstream collection {reader}"
         ))

@@ -1,14 +1,16 @@
-//! What stopped a process's workers, shared by every driver: for the
-//! workers to stop on together, and for `main` to report once.
+//! What failed a process's run, shared by every driver: for whoever reads
+//! the run's results to refuse them, and for `main` to report once.
 //!
-//! A failure happens on one worker: a startup load that read bad input, or
-//! a transaction's update that was refused or read bad input. Of a batch
-//! worker's failed startup load the others learn here, at a point past
-//! which every worker has recorded its own: after its dataflow drained,
-//! which needs every worker's inputs closed. Of a shell worker's failed
-//! startup load or update they learn from the session
-//! ([`crate::txn::Broadcast`]), and `main` records it once it has joined
-//! them, as it does a worker that panicked.
+//! A failure happens on one worker: a startup load that read bad input, a
+//! transaction's update that was refused or read bad input, or a loop that
+//! reached its recursion limit ([`crate::Loops`]). A batch worker
+//! stops on none: each drains and publishes as in any run, and `main`
+//! reads the failure once it has joined them, before any result. Of a
+//! shell worker's failed startup load or update the others learn from the
+//! session ([`crate::txn::Broadcast`]), and `main` records it once it has
+//! joined them, as it does a worker that panicked. A loop at its limit
+//! records here before the run or the epoch it ran in has drained, so
+//! whoever reads that epoch's results sees it.
 //!
 //! Workers share it through memory, so it reaches one process's workers,
 //! which is every worker FlowLog runs today. Should a run ever span timely
@@ -24,10 +26,11 @@ use std::sync::MutexGuard;
 // Failure
 // =============================================================================
 
-/// What this process's workers have stopped on, each message once: a
-/// batch worker's startup load that failed, recorded by the worker it
-/// failed on, or a shell worker's load or update that failed or a worker
-/// that panicked, recorded by `main`.
+/// What failed this process's run, each message once: a
+/// batch worker's startup load that failed or any worker's loop that
+/// reached its recursion limit, recorded by the worker it happened on,
+/// or a shell worker's load or update that failed or a worker that
+/// panicked, recorded by `main`.
 ///
 /// Clone one into every worker; `main` reads it after the workers return.
 #[derive(Clone, Debug, Default)]

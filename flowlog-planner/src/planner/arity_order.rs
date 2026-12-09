@@ -9,8 +9,11 @@
 )]
 mod layout_optimizer;
 mod layout_plan;
-#[expect(
-    dead_code,
-    reason = "Later stack layers connect the binding rewriter and layout optimizer."
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Later stack layers connect the binding rewriter and layout optimizer."
+    )
 )]
 mod rewrite;
