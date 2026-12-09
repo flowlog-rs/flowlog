@@ -81,8 +81,8 @@ pub(super) fn output_layout_location(
 /// sharing or mutability. An error aborts planning; the partially rewritten
 /// plan must not be reused.
 ///
-/// Keep map and input adapter reuse in sync with `CostEvaluator::score`.
-/// Each retained map or input adapter must contribute one conversion cost.
+/// This rewrite can share maps and input adapters that were charged as
+/// separate conversions before rewriting.
 pub(in crate::planner::arity_order) fn apply(
     plan: &mut [StratumPlanner],
     program: &Program,
