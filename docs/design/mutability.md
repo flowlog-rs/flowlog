@@ -776,8 +776,8 @@ and never in silence.
   before it releases that row's time, and the time reaches every probe
   through the feedback edge. So a worker's step loop ends, whether its
   probe passed the epoch or its dataflow drained, only after every report.
-  After a failure, each worker skips publishing, and the session ends with
-  the epoch; a warning is ready beside the epoch's results.
+  After a failure, the session ends with the epoch, whose results no
+  frontend reads; a warning is ready beside the epoch's results.
 - **One process.** `Loops`, like `Failure`, shares its reports through
   memory, which reaches the workers of one process: the only way FlowLog
   runs today.

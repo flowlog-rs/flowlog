@@ -25,9 +25,7 @@ pub(super) fn gen_incremental_main(
         emitter_captures,
         worker_init,
         dataflow,
-        step_loop,
-        metrics_write,
-        publish,
+        step_and_publish,
         ..
     } = skeleton;
     let Input {
@@ -84,7 +82,6 @@ pub(super) fn gen_incremental_main(
 
             let timer = Instant::now();
             let guards = ::flowlog_runtime::timely::execute(timely_config, {
-                let failure = failure.clone();
                 #capture_loops
                 #emitter_captures
 
@@ -122,19 +119,7 @@ pub(super) fn gen_incremental_main(
                             Phase::Run(time_stamp) => {
                                 inputs.advance_dynamic_to(time_stamp);
                                 inputs.flush_dynamic();
-                                #step_loop
-
-                                #metrics_write
-
-                                // A loop that failed at its recursion limit,
-                                // on any worker, has recorded it by now: the
-                                // epoch's results are wrong, and the session
-                                // ends with it.
-                                if failure.any() {
-                                    return Ok(());
-                                }
-
-                                #publish
+                                #step_and_publish
                             }
                             // Timely steps the dataflow to completion after
                             // the closure returns, so no worker waits here

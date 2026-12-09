@@ -143,8 +143,10 @@ impl Codegen {
         }
     }
 
-    /// Returns the operator arranging the rows of `input` into the keyed
-    /// `output` by `flow`, and the arrangement.
+    /// Returns the operator keying the rows of `input` into `output` by
+    /// `flow`, and the arrangement, unless `operator` has none: the pairs
+    /// are then streamed, a key-only one as `(key, ())`, the pair a lookup
+    /// reads.
     pub(super) fn gen_row_to_kv(
         &mut self,
         operator: Operator<'_>,
@@ -174,16 +176,19 @@ impl Codegen {
         );
         let input_type = self.find_global_type(input.fingerprint())?.clone();
         let row_ty = internal_tuple_tokens(&input_type.1, si);
-        let out_expr = keyed_output(
-            output,
-            self.row_projection(flow.key(), &row_fields, si, &input_type)?,
-            self.row_projection(flow.value(), &row_fields, si, &input_type)?,
-        );
+        let key = self.row_projection(flow.key(), &row_fields, si, &input_type)?;
+        let value = self.row_projection(flow.value(), &row_fields, si, &input_type)?;
+        let out_expr = if arrange.is_some() {
+            keyed_output(output, key, value)
+        } else {
+            quote! { ( #key, #value ) }
+        };
         let pred = self.row_predicate(flow, &row_fields, si, &input_type)?;
 
         // An identity projection into a key-only arrangement aliases
         // the input, which the arrangement then reads directly.
         let is_identity = pred.is_none()
+            && arrange.is_some()
             && output.is_k_only()
             && flow.value().is_empty()
             && is_identity_row_projection(flow.key(), input_arity);
@@ -192,7 +197,9 @@ impl Codegen {
             let inputs = vec![inp.to_string()];
             let arr = arrangement_ident(&out).to_string();
             let fp = output.fingerprint();
-            if is_identity {
+            if arrange.is_none() {
+                plan_graph.map_join_operator(name, inputs, out.to_string(), fp);
+            } else if is_identity {
                 plan_graph.arrange_operator(name, inputs, arr, fp, output.is_k_only());
             } else {
                 plan_graph.map_join_arrange_operator(name, inputs, arr, fp, output.is_k_only());

@@ -1,7 +1,9 @@
 //! Joins: the operators over two arrangements, a join on their keys or an
 //! antijoin keeping what the filter side lacks, and the pieces only they
-//! assemble. A join's output is rows or keyed as its [`Operator`] says; a
-//! keyed output is arranged for the joins that read it.
+//! assemble. A join with a streamed input looks its pairs up in the other
+//! input's arrangement instead. A join's output is rows or keyed as its
+//! [`Operator`] says; a keyed output is arranged for the joins that read
+//! it.
 
 use std::collections::HashMap;
 
@@ -14,6 +16,7 @@ use proc_macro2::TokenStream;
 use quote::quote;
 
 use super::Operator;
+use super::Side;
 use super::arranged_input;
 use super::keyed_output;
 use super::register_arrangement;
@@ -29,6 +32,13 @@ impl Codegen {
     /// Returns the join of the arrangements of `left` and `right` on their
     /// keys into `output` by `flow`, as rows or keyed as `operator` says,
     /// and the arrangement of a keyed output.
+    ///
+    /// An input `operator` has looked up is streamed, not arranged: the
+    /// join instead looks each of its pairs up in the other input's
+    /// arrangement, as of the pair's time, and emits each key's pairs in
+    /// the order the join would. The analysis that streams it guarantees
+    /// the other input is settled: every update at the loop's least time,
+    /// which every pair sees, so the lookup finds all that the join would.
     pub(super) fn gen_join(
         &mut self,
         operator: Operator<'_>,
@@ -38,8 +48,20 @@ impl Codegen {
         arranged_map: &mut HashMap<u64, Ident>,
         plan_graph: &mut Option<PlanGraph>,
     ) -> Result<TokenStream, CodegenError> {
-        let (l, r) = arranged_inputs(operator.local_fp_to_ident, arranged_map, left, right)?;
-        let out = find_local_ident(operator.local_fp_to_ident, output.fingerprint());
+        let local = operator.local_fp_to_ident;
+        let looked_up = operator.looked_up;
+        let (l, r) = match looked_up {
+            None => arranged_inputs(local, arranged_map, left, right)?,
+            Some(Side::Left) => (
+                find_local_ident(local, left.fingerprint()),
+                arranged_input(local, arranged_map, right)?,
+            ),
+            Some(Side::Right) => (
+                arranged_input(local, arranged_map, left)?,
+                find_local_ident(local, right.fingerprint()),
+            ),
+        };
+        let out = find_local_ident(local, output.fingerprint());
         let Operator {
             name,
             literal,
@@ -73,13 +95,42 @@ impl Codegen {
         let body = join_body_tokens(pred, out_expr);
 
         let arrange_stmt = register_arrangement(arranged_map, output, &out, arrange.as_deref());
+        // A lookup hands its closure the streamed pair's value before the
+        // arranged one's, whichever side of the join each is on, and emits
+        // a key's pairs in the join's order, its left input's outer, so the
+        // steps reading them meet the order a join would give them.
+        let step = match looked_up {
+            None => quote! {
+                ::flowlog_runtime::operators::join(
+                    #l.clone(),
+                    #r.clone(),
+                    #literal,
+                    |#jn_k, #jn_lv, #jn_rv| { #body },
+                )
+            },
+            Some(Side::Left) => quote! {
+                ::flowlog_runtime::operators::lookup(
+                    #l.clone(),
+                    #r.clone(),
+                    #literal,
+                    ::flowlog_runtime::operators::New,
+                    ::flowlog_runtime::operators::Outer::Rows,
+                    |#jn_k, #jn_lv, #jn_rv| { #body },
+                )
+            },
+            Some(Side::Right) => quote! {
+                ::flowlog_runtime::operators::lookup(
+                    #r.clone(),
+                    #l.clone(),
+                    #literal,
+                    ::flowlog_runtime::operators::New,
+                    ::flowlog_runtime::operators::Outer::Values,
+                    |#jn_k, #jn_rv, #jn_lv| { #body },
+                )
+            },
+        };
         Ok(quote! {
-            let #out = ::flowlog_runtime::operators::join(
-                #l.clone(),
-                #r.clone(),
-                #literal,
-                |#jn_k, #jn_lv, #jn_rv| { #body },
-            );
+            let #out = #step;
             #arrange_stmt
         })
     }

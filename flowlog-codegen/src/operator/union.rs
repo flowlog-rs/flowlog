@@ -186,6 +186,7 @@ impl Codegen {
         let operator = Operator {
             literal: LitStr::new(&label, Span::call_site()),
             arrange: (keys > 0).then(|| format!("Arrange: {output}")),
+            looked_up: None,
             name: label,
             loop_time: None,
             si: self.config.str_intern_enabled(),

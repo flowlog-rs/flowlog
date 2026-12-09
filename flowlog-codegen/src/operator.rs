@@ -8,6 +8,7 @@
 //! order the operators.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 
 use flowlog_planner::planner::Collection;
 use flowlog_planner::planner::Operation;
@@ -41,9 +42,14 @@ struct Operator<'a> {
     /// The name as the literal the dataflow passes the operator.
     literal: LitStr,
     /// The name of the output's arrangement when the output is keyed, and
-    /// `None` when it is rows. The name is the collection's, which other
-    /// steps share by fingerprint, not the step's.
+    /// `None` when it is rows, or a keying of rows that is streamed. The
+    /// name is the collection's, which other steps share by fingerprint,
+    /// not the step's.
     arrange: Option<String>,
+    /// The input a join looks up in its other input's arrangement, as its
+    /// pairs are streamed; `None` for a join of two arrangements, and for
+    /// every other step.
+    looked_up: Option<Side>,
     /// The inner time of the loop the step runs in, or `None` outside any
     /// loop, where the step runs at its outer time.
     loop_time: Option<LoopTime>,
@@ -54,26 +60,62 @@ struct Operator<'a> {
     local_fp_to_ident: &'a HashMap<u64, Ident>,
 }
 
+/// A loop as the steps of its bodies see it.
+pub(crate) struct Loop {
+    /// The loop's inner time.
+    pub(crate) time: LoopTime,
+    /// The keyings of rows among the bodies' outputs that are streamed
+    /// rather than arranged: every step reading one joins it with a
+    /// settled arrangement, so looks up its pairs there instead.
+    pub(crate) streamed: HashSet<u64>,
+}
+
+/// A side of a join.
+#[derive(Clone, Copy)]
+enum Side {
+    Left,
+    Right,
+}
+
 impl Codegen {
     /// Returns the operator that computes `transformation`, followed by its
-    /// output's arrangement when the output is keyed.
+    /// output's arrangement when the output is keyed and not streamed.
     ///
     /// `local_fp_to_ident` names every collection in scope: the global
     /// bindings outside a loop, the loop's own inside one. `arranged_map`
     /// holds the arrangement of every keyed collection built so far; a join
-    /// reads its inputs from it and a keyed output is added to it.
-    /// `loop_time` is the inner time of the loop the step runs in, `None`
-    /// outside one. Also records the output's types and mutability by
-    /// fingerprint, and its profiler node.
+    /// reads its inputs from it and an arranged output is added to it.
+    /// `in_loop` is the loop the step runs in, `None` outside one. Also
+    /// records the output's types and mutability by fingerprint, and its
+    /// profiler node.
     pub(crate) fn gen_operator(
         &mut self,
         local_fp_to_ident: &HashMap<u64, Ident>,
         transformation: &Transformation,
         arranged_map: &mut HashMap<u64, Ident>,
         stratum: &StratumPlanner,
-        loop_time: Option<LoopTime>,
+        in_loop: Option<&Loop>,
         plan_graph: &mut Option<PlanGraph>,
     ) -> Result<TokenStream, CodegenError> {
+        let (left, right) = transformation.inputs();
+        let (output, flow) = (transformation.output(), transformation.flow());
+        let operation = transformation.operation();
+        let streams = |collection: &Collection| {
+            let fp = collection.fingerprint();
+            in_loop.is_some_and(|in_loop| in_loop.streamed.contains(&fp))
+        };
+        // The input a join looks up in its other input's arrangement. The
+        // other one is settled, so never streamed too.
+        let looked_up = if !operation.is_join() {
+            None
+        } else if streams(left) {
+            Some(Side::Left)
+        } else if right.is_some_and(|right| streams(right)) {
+            Some(Side::Right)
+        } else {
+            None
+        };
+
         // `atom_fps` decides *which* inputs are named atoms; the label
         // text comes from `display_name` (the user's spelling).
         let atom_fps = stratum.atom_fps();
@@ -88,38 +130,36 @@ impl Codegen {
         } else {
             format!(" <- {}", edb_names.join(", "))
         };
-        let name = format!(
-            "{}: {}{}",
-            transformation.profile_operation_name(),
-            transformation.flow(),
-            edb_suffix,
-        );
-        let keyed = transformation.need_arrange();
+        // The profile names what runs: a join that looks up runs a lookup,
+        // and keying rows that are streamed runs a map, arranging nothing.
+        let label = if looked_up.is_some() {
+            "Lookup"
+        } else if streams(output) {
+            "Map"
+        } else {
+            transformation.profile_operation_name()
+        };
+        let name = format!("{label}: {flow}{edb_suffix}");
+        let arranges = transformation.need_arrange() && !streams(output);
         let operator = Operator {
             literal: LitStr::new(&name, Span::call_site()),
-            arrange: keyed.then(|| format!("Arrange: {}", transformation.output())),
+            arrange: arranges.then(|| format!("Arrange: {output}")),
+            looked_up,
             name,
-            loop_time,
+            loop_time: in_loop.map(|in_loop| in_loop.time),
             si: self.config.str_intern_enabled(),
             local_fp_to_ident,
         };
 
         // Cache the planner's value for this collection by fingerprint:
         // unions and outputs downstream know their parts only by fingerprint.
-        let output_fp = transformation.output().fingerprint();
+        let output_fp = output.fingerprint();
         self.global_fp_to_mutability
-            .insert(output_fp, transformation.output().mutability());
+            .insert(output_fp, output.mutability());
         let inputs = transformation.input_fingerprints();
-        self.record_output_type(
-            inputs[0],
-            inputs.get(1).copied(),
-            output_fp,
-            transformation.flow(),
-        )?;
+        self.record_output_type(inputs[0], inputs.get(1).copied(), output_fp, flow)?;
 
-        let (left, right) = transformation.inputs();
-        let (output, flow) = (transformation.output(), transformation.flow());
-        match (transformation.operation(), right) {
+        match (operation, right) {
             (Operation::RowToRow, None) => {
                 self.gen_row_to_row(operator, left, output, flow, plan_graph)
             }
@@ -181,8 +221,8 @@ impl Codegen {
 /// Returns the statement arranging the keyed `output`, bound as the
 /// [`arrangement_ident`] of `collection` under `name`: by itself when it is
 /// key-only, else by key. Records the arrangement in `arranged_map` for the
-/// joins that read it. Returns nothing for an output that is rows, which
-/// has no `name`.
+/// joins that read it. Returns nothing for an output that is not
+/// arranged, which has no `name`.
 fn register_arrangement(
     arranged_map: &mut HashMap<u64, Ident>,
     output: &Collection,

@@ -11,12 +11,17 @@
 //! collapse, and the export maps it into the relation once, outside.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use flowlog_parser::Mutability;
 use flowlog_planner::planner::Collection;
+use flowlog_planner::planner::FactorArgument;
+use flowlog_planner::planner::Operation;
 use flowlog_planner::planner::RelationBinding;
 use flowlog_planner::planner::StratumPlanner;
+use flowlog_planner::planner::Transformation;
+use flowlog_planner::planner::TransformationArgument;
 use flowlog_profiler::PlanGraph;
 use flowlog_profiler::try_with_plan_graph;
 use flowlog_profiler::with_plan_graph;
@@ -28,6 +33,7 @@ use quote::quote;
 use crate::Codegen;
 use crate::CodegenError;
 use crate::ident::find_local_ident;
+use crate::operator::Loop;
 use crate::ty::data::internal_kv_tokens;
 use crate::ty::diff::weight_tokens;
 use crate::ty::time::LoopTime;
@@ -165,14 +171,25 @@ impl Codegen {
         // variable shadows the entered binding of its own relation.
         // Their physical types must be known before the bodies can record
         // the types of the contributors that will fill them.
-        for binding in stratum.relation_bindings().values() {
+        let bindings = stratum.relation_bindings().values();
+        for binding in bindings {
             self.record_collapse_type(binding)?;
         }
         let variable_stmts = self.gen_variables(stratum, &mut recursion, plan_graph)?;
 
         // Phase 3: the bodies, over the entered bindings and the variables.
-        let body_stmts: Vec<TokenStream> = stratum
-            .recursive_transformations()
+        // A variable keyed only for joins with settled arrangements is
+        // streamed into lookups there, rather than arranged.
+        let steps = stratum.recursive_transformations();
+        let in_loop = Loop {
+            time,
+            streamed: streamed_outputs(
+                steps,
+                &settled(stratum, &recursion.arranged),
+                &recursion.variables.keys().copied().collect(),
+            ),
+        };
+        let body_stmts: Vec<TokenStream> = steps
             .iter()
             .map(|tx| {
                 self.gen_operator(
@@ -180,7 +197,7 @@ impl Codegen {
                     tx,
                     &mut recursion.arranged,
                     stratum,
-                    Some(time),
+                    Some(&in_loop),
                     plan_graph,
                 )
             })
@@ -522,12 +539,117 @@ impl Codegen {
     }
 }
 
+/// Returns the arrangements entering the loop of `stratum` that are
+/// settled: static, so complete before the outer clock's first time ends,
+/// and so entered with every update at the loop's least time, which every
+/// time in the loop sees. `arranged` is the loop's arrangement cache as the
+/// enter left it.
+#[must_use]
+fn settled(stratum: &StratumPlanner, arranged: &HashMap<u64, Ident>) -> HashSet<u64> {
+    stratum
+        .recursion_enter_collections()
+        .iter()
+        .map(|collection| (collection.fingerprint(), collection.mutability()))
+        .filter(|&(fp, mutability)| mutability == Mutability::Static && arranged.contains_key(&fp))
+        .map(|(fp, _)| fp)
+        .collect()
+}
+
+/// Returns the keyed outputs of `steps`, a loop's bodies, to stream rather
+/// than arrange: each keys the rows of one of the loop's `variables`, and
+/// every step reading it joins it with a `settled` arrangement.
+// Each such join looks the pairs up in the settled arrangement instead,
+// which finds what the join would: every update there is at the loop's
+// least time, which each pair sees, so a match lands at the pair's time,
+// as the join puts it. All the skipped arrangement would add is to sum
+// equal pairs, and there are none: a variable's rows are distinct at
+// each time, and a keying that keeps every column keeps them so. Other
+// keyed outputs stay arranged, as a join's output repeats a pair for
+// each way it is derived, and a lookup would answer every copy. Any
+// other reader needs its input arranged: it reads the arrangement, or,
+// for a key-only input, the bare keys a streamed collection pairs with
+// `()`.
+//
+// A keying that several joins read streams to each of them, and each
+// lookup exchanges and sorts its own copy of the pairs. Measured on the
+// benchmarks, that costs less than arranging the pairs once and joining
+// the arrangement in each.
+#[must_use]
+fn streamed_outputs(
+    steps: &[Transformation],
+    settled: &HashSet<u64>,
+    variables: &HashSet<u64>,
+) -> HashSet<u64> {
+    // Whether every step reading each collection so far looks it up.
+    let mut looked_up: HashMap<u64, bool> = HashMap::new();
+    for step in steps {
+        let lookup = lookup_input(step, settled);
+        for fp in step.input_fingerprints() {
+            *looked_up.entry(fp).or_insert(true) &= lookup == Some(fp);
+        }
+    }
+    steps
+        .iter()
+        .filter(|step| keys_variable(step, variables))
+        .map(|step| step.output().fingerprint())
+        .filter(|fp| looked_up.get(fp) == Some(&true))
+        .collect()
+}
+
+/// Returns `true` if `step` keys the rows of one of `variables`, using
+/// each of their columns as is, so distinct rows key to distinct pairs.
+#[must_use]
+fn keys_variable(step: &Transformation, variables: &HashSet<u64>) -> bool {
+    let input = step.inputs().0;
+    if step.operation() != Operation::RowToKv || !variables.contains(&input.fingerprint()) {
+        return false;
+    }
+    // A row column is addressed by its position alone.
+    let flow = step.flow();
+    let kept: HashSet<usize> = flow
+        .key()
+        .iter()
+        .chain(flow.value().iter())
+        .filter(|arg| arg.rest().is_empty())
+        .filter_map(|arg| match arg.init() {
+            FactorArgument::Var(TransformationArgument::KV((_, idx))) => Some(*idx),
+            FactorArgument::Var(TransformationArgument::Jn(_))
+            | FactorArgument::Const(_)
+            | FactorArgument::FnCall { .. }
+            | FactorArgument::Builtin { .. }
+            | FactorArgument::Group(_)
+            | FactorArgument::Tuple { .. }
+            | FactorArgument::TupleProj { .. } => None,
+        })
+        .collect();
+    (0..input.arity().1).all(|idx| kept.contains(&idx))
+}
+
+/// Returns the input `step` could look up in its other input: the one
+/// that is not settled, when `step` is a join and the other one is.
+#[must_use]
+fn lookup_input(step: &Transformation, settled: &HashSet<u64>) -> Option<u64> {
+    let (left, Some(right)) = step.inputs() else {
+        return None;
+    };
+    if !step.operation().is_join() {
+        return None;
+    }
+    let (left, right) = (left.fingerprint(), right.fingerprint());
+    match (settled.contains(&left), settled.contains(&right)) {
+        (false, true) => Some(left),
+        (true, false) => Some(right),
+        (false, false) | (true, true) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use flowlog_common::compute_fp;
     use flowlog_parser::DataType;
     use flowlog_planner::planner::ProgramPlanner;
     use proc_macro2::Span;
+    use rstest::rstest;
 
     use super::*;
     use crate::test_harness::codegen;
@@ -685,5 +807,140 @@ mod tests {
         };
         let generated = generated.to_string();
         assert!(generated.contains(&expected.to_string()), "{generated}");
+    }
+
+    /// Declares the static graph `Arc` and set `Block`, the mutable graph
+    /// `Edge`, and the relations the cases' rules derive.
+    const GRAPHS: &str = ".decl Arc(x: int32, y: int32)\n.input Arc\n\
+                          .decl Block(x: int32)\n.input Block\n\
+                          .decl Edge(x: int32, y: int32) mutable\n\
+                          .input Edge(IO=\"command\")\n\
+                          .decl Tc(x: int32, y: int32)\n.output Tc\n\
+                          .decl Reach(x: int32)\n.output Reach\n";
+
+    /// Returns the nodes of the plan of `rules` over [`GRAPHS`], each as
+    /// its name and its count of operators.
+    fn plan_nodes(rules: &str) -> Vec<(String, usize)> {
+        let mut codegen = codegen(&format!("{GRAPHS}{rules}"));
+        let mut plan_graph = Some(PlanGraph::new(/* incremental */ false));
+        let planner =
+            ProgramPlanner::from_program(&codegen.program, &mut plan_graph).expect("plans");
+        codegen
+            .generate(&planner, &mut plan_graph)
+            .expect("generates");
+        plan_graph
+            .expect("recorded")
+            .nodes()
+            .iter()
+            .map(|node| (node.name.clone(), node.operators.len()))
+            .collect()
+    }
+
+    /// A join of a variable's keying with a static relation looks the keyed
+    /// rows up in the relation's arrangement, unless the keying drops a
+    /// column or another step reads it; a join with a variable or a mutable
+    /// relation stays a join, and so does one reading another join.
+    // Cases: rules, lookups among the plan's nodes.
+    #[rstest]
+    #[case::keyed_by_value("Tc(x, y) :- Arc(x, y).\nTc(x, y) :- Tc(x, z), Arc(z, y).", 1)]
+    #[case::keyed_alone("Reach(y) :- Arc(y, _).\nReach(y) :- Reach(x), Arc(x, y).", 1)]
+    #[case::filtered("Tc(x, y) :- Arc(x, y).\nTc(x, y) :- Tc(x, z), Arc(z, y), x != y.", 1)]
+    #[case::then_joined_again(
+        "Tc(x, y) :- Arc(x, y).\nTc(x, y) :- Arc(a, x), Tc(a, b), Arc(b, y).",
+        1
+    )]
+    #[case::with_a_variable("Tc(x, y) :- Arc(x, y).\nTc(x, y) :- Tc(x, z), Tc(z, y).", 0)]
+    #[case::with_a_mutable_relation(
+        "Reach(y) :- Edge(y, _).\nReach(y) :- Reach(x), Edge(x, y).",
+        0
+    )]
+    #[case::also_antijoined(
+        "Reach(y) :- Arc(y, _).\nReach(y) :- Reach(x), Arc(x, y).\n\
+         Reach(x) :- Reach(x), !Block(x).",
+        0
+    )]
+    #[case::dropping_a_column("Tc(x, y) :- Arc(x, y).\nTc(y, w) :- Tc(_, y), Arc(y, w).", 0)]
+    fn a_variable_keyed_for_a_static_relation_is_looked_up(
+        #[case] rules: &str,
+        #[case] expected: usize,
+    ) {
+        let nodes = plan_nodes(&format!("{rules}\n"));
+        let lookups = nodes
+            .iter()
+            .filter(|(name, _)| name.starts_with("Lookup"))
+            .count();
+
+        assert_eq!(lookups, expected, "{nodes:#?}");
+    }
+
+    /// The keying a lookup reads is a map alone: nothing arranges it.
+    #[test]
+    fn a_looked_up_keying_is_not_arranged() {
+        let nodes = plan_nodes("Tc(x, y) :- Arc(x, y).\nTc(x, y) :- Tc(x, z), Arc(z, y).\n");
+        let keying = |(name, _): &&(String, usize)| name.ends_with("<- Tc");
+
+        assert_eq!(
+            nodes.iter().filter(keying).collect::<Vec<_>>(),
+            [&("Map: K:(V1), V:(V0) <- Tc".to_string(), 1)],
+            "{nodes:#?}"
+        );
+    }
+
+    /// A keying that two joins with static relations read streams to both:
+    /// one map, looked up twice, and nothing arranges it.
+    #[test]
+    fn a_keying_two_lookups_read_streams_to_both() {
+        let nodes = plan_nodes(
+            "Reach(y) :- Arc(y, _).\nReach(y) :- Reach(x), Arc(x, y).\n\
+             Reach(y) :- Reach(x), Arc(y, x).\n",
+        );
+        let keyings: Vec<_> = nodes
+            .iter()
+            .filter(|(name, _)| name.ends_with("<- Reach"))
+            .collect();
+        let lookups = nodes
+            .iter()
+            .filter(|(name, _)| name.starts_with("Lookup"))
+            .count();
+
+        assert_eq!(
+            (keyings, lookups),
+            (vec![&("Map: K:(V0) <- Reach".to_string(), 1)], 2),
+            "{nodes:#?}"
+        );
+    }
+
+    /// A lookup emits a key's pairs in the order of the join it replaces,
+    /// the join's left input outer, whichever side the variable is on.
+    // Cases: rules, lookups given rows outer, lookups given values outer.
+    #[rstest]
+    #[case::variable_on_the_left("Tc(x, y) :- Arc(x, y).\nTc(x, y) :- Tc(x, z), Arc(z, y).", 1, 0)]
+    #[case::variable_on_the_right(
+        "Tc(x, y) :- Arc(x, y).\nTc(x, y) :- Arc(a, x), Tc(a, b), Arc(b, y).",
+        0,
+        1
+    )]
+    fn a_lookup_keeps_the_order_of_the_join_it_replaces(
+        #[case] rules: &str,
+        #[case] rows_outer: usize,
+        #[case] values_outer: usize,
+    ) {
+        let mut codegen = codegen(&format!("{GRAPHS}{rules}\n"));
+        let planner = ProgramPlanner::from_program(&codegen.program, &mut None).expect("plans");
+        let dataflow = codegen
+            .generate(&planner, &mut None)
+            .expect("generates")
+            .dataflow
+            .to_string();
+        let given = |outer: &str| {
+            let path = format!(":: flowlog_runtime :: operators :: Outer :: {outer}");
+            dataflow.matches(&path).count()
+        };
+
+        assert_eq!(
+            (given("Rows"), given("Values")),
+            (rows_outer, values_outer),
+            "{dataflow}"
+        );
     }
 }
