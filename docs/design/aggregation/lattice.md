@@ -48,6 +48,35 @@ takes the same place, `d: MyLattice<int32>`. A relation has at most one
 lattice column, of a numeric or string type. Strings merge in the order
 `<` compares them: by their text, even under `--str-intern`.
 
+## Reading a value inside its loop
+
+Inside the loop that derives it, a lattice value may still improve, and a
+static loop retracts nothing: a rule there can read a value a later round
+beats (#600). So in a recursive stratum, the value of a lattice column the
+stratum derives may only go into a lattice column of the rule's head, be
+compared, or be ignored with `_`. The stratifier rejects every other use
+(`LatticeValueUseInRecursion`). Another column of the head would keep
+every value the lattice passed through as a row. Another atom of the body,
+even in a lattice column of its own, would match rows on a value a later
+round beats. An aggregate that mentions the value would carry it on in
+its answer. A variable assigned from the value stands for its expression
+and goes only where the value may: `t = d + 1` may fill the head's lattice
+column, and may not feed a negated atom.
+
+```text
+Dist(y, d + w) :- Seen(x, d), Edge(x, y, w).
+Seen(n, d) :- Dist(n, d).    // rejected: `Seen` is in `Dist`'s loop
+```
+
+A rule of a later stratum reads the final value and may use it anywhere.
+Flix draws the same line for the head and for the plain columns of a body
+atom: a lattice variable takes no relational position unless `fix` puts
+the read after the fixpoint. It admits the variable in the lattice
+position of another body atom and does not follow it through a `let`;
+FlowLog rejects both, as a shared variable here is an equality join. What
+a rule computes from the value in its head, or tests of it, must keep the
+lattice's order; that is not checked.
+
 ## Planner: `Lattice`
 
 Nothing of a rule: a rule deriving a lattice relation plans as any other,

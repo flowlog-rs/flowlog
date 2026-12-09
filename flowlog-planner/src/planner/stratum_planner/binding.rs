@@ -25,9 +25,10 @@ use crate::stratifier::aggregate_mutability;
 /// index, a recursion feeds back and its loop reads, and a static loop's
 /// exit merges. Where the relation leaves the stratum, `flow` maps it into
 /// `output`, the layout later strata, a later binding's seed, and
-/// `.output` see. `collapse` is `output` itself exactly when `flow` is the
-/// identity; otherwise a seed, an earlier binding's output, must be
-/// brought to the collapse layout before it is bound here.
+/// `.output` see. Sharing `collapse` and `output` requires an identity
+/// export. A layout rewrite can also leave an identity export between
+/// distinct collections while preserving the exported collection and its
+/// column order. A seed from an earlier binding must match the collapse layout.
 #[derive(Debug)]
 pub enum RelationBinding {
     /// Collapses equal rows.

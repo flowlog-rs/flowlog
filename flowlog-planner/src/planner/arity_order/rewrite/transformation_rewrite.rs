@@ -13,6 +13,12 @@ use crate::planner::TransformationFlow;
 
 /// A reader's new collection reference and the old slots it now contains.
 /// Reader-local argument signatures remain local when its producer is renamed.
+///
+/// The replacement must refer to a producer that emits the declared column
+/// order in the representation the reader expects. A layout with no key
+/// columns can describe either rows or an arrangement keyed by the empty
+/// tuple. A relation can keep its fingerprint across a layout change when
+/// its producer and readers agree on the new order.
 #[derive(Clone, Debug)]
 pub(in crate::planner::arity_order) struct InputRewrite {
     collection: Arc<Collection>,
@@ -63,8 +69,10 @@ pub(in crate::planner::arity_order) enum JoinOrientation {
 ///
 /// # Errors
 ///
-/// Returns an internal error for an incompatible shape, mismatched key orders,
-/// an unsupported side exchange, or an expression referring to an absent slot.
+/// Returns an internal error for an incompatible shape, a replacement input
+/// that changes mutability or disagrees with its permutation, mismatched key
+/// orders, an unsupported side exchange, or an expression referring to an
+/// absent slot.
 pub(in crate::planner::arity_order) fn rewrite(
     original: &Transformation,
     left: &InputRewrite,
@@ -144,7 +152,7 @@ pub(in crate::planner::arity_order) fn rewrite(
     Ok(original.rebuilt(new_left, new_right, output, flow))
 }
 
-/// Establishes shape and join-key invariants before expressions are indexed.
+/// Checks input compatibility and join key orders before remapping slots.
 fn validate(
     original: &Transformation,
     left: &InputRewrite,
@@ -153,14 +161,57 @@ fn validate(
     orientation: JoinOrientation,
 ) -> Result<(), PlanError> {
     let (old_left, old_right) = original.inputs();
-    if old_left.arity() != left.permutation.arity()
-        || old_right.map(|input| input.arity()) != right.map(|input| input.permutation.arity())
+    let expected_inputs = (old_left.arity(), old_right.map(|input| input.arity()));
+    let supplied_inputs = (
+        left.permutation.arity(),
+        right.map(|input| input.permutation.arity()),
+    );
+    let flow_arity = (original.flow().key().len(), original.flow().value().len());
+    if expected_inputs != supplied_inputs
         || original.output().arity() != output.arity()
-        || original.output().arity() != (original.flow().key().len(), original.flow().value().len())
+        || original.output().arity() != flow_arity
     {
         return Err(PlanError::internal(format!(
-            "layout rewrite changes the input or output arity of {original}",
+            "layout rewrite of {original} expects input arities {expected_inputs:?} and output \
+             arity {:?} (flow {flow_arity:?}), but got input permutations {supplied_inputs:?} \
+             and output permutation {:?}",
+            original.output().arity(),
+            output.arity(),
         )));
+    }
+    let inputs = std::iter::once((old_left, left)).chain(old_right.zip(right));
+    for (original_input, rewritten_input) in inputs {
+        let expected = original_input.permuted(
+            rewritten_input.permutation.key(),
+            rewritten_input.permutation.value(),
+        )?;
+        if rewritten_input.collection.canonical() != expected.canonical() {
+            return Err(PlanError::internal(format!(
+                "layout rewrite input {} has canonical form {}, but its declared permutation \
+                 requires {}",
+                rewritten_input.collection,
+                rewritten_input.collection.canonical(),
+                expected.canonical(),
+            )));
+        }
+        if rewritten_input.collection.kv_layout() != expected.kv_layout() {
+            return Err(PlanError::internal(format!(
+                "layout rewrite input {} has physical layout {}, but its declared permutation \
+                 requires {}",
+                rewritten_input.collection,
+                rewritten_input.collection.kv_layout(),
+                expected.kv_layout(),
+            )));
+        }
+        let actual_mutability = rewritten_input.collection.mutability();
+        let expected_mutability = original_input.mutability();
+        if actual_mutability != expected_mutability {
+            return Err(PlanError::internal(format!(
+                "layout rewrite input {} has mutability {actual_mutability}, expected \
+                 {expected_mutability}",
+                rewritten_input.collection,
+            )));
+        }
     }
     let is_join = match original.operation() {
         Operation::JoinToRow | Operation::JoinToKv => true,
@@ -296,6 +347,88 @@ mod tests {
             rewritten.output().fingerprint(),
             original.output().fingerprint()
         );
+    }
+
+    #[test]
+    fn rejects_matching_canonical_form_with_unpermuted_physical_columns() {
+        let columns = [column(0, 0), column(0, 1), column(0, 2)];
+        let input_layout = KeyValueLayout::new(Vec::new(), columns.to_vec());
+        let info = TransformationInfo::kv_to_kv(
+            compute_fp("R"),
+            "R".to_string(),
+            "projected R".to_string(),
+            /* is_row_input */ true,
+            input_layout.clone(),
+            KeyValueLayout::new(Vec::new(), vec![columns[0].clone()]),
+            KvPredicates::default(),
+        );
+        let original =
+            Transformation::from_info(&info, &mut HashMap::new(), &|_| Some(Mutability::Static))
+                .unwrap();
+        let old_input = original.unary_input();
+        let permutation = LayoutPermutation::try_new(vec![], vec![2, 0, 1]).unwrap();
+        let expected = old_input
+            .permuted(permutation.key(), permutation.value())
+            .unwrap();
+        let replacement = Collection::new(
+            old_input.fingerprint(),
+            "replacement R".to_string(),
+            input_layout,
+            expected.canonical().clone(),
+            Mutability::Static,
+        );
+        let input = InputRewrite::try_new(Arc::new(replacement), permutation).unwrap();
+
+        let error = rewrite(
+            &original,
+            &input,
+            None,
+            &LayoutPermutation::identity((0, 1)),
+            JoinOrientation::Original,
+        )
+        .unwrap_err();
+        assert!(matches!(error, PlanError::Internal(_)));
+        assert!(error.to_string().contains("has physical layout"));
+    }
+
+    #[test]
+    fn rejects_replacement_with_different_mutability() {
+        let layout = KeyValueLayout::new(Vec::new(), vec![column(0, 0)]);
+        let info = TransformationInfo::kv_to_kv(
+            compute_fp("R"),
+            "R".to_string(),
+            "R copy".to_string(),
+            /* is_row_input */ true,
+            layout.clone(),
+            layout,
+            KvPredicates::default(),
+        );
+        let original =
+            Transformation::from_info(&info, &mut HashMap::new(), &|_| Some(Mutability::Static))
+                .unwrap();
+        let old_input = original.unary_input();
+        let replacement = Collection::new(
+            old_input.fingerprint(),
+            "R".to_string(),
+            old_input.kv_layout().clone(),
+            old_input.canonical().clone(),
+            Mutability::Mutable,
+        );
+        let input =
+            InputRewrite::try_new(Arc::new(replacement), LayoutPermutation::identity((0, 1)))
+                .unwrap();
+
+        let error = rewrite(
+            &original,
+            &input,
+            None,
+            &LayoutPermutation::identity((0, 1)),
+            JoinOrientation::Original,
+        )
+        .unwrap_err();
+        assert!(matches!(error, PlanError::Internal(_)));
+        let message = error.to_string();
+        assert!(message.contains("has mutability mutable, expected static"));
     }
 
     #[test]

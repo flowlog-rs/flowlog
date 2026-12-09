@@ -16,6 +16,7 @@ use crate::decode_string;
 use crate::error::ParseError;
 use crate::error::grammar_bug;
 use crate::types::DataType;
+use crate::types::TypeRegistry;
 
 /// A literal constant: its source spelling and its type.
 ///
@@ -28,9 +29,14 @@ use crate::types::DataType;
 ///   width, validating that the spelling fits it. `String` and `Bool`
 ///   constants are born concrete and pass through unchanged.
 ///
+/// A variant constant `$Pos()` is born a [`DataType::VariantLit`], which
+/// assembly replaces with the variant's algebraic data type before the
+/// typechecker runs.
+///
 /// A `String` constant stores its decoded (unquoted, unescaped)
-/// content and an integer its decimal spelling (a `0x` literal is
-/// converted); every other type stores the literal as written.
+/// content, an integer its decimal spelling (a `0x` literal is
+/// converted), and a variant constant its variant's name; every other type
+/// stores the literal as written.
 /// Downstream of the typechecker, every constant is concrete and a
 /// number carries the canonical spelling of its value, so two constants
 /// of one value are equal.
@@ -125,6 +131,28 @@ impl Constant {
         }
         Ok(())
     }
+
+    /// Gives a variant constant the algebraic data type `registry` holds
+    /// its variant under. No-op on every other constant.
+    ///
+    /// Errors with [`ParseError::UnknownVariant`] at `span` if no type
+    /// declares the variant.
+    pub(crate) fn resolve_variant(
+        &mut self,
+        registry: &TypeRegistry,
+        span: Span,
+    ) -> Result<(), ParseError> {
+        if self.ty != DataType::VariantLit {
+            return Ok(());
+        }
+        self.ty = registry
+            .variant_type(&self.text)
+            .ok_or_else(|| ParseError::UnknownVariant {
+                span,
+                variant: self.text.clone(),
+            })?;
+        Ok(())
+    }
 }
 
 /// Returns the canonical spelling of `text` parsed as a `target` value
@@ -149,19 +177,36 @@ fn canonical_spelling(text: &str, target: &DataType) -> Option<String> {
         DataType::Float64 => parsed::<f64>(text),
         DataType::IntLit
         | DataType::FloatLit
+        | DataType::VariantLit
         | DataType::String
         | DataType::Bool
-        | DataType::FixedTuple(_) => None,
+        | DataType::FixedTuple(_)
+        | DataType::Adt(_) => None,
     }
 }
 
 impl fmt::Display for Constant {
     /// Prints the constant in Datalog syntax: the spelling as written,
-    /// with strings re-quoted (escapes are not re-encoded).
+    /// with strings re-quoted (escapes are not re-encoded) and a variant
+    /// as `$Variant()`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.ty {
             DataType::String => write!(f, "\"{}\"", self.text),
-            _ => write!(f, "{}", self.text),
+            DataType::VariantLit | DataType::Adt(_) => write!(f, "${}()", self.text),
+            DataType::IntLit
+            | DataType::FloatLit
+            | DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Bool
+            | DataType::FixedTuple(_) => write!(f, "{}", self.text),
         }
     }
 }
@@ -192,7 +237,8 @@ fn decimal_spelling(text: &str, span: Span) -> Result<String, ParseError> {
 impl Lexeme for Constant {
     /// Lowers a `constant` node into its pre-typecheck form: numbers keep
     /// their spelling under a polymorphic family type, hexadecimal
-    /// integers becoming decimal; strings decode their escapes.
+    /// integers becoming decimal; strings decode their escapes; a variant
+    /// keeps its name, its type not yet looked up.
     fn from_parsed_rule(node: Node) -> Result<Self, ParseError> {
         let inner = node.children().next_any("constant value")?;
         Ok(match inner.rule() {
@@ -204,6 +250,10 @@ impl Lexeme for Constant {
             Rule::string => {
                 let text = decode_string(inner.text(), inner.span())?;
                 Self::new(DataType::String, text)
+            }
+            Rule::variant_constant => {
+                let variant = inner.children().next_any("variant name")?;
+                Self::new(DataType::VariantLit, variant.text())
             }
             Rule::boolean => match inner.text() {
                 s @ ("True" | "False") => Self::new(DataType::Bool, s),
@@ -339,8 +389,17 @@ mod tests {
     #[case(Constant::new(DataType::Bool, "False"), "False")]
     // Escapes are not re-encoded: a quote in the decoded content prints raw.
     #[case(Constant::new(DataType::String, "a\"b"), "\"a\"b\"")]
+    #[case(Constant::new(DataType::VariantLit, "Pos"), "$Pos()")]
     fn display_uses_datalog_syntax(#[case] c: Constant, #[case] expected: &str) {
         assert_eq!(c.to_string(), expected);
+    }
+
+    #[rstest]
+    #[case::tight("$Pos()")]
+    #[case::spaced("$ Pos ( )")]
+    fn variant_constant_lowers_to_its_name_unresolved(#[case] src: &str) {
+        let c: Constant = parse_node(Rule::constant, src);
+        assert_eq!(c, Constant::new(DataType::VariantLit, "Pos"));
     }
 
     /// Lowering a `constant` node decodes string escapes. The decode

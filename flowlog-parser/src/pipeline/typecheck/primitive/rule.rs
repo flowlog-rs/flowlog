@@ -25,15 +25,15 @@ use crate::pipeline::typecheck::primitive::atom::bind_atom;
 use crate::pipeline::typecheck::primitive::atom::bind_negated_atom;
 use crate::pipeline::typecheck::primitive::atom::check_atom;
 use crate::pipeline::typecheck::primitive::atom::pin_atom;
-use crate::pipeline::typecheck::primitive::compare::check_and_pin_compare;
+use crate::pipeline::typecheck::primitive::compare::check_and_pin_comparison;
 use crate::pipeline::typecheck::primitive::expr::infer_expr;
 use crate::pipeline::typecheck::primitive::expr::infer_factor;
 use crate::pipeline::typecheck::primitive::expr::pin_expr;
 
-/// Check + pin every rule (plain and loop-internal) against the primitive type
-/// environment. Per rule: bind variables from positive atoms, then those
-/// assignments define, first (so out-of-order body predicates resolve), then
-/// check and pin each predicate, then the head.
+/// Checks and pins every rule (plain and loop-internal) against the
+/// primitive type environment. Per rule: binds variables from positive
+/// atoms, then those assignments define, first (so out-of-order body
+/// predicates resolve), then checks and pins each predicate, then the head.
 pub(super) fn check_and_pin_rules(
     program: &mut Program,
     env: &PrimitiveEnv,
@@ -105,7 +105,9 @@ fn check_and_pin_predicates(
                 check_atom(atom, &env.decls, bindings)?;
                 pin_atom(atom, &env.decls)?;
             }
-            Predicate::Compare(cmp) => check_and_pin_compare(cmp, bindings, &env.udfs)?,
+            Predicate::Compare(comparison) => {
+                check_and_pin_comparison(comparison, bindings, &env.udfs)?
+            }
             Predicate::Aggregate(aggregate) => {
                 // `bind_aggregate_vars` pinned the variable, and an unbound
                 // target left it unpinned for validation to report.
@@ -253,6 +255,7 @@ fn pin_nested_literals(
 
 /// The type of an aggregate of literal `kind` that no use asks a width of:
 /// a `mean` is `float64`, every other operator the kind's default.
+#[must_use]
 fn default_aggregate_type(op: AggregationOperator, kind: &DataType) -> DataType {
     match op {
         AggregationOperator::Mean => DataType::Float64,
@@ -284,14 +287,15 @@ fn first_concrete_use(
     if let Some(head) = head
         && let Some(col_types) = env.decls.get(head.name())
     {
-        for (arg, col_type) in head.head_arguments().iter().zip(col_types) {
+        let typed_args = head.head_arguments().iter().zip(col_types);
+        for (arg, col_type) in typed_args {
             let asked = match arg {
-                HeadArg::Var(v) if v == var => col_type.clone(),
-                HeadArg::Arith(a) if reads(a.vars()) => {
-                    match first_operand_use(a, var, &env.udfs, bindings)? {
+                HeadArg::Var(head_var) if head_var == var => col_type.clone(),
+                HeadArg::Arith(expr) if reads(expr.vars()) => {
+                    match first_operand_use(expr, var, &env.udfs, bindings)? {
                         Some(asked) => asked,
-                        None if expr_takes_type_of(a, var) => {
-                            match infer_expr(a, bindings, &env.udfs)? {
+                        None if expr_takes_type_of(expr, var) => {
+                            match infer_expr(expr, bindings, &env.udfs)? {
                                 Some(found) if !found.is_literal() => found,
                                 Some(_) | None => col_type.clone(),
                             }
@@ -308,27 +312,28 @@ fn first_concrete_use(
     }
     for predicate in body {
         let asked = match predicate {
-            Predicate::Compare(cmp) => {
-                if !(reads(cmp.left().vars()) || reads(cmp.right().vars())) {
+            Predicate::Compare(comparison) => {
+                if !(reads(comparison.left().vars()) || reads(comparison.right().vars())) {
                     continue;
                 }
-                let operand_use = match first_operand_use(cmp.left(), var, &env.udfs, bindings)? {
-                    None => first_operand_use(cmp.right(), var, &env.udfs, bindings)?,
-                    found => found,
-                };
+                let operand_use =
+                    match first_operand_use(comparison.left(), var, &env.udfs, bindings)? {
+                        None => first_operand_use(comparison.right(), var, &env.udfs, bindings)?,
+                        found => found,
+                    };
                 if operand_use.is_some() {
                     operand_use
-                } else if cmp.operator().is_string_constraint()
-                    || !(expr_takes_type_of(cmp.left(), var)
-                        || expr_takes_type_of(cmp.right(), var))
+                } else if comparison.operator().is_string_constraint()
+                    || !(expr_takes_type_of(comparison.left(), var)
+                        || expr_takes_type_of(comparison.right(), var))
                 {
                     continue;
                 } else {
-                    let left = infer_expr(cmp.left(), bindings, &env.udfs)?;
-                    let right = infer_expr(cmp.right(), bindings, &env.udfs)?;
+                    let left = infer_expr(comparison.left(), bindings, &env.udfs)?;
+                    let right = infer_expr(comparison.right(), bindings, &env.udfs)?;
                     match (left, right) {
-                        (Some(l), Some(r)) => l.merge(&r),
-                        (Some(k), None) | (None, Some(k)) => Some(k),
+                        (Some(left), Some(right)) => left.merge(&right),
+                        (Some(kind), None) | (None, Some(kind)) => Some(kind),
                         (None, None) => None,
                     }
                 }
@@ -404,8 +409,8 @@ fn factor_operand_use(
             });
         }
         Factor::Cast(cast) => return factor_operand_use(cast.inner(), var, udfs, bindings),
-        Factor::Group(a) | Factor::TupleProj { tuple: a, .. } => {
-            (std::slice::from_ref(a.as_ref()), Vec::new())
+        Factor::Group(expr) | Factor::TupleProj { tuple: expr, .. } => {
+            (std::slice::from_ref(expr.as_ref()), Vec::new())
         }
         Factor::FnCall(call) => {
             // An undeclared function is reported where the call is checked.
@@ -432,7 +437,8 @@ fn factor_operand_use(
             (&[], Vec::new())
         }
     };
-    for (index, expr) in nested.iter().enumerate() {
+    let operands = nested.iter().enumerate();
+    for (index, expr) in operands {
         if let Some(Some(param)) = params.get(index)
             && expr_takes_type_of(expr, var)
         {
@@ -451,6 +457,7 @@ fn factor_operand_use(
 /// Returns `true` if `expr` has the type of `var` because `var` is one of its
 /// terms ([`takes_type_of`]), so the type a use asks of `expr` it asks of
 /// `var`.
+#[must_use]
 fn expr_takes_type_of(expr: &Arithmetic, var: &Variable) -> bool {
     expr.factors().any(|factor| takes_type_of(factor, var))
 }
@@ -458,10 +465,11 @@ fn expr_takes_type_of(expr: &Arithmetic, var: &Variable) -> bool {
 /// Returns `true` if `factor` has the type of `var` because `var` is one of
 /// its terms, inside parentheses or not: arithmetic gives all its terms one
 /// type, while a call, cast, or tuple has a type of its own.
+#[must_use]
 fn takes_type_of(factor: &Factor, var: &Variable) -> bool {
     match factor {
-        Factor::Var(v) => v == var,
-        Factor::Group(a) => a.factors().any(|f| takes_type_of(f, var)),
+        Factor::Var(other) => other == var,
+        Factor::Group(expr) => expr.factors().any(|inner| takes_type_of(inner, var)),
         Factor::Const(_)
         | Factor::FnCall(_)
         | Factor::Builtin(_)
@@ -473,7 +481,7 @@ fn takes_type_of(factor: &Factor, var: &Variable) -> bool {
     }
 }
 
-/// Check the head's arity against its `.decl`, then each column against its
+/// Checks the head's arity against its `.decl`, then each column against its
 /// declared type: a bound variable's type, an arithmetic expression (pinning
 /// its literals), or a tuple construct field-wise.
 fn check_and_pin_head(
@@ -502,15 +510,15 @@ fn check_and_pin_head(
         });
     }
 
-    for (col, (arg, expected)) in head
+    let typed_args = head
         .head_arguments_mut()
         .iter_mut()
         .zip(col_types.iter().cloned())
-        .enumerate()
-    {
+        .enumerate();
+    for (col, (arg, expected)) in typed_args {
         match arg {
-            HeadArg::Var(v) => {
-                if let Some((found, _)) = bindings.get(v)
+            HeadArg::Var(var) => {
+                if let Some((found, _)) = bindings.get(var)
                     && found != &expected
                 {
                     return Err(ParseError::HeadColumnType {
@@ -522,42 +530,42 @@ fn check_and_pin_head(
                     });
                 }
             }
-            HeadArg::Arith(a) => {
+            HeadArg::Arith(expr) => {
                 // A bare tuple construct against a tuple column is checked
                 // field-wise (so a polymorphic literal fits any same-family
                 // field width, exactly as it would in a scalar column) and
                 // pinned per field, avoiding the eager width-collapse that
                 // `infer_factor`'s Tuple arm does for the general case.
-                if a.rest().is_empty()
-                    && matches!(a.init(), Factor::Tuple(_))
+                if expr.rest().is_empty()
+                    && matches!(expr.init(), Factor::Tuple(_))
                     && let DataType::FixedTuple(field_types) = &expected
                 {
                     let field_types = field_types.clone();
-                    let span = a.span();
-                    if let Factor::Tuple(fields) = a.init_mut() {
+                    let span = expr.span();
+                    if let Factor::Tuple(fields) = expr.init_mut() {
                         check_and_pin_tuple(fields, span, &field_types, &env.udfs, bindings)?;
                     }
                     continue;
                 }
-                if let Some(kind) = infer_expr(a, bindings, &env.udfs)?
+                if let Some(kind) = infer_expr(expr, bindings, &env.udfs)?
                     && !kind.fits(&expected)
                 {
                     return Err(head_or_literal_mismatch(
-                        a,
+                        expr,
                         &rel_display,
                         col,
                         expected,
                         kind,
                     ));
                 }
-                pin_expr(a, &expected, bindings, &env.udfs)?;
+                pin_expr(expr, &expected, bindings, &env.udfs)?;
             }
         }
     }
     Ok(())
 }
 
-/// Field-wise check + pin of a tuple construct `(e0, ...)`, the fields of
+/// Checks and pins, field-wise, a tuple construct `(e0, ...)`, the fields of
 /// the literal at `span`, against a declared tuple column type. Each field
 /// is checked like a scalar column (a polymorphic literal fits any
 /// same-family width) and then pinned to its field type, avoiding the eager
@@ -580,57 +588,59 @@ fn check_and_pin_tuple(
             ),
         });
     }
-    for (a, fty) in fields.iter_mut().zip(expected_fields.iter()) {
-        let field_span = a.span();
+    let typed_fields = fields.iter_mut().zip(expected_fields.iter());
+    for (field, field_type) in typed_fields {
+        let field_span = field.span();
         // Nested tuple literal: recurse so its fields get the same
         // literal-width leniency.
-        if a.rest().is_empty()
-            && let Factor::Tuple(inner) = a.init_mut()
+        if field.rest().is_empty()
+            && let Factor::Tuple(inner) = field.init_mut()
         {
-            let DataType::FixedTuple(sub) = fty else {
+            let DataType::FixedTuple(sub) = field_type else {
                 return Err(ParseError::TupleConstruct {
                     span,
-                    detail: format!("a tuple literal does not fit field type `{fty}`"),
+                    detail: format!("a tuple literal does not fit field type `{field_type}`"),
                 });
             };
             check_and_pin_tuple(inner, field_span, sub, udfs, bindings)?;
             continue;
         }
-        if let Some(kind) = infer_expr(a, bindings, udfs)?
-            && !kind.fits(fty)
+        if let Some(kind) = infer_expr(field, bindings, udfs)?
+            && !kind.fits(field_type)
         {
             return Err(ParseError::TupleConstruct {
-                span: a.span(),
+                span: field.span(),
                 detail: format!(
-                    "field value of type `{}` does not fit field type `{fty}`",
+                    "field value of type `{}` does not fit field type `{field_type}`",
                     kind.defaulted()
                 ),
             });
         }
-        pin_expr(a, fty, bindings, udfs)?;
+        pin_expr(field, field_type, bindings, udfs)?;
     }
     Ok(())
 }
 
 /// A bare literal yields `LiteralColumnMismatch` (cites the source text);
 /// anything else yields `HeadColumnType` (cites the inferred type).
+#[must_use]
 fn head_or_literal_mismatch(
-    a: &Arithmetic,
+    expr: &Arithmetic,
     rel: &str,
     col: usize,
     expected: DataType,
     kind: DataType,
 ) -> ParseError {
     // A bare literal is a single constant factor with no operators.
-    if let (true, Factor::Const(c)) = (a.is_const(), a.init()) {
+    if let (true, Factor::Const(constant)) = (expr.is_const(), expr.init()) {
         return ParseError::LiteralColumnMismatch {
-            span: a.span(),
-            literal: c.to_string(),
+            span: expr.span(),
+            literal: constant.to_string(),
             expected,
         };
     }
     ParseError::HeadColumnType {
-        span: a.span(),
+        span: expr.span(),
         rel: rel.to_string(),
         col,
         expected,

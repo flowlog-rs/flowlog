@@ -44,6 +44,7 @@ use ordered_float::OrderedFloat;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::adt::Adt;
 use crate::intern::Symbol;
 use crate::intern::resolve;
 use crate::row::for_each_row;
@@ -515,6 +516,13 @@ ord_value!(
     String,
     (),
 );
+
+impl<A: Adt + ExchangeData> ValueOrd for A {
+    #[inline]
+    fn value_cmp(&self, other: &Self) -> Ordering {
+        self.cmp(other)
+    }
+}
 
 impl ValueOrd for Symbol {
     #[inline]

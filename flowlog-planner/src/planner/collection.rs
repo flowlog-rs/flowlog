@@ -128,13 +128,15 @@ impl Collection {
     /// collection, which holds that relation's columns: at a column's
     /// declared position, its key or value slot as `KV((is_key, index))`.
     ///
-    /// # Errors
-    ///
     /// Returns `None` if a held position is not a plain column
     /// of the relation, or the collection does not hold each declared
     /// column exactly once.
     #[must_use]
     pub fn relation_layout(&self, arity: usize) -> Option<Vec<TransformationArgument>> {
+        let (key_count, value_count) = self.arity();
+        if arity != key_count + value_count {
+            return None;
+        }
         let mut slots: Vec<Option<TransformationArgument>> = vec![None; arity];
         let key = self.kv_layout.key().iter().enumerate();
         let value = self.kv_layout.value().iter().enumerate();
@@ -303,6 +305,12 @@ mod tests {
         #[case] expected: Vec<TransformationArgument>,
     ) {
         assert_eq!(held(key, value).relation_layout(3).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_relation_layout_rejects_an_arity_too_large_to_allocate() {
+        let collection = held(vec![column(0)], vec![column(1), column(2)]);
+        assert_eq!(collection.relation_layout(usize::MAX), None);
     }
 
     // Cases: held value that is not each of three columns once.
