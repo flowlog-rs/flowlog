@@ -48,6 +48,11 @@ impl InputRewrite {
     pub(in crate::planner::arity_order) fn collection(&self) -> &Arc<Collection> {
         &self.collection
     }
+
+    #[must_use]
+    pub(super) fn permutation(&self) -> &LayoutPermutation {
+        &self.permutation
+    }
 }
 
 /// Ordinary joins can exchange sides; antijoins and aggregates cannot.

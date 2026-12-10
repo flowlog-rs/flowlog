@@ -515,10 +515,36 @@ impl StratumPlanner {
         self.mutabilities.get(&relation_fp).copied()
     }
 
-    /// Test-only: per-rule transformations before cross-rule dedup.
-    #[cfg(test)]
-    pub(crate) fn rule_planners(&self) -> &[RulePlanner] {
+    /// Per-rule transformations before cross-rule sharing and layout changes.
+    #[must_use]
+    pub(super) fn rule_planners(&self) -> &[RulePlanner] {
         &self.rule_planners
+    }
+
+    pub(super) fn non_recursive_static_transformations_mut(&mut self) -> &mut Vec<Transformation> {
+        &mut self.non_recursive_static_transformations
+    }
+
+    pub(super) fn non_recursive_non_static_transformations_mut(
+        &mut self,
+    ) -> &mut Vec<Transformation> {
+        &mut self.non_recursive_non_static_transformations
+    }
+
+    pub(super) fn recursive_transformations_mut(&mut self) -> &mut Vec<Transformation> {
+        &mut self.recursive_transformations
+    }
+
+    pub(super) fn relation_bindings_mut(&mut self) -> &mut BTreeMap<u64, RelationBinding> {
+        &mut self.relation_bindings
+    }
+
+    pub(super) fn recursion_enter_collections_mut(&mut self) -> &mut Vec<Arc<Collection>> {
+        &mut self.recursion_enter_collections
+    }
+
+    pub(super) fn recursion_feedback_collections_mut(&mut self) -> &mut Vec<Arc<Collection>> {
+        &mut self.recursion_feedback_collections
     }
 }
 
@@ -633,7 +659,12 @@ impl StratumPlanner {
     /// Builds the static collections that the non-static part reads, from
     /// the classified transformations, the relation bindings and the
     /// recursion's entering collections, all built before it.
-    fn build_non_static_enter_collections(&mut self) {
+    pub(super) fn build_non_static_enter_collections(&mut self) {
+        let epoch_outputs: HashSet<u64> = self
+            .non_recursive_non_static_transformations
+            .iter()
+            .map(|step| step.output().fingerprint())
+            .collect();
         let mut read: Vec<Arc<Collection>> = Vec::new();
         for tx in &self.non_recursive_non_static_transformations {
             let (first, second) = tx.inputs();
@@ -660,7 +691,11 @@ impl StratumPlanner {
         let mut entering: Vec<Arc<Collection>> = Vec::new();
         let mut listed: HashSet<u64> = HashSet::new();
         for collection in read {
-            if collection.mutability().is_static() && listed.insert(collection.fingerprint()) {
+            let fingerprint = collection.fingerprint();
+            if collection.mutability().is_static()
+                && !epoch_outputs.contains(&fingerprint)
+                && listed.insert(fingerprint)
+            {
                 entering.push(collection);
             }
         }
@@ -1310,5 +1345,31 @@ mod tests {
                 .iter()
                 .all(|collection| collection.mutability().is_static())
         );
+    }
+
+    #[test]
+    fn epoch_enters_include_only_externally_produced_static_collections() {
+        let mut stratum = plan_first_stratum(
+            ".decl E(x:int32)\n.input E\n\
+             .decl A(x:int32)\n.output A\n\
+             A(x) :- E(x).",
+        )
+        .unwrap();
+        let producer = stratum.non_recursive_static_transformations.pop().unwrap();
+        let input = compute_fp("e");
+        let mut reader = producer.clone();
+        reader.swap_input(input, producer.output());
+
+        // Normal classification puts both static maps outside the epoch.
+        stratum.non_recursive_non_static_transformations =
+            vec![producer, reader.fingerprinted(&HashMap::new())];
+        stratum.build_non_static_enter_collections();
+
+        let entering: Vec<_> = stratum
+            .non_static_enter_collections()
+            .iter()
+            .map(|collection| collection.fingerprint())
+            .collect();
+        assert_eq!(entering, [input]);
     }
 }
