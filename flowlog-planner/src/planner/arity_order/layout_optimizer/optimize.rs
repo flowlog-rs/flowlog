@@ -101,7 +101,7 @@ pub(super) fn optimize(
         }
         let mut choice = LayoutAssignment::default();
         for &target in &targets {
-            let mut order = target.order(&choice, &sources);
+            let mut order = target.order(&choice, &sources)?;
             order.shuffle(&mut random);
             target.set_order(&mut choice, &sources, &coupled, &order)?;
         }

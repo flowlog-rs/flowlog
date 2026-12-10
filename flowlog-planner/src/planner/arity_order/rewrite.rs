@@ -759,6 +759,160 @@ mod tests {
         }
     }
 
+    const PROJECTION: &str = "\
+        .decl E(a:int32,b:int32)\n.input E\n\
+        .decl Out(a:int32,b:int32)\n.output Out\n\
+        Out(a+1,b) :- E(a,b).";
+
+    #[test]
+    fn a_reordered_collapse_rejects_an_unselected_contributor_layout() {
+        let program = flowlog_parser::test_harness::program(PROJECTION);
+        let mut plan = program_planner(PROJECTION).into_strata();
+        let relation = compute_fp("out");
+        let contributor =
+            Arc::clone(&plan[0].relation_bindings()[&relation].input_contributors()[0]);
+        let mut assignment = LayoutAssignment::default();
+        assignment.layouts.insert(
+            LayoutLocation::BindingCollapse {
+                stratum: 0,
+                relation,
+            },
+            LayoutPermutation::try_new(vec![], vec![1, 0]).unwrap(),
+        );
+
+        let error = apply(
+            &mut plan,
+            &program,
+            &mut BTreeMap::new(),
+            &assignment,
+            &mut None,
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, PlanError::Internal(_)));
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "internal compiler error at stage `planner`: binding {relation:#018x} requires \
+                 LayoutPermutation {{ key: [], value: [1, 0] }}, but contributor {contributor} \
+                 selects LayoutPermutation {{ key: [], value: [0, 1] }}"
+            )
+        );
+    }
+
+    /// Supplies maps directly to isolate emission from native plan sharing.
+    #[test]
+    fn converged_maps_emit_once_and_keep_both_original_references() {
+        let plan = program_planner(PROJECTION);
+        let original = plan.strata()[0]
+            .non_recursive_transformations()
+            .find(|step| step.operation() == Operation::RowToRow)
+            .unwrap();
+        let source = original.unary_input();
+        let input = InputRewrite::try_new(
+            Arc::clone(source),
+            LayoutPermutation::identity(source.arity()),
+        )
+        .unwrap();
+        let reverse = LayoutPermutation::try_new(vec![], vec![1, 0]).unwrap();
+        let reversed = transformation_rewrite::rewrite(
+            original,
+            &input,
+            None,
+            &reverse,
+            JoinOrientation::Original,
+        )
+        .unwrap();
+        let expected = original.output().fingerprint();
+        assert_ne!(expected, reversed.output().fingerprint());
+        let originals = [Arc::clone(original.output()), Arc::clone(reversed.output())];
+        let mut steps = vec![original.clone(), reversed];
+        let mut assignment = LayoutAssignment::default();
+        assignment.layouts.insert(
+            LayoutLocation::Transformation(StepLocation {
+                stratum: 0,
+                scope: StepScope::Static,
+                index: 1,
+            }),
+            reverse,
+        );
+        let mut producers = initial_inputs(PROJECTION).outer_producers;
+        rewrite_steps(
+            &mut steps,
+            0,
+            StepScope::Static,
+            &RewriteLayouts {
+                assignment: &assignment,
+                join_readers: &JoinReaders::new(),
+            },
+            &mut producers,
+            None,
+            &mut AdapterSources::new(),
+        )
+        .unwrap();
+
+        let [emitted] = steps.as_slice() else {
+            panic!("the scope must emit the map once");
+        };
+        assert_eq!(emitted.output().fingerprint(), expected);
+        for old in originals {
+            let reader = resolve_upstream_output(&old, producers.get(&old.fingerprint())).unwrap();
+            assert_eq!(reader.collection().fingerprint(), expected);
+        }
+    }
+
+    #[test]
+    fn equal_producers_are_emitted_in_both_recursive_scopes() {
+        let source = "\
+            .decl E(x:int32,y:int32)\n.input E\n\
+            .decl A(x:int32,y:int32)\n.decl B(x:int32,y:int32)\n.output B\n\
+            A(x,y) :- E(x,y).\nA(x,z) :- A(x,y), E(y,z).\n\
+            B(x,y) :- A(x,y).\nB(x,z) :- B(x,y), E(y,z).";
+        let program = flowlog_parser::test_harness::program(source);
+        let mut plan = program_planner(source).into_strata();
+        let keying = plan
+            .iter()
+            .flat_map(StratumPlanner::non_recursive_transformations)
+            .find(|step| {
+                step.operation() == Operation::RowToKv
+                    && step.unary_input().fingerprint() == compute_fp("e")
+            })
+            .expect("the loops join against a keying of E")
+            .clone();
+        let fingerprint = keying.output().fingerprint();
+        let scopes: Vec<_> = plan
+            .iter_mut()
+            .filter(|stratum| stratum.is_recursive())
+            .collect();
+        assert_eq!(scopes.len(), 2);
+        // Place a copy in each loop to exercise local producer emission.
+        for stratum in scopes {
+            stratum
+                .recursion_enter_collections_mut()
+                .push(Arc::clone(keying.unary_input()));
+            stratum
+                .recursive_transformations_mut()
+                .insert(0, keying.clone());
+        }
+        apply(
+            &mut plan,
+            &program,
+            &mut BTreeMap::new(),
+            &LayoutAssignment::default(),
+            &mut None,
+        )
+        .unwrap();
+
+        for stratum in plan.iter().filter(|stratum| stratum.is_recursive()) {
+            let emissions = stratum
+                .recursive_transformations()
+                .iter()
+                .filter(|step| step.output().fingerprint() == fingerprint)
+                .count();
+            assert_eq!(emissions, 1);
+        }
+    }
+
     #[test]
     fn only_a_seed_with_a_different_physical_layout_gets_an_adapter() {
         let mut plan = program_planner(TC).into_strata();

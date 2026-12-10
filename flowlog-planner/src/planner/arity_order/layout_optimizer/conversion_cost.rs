@@ -262,7 +262,8 @@ impl Row {
         let mut variables = BTreeMap::new();
         let mut aliases = BTreeMap::new();
         let expressions = form.key().iter().chain(form.value());
-        for (&field, expression) in self.fields.iter().zip(expressions) {
+        let fields_and_expressions = self.fields.iter().zip(expressions);
+        for (&field, expression) in fields_and_expressions {
             let Some(field) = field else {
                 continue;
             };
@@ -463,7 +464,7 @@ fn grouping_slots(choice: &LayoutAssignment, source: Source<'_>) -> Vec<usize> {
             RelationBinding::Lattice { merge_index, .. } => {
                 slots.retain(|slot| slot != merge_index);
             }
-            RelationBinding::Choice { domain, .. } => slots.clone_from(domain),
+            RelationBinding::Choice { domain, .. } => slots.retain(|slot| domain.contains(slot)),
         }
     }
     slots
@@ -1271,10 +1272,16 @@ mod tests {
         );
     }
 
-    /// Choice's scan metadata records its grouping key independently of its
-    /// unchanged physical row format.
-    #[test]
-    fn choice_sort_uses_domain_order_before_the_winning_value() {
+    // Cases: selected order, grouping slots, scan coordinates, score.
+    #[rstest]
+    #[case::native(&[0, 1, 2], [0, 2], [Some(0), Some(2), Some(1)], 2)]
+    #[case::reordered(&[2, 0, 1], [2, 0], [Some(1), Some(2), Some(0)], 0)]
+    fn choice_sort_keeps_selected_order_within_the_domain(
+        #[case] order: &[usize],
+        #[case] grouping: [usize; 2],
+        #[case] coordinates: [Option<usize>; 3],
+        #[case] score: u128,
+    ) {
         let plan = program_planner(
             ".decl Cand(a:int32,b:int32,c:int32)\n\
              .decl Pick(a:int32,b:int32,c:int32) choice-domain (c,a)\n\
@@ -1289,9 +1296,24 @@ mod tests {
             .find(|cost| matches!(cost.site, SortSite::BindingInput { input: 0, .. }))
             .unwrap();
         let source = cost.output;
-        let choice = LayoutAssignment::default();
-        assert_eq!(grouping_slots(&choice, source), [0, 2]);
+        let mut choice = LayoutAssignment::default();
+        let layout = LayoutPermutation::try_new(Vec::new(), order.to_vec()).unwrap();
+        let locations = [
+            cost.inputs[0].producer_layout(),
+            cost.inputs[0].layout(),
+            source.layout(),
+        ]
+        .map(Option::unwrap);
+        for location in locations {
+            choice.layouts.insert(location, layout.clone());
+        }
+        assert_eq!(grouping_slots(&choice, source), grouping);
         let row = sorted_row(&choice, source, &mut 0);
-        assert_eq!(row.fields, [Some(0), Some(2), Some(1)]);
+        assert_eq!(row.fields, coordinates);
+        let mut evaluator = CostEvaluator::new(usize::MAX);
+        assert_eq!(
+            evaluator.score(std::slice::from_ref(cost), &choice),
+            Some(score)
+        );
     }
 }
