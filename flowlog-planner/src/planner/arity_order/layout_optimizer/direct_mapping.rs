@@ -116,13 +116,16 @@ impl LayoutTarget {
                     layout.arity(),
                 )));
             }
-            updates.push((target.output, layout, arity));
+            let layout = (layout != LayoutPermutation::identity(arity)).then_some(layout);
+            if choice.layouts.get(&target.output) != layout.as_ref() {
+                updates.push((target.output, layout));
+            }
         }
-        for (output, layout, arity) in updates {
-            if layout == LayoutPermutation::identity(arity) {
-                choice.layouts.remove(&output);
-            } else {
+        for (output, layout) in updates {
+            if let Some(layout) = layout {
                 choice.layouts.insert(output, layout);
+            } else {
+                choice.layouts.remove(&output);
             }
         }
         Ok(())

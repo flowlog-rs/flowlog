@@ -1,5 +1,5 @@
-//! Local conversion costs over native plan objects. Each cost
-//! holds its direct inputs; evaluation does not traverse producer chains.
+//! Layout constraints, direct alignment search, and local conversion costs.
+//! Costs hold their direct inputs without traversing producer chains.
 
 use super::layout_plan::LayoutLocation;
 use super::layout_plan::StepLocation;
@@ -10,6 +10,7 @@ use crate::planner::Transformation;
 pub(super) mod calc_cost;
 pub(super) mod conversion_cost;
 mod direct_mapping;
+mod optimize;
 mod utils;
 
 /// An immediate producer or a consumer's required view of it. Native objects

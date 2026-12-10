@@ -1,4 +1,4 @@
-//! Binary inversion scores and bounded evaluation of local layout conversions.
+//! Binary inversion scores for local layout conversions.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -23,14 +23,13 @@ use crate::planner::StratumPlanner;
 use crate::planner::Transformation;
 use crate::planner::TransformationArgument;
 
-/// Direct native inputs, output, and scoring work for a sort site.
+/// Direct native inputs, output, and sort columns for a sort site.
 #[derive(Debug, Clone)]
 pub(super) struct CostTerm<'plan> {
     pub(super) site: SortSite,
     pub(super) inputs: Vec<Source<'plan>>,
     pub(super) output: Source<'plan>,
     pub(super) sort_columns: SortColumns,
-    pub(super) work: usize,
 }
 
 impl<'plan> CostTerm<'plan> {
@@ -41,21 +40,11 @@ impl<'plan> CostTerm<'plan> {
         output: Source<'plan>,
         sort_columns: SortColumns,
     ) -> Self {
-        let mut fields = 0_usize;
-        let sources = inputs.iter().chain(std::iter::once(&output));
-        for source in sources {
-            let (key, value) = source.arity();
-            fields = fields
-                .saturating_add(key)
-                .saturating_add(value)
-                .saturating_add(1);
-        }
         Self {
             site,
             inputs,
             output,
             sort_columns,
-            work: fields.saturating_mul(fields),
         }
     }
 }
@@ -326,60 +315,23 @@ fn prepare_transformations<'plan>(
     Ok(())
 }
 
-/// Caps the estimate at `limit + 1` so exhaustion cannot overflow a budget.
-#[must_use]
-pub(super) fn cost_work(costs: &[CostTerm<'_>], limit: usize) -> usize {
-    let mut work = 0_usize;
-    for cost in costs {
-        work = work.saturating_add(cost.work);
-        if work > limit {
-            return limit.saturating_add(1);
-        }
-    }
-    work.max(1)
-}
-
-/// Every score consumes work, including an observation or normalization.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct CostEvaluator {
-    remaining_work: usize,
     cache: HashMap<Vec<usize>, u128>,
     pub(super) evaluations: usize,
 }
 
 impl CostEvaluator {
-    #[must_use]
-    pub(super) fn new(work_budget: usize) -> Self {
-        Self {
-            remaining_work: work_budget,
-            cache: HashMap::new(),
-            evaluations: 0,
-        }
-    }
-
-    #[must_use]
-    pub(super) fn has_budget(&self) -> bool {
-        self.remaining_work > 0
-    }
-
     /// Scores the supplied conversions for the candidate layout.
     ///
-    /// Returns `None` if the budget is insufficient, a layout has the wrong
-    /// arity, a scan cannot yield a valid permutation of at most 64
-    /// coordinates, or the score overflows. A candidate that fits the budget
-    /// consumes its estimated work even if scoring fails.
+    /// Returns `None` if a layout has the wrong arity, a scan cannot yield a
+    /// valid permutation of at most 64 coordinates, or the score overflows.
     #[must_use]
     pub(super) fn score(
         &mut self,
         costs: &[CostTerm<'_>],
         choice: &LayoutAssignment,
     ) -> Option<u128> {
-        let work = cost_work(costs, self.remaining_work);
-        if work > self.remaining_work {
-            self.remaining_work = 0;
-            return None;
-        }
-        self.remaining_work -= work;
         self.evaluations += 1;
         let mut total = 0_u128;
         for cost in costs {
@@ -479,7 +431,7 @@ mod tests {
             location,
             LayoutPermutation::try_new(vec![1, 0], vec![0, 1]).unwrap(),
         );
-        let mut evaluator = CostEvaluator::new(usize::MAX);
+        let mut evaluator = CostEvaluator::default();
         assert_eq!(
             evaluator.score(std::slice::from_ref(adapter), &choice),
             Some(0)
@@ -579,7 +531,7 @@ mod tests {
             })
             .collect();
         assert_eq!(emitted_adapters.len(), emitted);
-        let mut evaluator = CostEvaluator::new(usize::MAX);
+        let mut evaluator = CostEvaluator::default();
         assert_eq!(
             evaluator.score(&emitted_adapters, &LayoutAssignment::default()),
             Some(expected)
@@ -651,7 +603,7 @@ mod tests {
         }
         apply(&mut strata, &program, &mut inputs, &choice, &mut None).unwrap();
         let costs = prepare_costs(&strata, &inputs).unwrap();
-        let mut evaluator = CostEvaluator::new(usize::MAX);
+        let mut evaluator = CostEvaluator::default();
         let emitted_scores = [((0, 4), projection_score), ((0, 3), adapter_score)];
         for (arity, expected) in emitted_scores {
             let emitted_maps: Vec<_> = costs
@@ -706,7 +658,7 @@ mod tests {
                 reverse,
             ),
         ]);
-        let mut evaluator = CostEvaluator::new(usize::MAX);
+        let mut evaluator = CostEvaluator::default();
         let costs = prepare_costs(&strata, &inputs).unwrap();
         assert_eq!(evaluator.score(&costs, &choice), Some(9));
 
@@ -728,29 +680,6 @@ mod tests {
         assert_eq!(
             evaluator.score(&costs, &LayoutAssignment::default()),
             Some(8)
-        );
-    }
-
-    // Cases: available scoring work, conversion score.
-    #[rstest]
-    #[case::zero_work(0, None)]
-    #[case::insufficient_work(1, None)]
-    #[case::sufficient_work(usize::MAX, Some(0))]
-    fn scoring_requires_enough_work_for_the_entire_conversion(
-        #[case] budget: usize,
-        #[case] expected: Option<u128>,
-    ) {
-        let plan = program_planner(
-            ".decl R(x:int32)\n.input R\n.decl Out(x:int32)\n.printsize Out\n\
-             Out(x) :- R(x).",
-        );
-        let relation = compute_fp("r");
-        let inputs = BTreeMap::from([(relation, plan.input_layout(relation).unwrap().to_vec())]);
-        let costs = prepare_costs(plan.strata(), &inputs).unwrap();
-        let mut evaluator = CostEvaluator::new(budget);
-        assert_eq!(
-            evaluator.score(&costs, &LayoutAssignment::default()),
-            expected,
         );
     }
 
@@ -851,7 +780,7 @@ mod tests {
                 SortColumns::All,
             )
         });
-        let mut evaluator = CostEvaluator::new(usize::MAX);
+        let mut evaluator = CostEvaluator::default();
         assert_eq!(evaluator.score(&adapters, &choice), Some(2));
     }
 
@@ -917,7 +846,7 @@ mod tests {
         choice
             .layouts
             .insert(p.inputs[0].layout().unwrap(), permutation);
-        let mut evaluator = CostEvaluator::new(usize::MAX);
+        let mut evaluator = CostEvaluator::default();
         assert_eq!(evaluator.score(std::slice::from_ref(p), &choice), Some(0));
         let q = bindings
             .iter()
@@ -974,7 +903,7 @@ mod tests {
             .filter(|cost| matches!(cost.site, SortSite::BindingInput { .. }))
             .cloned()
             .collect();
-        let mut evaluator = CostEvaluator::new(usize::MAX);
+        let mut evaluator = CostEvaluator::default();
         let choice = LayoutAssignment::default();
         assert_eq!(evaluator.score(&costs, &choice), Some(6));
         assert_eq!(evaluator.score(&binding_inputs, &choice), Some(0));
@@ -1031,7 +960,7 @@ mod tests {
                 0,
             ),
         ];
-        let mut evaluator = CostEvaluator::new(usize::MAX);
+        let mut evaluator = CostEvaluator::default();
         for (site, expected) in cases {
             let cost = costs.iter().find(|cost| cost.site == site).unwrap();
             assert_eq!(
@@ -1081,7 +1010,7 @@ mod tests {
                 input: 0,
             },
         ];
-        let mut evaluator = CostEvaluator::new(usize::MAX);
+        let mut evaluator = CostEvaluator::default();
         let mut selected = Vec::new();
         for site in sites {
             let cost = costs.iter().find(|cost| cost.site == site).unwrap();
@@ -1159,7 +1088,7 @@ mod tests {
             .chain(reduction)
             .cloned()
             .collect();
-        let mut evaluator = CostEvaluator::new(usize::MAX);
+        let mut evaluator = CostEvaluator::default();
         assert_eq!(
             [
                 evaluator.score(std::slice::from_ref(seed), &choice),
