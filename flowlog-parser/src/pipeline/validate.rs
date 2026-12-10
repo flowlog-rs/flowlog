@@ -13,9 +13,8 @@
 //! - no two SQLite outputs of one database are named `X` and `_X`, and
 //!   none is named `_SymbolTable`.
 //!
-//! It also warns on a `count` whose braces hold a `_` but name no variable
-//! of their own: one is always 0 or 1, as a `_` never tells two matches
-//! apart.
+//! It also warns on a `count` in whose braces only `_` varies: one is
+//! always 0 or 1, as a `_` never tells two matches apart.
 //!
 //! Covers every rule, loop-block rules included. The variable checks rely
 //! on `assemble`'s substitution pass having already eliminated `x = expr`
@@ -137,9 +136,9 @@ fn check_aggregate_vars_bound(
 
         if counts_at_most_one_match(aggregate, &outside) {
             warn!(
-                "Count is always 0 or 1 (`{aggregate}`): its braces name no variable of their \
-                 own, and `_` never tells two matches apart. Name the columns to count rows; \
-                 Souffle counts rows for a lone atom.\n  Rule: {rule}"
+                "Count is always 0 or 1 (`{aggregate}`): only `_` varies in its braces, and \
+                 `_` never tells two matches apart. Name the columns to count rows; Souffle \
+                 counts rows for a lone atom.\n  Rule: {rule}"
             );
         }
 
@@ -156,12 +155,12 @@ fn check_aggregate_vars_bound(
 }
 
 /// Returns `true` if `aggregate` is a `count` whose braces hold a `_` in an
-/// atom but name no variable of their own: every variable of their atoms
-/// is fixed per group, being in `outside`, the variables mentioned outside
-/// the aggregate, or set in the braces from fixed ones, by an assignment or
-/// by a nested aggregate. As a `_` never tells two matches apart, the count
-/// is then 0 or 1. Braces with no `_` are not reported: they test for one
-/// row, as a count in Souffle does too. Nor is another operator, whose `_`s
+/// atom and vary in nothing else: every variable of their atoms is fixed
+/// per group, being in `outside`, the variables mentioned outside the
+/// aggregate, or set in the braces from fixed ones, by an assignment or by
+/// a nested aggregate. As a `_` never tells two matches apart, the count is
+/// then 0 or 1. Braces with no `_` are not reported: they test for one row,
+/// as a count in Souffle does too. Nor is another operator, whose `_`s
 /// beside a variable of the target are the distinct-value idiom:
 /// `sum y : T(x, y, _)` adds each `y` once.
 fn counts_at_most_one_match(aggregate: &AggregateExpr, outside: &HashSet<&Variable>) -> bool {
@@ -505,8 +504,8 @@ mod tests {
         .decl T(x: int32, y: int32, z: int32)\n\
         .input T(IO=\"file\", filename=\"T.csv\", delimiter=\",\")\n";
 
-    /// A count whose braces hold a `_` but name no variable of their own is
-    /// 0 or 1, so it warns, naming the aggregate.
+    /// A count in whose braces only `_` varies is 0 or 1, so it warns,
+    /// naming the aggregate.
     // Cases: rule, aggregate.
     #[traced_test]
     #[rstest]
@@ -534,7 +533,7 @@ mod tests {
         "Deg(x, c) :- Node(x), c = count : { m = max z : Edge(x, z), Edge(m, _) }.",
         "@agg_0 = count : { @agg_1 = max z : { Edge(x, z) }, m = @agg_1, Edge(m, _) }"
     )]
-    fn a_count_whose_braces_name_no_variable_of_their_own_warns(
+    fn a_count_in_whose_braces_only_a_placeholder_varies_warns(
         #[case] rule: &str,
         #[case] expected: &str,
     ) {
@@ -544,7 +543,7 @@ mod tests {
         )));
     }
 
-    /// A count whose braces name a variable of their own counts its
+    /// A count whose braces name a variable that varies counts its
     /// distinct values, a `_` beside it included, so it does not warn.
     // Cases: rule.
     #[traced_test]
@@ -554,7 +553,7 @@ mod tests {
     #[case("Deg(x, c) :- Node(x), c = count : { Edge(x, z), Edge(z, _) }.")]
     #[case("Deg(x, c) :- Node(x), c = count : { Edge(t, _), t > x }.")]
     #[case("Total(c) :- c = count : { Edge(m, _), max z : Edge(m, z) = m }.")]
-    fn a_count_whose_braces_name_a_variable_of_their_own_does_not_warn(#[case] rule: &str) {
+    fn a_count_whose_braces_name_a_varying_variable_does_not_warn(#[case] rule: &str) {
         validated(&format!("{AGGREGATE_DECLS}{TRIPLE_DECL}{rule}\n")).unwrap();
         assert!(!logs_contain("Count is always 0 or 1"));
     }
