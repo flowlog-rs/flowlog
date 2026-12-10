@@ -53,11 +53,27 @@ struct Visit {
 
 #[derive(Debug)]
 struct Phase<'plan> {
+    index: usize,
     stratum: usize,
     recursive: bool,
     costs: Vec<CostTerm<'plan>>,
-    frozen: BTreeSet<Target>,
     visits: [Vec<Visit>; 2],
+}
+
+impl Phase<'_> {
+    #[must_use]
+    fn is_frozen(&self, target: Target, frozen_from: &BTreeMap<Target, usize>) -> bool {
+        frozen_from
+            .get(&target)
+            .is_some_and(|&first_phase| first_phase <= self.index)
+    }
+}
+
+#[derive(Default)]
+struct PhaseIndex<'plan> {
+    costs: Vec<CostTerm<'plan>>,
+    inputs: BTreeMap<Target, Vec<usize>>,
+    outputs: BTreeMap<Target, Vec<usize>>,
 }
 
 /// Keeps the original plan on ties or when no complete epoch fits the budget.
@@ -82,7 +98,7 @@ pub(super) fn optimize(
         .map(|cost| Mapping::new(cost, &coupled))
         .collect();
     let order = traversal_order(plan, &sources, &coupled);
-    let phases = prepare_phases(plan, &sources, &coupled, costs, &mappings, &order);
+    let (phases, frozen_from) = prepare_phases(plan, &sources, &coupled, costs, &mappings, &order);
     let targets = random_targets(&sources, &coupled);
     let mut evaluator = CostEvaluator::new(WORK_BUDGET);
     let mut best = LayoutAssignment::default();
@@ -116,6 +132,7 @@ pub(super) fn optimize(
                 costs,
                 mappings: &mappings,
                 phase,
+                frozen_from: &frozen_from,
                 best: Candidate {
                     choice: choice.clone(),
                     cost,
@@ -150,8 +167,8 @@ pub(super) fn optimize(
     Ok(best)
 }
 
-/// Freezes the complete interface after each downstream-first phase. The
-/// recursive objective precedes non-recursive work in the same stratum.
+/// Prepares downstream-first phases and records where each target first
+/// becomes frozen. Recursive work precedes non-recursive work in a stratum.
 #[must_use]
 fn prepare_phases<'plan>(
     plan: &[StratumPlanner],
@@ -160,9 +177,9 @@ fn prepare_phases<'plan>(
     costs: &[CostTerm<'plan>],
     mappings: &[Mapping],
     order: &[VisitTarget],
-) -> Vec<Phase<'plan>> {
+) -> (Vec<Phase<'plan>>, BTreeMap<Target, usize>) {
     let mut phases = Vec::new();
-    let mut frozen = BTreeSet::new();
+    let mut frozen_from = BTreeMap::new();
     for (&output, &source) in sources {
         let arity = source.arity();
         let choice = matches!(
@@ -177,28 +194,32 @@ fn prepare_phases<'plan>(
             .zip([arity.0, arity.1]);
         for (target, width) in parts {
             if choice || width <= 1 {
-                frozen.insert(Target::Layout(target.owner(coupled)));
+                frozen_from.insert(Target::Layout(target.owner(coupled)), 0);
             }
         }
     }
+    let mut indexes = BTreeMap::<_, PhaseIndex<'_>>::new();
+    let conversions = costs.iter().enumerate();
+    for (cost, term) in conversions {
+        let Some(phase) = conversion_phase(plan, term) else {
+            continue;
+        };
+        let index = indexes.entry(phase).or_default();
+        index.costs.push(term.clone());
+        for &target in &mappings[cost].inputs {
+            index.inputs.entry(target).or_default().push(cost);
+        }
+        for &target in &mappings[cost].outputs {
+            index.outputs.entry(target).or_default().push(cost);
+        }
+    }
+
     let reverse_strata = (0..plan.len()).rev();
     for stratum in reverse_strata {
         for recursive in [true, false] {
-            let selected: Vec<_> = costs
-                .iter()
-                .enumerate()
-                .filter_map(|(cost, term)| {
-                    belongs_to_phase(plan, term, stratum, recursive).then_some(cost)
-                })
-                .collect();
-            if selected.is_empty() {
+            let Some(index) = indexes.remove(&(stratum, recursive)) else {
                 continue;
-            }
-            let mut interface: BTreeSet<Target> = BTreeSet::new();
-            for &cost in &selected {
-                interface.extend(&mappings[cost].inputs);
-                interface.extend(&mappings[cost].outputs);
-            }
+            };
             let mut visits = [Vec::new(), Vec::new()];
             let passes = visits.iter_mut().enumerate();
             for (pass, sweep) in passes {
@@ -213,55 +234,49 @@ fn prepare_phases<'plan>(
                             .to_vec(),
                         VisitTarget::Join(location) => vec![Target::Join(location)],
                     };
-                    let available: Vec<_> = targets
+                    let by_target = if pass == 0 || matches!(target, VisitTarget::Join(_)) {
+                        &index.inputs
+                    } else {
+                        &index.outputs
+                    };
+                    let mut neighbors: Vec<_> = targets
                         .into_iter()
-                        .filter(|part| !frozen.contains(part))
+                        .filter(|part| !frozen_from.contains_key(part))
+                        .filter_map(|part| by_target.get(&part))
+                        .flatten()
+                        .copied()
                         .collect();
-                    if available.is_empty() {
-                        continue;
-                    }
-                    let neighbors: Vec<_> = selected
-                        .iter()
-                        .filter_map(|&cost| {
-                            let scope = if pass == 0 || matches!(target, VisitTarget::Join(_)) {
-                                &mappings[cost].inputs
-                            } else {
-                                &mappings[cost].outputs
-                            };
-                            available
-                                .iter()
-                                .any(|part| scope.contains(part))
-                                .then_some(cost)
-                        })
-                        .collect();
+                    // A conversion can match both parts of the same layout.
+                    neighbors.sort_unstable();
+                    neighbors.dedup();
                     if !neighbors.is_empty() {
                         sweep.push(Visit { target, neighbors });
                     }
                 }
             }
+            let phase_index = phases.len();
             phases.push(Phase {
+                index: phase_index,
                 stratum,
                 recursive,
-                costs: selected.iter().map(|&cost| costs[cost].clone()).collect(),
-                frozen: frozen.clone(),
+                costs: index.costs,
                 visits,
             });
-            frozen.extend(interface);
+            let interface = index.inputs.into_keys().chain(index.outputs.into_keys());
+            // A phase can still change its own interface.
+            for target in interface {
+                frozen_from.entry(target).or_insert(phase_index + 1);
+            }
         }
     }
-    phases
+    (phases, frozen_from)
 }
 
-/// Returns `true` when a conversion belongs to this phase. A seed reads
-/// outside the current loop even when its producer is an earlier collapse.
+/// Identifies a conversion's stratum and whether it runs inside that loop.
+/// A seed reads outside the loop even when its producer is an earlier collapse.
 #[must_use]
-fn belongs_to_phase(
-    plan: &[StratumPlanner],
-    cost: &CostTerm<'_>,
-    stratum: usize,
-    recursive: bool,
-) -> bool {
-    let (owner, inside_loop) = match cost.site {
+fn conversion_phase(plan: &[StratumPlanner], cost: &CostTerm<'_>) -> Option<(usize, bool)> {
+    Some(match cost.site {
         SortSite::Transformation(location) => {
             (location.stratum, location.scope == StepScope::Recursive)
         }
@@ -294,9 +309,8 @@ fn belongs_to_phase(
             LayoutLocation::Input(_)
             | LayoutLocation::Transformation(_)
             | LayoutLocation::BindingCollapse { .. },
-        ) => return false,
-    };
-    owner == stratum && inside_loop == recursive
+        ) => return None,
+    })
 }
 
 #[derive(Debug)]
@@ -312,31 +326,34 @@ struct PhaseSearch<'search, 'plan> {
     costs: &'search [CostTerm<'plan>],
     mappings: &'search [Mapping],
     phase: &'search Phase<'plan>,
+    frozen_from: &'search BTreeMap<Target, usize>,
     best: Candidate,
 }
 
 impl PhaseSearch<'_, '_> {
     /// Normalizes the relevant unfrozen join directions for one contribution.
-    /// Join ties retain their current direction.
+    /// Reports a retained flip. Join ties retain their current direction.
     #[must_use]
     fn normalize_join(
         &self,
         cost: usize,
-        mut choice: LayoutAssignment,
+        choice: &mut LayoutAssignment,
         evaluator: &mut CostEvaluator,
-    ) -> Option<LayoutAssignment> {
+    ) -> Option<bool> {
         if let Some(join) = self.mappings[cost].join
-            && !self.phase.frozen.contains(&Target::Join(join))
+            && !self.phase.is_frozen(Target::Join(join), self.frozen_from)
         {
             let objective = std::slice::from_ref(&self.costs[cost]);
-            let score = evaluator.score(objective, &choice)?;
-            flip_join(&mut choice, join);
-            let flipped = evaluator.score(objective, &choice)?;
-            if flipped >= score {
-                flip_join(&mut choice, join);
+            let score = evaluator.score(objective, choice)?;
+            flip_join(choice, join);
+            let flipped = evaluator.score(objective, choice);
+            let improved = flipped.is_some_and(|flipped| flipped < score);
+            if !improved {
+                flip_join(choice, join);
             }
+            return flipped.map(|_| improved);
         }
-        Some(choice)
+        Some(false)
     }
 
     /// Records full-phase improvements independently of the local walk.
@@ -354,7 +371,8 @@ impl PhaseSearch<'_, '_> {
 
     /// Ranks requests at the initial visit state, then applies low-cost ones
     /// first so higher-cost requests take precedence on conflicts. Returns
-    /// `None` when a score cannot be completed.
+    /// `None` when a score cannot be completed and the phase must discard its
+    /// current assignment.
     fn visit(
         &mut self,
         visit: &Visit,
@@ -372,45 +390,44 @@ impl PhaseSearch<'_, '_> {
         }
         neighbors.sort_by_key(|&(score, _)| score);
         for (_, cost) in neighbors {
-            let Some(current) = self.normalize_join(cost, choice.clone(), evaluator) else {
+            let Some(flipped) = self.normalize_join(cost, choice, evaluator) else {
                 return Ok(None);
             };
-            if current != *choice {
-                if self.observe(&current, evaluator).is_none() {
-                    return Ok(None);
-                }
-                *choice = current;
+            if flipped && self.observe(choice, evaluator).is_none() {
+                return Ok(None);
             }
-            let mut aligned = choice.clone();
+            let mut changed = false;
             match visit.target {
-                VisitTarget::Join(location) => flip_join(&mut aligned, location),
+                VisitTarget::Join(location) => {
+                    flip_join(choice, location);
+                    changed = true;
+                }
                 VisitTarget::Layout(output) => {
-                    let Some(requested) = neighbor.requested_columns(&self.costs[cost], &aligned)
+                    let Some(requested) = neighbor.requested_columns(&self.costs[cost], choice)
                     else {
                         continue;
                     };
                     for part in LayoutTarget::for_output(output) {
                         if !self
                             .phase
-                            .frozen
-                            .contains(&Target::Layout(part.owner(self.coupled)))
+                            .is_frozen(Target::Layout(part.owner(self.coupled)), self.frozen_from)
                         {
-                            part.align(&mut aligned, self.sources, self.coupled, &requested)?;
+                            changed |=
+                                part.align(choice, self.sources, self.coupled, &requested)?;
                         }
                     }
                 }
             }
-            if aligned == *choice {
+            if !changed {
                 continue;
             }
-            let Some(candidate) = self.normalize_join(cost, aligned, evaluator) else {
+            let Some(flipped) = self.normalize_join(cost, choice, evaluator) else {
                 return Ok(None);
             };
-            if candidate != *choice {
-                if self.observe(&candidate, evaluator).is_none() {
-                    return Ok(None);
-                }
-                *choice = candidate;
+            let restored = matches!(visit.target, VisitTarget::Join(join)
+                if flipped && self.mappings[cost].join == Some(join));
+            if !restored && self.observe(choice, evaluator).is_none() {
+                return Ok(None);
             }
         }
         Ok(Some(()))
@@ -637,10 +654,10 @@ mod tests {
             .map(|cost| Mapping::new(cost, &coupled))
             .collect();
         let phase = Phase {
+            index: 0,
             stratum: 0,
             recursive: false,
             costs: costs.clone(),
-            frozen: BTreeSet::new(),
             visits: [Vec::new(), Vec::new()],
         };
         let mut choice = LayoutAssignment::default();
@@ -669,6 +686,7 @@ mod tests {
             costs: &costs,
             mappings: &mappings,
             phase: &phase,
+            frozen_from: &BTreeMap::new(),
             best: Candidate {
                 choice: choice.clone(),
                 cost: initial_cost,
@@ -734,19 +752,22 @@ mod tests {
             .collect();
         let coupled = coupled_targets(&costs);
         let mappings = [Mapping::new(&costs[0], &coupled)];
-        let frozen = if freeze_key {
-            BTreeSet::from([Target::Layout(LayoutTarget {
-                output,
-                part: LayoutPart::Key,
-            })])
+        let frozen_from = if freeze_key {
+            BTreeMap::from([(
+                Target::Layout(LayoutTarget {
+                    output,
+                    part: LayoutPart::Key,
+                }),
+                0,
+            )])
         } else {
-            BTreeSet::new()
+            BTreeMap::new()
         };
         let phase = Phase {
+            index: 0,
             stratum: 0,
             recursive: false,
             costs: costs.to_vec(),
-            frozen,
             visits: [Vec::new(), Vec::new()],
         };
         let mut choice = LayoutAssignment::default();
@@ -762,6 +783,7 @@ mod tests {
             costs: &costs,
             mappings: &mappings,
             phase: &phase,
+            frozen_from: &frozen_from,
             best: Candidate {
                 choice: choice.clone(),
                 cost: initial_cost,
@@ -819,10 +841,10 @@ mod tests {
         let coupled = coupled_targets(costs);
         let mappings = [Mapping::new(&costs[0], &coupled)];
         let phase = Phase {
+            index: 0,
             stratum: 0,
             recursive: false,
             costs: costs.to_vec(),
-            frozen: BTreeSet::new(),
             visits: [
                 Vec::new(),
                 vec![Visit {
@@ -847,6 +869,7 @@ mod tests {
             costs,
             mappings: &mappings,
             phase: &phase,
+            frozen_from: &BTreeMap::new(),
             best: Candidate {
                 choice: choice.clone(),
                 cost: initial_cost,
@@ -913,7 +936,8 @@ mod tests {
             .map(|cost| Mapping::new(cost, &coupled))
             .collect();
         let order = traversal_order(plan.strata(), &sources, &coupled);
-        let phases = prepare_phases(plan.strata(), &sources, &coupled, &costs, &mappings, &order);
+        let (phases, frozen_from) =
+            prepare_phases(plan.strata(), &sources, &coupled, &costs, &mappings, &order);
         let phase = phases
             .iter()
             .find(|phase| phase.costs.iter().any(|cost| cost.site == input.site))
@@ -923,9 +947,9 @@ mod tests {
             .zip(LayoutTarget::for_output(collapse));
         for (dependent, owner) in targets {
             assert_eq!(dependent.owner(&coupled), owner);
-            assert!(phase.frozen.contains(&Target::Layout(owner)));
+            assert!(phase.is_frozen(Target::Layout(owner), &frozen_from));
         }
-        assert!(!phase.frozen.contains(&Target::Layout(producer)));
+        assert!(!phase.is_frozen(Target::Layout(producer), &frozen_from));
 
         let choice = optimize(plan.strata(), &costs).unwrap();
         for output in [collapse, required] {
@@ -979,7 +1003,8 @@ mod tests {
             .map(|cost| Mapping::new(cost, &coupled))
             .collect();
         let order = traversal_order(plan.strata(), &sources, &coupled);
-        let phases = prepare_phases(plan.strata(), &sources, &coupled, &costs, &mappings, &order);
+        let (phases, _) =
+            prepare_phases(plan.strata(), &sources, &coupled, &costs, &mappings, &order);
         let seed = SortSite::BindingInput {
             stratum,
             relation,

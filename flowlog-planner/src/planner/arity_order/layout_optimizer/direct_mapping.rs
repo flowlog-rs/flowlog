@@ -83,15 +83,15 @@ impl LayoutTarget {
     }
 
     /// Updates this order and its dependent inputs, preserving their other
-    /// layout part. Returns an internal error for a missing source or an
-    /// invalid order.
+    /// layout part. Reports whether the assignment changed. Returns an
+    /// internal error for a missing source or an invalid order.
     pub(super) fn set_order(
         self,
         choice: &mut LayoutAssignment,
         sources: &BTreeMap<LayoutLocation, Source<'_>>,
         coupled: &BTreeMap<Self, Self>,
         order: &[usize],
-    ) -> Result<(), PlanError> {
+    ) -> Result<bool, PlanError> {
         let owner = self.owner(coupled);
         let dependents = coupled
             .iter()
@@ -116,27 +116,32 @@ impl LayoutTarget {
                     layout.arity(),
                 )));
             }
-            updates.push((target.output, layout, arity));
-        }
-        for (output, layout, arity) in updates {
-            if layout == LayoutPermutation::identity(arity) {
-                choice.layouts.remove(&output);
-            } else {
-                choice.layouts.insert(output, layout);
+            let layout = (layout != LayoutPermutation::identity(arity)).then_some(layout);
+            if choice.layouts.get(&target.output) != layout.as_ref() {
+                updates.push((target.output, layout));
             }
         }
-        Ok(())
+        let changed = !updates.is_empty();
+        for (output, layout) in updates {
+            if let Some(layout) = layout {
+                choice.layouts.insert(output, layout);
+            } else {
+                choice.layouts.remove(&output);
+            }
+        }
+        Ok(changed)
     }
 
-    /// Preserves unmentioned columns after the requested original slots.
-    /// Returns an internal error for a missing source or an invalid order.
+    /// Preserves unmentioned columns after the requested original slots and
+    /// reports whether the assignment changed. Returns an internal error for
+    /// a missing source or an invalid order.
     pub(super) fn align(
         self,
         choice: &mut LayoutAssignment,
         sources: &BTreeMap<LayoutLocation, Source<'_>>,
         coupled: &BTreeMap<Self, Self>,
         requested: &[Column],
-    ) -> Result<(), PlanError> {
+    ) -> Result<bool, PlanError> {
         let owner = self.owner(coupled);
         let mut ranks = BTreeMap::new();
         let columns = requested.iter().enumerate();
