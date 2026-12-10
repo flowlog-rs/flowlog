@@ -166,12 +166,12 @@ fn check_aggregate_vars_bound(
 
 /// Returns `true` if `aggregate` is a `count` whose braces hold a `_` in an
 /// atom but name no variable of their own: every variable of their atoms
-/// is in `outside`, the variables mentioned outside the aggregate, so is
-/// fixed per group. As a `_` never tells two matches apart, the count is
-/// then 0 or 1. Braces with no `_` are not reported: they test for one
-/// row, as a count in Souffle does too. Nor is another operator, whose
-/// `_`s beside a variable of the target are the distinct-value idiom:
-/// `sum y : T(x, y, _)` adds each `y` once.
+/// is fixed per group, being in `outside`, the variables mentioned outside
+/// the aggregate, or assigned in the braces from fixed ones. As a `_` never
+/// tells two matches apart, the count is then 0 or 1. Braces with no `_`
+/// are not reported: they test for one row, as a count in Souffle does
+/// too. Nor is another operator, whose `_`s beside a variable of the target
+/// are the distinct-value idiom: `sum y : T(x, y, _)` adds each `y` once.
 fn counts_at_most_one_match(aggregate: &AggregateExpr, outside: &HashSet<&Variable>) -> bool {
     match aggregate.operator() {
         AggregationOperator::Count => {}
@@ -179,6 +179,24 @@ fn counts_at_most_one_match(aggregate: &AggregateExpr, outside: &HashSet<&Variab
         | AggregationOperator::Max
         | AggregationOperator::Sum
         | AggregationOperator::Mean => return false,
+    }
+    // `assemble` moves an assignment into the braces when one of their
+    // atoms reads its variable: `t = x + 1, count : Edge(t, _)` arrives as
+    // `{ Edge(t, _), t = x + 1 }`, where `t` is as fixed as `x`.
+    let mut fixed = outside.clone();
+    while let Some(var) = aggregate
+        .body()
+        .iter()
+        .find_map(|predicate| match predicate {
+            Predicate::Compare(comparison) => comparison
+                .as_assignment(|v| fixed.contains(v))
+                .map(|(var, _)| var),
+            Predicate::PositiveAtom(_) | Predicate::NegativeAtom(_) | Predicate::Aggregate(_) => {
+                None
+            }
+        })
+    {
+        fixed.insert(var);
     }
     let mut placeholder = false;
     // A nested aggregate answers once per binding of the variables it
@@ -189,7 +207,7 @@ fn counts_at_most_one_match(aggregate: &AggregateExpr, outside: &HashSet<&Variab
         };
         for arg in atom.arguments() {
             match arg {
-                AtomArg::Var(var) if !outside.contains(var) => return false,
+                AtomArg::Var(var) if !fixed.contains(var) => return false,
                 AtomArg::Var(_) | AtomArg::Const(_) => {}
                 AtomArg::Placeholder => placeholder = true,
             }
@@ -469,6 +487,10 @@ mod tests {
         "Total(c) :- c = count : { Node(x), count : Edge(_, x) > 1 }.",
         "@agg_1 = count : { Edge(_, x) }"
     )]
+    #[case(
+        "Deg(t, c) :- Node(x), t = x + 1, c = count : Edge(t, _).",
+        "@agg_0 = count : { Edge(t, _), t = x + 1 }"
+    )]
     fn a_count_whose_braces_name_no_variable_of_their_own_warns(
         #[case] rule: &str,
         #[case] expected: &str,
@@ -487,6 +509,7 @@ mod tests {
     #[case("Deg(x, c) :- Node(x), c = count : { Edge(x, y) }.")]
     #[case("Deg(x, c) :- Node(x), c = count : T(x, y, _).")]
     #[case("Deg(x, c) :- Node(x), c = count : { Edge(x, z), Edge(z, _) }.")]
+    #[case("Deg(x, c) :- Node(x), c = count : { Edge(t, _), t > x }.")]
     fn a_count_whose_braces_name_a_variable_of_their_own_does_not_warn(#[case] rule: &str) {
         validated(&format!("{AGGREGATE_DECLS}{TRIPLE_DECL}{rule}\n")).unwrap();
         assert!(!logs_contain("Count is always 0 or 1"));
