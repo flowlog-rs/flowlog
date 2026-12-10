@@ -47,18 +47,21 @@ pub struct Range<'compares> {
 }
 
 impl<'compares> Range<'compares> {
-    /// Returns the range `compares` hold a point of an `allowed` side in:
-    /// one bounded at both ends when there is one, else the first bounded
-    /// at one. A comparison counts when it orders a value column of one
+    /// Returns the range `compares` hold a point in, among the points
+    /// `allowed` admits, each a side and one of its value columns: one
+    /// bounded at both ends when there is one, else the first bounded at
+    /// one. A comparison counts when it orders a value column of one
     /// side against an expression over the other side's values that can
     /// be evaluated ahead of the join's other comparisons: one that cannot
     /// fail and calls nothing. The first comparison to bound an end of a
     /// point names that end, and any further one stays a filter, as every
     /// comparison does.
+    // The caller says which points it can seek by, so that a point it
+    // cannot, as a float, does not hide one it can behind it.
     #[must_use]
     pub fn of(
         compares: &'compares [ComparisonExprArgument],
-        allowed: impl Fn(Side) -> bool,
+        allowed: impl Fn(Side, usize) -> bool,
     ) -> Option<Self> {
         let mut ranges: Vec<Range<'compares>> = Vec::new();
         for compare in compares {
@@ -80,7 +83,8 @@ impl<'compares> Range<'compares> {
                 let Some((points, point)) = column(point) else {
                     continue;
                 };
-                if !allowed(points) || !is_eager(expr) || side(expr) != Some(points.other()) {
+                if !allowed(points, point) || !is_eager(expr) || side(expr) != Some(points.other())
+                {
                     continue;
                 }
                 let end = Some(End {
@@ -229,6 +233,8 @@ fn side(expr: &ArithmeticArgument) -> Option<Side> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use rstest::rstest;
 
     use super::*;
@@ -237,11 +243,11 @@ mod tests {
     use crate::test_harness::rule_planner;
 
     /// Returns the range that `Out(a0, b0) :- A(a0, a1, a2), B(b0, b1),
-    /// <conditions>.` holds a point of an `allowed` side in, as `side point
-    /// in interval`, where `A` is the join's left side. A join carries
-    /// its comparisons once its rule is fused, which also puts each
-    /// side's point first among its values.
-    fn range_of(conditions: &str, allowed: &[Side]) -> Option<String> {
+    /// <conditions>.` holds a point in, among the points `allowed` admits,
+    /// as `side point in interval`, where `A` is the join's left side. A
+    /// join carries its comparisons once its rule is fused, which here
+    /// leaves each side's columns in their declared order.
+    fn range_of(conditions: &str, allowed: impl Fn(Side, usize) -> bool) -> Option<String> {
         let source = format!(
             ".decl A(a0: int32, a1: int32, a2: int32)\n.input A\n\
              .decl B(b0: int32, b1: int32)\n.input B\n\
@@ -253,7 +259,7 @@ mod tests {
             .plan_body(&mut catalog, &mut Optimizer::new())
             .expect("the body plans");
         planner
-            .fuse(catalog.original_atom_fingerprints())
+            .fuse(catalog.original_atom_fingerprints(), &HashMap::new())
             .expect("the plan fuses");
         let join = planner
             .transformation_infos()
@@ -261,7 +267,7 @@ mod tests {
             .find(|info| matches!(info, TransformationInfo::JoinToKV { .. }))
             .expect("the rule joins its two atoms");
         let flow = join.flow();
-        let range = Range::of(flow.compares(), |side| allowed.contains(&side))?;
+        let range = Range::of(flow.compares(), allowed)?;
         let lower = match range.lower {
             None => "(..".to_owned(),
             Some(End { expr, inclusive }) => format!("{}{expr}", if inclusive { '[' } else { '(' }),
@@ -280,22 +286,24 @@ mod tests {
 
     // Cases: conditions, allowed sides, range.
     #[rstest]
-    #[case::both_ends("a1 <= b0, b0 < a2", BOTH, "Right 0 in [LV0, LV2)")]
-    #[case::both_ends_in_either_order("b0 < a2, a1 <= b0", BOTH, "Right 0 in [LV2, LV0)")]
+    #[case::both_ends("a1 <= b0, b0 < a2", BOTH, "Right 0 in [LV1, LV2)")]
+    #[case::both_ends_in_either_order("b0 < a2, a1 <= b0", BOTH, "Right 0 in [LV1, LV2)")]
     #[case::both_ends_before_an_earlier_single(
         "a0 > b1, a1 <= b0, b0 < a2",
         BOTH,
         "Right 0 in [LV1, LV2)"
     )]
-    #[case::one_end("a0 > b1", BOTH, "Right 0 in (.., LV0)")]
-    #[case::the_allowed_side("a0 > b1", &[Side::Left], "Left 0 in (RV0, ..)")]
+    #[case::one_end("a0 > b1", BOTH, "Right 1 in (.., LV0)")]
+    #[case::the_allowed_side("a0 > b1", &[Side::Left], "Left 0 in (RV1, ..)")]
     #[case::a_computed_bound("a1 + 1 <= b0", BOTH, "Right 0 in [LV1 + 1, ..)")]
     fn comparisons_between_the_sides_bound_a_point(
         #[case] conditions: &str,
         #[case] allowed: &[Side],
         #[case] expected: &str,
     ) {
-        assert_eq!(range_of(conditions, allowed).as_deref(), Some(expected));
+        let range = range_of(conditions, |side, _| allowed.contains(&side));
+
+        assert_eq!(range.as_deref(), Some(expected));
     }
 
     // Cases: conditions, allowed sides.
@@ -308,6 +316,25 @@ mod tests {
     #[case::a_grouped_division("b0 < (a1 / a0) + 1", &[Side::Right])]
     #[case::no_allowed_side("a0 > b1", &[])]
     fn other_comparisons_bound_no_point(#[case] conditions: &str, #[case] allowed: &[Side]) {
-        assert_eq!(range_of(conditions, allowed), None);
+        let range = range_of(conditions, |side, _| allowed.contains(&side));
+
+        assert_eq!(range, None);
+    }
+
+    /// `a0 < b0` comes first and bounds `b0`, and `a1 < b1` bounds `b1`:
+    /// a caller that cannot seek by one of them is given the other.
+    // Cases: the column of `B` that is not allowed, range.
+    #[rstest]
+    #[case::the_first_point(0, "Right 1 in (LV1, ..)")]
+    #[case::a_later_point(1, "Right 0 in (LV0, ..)")]
+    fn a_point_not_allowed_leaves_the_range_to_another(
+        #[case] refused: usize,
+        #[case] expected: &str,
+    ) {
+        let allowed = |side, column| side == Side::Right && column != refused;
+
+        let range = range_of("a0 < b0, a1 < b1", allowed);
+
+        assert_eq!(range.as_deref(), Some(expected));
     }
 }

@@ -232,10 +232,10 @@ impl Codegen {
 
     /// Returns the range lookup that stands for a join on no key filtered
     /// by `compares`, and `None` when there is none to emit: the
-    /// comparisons bound no column of a side that `is_settled`
-    /// ([`Range::of`]), or the column they bound is not an integer, is
-    /// not the first of its side's values, or sits beside a column whose
-    /// least value is not written ([`least_column_tokens`]).
+    /// comparisons bound no column ([`Range::of`]) that a lookup can seek
+    /// by. Such a column is the first of the values of a side that
+    /// `is_settled`, an integer, and beside no column whose least value
+    /// is not written ([`least_column_tokens`]).
     ///
     /// The lookup answers a pair with the values within its bounds, in time
     /// that grows with them, where the join pairs it with every value of
@@ -272,26 +272,32 @@ impl Codegen {
         left_type: &KvTypes,
         right_type: &KvTypes,
     ) -> Result<Option<RangeLookup>, CodegenError> {
-        let Some(range) = Range::of(compares, is_settled) else {
-            return Ok(None);
-        };
-        let (_, values) = match range.points {
-            Side::Left => left_type,
-            Side::Right => right_type,
+        // A side's first value, when it is an integer, and the least of
+        // each value beside it, when every one is written.
+        let leading = |side| {
+            let (_, values) = match side {
+                Side::Left => left_type,
+                Side::Right => right_type,
+            };
+            let (point_type, rest) = values.split_first()?;
+            if !point_type.is_integer() {
+                return None;
+            }
+            let beside: Option<Vec<TokenStream>> = rest
+                .iter()
+                .map(|column| least_column_tokens(column, string_intern))
+                .collect();
+            Some((point_type, beside?))
         };
         // A point the planner did not put first has values out of its
-        // order, and stays with the join.
-        let Some((point_type, rest)) = values.split_first().filter(|_| range.point == 0) else {
+        // order, and stays with the join. Each point is judged alone, so
+        // that one no lookup can seek by leaves the range to another, on
+        // either side.
+        let seekable = |side, column| column == 0 && is_settled(side) && leading(side).is_some();
+        let Some(range) = Range::of(compares, seekable) else {
             return Ok(None);
         };
-        if !point_type.is_integer() {
-            return Ok(None);
-        }
-        let beside: Option<Vec<TokenStream>> = rest
-            .iter()
-            .map(|column| least_column_tokens(column, string_intern))
-            .collect();
-        let Some(beside) = beside else {
+        let Some((point_type, beside)) = leading(range.points) else {
             return Ok(None);
         };
         let integer = user_column_tokens(point_type);
@@ -536,10 +542,11 @@ mod tests {
 
     /// A join on no key becomes a range lookup when its comparisons order
     /// one side's values against a settled side's: a static relation, or
-    /// in a loop one that enters it. It stays a join when neither side is
-    /// settled, when it has a key, when no comparison orders the sides,
-    /// when the point is no integer, and when a column beside the point
-    /// has no least value written.
+    /// in a loop one that enters it. A point that is no integer, or that
+    /// has a column beside it with no least value written, leaves the
+    /// lookup to another point, on either side. It stays a join when
+    /// neither side is settled, when it has a key, when no comparison
+    /// orders the sides, and when no point can be sought by.
     // Cases: rules, range lookups in the dataflow.
     #[rstest]
     #[case::static_sides("Out(beg, a) :- Block(beg, end), Addr(a), beg <= a, a < end.", 1)]
@@ -559,11 +566,24 @@ mod tests {
          Out(beg, beg) :- Low(beg, lo), Heat(t), lo <= t.",
         0
     )]
-    #[case::an_adt_beside_the_point(
+    #[case::an_integer_point_after_a_float_one(
+        ".decl Low(lo: f32, beg: int32)\n.input Low\n\
+         .decl Heat(t: f32, a: int32)\n.input Heat\n\
+         Out(beg, a) :- Low(lo, beg), Heat(t, a), lo <= t, beg < a.",
+        1
+    )]
+    #[case::an_adt_beside_one_sides_point(
         ".type Sign = Neg {} | Pos {}\n\
          .decl Signed(a: int32, s: Sign)\nSigned(a, $Pos()) :- Addr(a).\n\
          .decl Marked(beg: int32, s: Sign)\n.output Marked\n\
          Marked(beg, s) :- Block(beg, end), Signed(a, s), beg <= a, a < end.",
+        1
+    )]
+    #[case::an_adt_beside_the_only_settled_point(
+        ".type Sign = Neg {} | Pos {}\n\
+         .decl Signed(a: int32, s: Sign)\nSigned(a, $Pos()) :- Addr(a).\n\
+         .decl Marked(beg: int32, s: Sign)\n.output Marked\n\
+         Marked(beg, s) :- Span(beg, end), Signed(a, s), beg <= a, a < end.",
         0
     )]
     fn a_join_on_no_key_looks_up_the_range_its_comparisons_bound(
