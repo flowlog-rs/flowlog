@@ -69,21 +69,22 @@ impl LayoutTarget {
         coupled.get(&self).copied().unwrap_or(self)
     }
 
-    #[must_use]
+    /// Returns the selected order, or an internal error for a missing source.
     pub(super) fn order(
         self,
         choice: &LayoutAssignment,
         sources: &BTreeMap<LayoutLocation, Source<'_>>,
-    ) -> Vec<usize> {
-        let layout = choice.layout(self.output, sources[&self.output].arity());
-        match self.part {
+    ) -> Result<Vec<usize>, PlanError> {
+        let layout = choice.layout(self.output, source_arity(sources, self.output)?);
+        Ok(match self.part {
             LayoutPart::Key => layout.key().to_vec(),
             LayoutPart::Value => layout.value().to_vec(),
-        }
+        })
     }
 
     /// Updates this order and its dependent inputs, preserving their other
-    /// layout part. Returns an internal error for an incompatible arity.
+    /// layout part. Returns an internal error for a missing source or an
+    /// invalid order.
     pub(super) fn set_order(
         self,
         choice: &mut LayoutAssignment,
@@ -96,8 +97,9 @@ impl LayoutTarget {
             .iter()
             .filter_map(|(&dependent, &source)| (source == owner).then_some(dependent))
             .chain(std::iter::once(owner));
+        let mut updates = Vec::new();
         for target in dependents {
-            let arity = sources[&target.output].arity();
+            let arity = source_arity(sources, target.output)?;
             let current = choice.layout(target.output, arity);
             let layout = match target.part {
                 LayoutPart::Key => {
@@ -114,16 +116,20 @@ impl LayoutTarget {
                     layout.arity(),
                 )));
             }
+            updates.push((target.output, layout, arity));
+        }
+        for (output, layout, arity) in updates {
             if layout == LayoutPermutation::identity(arity) {
-                choice.layouts.remove(&target.output);
+                choice.layouts.remove(&output);
             } else {
-                choice.layouts.insert(target.output, layout);
+                choice.layouts.insert(output, layout);
             }
         }
         Ok(())
     }
 
     /// Preserves unmentioned columns after the requested original slots.
+    /// Returns an internal error for a missing source or an invalid order.
     pub(super) fn align(
         self,
         choice: &mut LayoutAssignment,
@@ -135,7 +141,7 @@ impl LayoutTarget {
         let mut ranks = BTreeMap::new();
         let columns = requested.iter().enumerate();
         for (rank, column) in columns {
-            let key_width = sources[&column.output].arity().0;
+            let (key_width, _) = source_arity(sources, column.output)?;
             let (part, slot) = if column.field < key_width {
                 (LayoutPart::Key, column.field)
             } else {
@@ -149,10 +155,20 @@ impl LayoutTarget {
                 ranks.entry(slot).or_insert(rank);
             }
         }
-        let mut order = owner.order(choice, sources);
+        let mut order = owner.order(choice, sources)?;
         order.sort_by_key(|slot| ranks.get(slot).copied().unwrap_or(usize::MAX));
         owner.set_order(choice, sources, coupled, &order)
     }
+}
+
+fn source_arity(
+    sources: &BTreeMap<LayoutLocation, Source<'_>>,
+    output: LayoutLocation,
+) -> Result<(usize, usize), PlanError> {
+    sources
+        .get(&output)
+        .map(|source| source.arity())
+        .ok_or_else(|| PlanError::internal(format!("missing source for layout {output:?}")))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
