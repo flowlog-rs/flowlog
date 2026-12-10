@@ -39,11 +39,11 @@ pub(super) fn rewrite(
 ) -> Result<RelationBinding, PlanError> {
     let old_collapse = binding.collapse();
     let identity = LayoutPermutation::identity(old_collapse.arity());
-    let mut new_collapse = old_collapse.permuted(permutation.key(), permutation.value())?;
+    let mut new_collapse = permutation.apply(old_collapse)?;
     let exports_collapse = old_collapse == binding.output();
     if !exports_collapse && *permutation != identity {
         new_collapse = new_collapse.renamed(compute_fp((
-            "arity_order_collapse",
+            "physical_layout_collapse",
             stratum,
             relation,
             old_collapse.fingerprint(),
@@ -237,8 +237,9 @@ mod tests {
     fn binding_with_permuted_collapse() -> RelationBinding {
         let output = declared_row(Mutability::Static);
         let collapse = Arc::new(
-            output
-                .permuted(&[], &[2, 0, 1])
+            LayoutPermutation::try_new(vec![], vec![2, 0, 1])
+                .unwrap()
+                .apply(&output)
                 .unwrap()
                 .renamed(compute_fp("R collapse")),
         );
@@ -437,8 +438,9 @@ mod tests {
         #[case] expected: [&str; 3],
     ) {
         let seed = collection_in_layout(&declared_row(Mutability::Append), key_order, value_order);
-        let target = declared_row(Mutability::Mutable)
-            .permuted(&[], &[2, 0, 1])
+        let target = LayoutPermutation::try_new(vec![], vec![2, 0, 1])
+            .unwrap()
+            .apply(&declared_row(Mutability::Mutable))
             .unwrap();
         let map = adapt_seed(seed, &target).unwrap().unwrap();
 
