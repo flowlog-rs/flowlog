@@ -9,6 +9,7 @@ use crate::planner::Transformation;
 
 pub(super) mod calc_cost;
 pub(super) mod conversion_cost;
+mod direct_mapping;
 mod utils;
 
 /// An immediate producer or a consumer's required view of it. Native objects
