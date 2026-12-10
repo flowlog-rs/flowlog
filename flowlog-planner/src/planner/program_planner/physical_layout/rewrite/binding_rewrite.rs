@@ -43,7 +43,7 @@ pub(super) fn rewrite(
     let old_collapse = binding.collapse();
     let identity = LayoutPermutation::identity(old_collapse.arity());
     let mut new_collapse = permutation.apply(old_collapse)?;
-    let exports_collapse = old_collapse == binding.output();
+    let exports_collapse = Arc::ptr_eq(old_collapse, binding.output());
     if !exports_collapse && *permutation != identity {
         new_collapse = new_collapse.renamed(compute_fp((
             "physical_layout_collapse",
@@ -306,6 +306,25 @@ mod tests {
 
         assert_eq!(rewritten.input_seed(), Some(input.as_ref()));
         assert_eq!(rewritten.input_contributors(), std::slice::from_ref(&input));
+    }
+
+    #[test]
+    fn a_collapse_equal_to_the_export_but_not_shared_keeps_the_export() {
+        let output = declared_row(Mutability::Static);
+        let relation = output.fingerprint();
+        let original = RelationBinding::Dedup {
+            input_seed: None,
+            input_contributors: Vec::new(),
+            collapse: Arc::new(output.as_ref().clone()),
+            flow: row_export(&[0, 1, 2]),
+            output: Arc::clone(&output),
+        };
+        let permutation = LayoutPermutation::try_new(vec![], vec![2, 0, 1]).unwrap();
+
+        let rewritten = rewrite(original, &permutation, 0, relation).unwrap();
+
+        assert!(Arc::ptr_eq(rewritten.output(), &output));
+        assert_eq!(rewritten.flow(), &row_export(&[1, 2, 0]));
     }
 
     #[test]
