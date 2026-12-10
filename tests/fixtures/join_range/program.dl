@@ -1,8 +1,10 @@
 // ============================================================================
 // Suite   : join_range
 // Feature : joins on no key whose comparisons bound one side's values:
-//           both ends, one end, a computed bound, a loop's rows against
-//           a static relation's points, and ends at the greatest integer
+//           both ends, one end, a computed bound, the points on the
+//           join's left, a loop's rows against a static relation's
+//           points, copied out of an arrangement and streamed, and ends
+//           at the greatest integer
 // ============================================================================
 
 .decl Block(id: int32, beg: int32, end: int32)
@@ -21,12 +23,26 @@ Inside(id, a) :- Block(id, beg, end), Addr(a), beg <= a, a < end.
 Beyond(id, a) :- Block(id, _, end), Addr(a), a > (end + 2).
 .output Beyond
 
+// The points on the join's left, where every other rule has them on its
+// right: each address before a block's start.
+.decl Before(a: int32, id: int32)
+Before(a, id) :- Addr(a), Block(id, beg, _), a < beg.
+.output Before
+
 // Each block that starts inside a reached block is reached: the loop's
-// rows bound the static blocks' starts.
+// rows bound the static blocks' starts. The rows drop `id` where they
+// are keyed, so they are arranged, and copied out for the lookup.
 .decl Reached(id: int32, beg: int32, end: int32)
 Reached(id, beg, end) :- Block(id, beg, end), id = 1.
 Reached(id2, beg2, end2) :- Reached(_, beg, end), Block(id2, beg2, end2), beg < beg2, beg2 <= end.
 .output Reached
+
+// The same loop over rows that keep each of their columns where they are
+// keyed, so they are streamed to the lookup and never arranged.
+.decl Chain(beg: int32, end: int32)
+Chain(beg, end) :- Block(id, beg, end), id = 1.
+Chain(beg2, end2) :- Chain(beg, end), Block(_, beg2, end2), beg < beg2, beg2 <= end.
+.output Chain
 
 .decl Limit(lo: int32, hi: int32)
 .input Limit(IO="file", filename="Limit.csv", delimiter=",")
