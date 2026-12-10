@@ -53,9 +53,10 @@ impl<'compares> Range<'compares> {
     /// one. A comparison counts when it orders a value column of one
     /// side against an expression over the other side's values that can
     /// be evaluated ahead of the join's other comparisons: one that cannot
-    /// fail and calls nothing. The first comparison to bound an end of a
-    /// point names that end, and any further one stays a filter, as every
-    /// comparison does.
+    /// fail and calls nothing. No comparison counts from the first one
+    /// with an operand that can fail or calls something. The first
+    /// comparison to bound an end of a point names that end, and any
+    /// further one stays a filter, as every comparison does.
     // The caller says which points it can seek by, so that a point it
     // cannot, as a float, does not hide one it can behind it.
     #[must_use]
@@ -65,6 +66,13 @@ impl<'compares> Range<'compares> {
     ) -> Option<Self> {
         let mut ranges: Vec<Range<'compares>> = Vec::new();
         for compare in compares {
+            // The join evaluates a comparison only for a pair every one
+            // before it holds for, and a range drops pairs before any is
+            // evaluated. So in `10 / x < y, y < z` a range from `y < z`
+            // would spare `x = 0` a division the join fails on.
+            if !is_eager(compare.left()) || !is_eager(compare.right()) {
+                break;
+            }
             let Some(order) = Order::of(compare.operator()) else {
                 continue;
             };
@@ -83,8 +91,7 @@ impl<'compares> Range<'compares> {
                 let Some((points, point)) = column(point) else {
                     continue;
                 };
-                if !allowed(points, point) || !is_eager(expr) || side(expr) != Some(points.other())
-                {
+                if !allowed(points, point) || side(expr) != Some(points.other()) {
                     continue;
                 }
                 let end = Some(End {
@@ -296,6 +303,7 @@ mod tests {
     #[case::one_end("a0 > b1", BOTH, "Right 1 in (.., LV0)")]
     #[case::the_allowed_side("a0 > b1", &[Side::Left], "Left 0 in (RV1, ..)")]
     #[case::a_computed_bound("a1 + 1 <= b0", BOTH, "Right 0 in [LV1 + 1, ..)")]
+    #[case::before_a_comparison_that_divides("b0 < a2, 10 / a0 < b0", BOTH, "Right 0 in (.., LV1)")]
     fn comparisons_between_the_sides_bound_a_point(
         #[case] conditions: &str,
         #[case] allowed: &[Side],
@@ -314,6 +322,8 @@ mod tests {
     #[case::a_bound_that_divides("b0 < 10 / a0", &[Side::Right])]
     #[case::a_bound_that_takes_a_remainder("a0 < b0 % 2", &[Side::Left])]
     #[case::a_grouped_division("b0 < (a1 / a0) + 1", &[Side::Right])]
+    #[case::after_a_comparison_that_divides("10 / a0 < b0, b0 < a2", BOTH)]
+    #[case::after_an_unordered_comparison_that_divides("10 / a0 != b1, b0 < a2", BOTH)]
     #[case::no_allowed_side("a0 > b1", &[])]
     fn other_comparisons_bound_no_point(#[case] conditions: &str, #[case] allowed: &[Side]) {
         let range = range_of(conditions, |side, _| allowed.contains(&side));

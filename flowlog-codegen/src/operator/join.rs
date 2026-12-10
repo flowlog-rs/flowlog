@@ -546,7 +546,8 @@ mod tests {
     /// has a column beside it with no least value written, leaves the
     /// lookup to another point, on either side. It stays a join when
     /// neither side is settled, when it has a key, when no comparison
-    /// orders the sides, and when no point can be sought by.
+    /// orders the sides, when the only ones that do come after one that
+    /// can fail, and when no point can be sought by.
     // Cases: rules, range lookups in the dataflow.
     #[rstest]
     #[case::static_sides("Out(beg, a) :- Block(beg, end), Addr(a), beg <= a, a < end.", 1)]
@@ -560,6 +561,10 @@ mod tests {
     #[case::mutable_sides("Out(beg, a) :- Span(beg, end), Live(a), beg <= a, a < end.", 0)]
     #[case::keyed("Out(end, end2) :- Block(beg, end), Block(beg, end2), end < end2.", 0)]
     #[case::unordered("Out(beg, a) :- Block(beg, _), Addr(a), beg != a.", 0)]
+    #[case::after_a_comparison_that_divides(
+        "Out(beg, a) :- Block(beg, end), Addr(a), 10 / beg < a, a < end.",
+        0
+    )]
     #[case::a_float_point(
         ".decl Low(beg: int32, lo: f32)\n.input Low\n\
          .decl Heat(t: f32)\n.input Heat\n\
