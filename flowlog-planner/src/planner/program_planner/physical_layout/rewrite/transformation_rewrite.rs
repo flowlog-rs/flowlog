@@ -697,6 +697,51 @@ mod tests {
     }
 
     #[test]
+    fn a_join_reads_each_side_through_that_sides_permutation() {
+        let original = join_step(1);
+        let (old_left, old_right) = original.binary_input();
+        let rewritten = rewrite(
+            &original,
+            &unchanged(old_left),
+            Some(&reordered(old_right, vec![0], vec![1, 0])),
+            &LayoutPermutation::identity((0, 2)),
+            JoinOrientation::Original,
+        )
+        .unwrap();
+        assert_eq!(rendered(rewritten.flow().value()), ["LV0", "RV0"]);
+    }
+
+    #[test]
+    fn a_join_follows_a_key_order_both_inputs_adopt() {
+        let original = join_step(2);
+        let (old_left, old_right) = original.binary_input();
+        let rewritten = rewrite(
+            &original,
+            &reordered(old_left, vec![1, 0], vec![0]),
+            Some(&reordered(old_right, vec![1, 0], vec![0])),
+            &LayoutPermutation::identity((0, 2)),
+            JoinOrientation::Original,
+        )
+        .unwrap();
+        assert_eq!(rendered(rewritten.flow().value()), ["LK0", "RV0"]);
+    }
+
+    #[test]
+    fn an_antijoin_follows_its_kept_inputs_value_order() {
+        let original = antijoin_step();
+        let (negated, kept) = original.binary_input();
+        let rewritten = rewrite(
+            &original,
+            &unchanged(negated),
+            Some(&reordered(kept, vec![0], vec![1, 0])),
+            &LayoutPermutation::identity((1, 2)),
+            JoinOrientation::Original,
+        )
+        .unwrap();
+        assert_eq!(rendered(rewritten.flow().value()), ["RV1", "RV0"]);
+    }
+
+    #[test]
     fn join_inputs_must_reorder_their_keys_alike() {
         let original = join_step(2);
         let (old_left, old_right) = original.binary_input();
