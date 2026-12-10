@@ -262,7 +262,8 @@ impl Row {
         let mut variables = BTreeMap::new();
         let mut aliases = BTreeMap::new();
         let expressions = form.key().iter().chain(form.value());
-        for (&field, expression) in self.fields.iter().zip(expressions) {
+        let fields_and_expressions = self.fields.iter().zip(expressions);
+        for (&field, expression) in fields_and_expressions {
             let Some(field) = field else {
                 continue;
             };
