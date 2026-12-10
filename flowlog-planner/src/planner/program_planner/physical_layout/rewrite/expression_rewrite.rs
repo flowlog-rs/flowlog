@@ -11,8 +11,14 @@ use crate::planner::PlanError;
 use crate::planner::TransformationArgument;
 use crate::planner::TransformationFlow;
 
-/// Rewrites a KVToKV flow's expressions and equality constraints together.
-/// Returns an internal error for another flow variant or changed output arity.
+/// Rewrites a `KVToKV` flow's output expressions, filters, and equality
+/// constraints to read the slots `remap` gives, with the outputs in
+/// `permutation`'s order.
+///
+/// # Errors
+///
+/// Returns an internal error for another flow variant, an output arity
+/// that differs from `permutation`'s, or a slot `remap` rejects.
 pub(super) fn kv_flow(
     flow: &mut TransformationFlow,
     permutation: &LayoutPermutation,
@@ -41,9 +47,13 @@ pub(super) fn kv_flow(
     }
 }
 
-/// Reorders output expressions within their blocks and substitutes every input
-/// reference, including nested expressions and filters. Projection retains only
-/// the expressions the original output carried.
+/// Reorders the output expressions within their blocks by `permutation` and
+/// makes them and the filters read the slots `remap` gives. The outputs stay
+/// the ones the original carried: a column it projected away is not restored.
+///
+/// # Errors
+///
+/// Returns an internal error for a slot `remap` rejects.
 pub(super) fn output(
     key: &mut Arc<Vec<ArithmeticArgument>>,
     value: &mut Arc<Vec<ArithmeticArgument>>,
@@ -73,7 +83,8 @@ pub(super) fn output(
     Ok(())
 }
 
-/// Substitutes the slots read by constant and variable equality constraints.
+/// Returns `original` with every slot of its constant and variable
+/// equalities replaced by the one `remap` gives.
 fn constraints(
     original: &Constraints,
     remap: &impl Fn(TransformationArgument) -> Result<TransformationArgument, PlanError>,
@@ -91,7 +102,8 @@ fn constraints(
     Ok(Constraints::new(constants, variables))
 }
 
-/// Preserves arithmetic operations while substituting every referenced slot.
+/// Replaces every slot `expression` reads, at any depth, with the one
+/// `remap` gives; operators and constants stay.
 fn arithmetic(
     expression: &mut ArithmeticArgument,
     remap: &impl Fn(TransformationArgument) -> Result<TransformationArgument, PlanError>,
@@ -103,7 +115,8 @@ fn arithmetic(
     Ok(())
 }
 
-/// Includes calls and tuple expressions in the same slot substitution.
+/// Replaces every slot `expression` reads, descending into call arguments,
+/// tuple fields, groups, and tuple projections.
 fn factor(
     expression: &mut FactorArgument,
     remap: &impl Fn(TransformationArgument) -> Result<TransformationArgument, PlanError>,

@@ -10,11 +10,9 @@ use std::fmt;
 use flowlog_parser::Mutability;
 use flowlog_parser::Relation;
 
-use crate::catalog::ArithmeticPos;
 use crate::catalog::AtomArgumentSignature;
 use crate::planner::CanonicalForm;
 use crate::planner::KeyValueLayout;
-use crate::planner::PlanError;
 use crate::planner::TransformationArgument;
 
 /// Represents a data collection with key-value structure.
@@ -175,61 +173,17 @@ impl Collection {
         }
     }
 
-    /// Reorders the existing key and value columns together with their
-    /// canonical expressions, preserving the query body and fingerprint.
-    /// Each order must list the positions of its original block exactly once.
-    /// The producer must refresh its content fingerprint after this change.
-    ///
-    /// # Errors
-    ///
-    /// Returns an internal error for a wrong-sized or non-bijective order, or
-    /// metadata whose layout and canonical output have different arities.
-    pub(super) fn permuted(
-        &self,
-        key_order: &[usize],
-        value_order: &[usize],
-    ) -> Result<Self, PlanError> {
-        let key = permute_columns(self.kv_layout.key(), key_order)?;
-        let value = permute_columns(self.kv_layout.value(), value_order)?;
-        let canonical = self.canonical.with_output_columns(
-            permute_columns(self.canonical.key(), key_order)?,
-            permute_columns(self.canonical.value(), value_order)?,
-        );
-        Ok(Self::new(
-            self.fingerprint,
-            self.name.clone(),
-            KeyValueLayout::new(key, value),
+    /// This collection holding `kv_layout`, whose columns `canonical` gives
+    /// in the same order, otherwise unchanged. The fingerprint stays, so the
+    /// producing step's is stale until that step is hashed again.
+    #[must_use]
+    pub(super) fn with_columns(&self, kv_layout: KeyValueLayout, canonical: CanonicalForm) -> Self {
+        Self {
+            kv_layout,
             canonical,
-            self.mutability,
-        ))
+            ..self.clone()
+        }
     }
-}
-
-/// Applies a bijection to one physical or canonical column block.
-fn permute_columns(
-    columns: &[ArithmeticPos],
-    order: &[usize],
-) -> Result<Vec<ArithmeticPos>, PlanError> {
-    if columns.len() != order.len() {
-        return Err(PlanError::internal(format!(
-            "column order {order:?} has {} positions for {} columns",
-            order.len(),
-            columns.len(),
-        )));
-    }
-    let mut present = vec![false; columns.len()];
-    let mut result = Vec::with_capacity(columns.len());
-    for &column in order {
-        let Some(slot) = present.get_mut(column).filter(|slot| !**slot) else {
-            return Err(PlanError::internal(format!(
-                "column order {order:?} must contain each position below {} once",
-                columns.len(),
-            )));
-        };
-        *slot = true;
-        result.push(columns[column].clone());
-    }
-    Ok(result)
 }
 
 impl fmt::Display for Collection {

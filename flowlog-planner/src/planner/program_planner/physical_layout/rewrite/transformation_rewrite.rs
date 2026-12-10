@@ -11,23 +11,29 @@ use crate::planner::Transformation;
 use crate::planner::TransformationArgument;
 use crate::planner::TransformationFlow;
 
-/// A reader's new collection reference and the old slots it now contains.
-/// Reader-local argument signatures remain local when its producer is renamed.
+/// The collection a step reads in place of one of its inputs, with the
+/// permutation that lists the original input's positions in the
+/// replacement's column order.
 ///
-/// The replacement must refer to a producer that emits the declared column
-/// order in the representation the reader expects. A layout with no key
-/// columns can describe either rows or an arrangement keyed by the empty
-/// tuple. A relation can keep its fingerprint across a layout change when
-/// its producer and readers agree on the new order.
+/// The replacement must be the original input reordered by that permutation,
+/// at the same mutability, and its producer must emit that order in the
+/// representation the reader expects: a layout with no key columns describes
+/// rows and an arrangement keyed by the empty tuple alike. The fingerprint is
+/// not compared, because a relation whose producer and readers all adopt the
+/// new order keeps the one it had.
 #[derive(Clone, Debug)]
-pub(in crate::planner::arity_order) struct InputRewrite {
+pub(in crate::planner::program_planner::physical_layout) struct InputRewrite {
     collection: Arc<Collection>,
     permutation: LayoutPermutation,
 }
 
 impl InputRewrite {
-    /// Requires the correspondence to cover every new input slot exactly once.
-    pub(in crate::planner::arity_order) fn try_new(
+    /// Pairs a replacement input with the permutation that produced it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error when their arities differ.
+    pub(in crate::planner::program_planner::physical_layout) fn try_new(
         collection: Arc<Collection>,
         permutation: LayoutPermutation,
     ) -> Result<Self, PlanError> {
@@ -45,22 +51,29 @@ impl InputRewrite {
     }
 
     #[must_use]
-    pub(in crate::planner::arity_order) fn collection(&self) -> &Arc<Collection> {
+    pub(in crate::planner::program_planner::physical_layout) fn collection(
+        &self,
+    ) -> &Arc<Collection> {
         &self.collection
     }
 }
 
-/// Ordinary joins can exchange sides; antijoins and aggregates cannot.
+/// Whether a rewritten step reads its inputs on the sides it had. Only an
+/// ordinary join can exchange them; an antijoin, an aggregate, or a unary
+/// step cannot.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(in crate::planner::arity_order) enum JoinOrientation {
+pub(in crate::planner::program_planner::physical_layout) enum JoinOrientation {
     #[default]
     Original,
     Swapped,
 }
 
-/// Rewrites an operator atomically, preserving its operation and query body.
-/// Inputs follow the original side order even when the join is to be swapped.
-/// Output expressions, filters, metadata, and content identity change together.
+/// Returns `original` reading the replacement inputs and emitting its
+/// output columns in `output`'s order, with the same operation and query
+/// body. `left` and `right` are given on the original's sides even when
+/// `orientation` exchanges them. Output expressions, filters, output
+/// metadata, and the content fingerprint change together; `original` is
+/// left as it was.
 ///
 /// # Errors
 ///
@@ -68,7 +81,7 @@ pub(in crate::planner::arity_order) enum JoinOrientation {
 /// that changes mutability or disagrees with its permutation, mismatched key
 /// orders, an unsupported side exchange, or an expression referring to an
 /// absent slot.
-pub(in crate::planner::arity_order) fn rewrite(
+pub(in crate::planner::program_planner::physical_layout) fn rewrite(
     original: &Transformation,
     left: &InputRewrite,
     right: Option<&InputRewrite>,
@@ -135,7 +148,7 @@ pub(in crate::planner::arity_order) fn rewrite(
             expression_rewrite::output(key, value, compares, output, &remap_answer)?;
         }
     }
-    let output = Arc::new(original.output().permuted(output.key(), output.value())?);
+    let new_output = Arc::new(output.apply(original.output())?);
     let mut new_left = Arc::clone(&left.collection);
     let mut new_right = right.map(|input| Arc::clone(&input.collection));
     if orientation == JoinOrientation::Swapped {
@@ -144,10 +157,11 @@ pub(in crate::planner::arity_order) fn rewrite(
         };
         std::mem::swap(&mut new_left, new_right);
     }
-    Ok(original.rebuilt(new_left, new_right, output, flow))
+    Ok(original.rebuilt(new_left, new_right, new_output, flow))
 }
 
-/// Checks input compatibility and join key orders before remapping slots.
+/// Checks everything [`rewrite`] requires of its arguments except the slots
+/// the flow reads.
 fn validate(
     original: &Transformation,
     left: &InputRewrite,
@@ -161,25 +175,30 @@ fn validate(
         left.permutation.arity(),
         right.map(|input| input.permutation.arity()),
     );
-    let flow_arity = (original.flow().key().len(), original.flow().value().len());
-    if expected_inputs != supplied_inputs
-        || original.output().arity() != output.arity()
-        || original.output().arity() != flow_arity
-    {
+    if expected_inputs != supplied_inputs {
         return Err(PlanError::internal(format!(
-            "layout rewrite of {original} expects input arities {expected_inputs:?} and output \
-             arity {:?} (flow {flow_arity:?}), but got input permutations {supplied_inputs:?} \
-             and output permutation {:?}",
-            original.output().arity(),
+            "layout rewrite of {original} reads inputs of arity {expected_inputs:?}, but their \
+             permutations have arity {supplied_inputs:?}",
+        )));
+    }
+    let output_arity = original.output().arity();
+    if output_arity != output.arity() {
+        return Err(PlanError::internal(format!(
+            "layout rewrite of {original} has output arity {output_arity:?}, but its output \
+             permutation has arity {:?}",
             output.arity(),
+        )));
+    }
+    let flow_arity = (original.flow().key().len(), original.flow().value().len());
+    if output_arity != flow_arity {
+        return Err(PlanError::internal(format!(
+            "layout rewrite of {original} has output arity {output_arity:?}, but its flow emits \
+             {flow_arity:?}",
         )));
     }
     let inputs = std::iter::once((old_left, left)).chain(old_right.zip(right));
     for (original_input, rewritten_input) in inputs {
-        let expected = original_input.permuted(
-            rewritten_input.permutation.key(),
-            rewritten_input.permutation.value(),
-        )?;
+        let expected = rewritten_input.permutation.apply(original_input)?;
         if rewritten_input.collection.canonical() != expected.canonical() {
             return Err(PlanError::internal(format!(
                 "layout rewrite input {} has canonical form {}, but its declared permutation \
@@ -249,6 +268,7 @@ mod tests {
     use flowlog_parser::Constant;
     use flowlog_parser::DataType;
     use flowlog_parser::Mutability;
+    use rstest::rstest;
 
     use super::*;
     use crate::catalog::ArithmeticPos;
@@ -258,6 +278,7 @@ mod tests {
     use crate::catalog::FactorPos;
     use crate::catalog::JoinPredicates;
     use crate::catalog::KvPredicates;
+    use crate::planner::CanonicalForm;
     use crate::planner::KeyValueLayout;
     use crate::planner::TransformationInfo;
 
@@ -268,7 +289,20 @@ mod tests {
         ))
     }
 
-    fn arranged(name: &str, produced: &mut HashMap<u64, Arc<Collection>>) -> Arc<Collection> {
+    fn step(
+        info: &TransformationInfo,
+        produced: &mut HashMap<u64, Arc<Collection>>,
+    ) -> Transformation {
+        Transformation::from_info(info, produced, &|_| Some(Mutability::Static)).unwrap()
+    }
+
+    /// Three-column relation `name` arranged with its first `key_count`
+    /// columns as the key.
+    fn arranged(
+        name: &str,
+        key_count: usize,
+        produced: &mut HashMap<u64, Arc<Collection>>,
+    ) -> Arc<Collection> {
         let columns = [column(0, 0), column(0, 1), column(0, 2)];
         let info = TransformationInfo::kv_to_kv(
             compute_fp(name),
@@ -276,36 +310,135 @@ mod tests {
             format!("arranged {name}"),
             /* is_row_input */ true,
             KeyValueLayout::new(Vec::new(), columns.to_vec()),
-            KeyValueLayout::new(columns[..1].to_vec(), columns[1..].to_vec()),
+            KeyValueLayout::new(columns[..key_count].to_vec(), columns[key_count..].to_vec()),
             KvPredicates::default(),
         );
-        let transformation =
-            Transformation::from_info(&info, produced, &|_| Some(Mutability::Static))
-                .expect("arranges a relation");
-        Arc::clone(transformation.output())
+        Arc::clone(step(&info, produced).output())
     }
 
-    #[test]
-    fn projection_uses_inverse_input_slots_without_restoring_dropped_columns() {
+    /// A step over the rows of three-column relation `R` that emits the
+    /// columns `output` as rows and keeps the rows passing `predicates`.
+    fn row_step(output: &[usize], predicates: KvPredicates) -> Transformation {
         let columns = [column(0, 0), column(0, 1), column(0, 2)];
         let info = TransformationInfo::kv_to_kv(
             compute_fp("R"),
             "R".to_string(),
-            "projected R".to_string(),
+            "step over R".to_string(),
             /* is_row_input */ true,
             KeyValueLayout::new(Vec::new(), columns.to_vec()),
-            KeyValueLayout::new(Vec::new(), vec![columns[2].clone(), columns[0].clone()]),
+            KeyValueLayout::new(
+                Vec::new(),
+                output.iter().map(|&index| columns[index].clone()).collect(),
+            ),
+            predicates,
+        );
+        step(&info, &mut HashMap::new())
+    }
+
+    /// `R join S` on their first `key_count` columns, emitting as rows the
+    /// second column of `R` and the third of `S`.
+    fn join_step(key_count: usize) -> Transformation {
+        let mut produced = HashMap::new();
+        let left = arranged("R", key_count, &mut produced);
+        let right = arranged("S", key_count, &mut produced);
+        let side = |atom: usize| {
+            let columns = [column(atom, 0), column(atom, 1), column(atom, 2)];
+            KeyValueLayout::new(columns[..key_count].to_vec(), columns[key_count..].to_vec())
+        };
+        let info = TransformationInfo::join_to_kv(
+            left.fingerprint(),
+            "R".to_string(),
+            right.fingerprint(),
+            "S".to_string(),
+            "R join S".to_string(),
+            side(0),
+            side(1),
+            KeyValueLayout::new(vec![], vec![column(0, 1), column(1, 2)]),
+            JoinPredicates::default(),
+        );
+        step(&info, &mut produced)
+    }
+
+    /// The rows of `S` whose first column no row of `N` holds.
+    fn antijoin_step() -> Transformation {
+        let mut produced = HashMap::new();
+        let negated_info = TransformationInfo::kv_to_kv(
+            compute_fp("N"),
+            "N".to_string(),
+            "keys of N".to_string(),
+            /* is_row_input */ true,
+            KeyValueLayout::new(Vec::new(), vec![column(0, 0)]),
+            KeyValueLayout::new(vec![column(0, 0)], Vec::new()),
             KvPredicates::default(),
         );
-        let original =
-            Transformation::from_info(&info, &mut HashMap::new(), &|_| Some(Mutability::Static))
-                .unwrap();
-        let permutation = LayoutPermutation::try_new(vec![], vec![2, 0, 1]).unwrap();
-        let input = InputRewrite::try_new(
-            Arc::new(original.unary_input().permuted(&[], &[2, 0, 1]).unwrap()),
-            permutation,
+        let negated = Arc::clone(step(&negated_info, &mut produced).output());
+        let kept = arranged("S", 1, &mut produced);
+        let kept_layout = KeyValueLayout::new(vec![column(1, 0)], vec![column(1, 1), column(1, 2)]);
+        let info = TransformationInfo::anti_join_to_kv(
+            negated.fingerprint(),
+            "N".to_string(),
+            kept.fingerprint(),
+            "S".to_string(),
+            "S antijoin N".to_string(),
+            KeyValueLayout::new(vec![column(0, 0)], Vec::new()),
+            kept_layout.clone(),
+            kept_layout,
+        );
+        step(&info, &mut produced)
+    }
+
+    /// The sum of the second column of `R` for each value of its first.
+    fn aggregate_step() -> Transformation {
+        let mut produced = HashMap::new();
+        let matches = arranged("R", 1, &mut produced);
+        let answer = AtomArgumentSignature::new(AtomSignature::new(/* is_positive */ true, 0), 3);
+        let info = TransformationInfo::aggregate_to_kv(
+            matches.fingerprint(),
+            "matches".to_string(),
+            None,
+            "sum".to_string(),
+            KeyValueLayout::new(vec![column(0, 0)], vec![column(0, 1), column(0, 2)]),
+            KeyValueLayout::new(
+                vec![column(0, 0)],
+                vec![ArithmeticPos::from_var_signature(answer)],
+            ),
+            AggregationOperator::Sum,
+            Some(AtomArgumentSignature::new(
+                AtomSignature::new(/* is_positive */ true, 0),
+                1,
+            )),
+            DataType::Int32,
+            answer,
+            JoinPredicates::default(),
+        );
+        step(&info, &mut produced)
+    }
+
+    /// `input` with its columns in the given orders, as a replacement for
+    /// it.
+    fn reordered(input: &Collection, key: Vec<usize>, value: Vec<usize>) -> InputRewrite {
+        let permutation = LayoutPermutation::try_new(key, value).unwrap();
+        let collection = Arc::new(permutation.apply(input).unwrap());
+        InputRewrite::try_new(collection, permutation).unwrap()
+    }
+
+    fn unchanged(input: &Arc<Collection>) -> InputRewrite {
+        InputRewrite::try_new(
+            Arc::clone(input),
+            LayoutPermutation::identity(input.arity()),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    fn rendered<T: ToString>(expressions: &[T]) -> Vec<String> {
+        expressions.iter().map(ToString::to_string).collect()
+    }
+
+    /// A projection of `R` to its third and first columns, and the same step
+    /// reading `R` reordered and emitting its two columns exchanged.
+    fn reordered_projection() -> (Transformation, Transformation) {
+        let original = row_step(&[2, 0], KvPredicates::default());
+        let input = reordered(original.unary_input(), vec![], vec![2, 0, 1]);
         let rewritten = rewrite(
             &original,
             &input,
@@ -314,26 +447,33 @@ mod tests {
             JoinOrientation::Original,
         )
         .unwrap();
-        assert_eq!(
-            rewritten
-                .flow()
-                .value()
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>(),
-            ["V1", "V0"],
-        );
-        assert_eq!(rewritten.output().arity(), (0, 2));
+        (original, rewritten)
+    }
+
+    #[test]
+    fn projection_uses_inverse_input_slots_without_restoring_dropped_columns() {
+        let (_, rewritten) = reordered_projection();
+        assert_eq!(rendered(rewritten.flow().value()), ["V1", "V0"]);
         assert_eq!(
             rewritten.output().kv_layout().value(),
-            [columns[0].clone(), columns[2].clone()]
+            [column(0, 0), column(0, 2)]
         );
+    }
+
+    #[test]
+    fn a_rewrite_keeps_the_query_body() {
+        let (original, rewritten) = reordered_projection();
         assert!(
             rewritten
                 .output()
                 .canonical()
                 .same_body(original.output().canonical())
         );
+    }
+
+    #[test]
+    fn a_rewritten_output_carries_its_new_content_fingerprint() {
+        let (original, rewritten) = reordered_projection();
         assert_eq!(
             rewritten.output().fingerprint(),
             rewritten.content_fingerprint()
@@ -346,31 +486,12 @@ mod tests {
 
     #[test]
     fn rejects_matching_canonical_form_with_unpermuted_physical_columns() {
-        let columns = [column(0, 0), column(0, 1), column(0, 2)];
-        let input_layout = KeyValueLayout::new(Vec::new(), columns.to_vec());
-        let info = TransformationInfo::kv_to_kv(
-            compute_fp("R"),
-            "R".to_string(),
-            "projected R".to_string(),
-            /* is_row_input */ true,
-            input_layout.clone(),
-            KeyValueLayout::new(Vec::new(), vec![columns[0].clone()]),
-            KvPredicates::default(),
-        );
-        let original =
-            Transformation::from_info(&info, &mut HashMap::new(), &|_| Some(Mutability::Static))
-                .unwrap();
+        let original = row_step(&[0], KvPredicates::default());
         let old_input = original.unary_input();
         let permutation = LayoutPermutation::try_new(vec![], vec![2, 0, 1]).unwrap();
-        let expected = old_input
-            .permuted(permutation.key(), permutation.value())
-            .unwrap();
-        let replacement = Collection::new(
-            old_input.fingerprint(),
-            "replacement R".to_string(),
-            input_layout,
-            expected.canonical().clone(),
-            Mutability::Static,
+        let replacement = old_input.with_columns(
+            old_input.kv_layout().clone(),
+            permutation.apply(old_input).unwrap().canonical().clone(),
         );
         let input = InputRewrite::try_new(Arc::new(replacement), permutation).unwrap();
 
@@ -387,20 +508,32 @@ mod tests {
     }
 
     #[test]
-    fn rejects_replacement_with_different_mutability() {
-        let layout = KeyValueLayout::new(Vec::new(), vec![column(0, 0)]);
-        let info = TransformationInfo::kv_to_kv(
-            compute_fp("R"),
-            "R".to_string(),
-            "R copy".to_string(),
-            /* is_row_input */ true,
-            layout.clone(),
-            layout,
-            KvPredicates::default(),
+    fn rejects_replacement_computing_another_query() {
+        let original = row_step(&[0], KvPredicates::default());
+        let old_input = original.unary_input();
+        let replacement = old_input.with_columns(
+            old_input.kv_layout().clone(),
+            CanonicalForm::relation("S", 3),
         );
-        let original =
-            Transformation::from_info(&info, &mut HashMap::new(), &|_| Some(Mutability::Static))
+        let input =
+            InputRewrite::try_new(Arc::new(replacement), LayoutPermutation::identity((0, 3)))
                 .unwrap();
+
+        let error = rewrite(
+            &original,
+            &input,
+            None,
+            &LayoutPermutation::identity((0, 1)),
+            JoinOrientation::Original,
+        )
+        .unwrap_err();
+        assert!(matches!(error, PlanError::Internal(_)));
+        assert!(error.to_string().contains("has canonical form"));
+    }
+
+    #[test]
+    fn rejects_replacement_with_different_mutability() {
+        let original = row_step(&[0], KvPredicates::default());
         let old_input = original.unary_input();
         let replacement = Collection::new(
             old_input.fingerprint(),
@@ -410,7 +543,7 @@ mod tests {
             Mutability::Mutable,
         );
         let input =
-            InputRewrite::try_new(Arc::new(replacement), LayoutPermutation::identity((0, 1)))
+            InputRewrite::try_new(Arc::new(replacement), LayoutPermutation::identity((0, 3)))
                 .unwrap();
 
         let error = rewrite(
@@ -427,11 +560,65 @@ mod tests {
     }
 
     #[test]
+    fn rejects_an_input_of_another_arity() {
+        let original = row_step(&[0], KvPredicates::default());
+        let keyed = join_step(1);
+        let (other_input, _) = keyed.binary_input();
+
+        let error = rewrite(
+            &original,
+            &unchanged(other_input),
+            None,
+            &LayoutPermutation::identity((0, 1)),
+            JoinOrientation::Original,
+        )
+        .unwrap_err();
+        assert!(matches!(error, PlanError::Internal(_)));
+        assert!(
+            error
+                .to_string()
+                .contains("but their permutations have arity")
+        );
+    }
+
+    #[test]
+    fn rejects_an_output_permutation_of_another_arity() {
+        let original = row_step(&[0], KvPredicates::default());
+
+        let error = rewrite(
+            &original,
+            &unchanged(original.unary_input()),
+            None,
+            &LayoutPermutation::identity((0, 2)),
+            JoinOrientation::Original,
+        )
+        .unwrap_err();
+        assert!(matches!(error, PlanError::Internal(_)));
+        assert!(
+            error
+                .to_string()
+                .contains("but its output permutation has arity")
+        );
+    }
+
+    #[test]
+    fn input_rewrite_rejects_a_permutation_of_another_arity() {
+        let original = row_step(&[0], KvPredicates::default());
+
+        let error = InputRewrite::try_new(
+            Arc::clone(original.unary_input()),
+            LayoutPermutation::identity((0, 2)),
+        )
+        .unwrap_err();
+        assert!(matches!(error, PlanError::Internal(_)));
+        assert!(error.to_string().contains("but its slot permutation has"));
+    }
+
+    #[test]
     fn filters_follow_input_slots_when_the_output_projects_columns_away() {
         let signatures = [0, 1, 2].map(|index| {
             AtomArgumentSignature::new(AtomSignature::new(/* is_positive */ true, 0), index)
         });
-        let columns = signatures.map(ArithmeticPos::from_var_signature);
         let predicates = KvPredicates {
             const_eq: vec![(signatures[1], Constant::new(DataType::Int32, "7"))],
             var_eq: vec![(signatures[1], signatures[2])],
@@ -444,26 +631,11 @@ mod tests {
                     vec![(ArithmeticOperator::Multiply, FactorPos::Var(signatures[2]))],
                 ),
                 ComparisonOperator::GreaterThan,
-                columns[1].clone(),
+                column(0, 1),
             )],
         };
-        let info = TransformationInfo::kv_to_kv(
-            compute_fp("R"),
-            "R".to_string(),
-            "filtered projection of R".to_string(),
-            /* is_row_input */ true,
-            KeyValueLayout::new(Vec::new(), columns.to_vec()),
-            KeyValueLayout::new(Vec::new(), vec![columns[0].clone()]),
-            predicates,
-        );
-        let original =
-            Transformation::from_info(&info, &mut HashMap::new(), &|_| Some(Mutability::Static))
-                .unwrap();
-        let input = InputRewrite::try_new(
-            Arc::new(original.unary_input().permuted(&[], &[2, 0, 1]).unwrap()),
-            LayoutPermutation::try_new(vec![], vec![2, 0, 1]).unwrap(),
-        )
-        .unwrap();
+        let original = row_step(&[0], predicates);
+        let input = reordered(original.unary_input(), vec![], vec![2, 0, 1]);
         let rewritten = rewrite(
             &original,
             &input,
@@ -496,49 +668,19 @@ mod tests {
                 TransformationArgument::KV((false, 0))
             )],
         );
-        assert_eq!(
-            compares.iter().map(ToString::to_string).collect::<Vec<_>>(),
-            ["(V1 + V2) * V0 > V2"],
-        );
-        assert_eq!(
-            value.iter().map(ToString::to_string).collect::<Vec<_>>(),
-            ["V1"],
-        );
-        assert_eq!(rewritten.output().arity(), (0, 1));
-        assert_eq!(rewritten.output().kv_layout().value(), [columns[0].clone()]);
+        assert_eq!(rendered(compares), ["(V1 + V2) * V0 > V2"]);
+        assert_eq!(rendered(value), ["V1"]);
+        assert_eq!(rewritten.output().kv_layout().value(), [column(0, 0)]);
     }
 
     #[test]
-    fn swapping_a_join_preserves_values_and_rehashes_the_final_step() {
-        let mut produced = HashMap::new();
-        let left = arranged("R", &mut produced);
-        let right = arranged("S", &mut produced);
-        let info = TransformationInfo::join_to_kv(
-            left.fingerprint(),
-            "R".to_string(),
-            right.fingerprint(),
-            "S".to_string(),
-            "R join S".to_string(),
-            KeyValueLayout::new(vec![column(0, 0)], vec![column(0, 1), column(0, 2)]),
-            KeyValueLayout::new(vec![column(1, 0)], vec![column(1, 1), column(1, 2)]),
-            KeyValueLayout::new(vec![], vec![column(0, 1), column(1, 2)]),
-            JoinPredicates::default(),
-        );
-        let original =
-            Transformation::from_info(&info, &mut produced, &|_| Some(Mutability::Static)).unwrap();
+    fn swapping_a_join_exchanges_its_inputs_and_the_sides_its_slots_name() {
+        let original = join_step(1);
         let (old_left, old_right) = original.binary_input();
-        let left = InputRewrite::try_new(
-            Arc::new(old_left.permuted(&[0], &[1, 0]).unwrap()),
-            LayoutPermutation::try_new(vec![0], vec![1, 0]).unwrap(),
-        )
-        .unwrap();
-        let right =
-            InputRewrite::try_new(Arc::clone(old_right), LayoutPermutation::identity((1, 2)))
-                .unwrap();
         let rewritten = rewrite(
             &original,
-            &left,
-            Some(&right),
+            &reordered(old_left, vec![0], vec![1, 0]),
+            Some(&unchanged(old_right)),
             &LayoutPermutation::identity((0, 2)),
             JoinOrientation::Swapped,
         )
@@ -547,59 +689,36 @@ mod tests {
             rewritten.binary_input().0.fingerprint(),
             old_right.fingerprint()
         );
-        assert_eq!(
-            rewritten
-                .flow()
-                .value()
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>(),
-            ["RV1", "LV1"],
-        );
+        assert_eq!(rendered(rewritten.flow().value()), ["RV1", "LV1"]);
         assert_eq!(
             rewritten.output().canonical(),
             original.output().canonical()
         );
-        assert_eq!(
-            rewritten.output().fingerprint(),
-            rewritten.content_fingerprint()
-        );
+    }
+
+    #[test]
+    fn join_inputs_must_reorder_their_keys_alike() {
+        let original = join_step(2);
+        let (old_left, old_right) = original.binary_input();
+
+        let error = rewrite(
+            &original,
+            &reordered(old_left, vec![1, 0], vec![0]),
+            Some(&unchanged(old_right)),
+            &LayoutPermutation::identity((0, 2)),
+            JoinOrientation::Original,
+        )
+        .unwrap_err();
+        assert!(matches!(error, PlanError::Internal(_)));
+        assert!(error.to_string().contains("key permutations disagree"));
     }
 
     #[test]
     fn aggregation_remaps_matches_but_keeps_the_answer_in_value_zero() {
-        let mut produced = HashMap::new();
-        let matches = arranged("R", &mut produced);
-        let answer = AtomArgumentSignature::new(AtomSignature::new(/* is_positive */ true, 0), 3);
-        let info = TransformationInfo::aggregate_to_kv(
-            matches.fingerprint(),
-            "matches".to_string(),
-            None,
-            "sum".to_string(),
-            KeyValueLayout::new(vec![column(0, 0)], vec![column(0, 1), column(0, 2)]),
-            KeyValueLayout::new(
-                vec![column(0, 0)],
-                vec![ArithmeticPos::from_var_signature(answer)],
-            ),
-            AggregationOperator::Sum,
-            Some(AtomArgumentSignature::new(
-                AtomSignature::new(/* is_positive */ true, 0),
-                1,
-            )),
-            DataType::Int32,
-            answer,
-            JoinPredicates::default(),
-        );
-        let original =
-            Transformation::from_info(&info, &mut produced, &|_| Some(Mutability::Static)).unwrap();
-        let input = InputRewrite::try_new(
-            Arc::new(original.unary_input().permuted(&[0], &[1, 0]).unwrap()),
-            LayoutPermutation::try_new(vec![0], vec![1, 0]).unwrap(),
-        )
-        .unwrap();
+        let original = aggregate_step();
         let rewritten = rewrite(
             &original,
-            &input,
+            &reordered(original.unary_input(), vec![0], vec![1, 0]),
             None,
             &LayoutPermutation::identity((1, 1)),
             JoinOrientation::Original,
@@ -609,34 +728,22 @@ mod tests {
             panic!("aggregate rewrite must retain its aggregate flow");
         };
         assert_eq!(*target, Some(TransformationArgument::KV((false, 1))));
-        assert_eq!(value[0].to_string(), "V0");
+        assert_eq!(rendered(value), ["V0"]);
     }
 
-    #[test]
-    fn a_unary_operator_cannot_exchange_its_inputs() {
-        let mut produced = HashMap::new();
-        arranged("R", &mut produced);
-        let info = TransformationInfo::kv_to_kv(
-            compute_fp("R"),
-            "R".to_string(),
-            "R copy".to_string(),
-            /* is_row_input */ true,
-            KeyValueLayout::new(vec![], vec![column(0, 0)]),
-            KeyValueLayout::new(vec![], vec![column(0, 0)]),
-            KvPredicates::default(),
-        );
-        let original =
-            Transformation::from_info(&info, &mut produced, &|_| Some(Mutability::Static)).unwrap();
-        let input = InputRewrite::try_new(
-            Arc::clone(original.unary_input()),
-            LayoutPermutation::identity((0, 1)),
-        )
-        .unwrap();
+    #[rstest]
+    #[case::unary(row_step(&[0], KvPredicates::default()))]
+    #[case::antijoin(antijoin_step())]
+    #[case::aggregate(aggregate_step())]
+    fn only_an_ordinary_join_can_exchange_its_inputs(#[case] original: Transformation) {
+        let (left, right) = original.inputs();
+        let right = right.map(unchanged);
+
         let error = rewrite(
             &original,
-            &input,
-            None,
-            &LayoutPermutation::identity((0, 1)),
+            &unchanged(left),
+            right.as_ref(),
+            &LayoutPermutation::identity(original.output().arity()),
             JoinOrientation::Swapped,
         )
         .unwrap_err();
