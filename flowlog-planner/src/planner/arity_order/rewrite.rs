@@ -58,14 +58,13 @@ impl RewriteLayouts<'_> {
     }
 }
 
-/// A private keying in the same prelude can emit its join's layout directly.
+/// A private keying can emit its sole join reader's layout in the same scope.
 pub(super) fn output_layout_location(
     location: StepLocation,
     producer: &Transformation,
     join_readers: &JoinReaders,
 ) -> LayoutLocation {
     if producer.operation() == Operation::RowToKv
-        && location.scope != StepScope::Recursive
         && let Some(Some(reader @ LayoutLocation::TransformationInput { step, .. })) =
             join_readers.get(&producer.output().fingerprint())
         && step.stratum == location.stratum
@@ -1584,6 +1583,75 @@ mod tests {
                 step.operation().is_join() && step.input_fingerprints().contains(&join_input)
             }));
         }
+    }
+
+    #[test]
+    fn a_recursive_keying_absorbs_its_only_join_readers_layout() {
+        let source = "\
+            .decl Reach(a:int32,b:int32,v:int32)\n.input Reach\n.output Reach\n\
+            .decl Step(a:int32,b:int32,next_a:int32,next_b:int32)\n.input Step\n\
+            Reach(next_a,next_b,v) :- Reach(a,b,v), Step(a,b,next_a,next_b).";
+        let program = flowlog_parser::test_harness::program(source);
+        let mut plan =
+            crate::planner::ProgramPlanner::from_program_with_original_layouts(&program, &mut None)
+                .unwrap()
+                .into_strata();
+        let stratum = plan.iter().position(StratumPlanner::is_recursive).unwrap();
+        let recursive = plan[stratum].recursive_transformations();
+        let index = recursive
+            .iter()
+            .position(|step| step.operation().is_join())
+            .unwrap();
+        let step = StepLocation {
+            stratum,
+            scope: StepScope::Recursive,
+            index,
+        };
+        let (left, right) = recursive[index].inputs();
+        let mut assignment = LayoutAssignment::default();
+        for (input, collection) in [left, right.unwrap()].into_iter().enumerate() {
+            let value = (0..collection.arity().1).collect();
+            let permutation = LayoutPermutation::try_new(vec![1, 0], value).unwrap();
+            assignment.layouts.insert(
+                LayoutLocation::TransformationInput { step, input },
+                permutation,
+            );
+        }
+        apply(
+            &mut plan,
+            &program,
+            &mut BTreeMap::new(),
+            &assignment,
+            &mut None,
+        )
+        .unwrap();
+
+        let planned = &plan[stratum];
+        let feedback = planned.relation_bindings()[&compute_fp("reach")]
+            .collapse()
+            .fingerprint();
+        let steps = planned.recursive_transformations();
+        let keying = steps
+            .iter()
+            .find(|step| {
+                step.operation() == Operation::RowToKv
+                    && step.unary_input().fingerprint() == feedback
+            })
+            .unwrap();
+        let keys: Vec<_> = keying
+            .flow()
+            .key()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(keys, ["V1", "V0"]);
+        let output = keying.output().fingerprint();
+        assert!(steps.iter().any(|step| {
+            step.operation().is_join() && step.input_fingerprints().contains(&output)
+        }));
+        assert!(!steps.iter().any(|step| {
+            step.operation() == Operation::KvToKv && step.unary_input().fingerprint() == output
+        }));
     }
 
     #[test]
