@@ -52,8 +52,9 @@ pub(super) fn resolve_upstream_output(
             source.permutation.arity(),
         )));
     }
-    let local = reader
-        .permuted(source.permutation.key(), source.permutation.value())?
+    let local = source
+        .permutation
+        .apply(reader)?
         .renamed(source.collection.fingerprint());
     InputRewrite::try_new(Arc::new(local), source.permutation.clone())
 }
@@ -68,7 +69,7 @@ pub(super) fn adapt_input(
     desired: &LayoutPermutation,
     keyed: bool,
 ) -> Result<(InputRewrite, Option<Transformation>), PlanError> {
-    let target = reader.permuted(desired.key(), desired.value())?;
+    let target = desired.apply(reader)?;
     if upstream.collection().kv_layout() == target.kv_layout()
         && upstream.collection().canonical() == target.canonical()
     {
@@ -126,7 +127,7 @@ mod tests {
             program.relations()[0].input_mutability(),
         );
         let desired = LayoutPermutation::try_new(vec![], vec![2, 0, 1]).unwrap();
-        let source = Arc::new(reader.permuted(desired.key(), desired.value()).unwrap());
+        let source = Arc::new(desired.apply(&reader).unwrap());
         let upstream = InputRewrite::try_new(Arc::clone(&source), desired.clone()).unwrap();
         let (input, adapter) = adapt_input(&reader, upstream, &desired, /* keyed */ false).unwrap();
         assert!(adapter.is_none());
@@ -141,7 +142,7 @@ mod tests {
             program.relations()[0].input_mutability(),
         );
         let producer = LayoutPermutation::try_new(vec![], vec![1, 2, 0]).unwrap();
-        let source = Arc::new(reader.permuted(producer.key(), producer.value()).unwrap());
+        let source = Arc::new(producer.apply(&reader).unwrap());
         let upstream = InputRewrite::try_new(source, producer).unwrap();
         let desired = LayoutPermutation::try_new(vec![], vec![2, 0, 1]).unwrap();
         let (input, adapter) = adapt_input(&reader, upstream, &desired, /* keyed */ false).unwrap();

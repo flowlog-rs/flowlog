@@ -34,6 +34,7 @@ pub use lookup::Old;
 pub use lookup::Outer;
 pub use lookup::Version;
 pub use lookup::lookup;
+pub use lookup::lookup_range;
 pub use map::filter;
 pub use map::lift;
 pub use map::map;

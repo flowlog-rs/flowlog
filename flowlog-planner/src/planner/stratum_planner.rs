@@ -12,6 +12,7 @@ use std::sync::Arc;
 use flowlog_common::SECTION_BAR;
 use flowlog_common::SUBSECTION_BAR;
 use flowlog_parser::Atom;
+use flowlog_parser::DataType;
 use flowlog_parser::FlowLogRule;
 use flowlog_parser::Mutability;
 use flowlog_parser::Program;
@@ -161,8 +162,16 @@ impl StratumPlanner {
         }
 
         // Phase 3 combines transformations before final output alignment.
+        // A relation the loop derives is static when its inputs are, yet
+        // grows round by round, so no row in the loop sees all of it.
+        let seekable: HashMap<u64, Vec<DataType>> = declarations
+            .iter()
+            .filter(|&(fp, _)| mutabilities.get(fp) == Some(&Mutability::Static))
+            .filter(|&(fp, _)| !stratified.recursive_relations().contains(fp))
+            .map(|(&fp, relation)| (fp, relation.data_type()))
+            .collect();
         for (planner, catalog) in rule_planners.iter_mut().zip(catalogs.iter()) {
-            planner.fuse(catalog.original_atom_fingerprints())?;
+            planner.fuse(catalog.original_atom_fingerprints(), &seekable)?;
             planner.debug_assert_wired_by_content("fuse");
         }
 

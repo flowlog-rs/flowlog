@@ -1446,6 +1446,20 @@ mod tests {
     }
 
     #[test]
+    fn with_output_columns_replaces_the_columns_and_keeps_the_body() {
+        let relation = CanonicalForm::relation("r", 3);
+
+        let reordered =
+            relation.with_output_columns(vec![column(0, 2)], vec![column(0, 0), column(0, 1)]);
+
+        assert_eq!(
+            reordered.to_string(),
+            "atoms(r) not() eq() where() key(0.2) value(0.0, 0.1)"
+        );
+        assert!(reordered.same_body(&relation));
+    }
+
+    #[test]
     fn join_equates_the_key_columns_and_appends_the_right_atoms() {
         let info = join(
             layout(&[column(0, 0)], &[column(0, 1)]),

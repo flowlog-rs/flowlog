@@ -639,6 +639,8 @@ fn column_of(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
     use crate::test_harness::recursive_rule_planner;
     use crate::test_harness::rule_planner;
@@ -867,7 +869,7 @@ mod tests {
              R(x, c, y) :- A(x, y), c = count : Edge(x, _).\n",
         );
         planner
-            .fuse(catalog.original_atom_fingerprints())
+            .fuse(catalog.original_atom_fingerprints(), &HashMap::new())
             .expect("fuse");
         planner.post(&mut catalog).expect("post");
         let last = planner.transformation_infos().last().expect("post");

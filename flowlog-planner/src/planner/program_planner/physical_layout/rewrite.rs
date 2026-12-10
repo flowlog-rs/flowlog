@@ -17,10 +17,10 @@ use crate::planner::PlanError;
 use crate::planner::StratumPlanner;
 use crate::planner::Transformation;
 use crate::planner::TransformationArgument;
-use crate::planner::arity_order::layout_plan::LayoutAssignment;
-use crate::planner::arity_order::layout_plan::LayoutLocation;
-use crate::planner::arity_order::layout_plan::StepLocation;
-use crate::planner::arity_order::layout_plan::StepScope;
+use crate::planner::program_planner::physical_layout::layout_plan::LayoutAssignment;
+use crate::planner::program_planner::physical_layout::layout_plan::LayoutLocation;
+use crate::planner::program_planner::physical_layout::layout_plan::StepLocation;
+use crate::planner::program_planner::physical_layout::layout_plan::StepScope;
 
 mod binding_rewrite;
 mod expression_rewrite;
@@ -73,7 +73,7 @@ impl RewriteLayouts<'_> {
 /// Applies choices in evaluation order without rebuilding stratification,
 /// sharing or mutability. An error aborts planning; the partially rewritten
 /// plan must not be reused.
-pub(in crate::planner::arity_order) fn apply(
+pub(in crate::planner::program_planner::physical_layout) fn apply(
     plan: &mut [StratumPlanner],
     program: &Program,
     input_layouts: &mut BTreeMap<u64, Vec<TransformationArgument>>,
@@ -88,7 +88,7 @@ pub(in crate::planner::arity_order) fn apply(
         let original = Collection::from_relation(relation, relation.input_mutability());
         let location = LayoutLocation::Input(relation.fingerprint());
         let permutation = assignment.layout(location, original.arity());
-        let collection = Arc::new(original.permuted(permutation.key(), permutation.value())?);
+        let collection = Arc::new(permutation.apply(&original)?);
         let slots = collection
             .relation_layout(relation.arity())
             .ok_or_else(|| {
