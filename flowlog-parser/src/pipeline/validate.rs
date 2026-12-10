@@ -172,23 +172,24 @@ fn counts_at_most_one_match(aggregate: &AggregateExpr, outside: &HashSet<&Variab
         | AggregationOperator::Mean => return false,
     }
     let body = aggregate.body();
-    // The variables each nested aggregate shares with the rest of the rule:
-    // it has one value per binding of them.
-    let shared: Vec<HashSet<&Variable>> = body
-        .iter()
-        .enumerate()
-        .map(|(i, predicate)| {
-            let Predicate::Aggregate(nested) = predicate else {
-                return HashSet::new();
-            };
-            let around = vars_outside(body, i, outside);
-            nested
-                .vars()
-                .into_iter()
-                .filter(|v| around.contains(v))
-                .collect()
-        })
-        .collect();
+    // The variable each nested aggregate binds, with the variables it shares
+    // with the rest of the rule: it has one value per binding of them.
+    let mut nested: Vec<(&Variable, HashSet<&Variable>)> = Vec::new();
+    for (i, predicate) in body.iter().enumerate() {
+        let Predicate::Aggregate(inner) = predicate else {
+            continue;
+        };
+        let Some(var) = inner.var() else {
+            continue;
+        };
+        let around = vars_outside(body, i, outside);
+        let shared: HashSet<&Variable> = inner
+            .vars()
+            .into_iter()
+            .filter(|v| around.contains(v))
+            .collect();
+        nested.push((var, shared));
+    }
     // `assemble` moves an assignment into the braces when one of their
     // atoms reads its variable: `t = x + 1, count : Edge(t, _)` arrives as
     // `{ Edge(t, _), t = x + 1 }`, where `t` is as fixed as `x`. Lowering
@@ -196,20 +197,22 @@ fn counts_at_most_one_match(aggregate: &AggregateExpr, outside: &HashSet<&Variab
     // `{ @agg_1 = max z : { Edge(x, z) }, m = @agg_1, Edge(m, _) }`,
     // `@agg_1` and so `m` are as fixed as `x`.
     let mut fixed = outside.clone();
-    while let Some(var) = body
-        .iter()
-        .zip(&shared)
-        .find_map(|(predicate, shared)| match predicate {
-            Predicate::Compare(comparison) => comparison
-                .as_assignment(|v| fixed.contains(v))
-                .map(|(var, _)| var),
-            Predicate::Aggregate(nested) => nested
-                .var()
-                .filter(|var| !fixed.contains(var) && shared.iter().all(|v| fixed.contains(v))),
-            Predicate::PositiveAtom(_) | Predicate::NegativeAtom(_) => None,
-        })
-    {
-        fixed.insert(var);
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for predicate in body {
+            let Predicate::Compare(comparison) = predicate else {
+                continue;
+            };
+            if let Some((var, _)) = comparison.as_assignment(|v| fixed.contains(v)) {
+                grew |= fixed.insert(var);
+            }
+        }
+        for (var, shared) in &nested {
+            if shared.iter().all(|v| fixed.contains(v)) {
+                grew |= fixed.insert(var);
+            }
+        }
     }
     let mut placeholder = false;
     // A nested aggregate answers once per binding of the variables it
