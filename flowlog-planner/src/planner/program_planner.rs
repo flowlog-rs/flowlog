@@ -18,6 +18,8 @@ use crate::planner::Transformation;
 use crate::planner::TransformationArgument;
 use crate::stratifier::Stratifier;
 
+mod physical_layout;
+
 /// Whole-program planning.
 #[derive(Debug)]
 pub struct ProgramPlanner {

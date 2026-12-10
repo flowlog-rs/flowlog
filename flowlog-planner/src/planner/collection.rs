@@ -172,6 +172,18 @@ impl Collection {
             mutability: self.mutability,
         }
     }
+
+    /// This collection holding `kv_layout`, whose columns `canonical` gives
+    /// in the same order, otherwise unchanged. The fingerprint stays, so the
+    /// producing step's is stale until that step is hashed again.
+    #[must_use]
+    pub(super) fn with_columns(&self, kv_layout: KeyValueLayout, canonical: CanonicalForm) -> Self {
+        Self {
+            kv_layout,
+            canonical,
+            ..self.clone()
+        }
+    }
 }
 
 impl fmt::Display for Collection {
