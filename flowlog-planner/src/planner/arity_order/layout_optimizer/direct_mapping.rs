@@ -330,6 +330,56 @@ mod tests {
     }
 
     #[test]
+    fn join_neighbors_request_columns_in_scan_and_target_order() {
+        let plan = program_planner(
+            ".decl L(k:int32,x:int32,y:int32)\n.input L\n\
+             .decl R(k:int32,z:int32)\n.input R\n\
+             .decl Out(x:int32,y:int32,z:int32,total:int32)\n.printsize Out\n\
+             Out(x,y,z,x+z) :- L(k,x,y), R(k,z).",
+        );
+        let inputs = ["l", "r"]
+            .map(|name| {
+                let relation = compute_fp(name);
+                (relation, plan.input_layout(relation).unwrap().to_vec())
+            })
+            .into_iter()
+            .collect();
+        let costs = prepare_costs(plan.strata(), &inputs).unwrap();
+        let join = costs
+            .iter()
+            .find(|cost| {
+                matches!(cost.output, Source::Transformation { step, .. } if step.operation().is_join())
+            })
+            .unwrap();
+        let left = join.inputs[0].layout().unwrap();
+        let right = join.inputs[1].layout().unwrap();
+        let output = join.output.layout().unwrap();
+        let mut choice = LayoutAssignment::default();
+        choice.layouts.insert(
+            left,
+            LayoutPermutation::try_new(vec![0], vec![1, 0]).unwrap(),
+        );
+        choice.layouts.insert(
+            output,
+            LayoutPermutation::try_new(Vec::new(), vec![2, 3, 0, 1]).unwrap(),
+        );
+
+        let upstream_columns =
+            [(right, 1), (left, 1), (left, 2)].map(|(output, field)| Column { output, field });
+        assert_eq!(
+            Neighbor::Downstream
+                .requested_columns(join, &choice)
+                .unwrap(),
+            upstream_columns
+        );
+        let downstream_columns = [1, 0, 2, 3].map(|field| Column { output, field });
+        assert_eq!(
+            Neighbor::Upstream.requested_columns(join, &choice).unwrap(),
+            downstream_columns
+        );
+    }
+
+    #[test]
     fn a_join_direction_is_only_a_dependency_of_its_own_conversion() {
         let plan = program_planner(
             ".decl A(k:int32,a:int32)\n.input A\n\
@@ -463,6 +513,60 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_derived_input_seed_is_independent_of_its_binding_collapse() {
+        let plan = program_planner(
+            ".decl E(a:int32,b:int32)\n.input E\n\
+             .decl R(a:int32,b:int32)\n.input R\n.printsize R\n\
+             R(a,b) :- E(a,b).",
+        );
+        let relation = compute_fp("r");
+        let inputs = [compute_fp("e"), relation]
+            .map(|input| (input, plan.input_layout(input).unwrap().to_vec()))
+            .into_iter()
+            .collect();
+        let costs = prepare_costs(plan.strata(), &inputs).unwrap();
+        let seed = costs
+            .iter()
+            .find(|cost| {
+                matches!(cost.site, SortSite::BindingInput { relation: output, input: 0, .. }
+                    if output == relation)
+            })
+            .unwrap();
+        let SortSite::BindingInput { stratum, .. } = seed.site else {
+            unreachable!()
+        };
+        let input = seed.inputs[0].layout().unwrap();
+        assert_eq!(input, LayoutLocation::Input(relation));
+        let contributor = LayoutLocation::BindingContributor {
+            stratum,
+            relation,
+            contributor: 0,
+        };
+        let collapse = seed.output.layout().unwrap();
+        let coupled = coupled_targets(&costs);
+        for part in [LayoutPart::Key, LayoutPart::Value] {
+            assert_eq!(
+                coupled.get(&LayoutTarget {
+                    output: input,
+                    part
+                }),
+                None
+            );
+            let target = LayoutTarget {
+                output: contributor,
+                part,
+            };
+            assert_eq!(
+                target.owner(&coupled),
+                LayoutTarget {
+                    output: collapse,
+                    part
+                }
+            );
+        }
+    }
+
     // Cases: source, operation family, left value order, right value order.
     #[rstest]
     #[case::join(
@@ -470,7 +574,7 @@ mod tests {
          .decl R(k:int32,l:int32,c:int32,d:int32)\n.input R\n\
          .decl Out(a:int32,b:int32,c:int32,d:int32)\n.printsize Out\n\
          Out(a,b,c,d) :- L(k,l,a,b), R(k,l,c,d).",
-        &[Operation::JoinToRow, Operation::JoinToKv], &[0, 1], &[0, 1]
+        &[Operation::JoinToRow, Operation::JoinToKv], &[1, 0], &[1, 0]
     )]
     #[case::aggregation(
         ".decl L(k:int32,l:int32,v:int32)\n.input L\n\
@@ -529,6 +633,12 @@ mod tests {
             },
         ];
         let mut choice = LayoutAssignment::default();
+        for (input, values) in [(left, left_values), (right, right_values)] {
+            choice.layouts.insert(
+                input,
+                LayoutPermutation::try_new(vec![0, 1], values.to_vec()).unwrap(),
+            );
+        }
 
         target
             .align(&mut choice, &sources, &coupled, &requests)
