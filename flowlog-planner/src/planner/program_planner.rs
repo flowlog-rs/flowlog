@@ -809,6 +809,28 @@ mod tests {
         assert_eq!(pp.output_layout(compute_fp(relation)), None);
     }
 
+    #[test]
+    fn optimized_layout_metadata_tracks_reordered_input_and_output_columns() {
+        let program = flowlog_parser::test_harness::program(
+            ".decl R(a:int32,k:symbol)\n.input R\n.output R\n\
+             .decl S(k:symbol,b:int64)\n.input S\n\
+             .decl P(b:int64,k:symbol,a:int32)\n.output P\n\
+             P(b,k,a) :- R(a,k), S(k,b).",
+        );
+        let plan = ProgramPlanner::from_program(&program, &mut None).unwrap();
+
+        let row_slot = |index| TransformationArgument::KV((false, index));
+        let r = compute_fp("r");
+        let r_layout = [row_slot(1), row_slot(0)];
+        let p_layout = [row_slot(2), row_slot(0), row_slot(1)];
+        assert_eq!(plan.input_layout(r), Some(r_layout.as_slice()));
+        assert_eq!(plan.output_layout(r), Some(r_layout.as_slice()));
+        assert_eq!(
+            plan.output_layout(compute_fp("p")),
+            Some(p_layout.as_slice())
+        );
+    }
+
     /// Output relations of every kind (`E`, `R`, `L`, `Both`), and relations
     /// that are not output (`F`, `Facts`, `S`, `Unused`).
     const OUTPUT_LAYOUTS: &str = ".decl E(a: int32, b: int32)\n.input E\n.output E\n\
