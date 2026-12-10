@@ -89,16 +89,7 @@ fn check_aggregate_vars_bound(
                 rule_span: rule.span(),
             });
         }
-        let mut outside = outside_body.clone();
-        for (j, other) in body.iter().enumerate() {
-            if j == i {
-                continue;
-            }
-            predicate_vars(other, &mut outside);
-            if let Predicate::Aggregate(other) = other {
-                outside.extend(other.var());
-            }
-        }
+        let mut outside = vars_outside(body, i, outside_body);
         // This aggregate's own variables: a nested aggregate's are checked
         // with it.
         let mut inside = HashSet::new();
@@ -167,11 +158,12 @@ fn check_aggregate_vars_bound(
 /// Returns `true` if `aggregate` is a `count` whose braces hold a `_` in an
 /// atom but name no variable of their own: every variable of their atoms
 /// is fixed per group, being in `outside`, the variables mentioned outside
-/// the aggregate, or assigned in the braces from fixed ones. As a `_` never
-/// tells two matches apart, the count is then 0 or 1. Braces with no `_`
-/// are not reported: they test for one row, as a count in Souffle does
-/// too. Nor is another operator, whose `_`s beside a variable of the target
-/// are the distinct-value idiom: `sum y : T(x, y, _)` adds each `y` once.
+/// the aggregate, or set in the braces from fixed ones, by an assignment or
+/// by a nested aggregate. As a `_` never tells two matches apart, the count
+/// is then 0 or 1. Braces with no `_` are not reported: they test for one
+/// row, as a count in Souffle does too. Nor is another operator, whose `_`s
+/// beside a variable of the target are the distinct-value idiom:
+/// `sum y : T(x, y, _)` adds each `y` once.
 fn counts_at_most_one_match(aggregate: &AggregateExpr, outside: &HashSet<&Variable>) -> bool {
     match aggregate.operator() {
         AggregationOperator::Count => {}
@@ -180,20 +172,42 @@ fn counts_at_most_one_match(aggregate: &AggregateExpr, outside: &HashSet<&Variab
         | AggregationOperator::Sum
         | AggregationOperator::Mean => return false,
     }
+    let body = aggregate.body();
+    // The variables each nested aggregate shares with the rest of the rule:
+    // it has one value per binding of them.
+    let shared: Vec<HashSet<&Variable>> = body
+        .iter()
+        .enumerate()
+        .map(|(i, predicate)| {
+            let Predicate::Aggregate(nested) = predicate else {
+                return HashSet::new();
+            };
+            let around = vars_outside(body, i, outside);
+            nested
+                .vars()
+                .into_iter()
+                .filter(|v| around.contains(v))
+                .collect()
+        })
+        .collect();
     // `assemble` moves an assignment into the braces when one of their
     // atoms reads its variable: `t = x + 1, count : Edge(t, _)` arrives as
-    // `{ Edge(t, _), t = x + 1 }`, where `t` is as fixed as `x`.
+    // `{ Edge(t, _), t = x + 1 }`, where `t` is as fixed as `x`. Lowering
+    // binds a nested aggregate to a fresh variable: in
+    // `{ @agg_1 = max z : { Edge(x, z) }, m = @agg_1, Edge(m, _) }`,
+    // `@agg_1` and so `m` are as fixed as `x`.
     let mut fixed = outside.clone();
-    while let Some(var) = aggregate
-        .body()
+    while let Some(var) = body
         .iter()
-        .find_map(|predicate| match predicate {
+        .zip(&shared)
+        .find_map(|(predicate, shared)| match predicate {
             Predicate::Compare(comparison) => comparison
                 .as_assignment(|v| fixed.contains(v))
                 .map(|(var, _)| var),
-            Predicate::PositiveAtom(_) | Predicate::NegativeAtom(_) | Predicate::Aggregate(_) => {
-                None
-            }
+            Predicate::Aggregate(nested) => nested
+                .var()
+                .filter(|var| !fixed.contains(var) && shared.iter().all(|v| fixed.contains(v))),
+            Predicate::PositiveAtom(_) | Predicate::NegativeAtom(_) => None,
         })
     {
         fixed.insert(var);
@@ -224,6 +238,27 @@ fn predicate_vars<'a>(predicate: &'a Predicate, out: &mut HashSet<&'a Variable>)
         Predicate::Compare(cmp) => out.extend(cmp.vars_set()),
         Predicate::Aggregate(aggregate) => out.extend(aggregate.vars()),
     }
+}
+
+/// The variables mentioned outside `body[i]`: in `outside_body`, those the
+/// rule mentions outside `body`, or in another predicate of `body`, the
+/// variable another aggregate binds included.
+fn vars_outside<'a>(
+    body: &'a [Predicate],
+    i: usize,
+    outside_body: &HashSet<&'a Variable>,
+) -> HashSet<&'a Variable> {
+    let mut outside = outside_body.clone();
+    for (j, other) in body.iter().enumerate() {
+        if j == i {
+            continue;
+        }
+        predicate_vars(other, &mut outside);
+        if let Predicate::Aggregate(other) = other {
+            outside.extend(other.var());
+        }
+    }
+    outside
 }
 
 /// Checks every head variable against the rule's grounded set
@@ -495,6 +530,10 @@ mod tests {
         "Deg(x, c) :- Node(x), c = count : { Edge(t, _), Edge(u, _), u = t + 1, t = x + 1 }.",
         "@agg_0 = count : { Edge(t, _), Edge(u, _), u = t + 1, t = x + 1 }"
     )]
+    #[case(
+        "Deg(x, c) :- Node(x), c = count : { m = max z : Edge(x, z), Edge(m, _) }.",
+        "@agg_0 = count : { @agg_1 = max z : { Edge(x, z) }, m = @agg_1, Edge(m, _) }"
+    )]
     fn a_count_whose_braces_name_no_variable_of_their_own_warns(
         #[case] rule: &str,
         #[case] expected: &str,
@@ -514,6 +553,7 @@ mod tests {
     #[case("Deg(x, c) :- Node(x), c = count : T(x, y, _).")]
     #[case("Deg(x, c) :- Node(x), c = count : { Edge(x, z), Edge(z, _) }.")]
     #[case("Deg(x, c) :- Node(x), c = count : { Edge(t, _), t > x }.")]
+    #[case("Total(c) :- c = count : { Edge(m, _), max z : Edge(m, z) = m }.")]
     fn a_count_whose_braces_name_a_variable_of_their_own_does_not_warn(#[case] rule: &str) {
         validated(&format!("{AGGREGATE_DECLS}{TRIPLE_DECL}{rule}\n")).unwrap();
         assert!(!logs_contain("Count is always 0 or 1"));
