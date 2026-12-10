@@ -2,8 +2,9 @@
 //! arrangement's frontier lets it. [`Version`] defines which updates a
 //! row sees and when it is ready; [`Reader`] holds the trace history that
 //! pending and future rows need. [`lookup`] answers unarranged
-//! rows with the values they match, and [`lookup_absent`] keeps an
-//! arrangement's rows whose key a static arrangement lacks.
+//! rows with the values they match, [`lookup_range`] answers them with
+//! only the values inside each row's range, and [`lookup_absent`] keeps
+//! an arrangement's rows whose key a static arrangement lacks.
 
 mod absent;
 mod found;
@@ -20,6 +21,7 @@ use timely::progress::frontier::AntichainRef;
 pub(crate) use self::absent::lookup_absent;
 pub use self::found::Outer;
 pub use self::found::lookup;
+pub use self::found::lookup_range;
 use crate::time::TotalClock;
 
 // =============================================================================

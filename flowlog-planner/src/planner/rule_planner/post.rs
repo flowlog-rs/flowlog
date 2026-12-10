@@ -206,6 +206,8 @@ impl RulePlanner {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use flowlog_parser::Variable;
 
     use crate::test_harness::rule_planner;
@@ -225,7 +227,7 @@ mod tests {
         );
         planner.prepare(&mut catalog).expect("prepare");
         planner
-            .fuse(catalog.original_atom_fingerprints())
+            .fuse(catalog.original_atom_fingerprints(), &HashMap::new())
             .expect("fuse");
         planner.post(&mut catalog).expect("post");
 
@@ -263,7 +265,7 @@ mod tests {
         );
         planner.prepare(&mut catalog).expect("prepare");
         planner
-            .fuse(catalog.original_atom_fingerprints())
+            .fuse(catalog.original_atom_fingerprints(), &HashMap::new())
             .expect("fuse");
         planner.post(&mut catalog).expect("post");
 
@@ -286,7 +288,7 @@ mod tests {
         );
         planner.prepare(&mut catalog).expect("prepare");
         planner
-            .fuse(catalog.original_atom_fingerprints())
+            .fuse(catalog.original_atom_fingerprints(), &HashMap::new())
             .expect("fuse");
         planner.post(&mut catalog).expect("post");
 

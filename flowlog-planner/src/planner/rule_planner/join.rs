@@ -1,5 +1,7 @@
 //! The join step: joins the two positive atoms the optimizer chose, then
 //! folds to a fixpoint.
+//!
+//! - `range`: the range a join on no key is looked up by.
 
 use flowlog_parser::Variable;
 use tracing::trace;
@@ -13,6 +15,12 @@ use crate::catalog::JoinPredicates;
 use crate::planner::KeyValueLayout;
 use crate::planner::PlanError;
 use crate::planner::TransformationInfo;
+
+mod range;
+
+pub use range::End;
+pub use range::Range;
+pub use range::Side;
 
 // =========================================================================
 // Join

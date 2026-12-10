@@ -8,6 +8,10 @@
 //! through the transformation pipeline, and that a collection only maps read
 //! is written as rows.
 //!
+//! Between fusing the maps and propagating the layouts, the column a
+//! range lookup seeks by moves to the front of its input's values, in
+//! every join on no key whose input a range lookup can seek among.
+//!
 //! Recommended rules when reasoning about fusion order:
 //! 1. Always apply base filters before any further operations.
 //! 2. Always perform possible comparisons before any semijoins.
@@ -16,10 +20,13 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 
 use flowlog_parser::Constant;
+use flowlog_parser::DataType;
+use flowlog_parser::Variable;
 use tracing::trace;
 
 use super::RulePlanner;
@@ -29,6 +36,8 @@ use crate::catalog::ComparisonExprPos;
 use crate::catalog::KvPredicates;
 use crate::planner::KeyValueLayout;
 use crate::planner::PlanError;
+use crate::planner::Range;
+use crate::planner::Side;
 use crate::planner::TransformationInfo;
 
 /// Ordered consumer indices alongside their key/value index selections.
@@ -43,13 +52,25 @@ type LayoutAssignment = (Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>);
 // =========================================================================
 impl RulePlanner {
     /// Run fusion passes (map fusion and KV-layout fusion) on
-    /// the planned transformation infos.
-    pub(crate) fn fuse(&mut self, original_atom_fp: &BTreeSet<u64>) -> Result<(), PlanError> {
+    /// the planned transformation infos. `seekable` holds the relations a
+    /// range lookup can seek among, by fingerprint, each with its
+    /// columns' types in declared order: the static relations outside
+    /// their stratum's fixpoint, every update of which each row reading
+    /// them sees.
+    pub(crate) fn fuse(
+        &mut self,
+        original_atom_fp: &BTreeSet<u64>,
+        seekable: &HashMap<u64, Vec<DataType>>,
+    ) -> Result<(), PlanError> {
         trace!(
             "Transformation infos before fusion:\n{}",
             self.transformation_infos_dump()
         );
         self.fuse_map(original_atom_fp)?;
+        // A join has its comparisons only once the maps are fused into
+        // it, and its input layouts reach its producers next, so the
+        // points are put first between the two.
+        self.put_range_points_first(seekable);
         self.fuse_kv_layout(original_atom_fp)?;
         // `fuse_kv_layout` refreshes only the infos something reads.
         self.refresh_fingerprints(original_atom_fp)?;
@@ -191,6 +212,171 @@ impl RulePlanner {
         Ok(())
     }
 
+    /// Moves the column a range lookup seeks by to the front of its
+    /// input's values, in every join on no key: for
+    /// `A(x), B(tag, y), x < y` the join reads `B` as `(y, tag)`, not
+    /// `(tag, y)`. That column is the point of the range the join's
+    /// comparisons hold the input in ([`Range::of`]), among the columns
+    /// not known to be anything but an integer, nor to sit beside a
+    /// column that holds an algebraic data type. The other columns keep
+    /// their order. A join on a key is left as it is, and so is an input
+    /// whose comparisons give it no such range, that reads a relation
+    /// outside `seekable`, which no range lookup seeks among, or that
+    /// another step reads too.
+    ///
+    /// Reshapes the joins without refreshing them, so their fingerprints
+    /// are stale until [`Self::refresh_fingerprints`] runs.
+    // An arrangement keeps a key's values sorted, their first column
+    // deciding first, so an input read with its point first is sorted by
+    // the point, and a lookup seeks a bound where it would otherwise read
+    // and sort all of the input's values. Each input that reads only
+    // seekable relations is ordered, whichever a range lookup comes to
+    // read: which of them is arranged where its join runs is known only
+    // once code is generated. The layout also names the arrangement, so
+    // an input ordered for its point no longer shares one with a step
+    // that reads the same columns in another order. An input no lookup
+    // can seek among keeps its order, and with it the arrangements it
+    // shares.
+    fn put_range_points_first(&mut self, seekable: &HashMap<u64, Vec<DataType>>) {
+        let types = self.variable_types(seekable);
+        let mut reordered: Vec<(usize, Side, KeyValueLayout)> = Vec::new();
+        for (index, info) in self.transformation_infos.iter().enumerate() {
+            let inputs = match info {
+                TransformationInfo::JoinToKV {
+                    left_input_info_fp,
+                    left_input_kv_layout,
+                    right_input_info_fp,
+                    right_input_kv_layout,
+                    ..
+                } => [
+                    (Side::Left, *left_input_info_fp, left_input_kv_layout),
+                    (Side::Right, *right_input_info_fp, right_input_kv_layout),
+                ],
+                TransformationInfo::KVToKV { .. }
+                | TransformationInfo::AntiJoinToKV { .. }
+                | TransformationInfo::AggregateToKV { .. } => continue,
+            };
+            if inputs.iter().any(|(_, _, layout)| !layout.key().is_empty()) {
+                continue;
+            }
+            let flow = info.flow();
+            for (side, input, layout) in inputs {
+                if !self.reads_only(input, seekable) || self.has_other_readers(input) {
+                    continue;
+                }
+                let type_of = |column: &ArithmeticPos| {
+                    let variable = column
+                        .plain_var()
+                        .and_then(|column| info.variables().get(&column));
+                    variable.and_then(|variable| types.get(variable).copied())
+                };
+                // The flow numbers a side's value columns as this layout
+                // holds them, so a point is one of them. A column whose
+                // type is not found may still be one a lookup can seek
+                // by or beside, which the generated lookup checks.
+                let range = Range::of(flow.compares(), |points, point| {
+                    let may_seek = || {
+                        let mut columns = layout.value().iter().enumerate();
+                        columns.all(|(column, held)| {
+                            type_of(held).is_none_or(|found| {
+                                if column == point {
+                                    found.is_integer()
+                                } else {
+                                    !holds_adt(found)
+                                }
+                            })
+                        })
+                    };
+                    points == side && may_seek()
+                });
+                let Some(range) = range else {
+                    continue;
+                };
+                let mut value = layout.value().to_vec();
+                value[..=range.point].rotate_right(1);
+                let layout = KeyValueLayout::new(layout.key().to_vec(), value);
+                reordered.push((index, side, layout));
+            }
+        }
+        for (index, side, layout) in reordered {
+            match &mut self.transformation_infos[index] {
+                TransformationInfo::JoinToKV {
+                    left_input_kv_layout,
+                    right_input_kv_layout,
+                    ..
+                } => match side {
+                    Side::Left => *left_input_kv_layout = layout,
+                    Side::Right => *right_input_kv_layout = layout,
+                },
+                TransformationInfo::KVToKV { .. }
+                | TransformationInfo::AntiJoinToKV { .. }
+                | TransformationInfo::AggregateToKV { .. } => {}
+            }
+        }
+    }
+
+    /// Returns the type of each variable that names a column of a
+    /// relation in `seekable` where a step of the rule reads that
+    /// relation alone.
+    // A variable has one type throughout its rule and keeps its name
+    // through every step, where a column is numbered anew after each
+    // join and projection, so a point's type is looked up by its name.
+    #[must_use]
+    fn variable_types<'a>(
+        &self,
+        seekable: &'a HashMap<u64, Vec<DataType>>,
+    ) -> HashMap<&Variable, &'a DataType> {
+        let mut types: HashMap<&Variable, &'a DataType> = HashMap::new();
+        for info in &self.transformation_infos {
+            let (input, variables) = match info {
+                TransformationInfo::KVToKV {
+                    input_info_fp,
+                    variables,
+                    ..
+                } => (input_info_fp, variables),
+                TransformationInfo::JoinToKV { .. }
+                | TransformationInfo::AntiJoinToKV { .. }
+                | TransformationInfo::AggregateToKV { .. } => continue,
+            };
+            let Some(declared) = seekable.get(input) else {
+                continue;
+            };
+            // The step reads the relation as its atom wrote it, so an
+            // argument's place is its column's place in the declaration.
+            for (column, variable) in variables {
+                if let Some(found) = declared.get(column.argument_id()) {
+                    types.insert(variable, found);
+                }
+            }
+        }
+        types
+    }
+
+    /// Returns `true` if a step produces the collection `fingerprint`
+    /// names and more than one step reads it.
+    // A producer writes its collection in one layout, which every reader
+    // shares, so a join may reorder an input only when it alone reads it:
+    // the collection an aggregate takes both its matches and its groups
+    // from is read in the groups' order too.
+    #[must_use]
+    fn has_other_readers(&self, fingerprint: u64) -> bool {
+        self.producer_consumer
+            .get(&fingerprint)
+            .is_some_and(|(producers, readers)| !producers.is_empty() && readers.len() > 1)
+    }
+
+    /// Returns `true` if every relation the collection `fingerprint`
+    /// names is computed from is in `seekable`.
+    #[must_use]
+    fn reads_only(&self, fingerprint: u64, seekable: &HashMap<u64, Vec<DataType>>) -> bool {
+        let Some(producer) = self.producer(fingerprint) else {
+            return seekable.contains_key(&fingerprint);
+        };
+        let (left, right) = self.transformation_infos[producer].input_info_fp();
+        self.reads_only(left, seekable)
+            && right.is_none_or(|right| self.reads_only(right, seekable))
+    }
+
     /// Fuse correct key-value layout requirements from downstream transformation infos
     /// to upstream transformations. A producer only maps read writes rows
     /// instead, and those maps read them key columns first.
@@ -273,6 +459,32 @@ impl RulePlanner {
         // After updating kv-layouts, rebuild the producer-consumer
         self.rebuild_producer_consumer(original_atom_fp)?;
         Ok(())
+    }
+}
+
+/// Returns `true` for an algebraic data type, and for a tuple that holds
+/// one at any depth: the types whose least value a range lookup's bounds
+/// cannot give for a column beside the point.
+#[must_use]
+fn holds_adt(column: &DataType) -> bool {
+    match column {
+        DataType::Adt(_) => true,
+        DataType::FixedTuple(fields) => fields.iter().any(holds_adt),
+        DataType::IntLit
+        | DataType::FloatLit
+        | DataType::VariantLit
+        | DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64
+        | DataType::Float32
+        | DataType::Float64
+        | DataType::String
+        | DataType::Bool => false,
     }
 }
 
@@ -570,6 +782,10 @@ impl RulePlanner {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
+    use flowlog_parser::DataType;
+    use flowlog_parser::test_harness::program;
     use rstest::rstest;
 
     use crate::catalog::ArithmeticPos;
@@ -601,7 +817,7 @@ mod tests {
         );
 
         planner
-            .fuse(catalog.original_atom_fingerprints())
+            .fuse(catalog.original_atom_fingerprints(), &HashMap::new())
             .expect("fuse");
         let after = planner.transformation_infos().len();
         assert_eq!(
@@ -630,7 +846,7 @@ mod tests {
             .plan_body(&mut catalog, &mut Optimizer::new())
             .expect("plan");
         planner
-            .fuse(catalog.original_atom_fingerprints())
+            .fuse(catalog.original_atom_fingerprints(), &HashMap::new())
             .expect("fuse");
         let keys = planner
             .transformation_infos()
@@ -659,7 +875,7 @@ mod tests {
         planner.prepare(&mut catalog).expect("prepare");
         planner.join(&mut catalog, (0, 1)).expect("join");
         planner
-            .fuse(catalog.original_atom_fingerprints())
+            .fuse(catalog.original_atom_fingerprints(), &HashMap::new())
             .expect("fuse");
 
         let computed_keys = planner
@@ -698,7 +914,7 @@ mod tests {
         planner.join(&mut catalog, (0, 1)).expect("join");
 
         planner
-            .fuse(catalog.original_atom_fingerprints())
+            .fuse(catalog.original_atom_fingerprints(), &HashMap::new())
             .expect("fuse");
 
         let stale: Vec<&str> = planner
@@ -773,7 +989,7 @@ mod tests {
             .expect("rebuild");
 
         let err = planner
-            .fuse(originals)
+            .fuse(originals, &HashMap::new())
             .expect_err("a filter reads an antijoin");
         assert!(matches!(err, PlanError::Internal(_)), "got {err}");
         let message = err.to_string();
@@ -819,7 +1035,7 @@ mod tests {
             .plan_body(&mut catalog, &mut Optimizer::new())
             .expect("plan");
         planner
-            .fuse(catalog.original_atom_fingerprints())
+            .fuse(catalog.original_atom_fingerprints(), &HashMap::new())
             .expect("fuse");
         let info = planner
             .transformation_infos()
@@ -827,5 +1043,239 @@ mod tests {
             .find(|t| t.output_name() == collection)
             .expect("the collection survives fuse");
         assert_eq!(info.is_row_output(), rows);
+    }
+
+    /// Returns the layouts the join of `rule` reads its inputs in once
+    /// the rule is fused, the left one first, each column as its atom and
+    /// argument. `rule` reads `A(a0, a1, a2)` and `B(b0, b1)` and has a
+    /// head of five columns, the second and the fifth of the type `middle`
+    /// as `a1` and `b1` are, every other column an `int32`. Of the
+    /// atoms `A`, numbered 0, and `B`, numbered 1, those in `seekable`
+    /// are relations a range lookup can seek among.
+    fn join_inputs(rule: &str, middle: &DataType, seekable: &[usize]) -> [String; 2] {
+        let source = format!(
+            ".decl A(a0: int32, a1: {middle}, a2: int32)\n.input A\n\
+             .decl B(b0: int32, b1: {middle})\n.input B\n\
+             .decl Out(v: int32, w: {middle}, x: int32, y: int32, z: {middle})\n.output Out\n\
+             {rule}\n"
+        );
+        let (mut planner, mut catalog) = rule_planner(&source);
+        let columns = [
+            vec![DataType::Int32, middle.clone(), DataType::Int32],
+            vec![DataType::Int32, middle.clone()],
+        ];
+        let seekable: HashMap<u64, Vec<DataType>> = (0..2)
+            .zip(columns)
+            .filter(|(atom, _)| seekable.contains(atom))
+            .map(|(atom, columns)| {
+                let relation = catalog.positive_atom_fingerprint(atom).expect("an atom");
+                (relation, columns)
+            })
+            .collect();
+        planner
+            .plan_body(&mut catalog, &mut Optimizer::new())
+            .expect("the body plans");
+        planner
+            .fuse(catalog.original_atom_fingerprints(), &seekable)
+            .expect("the plan fuses");
+        let join = planner
+            .transformation_infos()
+            .iter()
+            .find(|info| matches!(info, TransformationInfo::JoinToKV { .. }))
+            .expect("the rule joins its two atoms");
+        let (left, right) = join.input_kv_layout();
+        let right = right.expect("a join reads a right input");
+        [left.to_string(), right.to_string()]
+    }
+
+    // Cases: rule, left input, right input.
+    #[rstest]
+    #[case::each_side_has_a_point(
+        "Out(a0, a1, a2, b0, b1) :- A(a0, a1, a2), B(b0, b1), a1 < b1.",
+        "key:(), value:(0.1, 0.0, 0.2)",
+        "key:(), value:(1.1, 1.0)"
+    )]
+    #[case::one_side_has_a_point(
+        "Out(a0, a1, a2, b0, b1) :- A(a0, a1, a2), B(b0, b1), a2 < b0 + b1.",
+        "key:(), value:(0.2, 0.0, 0.1)",
+        "key:(), value:(1.0, 1.1)"
+    )]
+    fn a_join_on_no_key_reads_each_input_with_its_point_first(
+        #[case] rule: &str,
+        #[case] left: &str,
+        #[case] right: &str,
+    ) {
+        let inputs = join_inputs(rule, &DataType::Int32, &[0, 1]);
+
+        assert_eq!(inputs, [left, right]);
+    }
+
+    // Cases: rule, left input, right input.
+    #[rstest]
+    #[case::that_bounds_no_point(
+        "Out(a0, a1, a2, b0, b1) :- A(a0, a1, a2), B(b0, b1), a1 != b1.",
+        "key:(), value:(0.0, 0.1, 0.2)",
+        "key:(), value:(1.0, 1.1)"
+    )]
+    #[case::on_a_key(
+        "Out(a0, a1, a2, a0, b1) :- A(a0, a1, a2), B(a0, b1), a2 < b1.",
+        "key:(0.0), value:(0.1, 0.2)",
+        "key:(1.0), value:(1.1)"
+    )]
+    fn any_other_join_reads_its_inputs_in_their_order(
+        #[case] rule: &str,
+        #[case] left: &str,
+        #[case] right: &str,
+    ) {
+        let inputs = join_inputs(rule, &DataType::Int32, &[0, 1]);
+
+        assert_eq!(inputs, [left, right]);
+    }
+
+    /// A range lookup seeks among a seekable relation's rows only, so an
+    /// input that reads any other keeps the order its arrangement may
+    /// share with other steps.
+    // Cases: seekable atoms, left input, right input.
+    #[rstest]
+    #[case::the_left_input(
+        &[1],
+        "key:(), value:(0.0, 0.1, 0.2)",
+        "key:(), value:(1.1, 1.0)"
+    )]
+    #[case::the_right_input(
+        &[0],
+        "key:(), value:(0.1, 0.0, 0.2)",
+        "key:(), value:(1.0, 1.1)"
+    )]
+    #[case::both_inputs(
+        &[],
+        "key:(), value:(0.0, 0.1, 0.2)",
+        "key:(), value:(1.0, 1.1)"
+    )]
+    fn an_input_no_lookup_can_seek_among_keeps_its_order(
+        #[case] seekable: &[usize],
+        #[case] left: &str,
+        #[case] right: &str,
+    ) {
+        let rule = "Out(a0, a1, a2, b0, b1) :- A(a0, a1, a2), B(b0, b1), a1 < b1.";
+
+        let inputs = join_inputs(rule, &DataType::Int32, seekable);
+
+        assert_eq!(inputs, [left, right]);
+    }
+
+    /// `a1 < b1` comes first and bounds `a1` and `b1`, and `a2 < b0`
+    /// bounds `a2` and `b0`: an input leads with the first of its points
+    /// that an integer lookup can seek by.
+    // Cases: type of `a1` and `b1`, left input, right input.
+    #[rstest]
+    #[case::an_integer(
+        DataType::Int32,
+        "key:(), value:(0.1, 0.0, 0.2)",
+        "key:(), value:(1.1, 1.0)"
+    )]
+    #[case::a_float(
+        DataType::Float32,
+        "key:(), value:(0.2, 0.0, 0.1)",
+        "key:(), value:(1.0, 1.1)"
+    )]
+    fn a_point_that_is_no_integer_is_passed_over(
+        #[case] middle: DataType,
+        #[case] left: &str,
+        #[case] right: &str,
+    ) {
+        let rule = "Out(a0, a1, a2, b0, b1) :- A(a0, a1, a2), B(b0, b1), a1 < b1, a2 < b0.";
+
+        let inputs = join_inputs(rule, &middle, &[0, 1]);
+
+        assert_eq!(inputs, [left, right]);
+    }
+
+    /// Returns the layouts the joins on no key of `source`'s one rule read
+    /// their left inputs in once the rule is fused. `seekable` names the
+    /// relations a range lookup can seek among.
+    fn left_inputs(source: &str, seekable: &[&str]) -> Vec<String> {
+        let (mut planner, mut catalog) = rule_planner(source);
+        let seekable: HashMap<u64, Vec<DataType>> = program(source)
+            .relations()
+            .iter()
+            .filter(|relation| seekable.contains(&relation.raw_name()))
+            .map(|relation| (relation.fingerprint(), relation.data_type()))
+            .collect();
+        planner
+            .plan_body(&mut catalog, &mut Optimizer::new())
+            .expect("the body plans");
+        planner
+            .fuse(catalog.original_atom_fingerprints(), &seekable)
+            .expect("the plan fuses");
+        planner
+            .transformation_infos()
+            .iter()
+            .filter(|info| matches!(info, TransformationInfo::JoinToKV { .. }))
+            .map(|info| info.input_kv_layout())
+            .filter(|(left, _)| left.key().is_empty())
+            .map(|(left, _)| left.to_string())
+            .collect()
+    }
+
+    /// `A` and `B` join on `k` before the join on no key against `C`,
+    /// whose comparisons bound the float `f` first and the integer `i`
+    /// second. A column keeps its relation's type through the earlier
+    /// join, so `f` is passed over and the input leads with `i`.
+    #[test]
+    fn a_point_is_judged_by_its_relations_column_through_a_join() {
+        let source = ".decl A(k: int32, f: f32)\n.input A\n\
+                      .decl B(k: int32, i: int32)\n.input B\n\
+                      .decl C(c: f32, d: int32)\n.input C\n\
+                      .decl Out(f: f32, i: int32, c: f32, d: int32)\n.output Out\n\
+                      Out(f, i, c, d) :- A(k, f), B(k, i), C(c, d), f < c, i < d.\n";
+
+        let layouts = left_inputs(source, &["A", "B", "C"]);
+
+        assert_eq!(layouts, ["key:(), value:(0.1, 0.0)"]);
+    }
+
+    /// The braces of the aggregate start from `A`, which its groups read
+    /// too, in the order `(x, y)`. One producer writes `A` for both, so
+    /// the join reads it in that order, where alone it would lead with
+    /// `y`.
+    #[test]
+    fn an_input_another_step_reads_keeps_its_order() {
+        let source = ".decl A(x: int32, y: int32)\n.input A\n\
+                      .decl B(z: int32)\n.input B\n\
+                      .decl Out(x: int32, y: int32, c: int64)\n.output Out\n\
+                      Out(x, y, c) :- A(x, y), c = count : { B(z), y < z, x < z }.\n";
+
+        let layouts = left_inputs(source, &["A"]);
+
+        assert_eq!(layouts, ["key:(), value:(0.0, 0.1)"]);
+    }
+
+    /// `x < y` bounds `x`, which sits after `s` in `A`. A range lookup's
+    /// bounds give the least value of each column beside the point, and
+    /// none is written for an algebraic data type, so `x` moves ahead of
+    /// a string and stays behind an algebraic data type or a tuple that
+    /// holds one.
+    // Cases: type of `s`, left input.
+    #[rstest]
+    #[case::a_string("string", "key:(), value:(0.1, 0.0)")]
+    #[case::an_algebraic_data_type("Sign", "key:(), value:(0.0, 0.1)")]
+    #[case::a_tuple_that_holds_one("Signs", "key:(), value:(0.0, 0.1)")]
+    fn a_point_beside_an_algebraic_data_type_is_passed_over(
+        #[case] declared: &str,
+        #[case] left: &str,
+    ) {
+        let source = format!(
+            ".type Sign = Neg {{}} | Pos {{}}\n\
+             .type Signs = (sign: Sign)\n\
+             .decl A(s: {declared}, x: int32)\n\
+             .decl B(y: int32)\n.input B\n\
+             .decl Out(s: {declared}, x: int32, y: int32)\n.output Out\n\
+             Out(s, x, y) :- A(s, x), B(y), x < y.\n"
+        );
+
+        let layouts = left_inputs(&source, &["A"]);
+
+        assert_eq!(layouts, [left]);
     }
 }

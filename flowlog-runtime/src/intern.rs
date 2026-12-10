@@ -40,6 +40,10 @@ pub use ordinal::ord;
 pub struct Symbol(NonZeroU32);
 
 impl Symbol {
+    /// The least symbol: that of the first position, which need not have
+    /// a text yet.
+    pub const MIN: Self = Self(NonZeroU32::MIN);
+
     /// Returns the position of the symbol's text in the shared table.
     #[must_use]
     pub fn index(self) -> usize {
@@ -236,6 +240,11 @@ mod tests {
     fn an_ordinal_is_the_index_plus_one() {
         let symbol = Symbol::from_index(0).expect("fits a symbol");
         assert_eq!(symbol.ordinal(), 1);
+    }
+
+    #[test]
+    fn the_least_symbol_is_that_of_the_first_index() {
+        assert_eq!(Symbol::MIN.index(), 0);
     }
 
     #[test]

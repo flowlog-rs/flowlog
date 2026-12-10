@@ -189,6 +189,7 @@ impl Codegen {
             looked_up: None,
             name: label,
             loop_time: None,
+            settled: None,
             si: self.config.str_intern_enabled(),
             local_fp_to_ident: &local_fp_to_ident,
         };
