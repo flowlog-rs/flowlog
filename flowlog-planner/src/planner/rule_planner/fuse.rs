@@ -217,10 +217,12 @@ impl RulePlanner {
     /// `A(x), B(tag, y), x < y` the join reads `B` as `(y, tag)`, not
     /// `(tag, y)`. That column is the point of the range the join's
     /// comparisons hold the input in ([`Range::of`]), among the columns
-    /// not known to be anything but an integer. The other columns keep
+    /// not known to be anything but an integer, nor to sit beside a
+    /// column that holds an algebraic data type. The other columns keep
     /// their order. A join on a key is left as it is, and so is an input
-    /// whose comparisons give it no such range, or that reads a relation
-    /// outside `seekable`, which no range lookup seeks among.
+    /// whose comparisons give it no such range, that reads a relation
+    /// outside `seekable`, which no range lookup seeks among, or that
+    /// another step reads too.
     ///
     /// Reshapes the joins without refreshing them, so their fingerprints
     /// are stale until [`Self::refresh_fingerprints`] runs.
@@ -259,22 +261,33 @@ impl RulePlanner {
             }
             let flow = info.flow();
             for (side, input, layout) in inputs {
-                if !self.reads_only(input, seekable) {
+                if !self.reads_only(input, seekable) || self.has_other_readers(input) {
                     continue;
                 }
+                let type_of = |column: &ArithmeticPos| {
+                    let variable = column
+                        .plain_var()
+                        .and_then(|column| info.variables().get(&column));
+                    variable.and_then(|variable| types.get(variable).copied())
+                };
                 // The flow numbers a side's value columns as this layout
                 // holds them, so a point is one of them. A column whose
-                // type is not found may still be an integer, which the
-                // generated lookup checks before it seeks by one.
+                // type is not found may still be one a lookup can seek
+                // by or beside, which the generated lookup checks.
                 let range = Range::of(flow.compares(), |points, point| {
-                    let may_be_integer = || {
-                        let variable = layout.value()[point]
-                            .plain_var()
-                            .and_then(|column| info.variables().get(&column));
-                        let found = variable.and_then(|variable| types.get(variable));
-                        found.is_none_or(|found| found.is_integer())
+                    let may_seek = || {
+                        let mut columns = layout.value().iter().enumerate();
+                        columns.all(|(column, held)| {
+                            type_of(held).is_none_or(|found| {
+                                if column == point {
+                                    found.is_integer()
+                                } else {
+                                    !holds_adt(found)
+                                }
+                            })
+                        })
                     };
-                    points == side && may_be_integer()
+                    points == side && may_seek()
                 });
                 let Some(range) = range else {
                     continue;
@@ -337,6 +350,19 @@ impl RulePlanner {
             }
         }
         types
+    }
+
+    /// Returns `true` if a step produces the collection `fingerprint`
+    /// names and more than one step reads it.
+    // A producer writes its collection in one layout, which every reader
+    // shares, so a join may reorder an input only when it alone reads it:
+    // the collection an aggregate takes both its matches and its groups
+    // from is read in the groups' order too.
+    #[must_use]
+    fn has_other_readers(&self, fingerprint: u64) -> bool {
+        self.producer_consumer
+            .get(&fingerprint)
+            .is_some_and(|(producers, readers)| !producers.is_empty() && readers.len() > 1)
     }
 
     /// Returns `true` if every relation the collection `fingerprint`
@@ -433,6 +459,32 @@ impl RulePlanner {
         // After updating kv-layouts, rebuild the producer-consumer
         self.rebuild_producer_consumer(original_atom_fp)?;
         Ok(())
+    }
+}
+
+/// Returns `true` for an algebraic data type, and for a tuple that holds
+/// one at any depth: the types whose least value a range lookup's bounds
+/// cannot give for a column beside the point.
+#[must_use]
+fn holds_adt(column: &DataType) -> bool {
+    match column {
+        DataType::Adt(_) => true,
+        DataType::FixedTuple(fields) => fields.iter().any(holds_adt),
+        DataType::IntLit
+        | DataType::FloatLit
+        | DataType::VariantLit
+        | DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64
+        | DataType::Float32
+        | DataType::Float64
+        | DataType::String
+        | DataType::Bool => false,
     }
 }
 
@@ -733,6 +785,7 @@ mod tests {
     use std::collections::HashMap;
 
     use flowlog_parser::DataType;
+    use flowlog_parser::test_harness::program;
     use rstest::rstest;
 
     use crate::catalog::ArithmeticPos;
@@ -1138,47 +1191,91 @@ mod tests {
         assert_eq!(inputs, [left, right]);
     }
 
-    /// `A` and `B` join on `k` before the join on no key against `C`,
-    /// whose comparisons bound the float `f` first and the integer `i`
-    /// second. A column keeps its relation's type through the earlier
-    /// join, so `f` is passed over and the input leads with `i`.
-    #[test]
-    fn a_point_is_judged_by_its_relations_column_through_a_join() {
-        let (mut planner, mut catalog) = rule_planner(
-            ".decl A(k: int32, f: f32)\n.input A\n\
-             .decl B(k: int32, i: int32)\n.input B\n\
-             .decl C(c: f32, d: int32)\n.input C\n\
-             .decl Out(f: f32, i: int32, c: f32, d: int32)\n.output Out\n\
-             Out(f, i, c, d) :- A(k, f), B(k, i), C(c, d), f < c, i < d.\n",
-        );
-        let columns = [
-            vec![DataType::Int32, DataType::Float32],
-            vec![DataType::Int32, DataType::Int32],
-            vec![DataType::Float32, DataType::Int32],
-        ];
-        let seekable: HashMap<u64, Vec<DataType>> = (0..3)
-            .zip(columns)
-            .map(|(atom, columns)| {
-                let relation = catalog.positive_atom_fingerprint(atom).expect("an atom");
-                (relation, columns)
-            })
+    /// Returns the layouts the joins on no key of `source`'s one rule read
+    /// their left inputs in once the rule is fused. `seekable` names the
+    /// relations a range lookup can seek among.
+    fn left_inputs(source: &str, seekable: &[&str]) -> Vec<String> {
+        let (mut planner, mut catalog) = rule_planner(source);
+        let seekable: HashMap<u64, Vec<DataType>> = program(source)
+            .relations()
+            .iter()
+            .filter(|relation| seekable.contains(&relation.raw_name()))
+            .map(|relation| (relation.fingerprint(), relation.data_type()))
             .collect();
         planner
             .plan_body(&mut catalog, &mut Optimizer::new())
             .expect("the body plans");
-
         planner
             .fuse(catalog.original_atom_fingerprints(), &seekable)
             .expect("the plan fuses");
-
-        let layouts: Vec<String> = planner
+        planner
             .transformation_infos()
             .iter()
             .filter(|info| matches!(info, TransformationInfo::JoinToKV { .. }))
             .map(|info| info.input_kv_layout())
             .filter(|(left, _)| left.key().is_empty())
             .map(|(left, _)| left.to_string())
-            .collect();
+            .collect()
+    }
+
+    /// `A` and `B` join on `k` before the join on no key against `C`,
+    /// whose comparisons bound the float `f` first and the integer `i`
+    /// second. A column keeps its relation's type through the earlier
+    /// join, so `f` is passed over and the input leads with `i`.
+    #[test]
+    fn a_point_is_judged_by_its_relations_column_through_a_join() {
+        let source = ".decl A(k: int32, f: f32)\n.input A\n\
+                      .decl B(k: int32, i: int32)\n.input B\n\
+                      .decl C(c: f32, d: int32)\n.input C\n\
+                      .decl Out(f: f32, i: int32, c: f32, d: int32)\n.output Out\n\
+                      Out(f, i, c, d) :- A(k, f), B(k, i), C(c, d), f < c, i < d.\n";
+
+        let layouts = left_inputs(source, &["A", "B", "C"]);
+
         assert_eq!(layouts, ["key:(), value:(0.1, 0.0)"]);
+    }
+
+    /// The braces of the aggregate start from `A`, which its groups read
+    /// too, in the order `(x, y)`. One producer writes `A` for both, so
+    /// the join reads it in that order, where alone it would lead with
+    /// `y`.
+    #[test]
+    fn an_input_another_step_reads_keeps_its_order() {
+        let source = ".decl A(x: int32, y: int32)\n.input A\n\
+                      .decl B(z: int32)\n.input B\n\
+                      .decl Out(x: int32, y: int32, c: int64)\n.output Out\n\
+                      Out(x, y, c) :- A(x, y), c = count : { B(z), y < z, x < z }.\n";
+
+        let layouts = left_inputs(source, &["A"]);
+
+        assert_eq!(layouts, ["key:(), value:(0.0, 0.1)"]);
+    }
+
+    /// `x < y` bounds `x`, which sits after `s` in `A`. A range lookup's
+    /// bounds give the least value of each column beside the point, and
+    /// none is written for an algebraic data type, so `x` moves ahead of
+    /// a string and stays behind an algebraic data type or a tuple that
+    /// holds one.
+    // Cases: type of `s`, left input.
+    #[rstest]
+    #[case::a_string("string", "key:(), value:(0.1, 0.0)")]
+    #[case::an_algebraic_data_type("Sign", "key:(), value:(0.0, 0.1)")]
+    #[case::a_tuple_that_holds_one("Signs", "key:(), value:(0.0, 0.1)")]
+    fn a_point_beside_an_algebraic_data_type_is_passed_over(
+        #[case] declared: &str,
+        #[case] left: &str,
+    ) {
+        let source = format!(
+            ".type Sign = Neg {{}} | Pos {{}}\n\
+             .type Signs = (sign: Sign)\n\
+             .decl A(s: {declared}, x: int32)\n\
+             .decl B(y: int32)\n.input B\n\
+             .decl Out(s: {declared}, x: int32, y: int32)\n.output Out\n\
+             Out(s, x, y) :- A(s, x), B(y), x < y.\n"
+        );
+
+        let layouts = left_inputs(&source, &["A"]);
+
+        assert_eq!(layouts, [left]);
     }
 }
