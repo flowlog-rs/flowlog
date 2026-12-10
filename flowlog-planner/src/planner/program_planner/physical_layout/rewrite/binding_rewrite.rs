@@ -21,6 +21,9 @@ use crate::planner::TransformationFlow;
 /// Rewrites the collapse and export while retaining the original input
 /// references.
 ///
+/// `stratum` and `relation` name the binding: they salt the fingerprint of
+/// a reordered collapse that is not the export, and identify it in errors.
+///
 /// Inputs must be reconnected before the binding is installed in the plan.
 /// When collapse and output are shared, the exported layout changes too and
 /// its readers must be remapped. Lattice and choice bindings track their
@@ -146,7 +149,7 @@ pub(super) fn adapt_seed(
         };
         columns[*index] = column;
     }
-    let values = columns
+    let values: Vec<ArithmeticArgument> = columns
         .iter()
         .map(|&column| ArithmeticArgument {
             init: FactorArgument::Var(source_slots[column]),
@@ -154,6 +157,7 @@ pub(super) fn adapt_seed(
         })
         .collect();
     let output = Arc::new(Collection::new(
+        // A placeholder: `fingerprinted` below names the output by its step.
         0,
         "layout_seed".to_owned(),
         target.kv_layout().clone(),
@@ -198,7 +202,7 @@ mod tests {
     }
 
     fn row_export(order: &[usize]) -> TransformationFlow {
-        let value = order
+        let value: Vec<ArithmeticArgument> = order
             .iter()
             .map(|&index| ArithmeticArgument {
                 init: FactorArgument::Var(TransformationArgument::KV((false, index))),
@@ -252,18 +256,17 @@ mod tests {
         }
     }
 
+    /// The binding of `binding_with_permuted_collapse` with its collapse
+    /// reordered once more.
+    fn reordered(original: RelationBinding) -> RelationBinding {
+        let relation = original.output().fingerprint();
+        let permutation = LayoutPermutation::try_new(vec![], vec![2, 1, 0]).unwrap();
+        rewrite(original, &permutation, 0, relation).unwrap()
+    }
+
     #[test]
     fn a_reordered_collapse_preserves_its_exported_columns() {
-        let original = binding_with_permuted_collapse();
-        let output = Arc::clone(original.output());
-        let input = Arc::clone(original.collapse());
-        let rewritten = rewrite(
-            original,
-            &LayoutPermutation::try_new(vec![], vec![2, 1, 0]).unwrap(),
-            0,
-            output.fingerprint(),
-        )
-        .unwrap();
+        let rewritten = reordered(binding_with_permuted_collapse());
 
         assert_eq!(
             rewritten
@@ -282,9 +285,39 @@ mod tests {
                 TransformationArgument::KV((false, 2)),
             ],
         );
+    }
+
+    #[test]
+    fn a_reordered_distinct_collapse_leaves_the_exported_collection_as_it_was() {
+        let original = binding_with_permuted_collapse();
+        let output = Arc::clone(original.output());
+
+        let rewritten = reordered(original);
+
         assert!(Arc::ptr_eq(rewritten.output(), &output));
+    }
+
+    #[test]
+    fn a_reordered_collapse_retains_its_original_input_references() {
+        let original = binding_with_permuted_collapse();
+        let input = Arc::clone(original.collapse());
+
+        let rewritten = reordered(original);
+
         assert_eq!(rewritten.input_seed(), Some(input.as_ref()));
         assert_eq!(rewritten.input_contributors(), std::slice::from_ref(&input));
+    }
+
+    #[test]
+    fn a_permutation_of_another_arity_is_rejected() {
+        let original = binding_with_permuted_collapse();
+        let relation = original.output().fingerprint();
+        let permutation = LayoutPermutation::identity((0, 2));
+
+        let error = rewrite(original, &permutation, 0, relation).unwrap_err();
+
+        assert!(matches!(error, PlanError::Internal(_)));
+        assert!(error.to_string().contains("cannot reorder"));
     }
 
     #[test]
@@ -428,10 +461,11 @@ mod tests {
         assert!(adapt_seed(seed, &target).unwrap().is_none());
     }
 
+    // Cases: seed key order, seed value order, operation, output values.
     #[rstest]
     #[case::rows(&[], &[0, 1, 2], Operation::RowToRow, ["V2", "V0", "V1"])]
     #[case::keyed(&[1], &[0, 2], Operation::KvToRow, ["V1", "V0", "K0"])]
-    fn a_seed_adapter_reorders_columns_and_preserves_seed_mutability(
+    fn a_seed_adapter_maps_the_seed_into_the_collapse_layout(
         #[case] key_order: &[usize],
         #[case] value_order: &[usize],
         #[case] operation: Operation,
@@ -454,9 +488,23 @@ mod tests {
             expected,
         );
         assert_eq!(map.output().kv_layout(), target.kv_layout());
+    }
+
+    #[test]
+    fn a_seed_adapter_keeps_the_seeds_mutability() {
+        let seed = collection_in_layout(&declared_row(Mutability::Append), &[], &[0, 1, 2]);
+        let target = LayoutPermutation::try_new(vec![], vec![2, 0, 1])
+            .unwrap()
+            .apply(&declared_row(Mutability::Mutable))
+            .unwrap();
+
+        let map = adapt_seed(seed, &target).unwrap().unwrap();
+
         assert_eq!(map.output().mutability(), Mutability::Append);
     }
 
+    // Cases: seed value order, collapse key order, collapse value order,
+    // error text.
     #[rstest]
     #[case::keyed_collapse(&[0, 1, 2], &[1], &[0, 2], "binding collapse must hold rows")]
     #[case::invalid_seed(&[0, 0, 2], &[], &[0, 1, 2], "does not hold its 3 relation columns")]
