@@ -44,7 +44,8 @@ use crate::diff::Weight;
 // Lookup
 // =============================================================================
 
-/// Soft activation budget, charged per answer and per row.
+/// Soft activation budget, charged per row and per answer, or in a
+/// [`lookup_range`] per value read within a row's bounds, answer or not.
 // A worker runs one operator at a time, so answering a large group at
 // once stalls the rest of the dataflow and queues all of its output
 // before anything downstream runs. The million-unit scale follows
@@ -53,10 +54,9 @@ use crate::diff::Weight;
 // answers, even within a key, where Differential's join finishes the
 // key; it then keeps how many rows the key has and what its `Answers`
 // needs to go on from there, so that the rows are scanned once however
-// many activations answer them. Reading a key's values, passing over
-// the values within a row's bounds that the row does not see, and
-// running the output iterator can exceed the budget. Tests use eight
-// units to exercise resumption with small, explicit expectations.
+// many activations answer them. Reading a key's values and running the
+// output iterator can exceed the budget. Tests use eight units to
+// exercise resumption with small, explicit expectations.
 const FUEL: usize = if cfg!(test) { 8 } else { 1_000_000 };
 
 // Follows differential-dogs3 0.26's `half_join`:
@@ -337,10 +337,10 @@ trait Answers<D, C: Cursor> {
     type Kept;
 
     /// Passes the unanswered answers of `rows`, a run with the key `read`
-    /// reads, to `answer`, at a unit of `fuel` each and one more for each
-    /// row, matched or not. `kept` is what the run kept when it last
-    /// stopped. Returns `None` once every answer is passed, or what to
-    /// keep if the fuel ran out first.
+    /// reads, to `answer`, at no less than a unit of `fuel` each and one
+    /// more for each row, matched or not. `kept` is what the run kept
+    /// when it last stopped. Returns `None` once every answer is passed,
+    /// or what to keep if the fuel ran out first.
     #[must_use]
     fn answer<K, R, V: Version<C::Time>>(
         &self,
@@ -469,9 +469,10 @@ struct Window<Bounds> {
     bounds: Bounds,
 }
 
-/// Row by row, each with the values within its bounds, in their order. No
-/// value is copied: a run stopped within keeps where it stopped, and
-/// seeks there again.
+/// Row by row, each with the values within its bounds, in their order,
+/// at a unit of fuel for each value read there, whether or not the row
+/// sees it. No value is copied: a run stopped within keeps where it
+/// stopped, and seeks there again.
 impl<D, C, Bounds> Answers<D, C> for Window<Bounds>
 where
     C: Cursor<Storage: Navigable<Cursor = C> + Clone>,
@@ -542,14 +543,17 @@ where
                 if !within {
                     break;
                 }
-                if let Some(sum) = visible(&mut cursor, &batches, read.version, read.time) {
-                    if *fuel == 0 {
-                        reached.value = Some(C::owned_val(value));
-                        return Some(reached);
-                    }
-                    answer(row, value, &sum);
-                    *fuel -= 1;
+                // A value the row does not see costs its read all the
+                // same, so bounds full of updates still to come for the
+                // row, or cancelled by its time, yield like any others.
+                if *fuel == 0 {
+                    reached.value = Some(C::owned_val(value));
+                    return Some(reached);
                 }
+                if let Some(sum) = visible(&mut cursor, &batches, read.version, read.time) {
+                    answer(row, value, &sum);
+                }
+                *fuel -= 1;
                 cursor.step_val(&batches);
             }
             // Each row is charged as it is done, so a run of rows whose
@@ -1184,6 +1188,47 @@ mod tests {
             yielded,
             "all rows were searched without returning control to the worker"
         );
+        assert_eq!(output, vec![]);
+    }
+
+    /// One row at epoch 0 bounds twenty values that arrive at epoch 1,
+    /// none of which it sees. Reading them costs a unit each against a
+    /// fuel of eight, so the row is sought three times: before the
+    /// first value, the ninth, and the seventeenth.
+    #[test]
+    fn values_a_row_does_not_see_still_spend_the_fuel() {
+        let (sought, output) = timely::execute_directly(|worker| {
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let sought = Rc::new(Cell::new(0));
+            let (mut rows, mut values) = worker.dataflow::<Epoch, _, _>(|scope| {
+                let (rows, rc) = scope.new_collection::<(u64, u64), diff::Mutable>();
+                let (values, vc) = scope.new_collection::<(u64, u64), diff::Mutable>();
+                let seen = Rc::clone(&seen);
+                let sought = Rc::clone(&sought);
+                lookup_range(
+                    rc,
+                    arrange(vc, "Values"),
+                    "Lookup",
+                    New,
+                    move |_| {
+                        sought.set(sought.get() + 1);
+                        (Bound::Unbounded, Bound::Unbounded)
+                    },
+                    |_, &data, &value| Some((data, value)),
+                )
+                .inspect(move |update| seen.borrow_mut().push(*update));
+                (rows, values)
+            });
+            rows.update_at((10, 0), 0, 1);
+            for value in 0..20 {
+                values.update_at((10, value), 1, 1);
+            }
+            rows.close();
+            values.close();
+            while worker.step() {}
+            (sought.get(), seen.take())
+        });
+        assert_eq!(sought, 3);
         assert_eq!(output, vec![]);
     }
 
