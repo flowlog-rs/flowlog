@@ -491,6 +491,10 @@ mod tests {
         "Deg(t, c) :- Node(x), t = x + 1, c = count : Edge(t, _).",
         "@agg_0 = count : { Edge(t, _), t = x + 1 }"
     )]
+    #[case(
+        "Deg(x, c) :- Node(x), c = count : { Edge(t, _), Edge(u, _), u = t + 1, t = x + 1 }.",
+        "@agg_0 = count : { Edge(t, _), Edge(u, _), u = t + 1, t = x + 1 }"
+    )]
     fn a_count_whose_braces_name_no_variable_of_their_own_warns(
         #[case] rule: &str,
         #[case] expected: &str,
