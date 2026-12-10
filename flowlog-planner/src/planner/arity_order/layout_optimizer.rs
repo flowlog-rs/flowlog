@@ -29,12 +29,15 @@ pub(super) enum Source<'plan> {
     },
     Transformation {
         location: StepLocation,
+        layout: LayoutLocation,
         step: &'plan Transformation,
     },
     BindingCollapse {
         stratum: usize,
         relation: u64,
         binding: &'plan RelationBinding,
+        // The loop variable and the stream after leave share a layout choice.
+        feedback: bool,
     },
     BindingOutput {
         binding: &'plan RelationBinding,
@@ -53,7 +56,7 @@ impl<'plan> Source<'plan> {
     pub(super) fn layout(self) -> Option<LayoutLocation> {
         match self {
             Self::Input { relation, .. } => Some(LayoutLocation::Input(relation)),
-            Self::Transformation { location, .. } => Some(LayoutLocation::Transformation(location)),
+            Self::Transformation { layout, .. } => Some(layout),
             Self::BindingCollapse {
                 stratum, relation, ..
             } => Some(LayoutLocation::BindingCollapse { stratum, relation }),

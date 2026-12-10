@@ -44,8 +44,8 @@ use crate::pipeline::typecheck::env::PrimitiveEnv;
 /// pass keeps its own `TypeId`-keyed map.
 type Bindings = HashMap<Variable, (DataType, Span)>;
 
-/// Run Pass 1 over `program`: check every primitive `DataType`, pin each
-/// polymorphic literal to its concrete width, and check `ord` usage (which
+/// Runs Pass 1 over `program`: checks every primitive `DataType`, pins each
+/// polymorphic literal to its concrete width, and checks `ord` usage (which
 /// may set [`Config::serialize_load`]).
 pub(crate) fn check_and_pin(
     program: &mut Program,
@@ -58,48 +58,53 @@ pub(crate) fn check_and_pin(
     Ok(())
 }
 
-/// Check `ord(_)` usage across every rule: reject it without `--str-intern`
-/// ([`ParseError::OrdRequiresStrIntern`]),
-/// otherwise set [`Config::serialize_load`] so the loader interns serially and
-/// `ord` stays deterministic across worker counts.
+/// Checks `ord(_)` usage across every rule: rejects it without
+/// `--str-intern` ([`ParseError::OrdRequiresStrIntern`]), and otherwise sets
+/// [`Config::serialize_load`] so the loader interns serially and `ord` stays
+/// deterministic across worker counts.
 fn check_ord(program: &Program, config: &mut Config) -> Result<(), ParseError> {
-    fn arith(a: &Arithmetic) -> Option<Span> {
-        a.factors().find_map(factor)
+    #[must_use]
+    fn ord_in_expr(expr: &Arithmetic) -> Option<Span> {
+        expr.factors().find_map(ord_in_factor)
     }
-    fn factor(f: &Factor) -> Option<Span> {
-        match f {
+    #[must_use]
+    fn ord_in_factor(factor: &Factor) -> Option<Span> {
+        match factor {
             Factor::Var(_) | Factor::Const(_) => None,
-            Factor::FnCall(fc) => fc.args().iter().find_map(arith),
-            Factor::Builtin(bc) if bc.op() == BuiltinOperator::Ord => Some(bc.span()),
-            Factor::Builtin(bc) => bc.args().iter().find_map(arith),
-            Factor::Cast(c) => factor(c.inner()),
-            Factor::Group(a) => arith(a),
-            Factor::Tuple(fields) => fields.iter().find_map(arith),
-            Factor::TupleProj { tuple, .. } => arith(tuple),
+            Factor::FnCall(call) => call.args().iter().find_map(ord_in_expr),
+            Factor::Builtin(call) if call.op() == BuiltinOperator::Ord => Some(call.span()),
+            Factor::Builtin(call) => call.args().iter().find_map(ord_in_expr),
+            Factor::Cast(cast) => ord_in_factor(cast.inner()),
+            Factor::Group(expr) => ord_in_expr(expr),
+            Factor::Tuple(fields) => fields.iter().find_map(ord_in_expr),
+            Factor::TupleProj { tuple, .. } => ord_in_expr(tuple),
             // Rule construction hoisted every aggregate into a binding and
             // named every placeholder.
             Factor::Placeholder | Factor::Aggregate(_) => None,
         }
     }
-    fn body(predicates: &[Predicate]) -> Option<Span> {
+    #[must_use]
+    fn ord_in_predicates(predicates: &[Predicate]) -> Option<Span> {
         predicates.iter().find_map(|predicate| match predicate {
             Predicate::PositiveAtom(_) | Predicate::NegativeAtom(_) => None,
-            Predicate::Compare(cmp) => arith(cmp.left()).or_else(|| arith(cmp.right())),
+            Predicate::Compare(comparison) => {
+                ord_in_expr(comparison.left()).or_else(|| ord_in_expr(comparison.right()))
+            }
             Predicate::Aggregate(aggregate) => aggregate
                 .target()
-                .and_then(arith)
-                .or_else(|| body(aggregate.body())),
+                .and_then(ord_in_expr)
+                .or_else(|| ord_in_predicates(aggregate.body())),
         })
     }
 
     let ord_span = program.rules().iter().find_map(|rule| {
-        body(rule.rhs()).or_else(|| {
+        ord_in_predicates(rule.rhs()).or_else(|| {
             rule.head()
                 .head_arguments()
                 .iter()
                 .find_map(|head_arg| match head_arg {
                     HeadArg::Var(_) => None,
-                    HeadArg::Arith(a) => arith(a),
+                    HeadArg::Arith(expr) => ord_in_expr(expr),
                 })
         })
     });

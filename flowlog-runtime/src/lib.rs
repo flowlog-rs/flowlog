@@ -15,11 +15,14 @@
 //! ```
 //!
 //! Call [`initialize`] during startup, before runtime I/O or worker threads.
+//! A library engine's `with_recursion_limit` takes a [`RecursionLimit`],
+//! which bounds its loops; [`Loops`] shares it with every worker.
 //!
 //! ## What's in this crate
 //!
 //! | Module | Purpose |
 //! |--------|---------|
+//! | [`adt`] | Columns of an algebraic data type |
 //! | [`diff`] | Update weights and their arithmetic |
 //! | [`io`] | Reading relations into the engine, and the helpers around it |
 //! | [`error`] | Runtime I/O and profiling registration errors |
@@ -35,6 +38,7 @@
 //! used internally by the generated code; you should not need to
 //! reference them directly.
 
+pub mod adt;
 #[cfg(feature = "cli")]
 mod args;
 pub mod arith;
@@ -46,6 +50,7 @@ pub mod intern;
 pub mod io;
 pub mod operators;
 pub mod profile;
+mod recursion;
 pub mod row;
 #[cfg(feature = "shell")]
 pub mod shell;
@@ -64,6 +69,8 @@ pub use failure::Failure;
 pub use init::initialize;
 #[doc(hidden)]
 pub use ordered_float;
+pub use recursion::Loops;
+pub use recursion::RecursionLimit;
 #[doc(hidden)]
 pub use regex;
 #[doc(hidden)]

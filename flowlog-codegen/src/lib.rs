@@ -16,9 +16,12 @@
 //! - `rule`: a rule's head and body steps, shared by both kinds of stratum.
 //! - `expr`: the expressions inside operator closures.
 //! - `ty`: the `(Data, Diff, Time)` types every collection carries.
+//! - `adt`: the enum of each algebraic data type the program declares,
+//!   which a frontend includes as its `adt` module.
 //! - `ident`, `error`, `profiling`: binding idents, internal errors, and the
 //!   profiler's side of the engine.
 
+mod adt;
 mod error;
 mod expr;
 mod ident;
@@ -33,8 +36,8 @@ mod test_harness;
 mod ty;
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 
+pub use adt::gen_adt_types;
 pub use error::CodegenError;
 pub(crate) use expr::term::constant::const_to_token;
 use flowlog_common::Config;
@@ -76,9 +79,6 @@ pub struct Codegen {
     /// earlier stratum's prelude. Reset at the start of every `generate`.
     pub(crate) outer_fp_to_arrangement: HashMap<u64, Ident>,
 
-    /// Outer collections whose final plan has a reader of their arrangement.
-    pub(crate) arranged_inputs: HashSet<u64>,
-
     /// Fingerprint -> mutability of each emitted collection and of each
     /// relation's current binding; a later stratum that rebinds a relation
     /// overwrites its entry. An entry only rises: a collection's never
@@ -95,7 +95,6 @@ impl Codegen {
             global_fp_to_ident: HashMap::new(),
             global_fp_to_type: HashMap::new(),
             outer_fp_to_arrangement: HashMap::new(),
-            arranged_inputs: HashSet::new(),
             global_fp_to_mutability: HashMap::new(),
         }
     }
@@ -113,26 +112,6 @@ impl Codegen {
         self.seed_input_types(program_planner)?;
         self.seed_global_idents();
         self.outer_fp_to_arrangement.clear();
-        self.arranged_inputs.clear();
-        for stratum in program_planner.strata() {
-            let outer_inputs = stratum
-                .non_recursive_transformations()
-                .filter(|step| !step.is_map())
-                .flat_map(|step| step.input_fingerprints());
-            self.arranged_inputs.extend(outer_inputs);
-            let recursive_outputs: HashSet<u64> = stratum
-                .recursive_transformations()
-                .iter()
-                .map(|step| step.output().fingerprint())
-                .collect();
-            let entering_inputs = stratum
-                .recursive_transformations()
-                .iter()
-                .filter(|step| !step.is_map())
-                .flat_map(|step| step.input_fingerprints())
-                .filter(|input| !recursive_outputs.contains(input));
-            self.arranged_inputs.extend(entering_inputs);
-        }
         self.global_fp_to_mutability = self
             .program
             .edbs()

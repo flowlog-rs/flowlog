@@ -1,0 +1,55 @@
+// =============================================================================
+// Suite   : type_enum
+// Feature : algebraic data types whose variants hold no fields,
+//           `.type T = A {} | B {}`, and their constants, `$A()`
+// Covers  : a variant constant in a rule head, a fact, a body atom and a
+//           comparison; a join and a count grouped on a column of the type;
+//           the type as a tuple's field; output as `$A`, and an input
+//           column that reads it back
+// =============================================================================
+
+.type Sign = Neg {} | Zer {} | Pos {}
+.type Tagged = (s: Sign, n: int32)
+
+.decl Lit(x: symbol, n: int32)
+.input Lit(IO="file", filename="Lit.csv", delimiter=",")
+
+// R1: a constant in a rule head and in a fact
+.decl Signs(x: symbol, s: Sign)
+Signs(x, $Pos()) :- Lit(x, n), n > 0.
+Signs(x, $Neg()) :- Lit(x, n), n < 0.
+Signs(x, $Zer()) :- Lit(x, 0).
+Signs("k", $Zer()).
+.output Signs
+
+// R2: a constant compared with a column
+.decl NonZero(x: symbol)
+NonZero(x) :- Signs(x, s), s != $Zer().
+.output NonZero
+
+// R3: a constant as a body atom's argument
+.decl Negative(x: symbol)
+Negative(x) :- Signs(x, $Neg()).
+.output Negative
+
+// R4: a join on a column of the type
+.decl SameSign(x: symbol, y: symbol)
+SameSign(x, y) :- Signs(x, s), Signs(y, s), x != y.
+.output SameSign
+
+// R5: a count grouped on a column of the type
+.decl PerSign(s: Sign, c: int32)
+PerSign(s, c) :- Signs(_, s), c = count : { Signs(y, s) }.
+.output PerSign
+
+// R6: the type as a tuple's field
+.decl TaggedLit(p: Tagged)
+TaggedLit(p) :- Signs(x, s), Lit(x, n), p = (s, n).
+.output TaggedLit
+
+// R7: a column of the type read from a file, joined with derived values
+.decl Guess(x: symbol, s: Sign)
+.input Guess(IO="file", filename="Guess.csv", delimiter=",")
+.decl Right(x: symbol, s: Sign)
+Right(x, s) :- Guess(x, s), Signs(x, s).
+.output Right

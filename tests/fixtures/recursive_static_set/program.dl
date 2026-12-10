@@ -1,0 +1,22 @@
+// ============================================================================
+// Suite   : recursive_static_set
+// Feature : mutual recursion through a static set: `A` keeps the nodes of
+//           `B` that `Good` holds, so the loop joins a variable's keys with
+//           a key-only static relation. Node 4 is reached but not good, so
+//           neither it nor what follows it enters `A`.
+// ============================================================================
+
+.decl Arc(src: int32, dst: int32)
+.input Arc(IO="file", filename="Arc.csv", delimiter=",")
+
+.decl Good(node: int32)
+.input Good(IO="file", filename="Good.csv", delimiter=",")
+
+.decl A(node: int32)
+A(x) :- Arc(x, _), x = 1.
+A(x) :- B(x), Good(x).
+.output A
+
+.decl B(node: int32)
+B(y) :- A(x), Arc(x, y).
+.output B

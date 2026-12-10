@@ -56,7 +56,7 @@ impl Codegen {
     ) -> Result<Vec<TokenStream>, CodegenError> {
         let mut flows = Vec::new();
         for binding in bindings {
-            self.record_collapse_type(binding.output().fingerprint(), binding.collapse())?;
+            self.record_collapse_type(binding)?;
             // Rebinding must retain earlier inputs and results, at their
             // original weight until the union lifts them.
             let parts: Vec<(Ident, Mutability)> = binding
@@ -71,13 +71,8 @@ impl Codegen {
                 })
                 .collect();
             let collapse_ident = self.find_global_ident(binding.collapse().fingerprint());
-            let rows = self.gen_relation_binding(
-                &parts,
-                binding,
-                &collapse_ident,
-                /*recursive*/ false,
-                plan_graph,
-            )?;
+            let rows =
+                self.gen_relation_binding(&parts, binding, &collapse_ident, None, plan_graph)?;
             let export = self.gen_binding_export(binding, plan_graph)?;
             let output = binding.output();
             self.global_fp_to_mutability
