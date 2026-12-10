@@ -363,8 +363,11 @@ impl CostEvaluator {
     }
 
     /// Scores the supplied conversions for the candidate layout.
-    /// Returns `None` on exhausted budget, arithmetic overflow, or a scan
-    /// exceeding the binary model's 64-coordinate domain.
+    ///
+    /// Returns `None` if the budget is insufficient, a layout has the wrong
+    /// arity, a scan cannot yield a valid permutation of at most 64
+    /// coordinates, or the score overflows. A candidate that fits the budget
+    /// consumes its estimated work even if scoring fails.
     #[must_use]
     pub(super) fn score(
         &mut self,
