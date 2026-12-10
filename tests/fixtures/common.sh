@@ -273,7 +273,7 @@ compare_expected_outputs() {
             continue
         fi
 
-        if [[ "$rel_name" != printsize ]] && {
+        if [[ "$rel_name" != printsize && "$rel_name" != warnings ]] && {
             (( use_sort )) || ! grep -Fxq -- "$declared_file" <<< "$ordered_outputs"
         }; then
             diff_out=$(diff \
