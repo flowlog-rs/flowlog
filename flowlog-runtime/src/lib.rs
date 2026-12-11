@@ -30,6 +30,7 @@
 //! | [`profile`] | Operator metrics, heap accounting, and profiling tables |
 //! | [`operators`] | Named dataflow operators used by generated rules |
 //! | [`arith`] | Arithmetic operators whose semantics FlowLog defines itself |
+//! | [`pattern`] | Regular-expression patterns, as `match` tests them |
 //! | [`time`] | Engine and loop timestamps |
 //! | [`txn`] | Transactions, and their broadcast to incremental workers |
 //! | `shell` | Interactive shell of incremental executables (`shell` feature) |
@@ -49,6 +50,7 @@ mod init;
 pub mod intern;
 pub mod io;
 pub mod operators;
+pub mod pattern;
 pub mod profile;
 mod recursion;
 pub mod row;

@@ -197,7 +197,8 @@ fn contains_predicate(
 /// Returns `match`: `true` when the `pattern` regular expression matches the
 /// whole `haystack` string, or the opposite when `negated`. A pattern that
 /// fails to compile matches nothing. `pattern_arg` is the pattern before
-/// lowering; a string literal compiles once rather than on every row.
+/// lowering; a string literal compiles once, and a computed pattern once
+/// per thread that tests it, rather than on every row.
 fn match_predicate(
     negated: bool,
     pattern_arg: &ArithmeticArgument,
@@ -207,28 +208,23 @@ fn match_predicate(
 ) -> TokenStream {
     let neg = negation(negated);
     let haystack = as_str(haystack, string_intern);
-    // FlowLog requires a full match, while regex searches by default.
-    // Anchoring gives both literal and computed patterns the same
-    // full-match semantics.
+    // `flowlog_runtime::pattern` gives both forms the full-match semantics.
     if let FactorArgument::Const(c) = pattern_arg.init()
         && c.ty() == &DataType::String
         && pattern_arg.rest().is_empty()
     {
-        let anchored = format!("^(?:{})$", c.text());
+        let literal = c.text();
         quote! {{
             static RE: ::std::sync::LazyLock<
                 Option<::flowlog_runtime::regex::Regex>,
             > = ::std::sync::LazyLock::new(|| {
-                ::flowlog_runtime::regex::Regex::new(#anchored).ok()
+                ::flowlog_runtime::pattern::compile(#literal)
             });
             #neg RE.as_ref().is_some_and(|re| re.is_match(#haystack))
         }}
     } else {
         let pattern = as_str(pattern, string_intern);
-        quote! {
-            #neg ::flowlog_runtime::regex::Regex::new(&format!("^(?:{})$", #pattern))
-                .map_or(false, |re| re.is_match(#haystack))
-        }
+        quote! { #neg ::flowlog_runtime::pattern::is_match(#pattern, #haystack) }
     }
 }
 
@@ -401,7 +397,7 @@ mod tests {
         );
     }
 
-    /// A literal pattern compiles once, anchored, into a static.
+    /// A literal pattern compiles once, into a static.
     #[test]
     fn a_literal_match_pattern_compiles_once() {
         let input_type: KvTypes = (Vec::new(), vec![DataType::String]);
@@ -425,7 +421,7 @@ mod tests {
                 static RE: ::std::sync::LazyLock<
                     Option<::flowlog_runtime::regex::Regex>,
                 > = ::std::sync::LazyLock::new(|| {
-                    ::flowlog_runtime::regex::Regex::new("^(?:a.*)$").ok()
+                    ::flowlog_runtime::pattern::compile("a.*")
                 });
                 RE.as_ref().is_some_and(|re| re.is_match(v.0.clone().as_str()))
             }}
@@ -433,9 +429,10 @@ mod tests {
         );
     }
 
-    /// A pattern read from a column compiles, anchored, on every row.
+    /// A pattern read from a column goes through the runtime's per-thread
+    /// cache, rather than compiling on every row.
     #[test]
-    fn a_computed_match_pattern_compiles_per_row() {
+    fn a_computed_match_pattern_uses_the_runtime_cache() {
         assert_eq!(
             kv_comparison(
                 ComparisonOperator::Match { negated: false },
@@ -444,8 +441,10 @@ mod tests {
                 false
             ),
             quote! {
-                ::flowlog_runtime::regex::Regex::new(&format!("^(?:{})$", v.0.clone().as_str()))
-                    .map_or(false, |re| re.is_match(v.1.clone().as_str()))
+                ::flowlog_runtime::pattern::is_match(
+                    v.0.clone().as_str(),
+                    v.1.clone().as_str()
+                )
             }
             .to_string()
         );
