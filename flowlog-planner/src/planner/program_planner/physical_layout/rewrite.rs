@@ -76,8 +76,19 @@ impl RewriteLayouts<'_> {
     /// and scope, outside a loop, emits the layout selected for that
     /// join's input, so the join reads it without an adapter. Any other
     /// step emits the layout selected for itself.
-    fn output(&self, location: StepLocation, producer: &Transformation) -> LayoutPermutation {
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error when a layout is selected for a step that
+    /// emits its reader's: the two could disagree, and only an adapter
+    /// back to the reader's would come of it.
+    fn output(
+        &self,
+        location: StepLocation,
+        producer: &Transformation,
+    ) -> Result<LayoutPermutation, PlanError> {
         let output = producer.output();
+        let own = LayoutLocation::Transformation(location);
         let choice = if producer.operation() == Operation::RowToKv
             && location.scope != StepScope::Recursive
             && let Some(Some(reader @ LayoutLocation::TransformationInput { step, .. })) =
@@ -85,11 +96,17 @@ impl RewriteLayouts<'_> {
             && step.stratum == location.stratum
             && step.scope == location.scope
         {
+            if let Some(selected) = self.assignment.layouts.get(&own) {
+                return Err(PlanError::internal(format!(
+                    "layout rewrite selects {selected:?} for {producer}, which emits the layout \
+                     of the join that alone reads it",
+                )));
+            }
             *reader
         } else {
-            LayoutLocation::Transformation(location)
+            own
         };
-        self.assignment.layout(choice, output.arity())
+        Ok(self.assignment.layout(choice, output.arity()))
     }
 }
 
@@ -815,7 +832,7 @@ fn rewrite_steps(
             };
             inputs.push(rewritten);
         }
-        let permutation = layouts.output(location, &original);
+        let permutation = layouts.output(location, &original)?;
         let orientation = if assignment.is_swapped(location) {
             JoinOrientation::Swapped
         } else {
@@ -1763,58 +1780,45 @@ mod tests {
         }
     }
 
-    // Cases: later consumer, expected adapter.
-    #[rstest]
-    #[case::single_reader("", false)]
-    #[case::later_reader(
-        ".decl B(k:int32,l:int32,a:int32,b:int32)\n.output B\n\
-         B(k,l,a,b) :- A(k,l,_,_), E(k,l,a,b).",
-        true
-    )]
-    fn a_row_to_kv_absorbs_its_only_join_readers_layout(
-        #[case] later_rule: &str,
-        #[case] expect_adapter: bool,
-    ) {
-        let source = format!(
+    /// `A` joins `Seed` with a keying of `E`, and `later_rule` may read
+    /// that keying again.
+    fn keying_of_e(later_rule: &str) -> String {
+        format!(
             ".decl Seed(k:int32,l:int32)\n.input Seed\n\
              .decl E(k:int32,l:int32,a:int32,b:int32)\n.input E\n\
              .decl A(k:int32,l:int32,a:int32,b:int32)\n.output A\n\
              A(k,l,a,b) :- Seed(k,l), E(k,l,a,b).\n{later_rule}"
-        );
+        )
+    }
+
+    /// Returns `true` for the step that keys the rows of `E`.
+    fn keys_e(step: &Transformation) -> bool {
+        step.operation() == Operation::RowToKv
+            && step.unary_input().fingerprint() == compute_fp("e")
+    }
+
+    /// The join is the only reader of the keying of `E`, so the keying
+    /// emits the key order selected for the join's input and no adapter
+    /// stands between them.
+    #[test]
+    fn a_row_to_kv_emits_the_layout_of_its_only_join_reader() {
+        let source = keying_of_e("");
         let program = flowlog_parser::test_harness::program(&source);
-        let mut plan = crate::planner::ProgramPlanner::from_program(&program, &mut None)
-            .unwrap()
-            .into_strata();
-        let e = compute_fp("e");
-        let keys_e = |step: &Transformation| {
-            step.operation() == Operation::RowToKv && step.unary_input().fingerprint() == e
-        };
-        let (index, producer) = plan[0]
-            .non_recursive_static_transformations()
+        let mut plan = program_planner(&source).into_strata();
+        let steps = plan[0].non_recursive_static_transformations();
+        let (index, join) = steps
             .iter()
             .enumerate()
-            .find(|(_, step)| keys_e(step))
-            .expect("the first stratum keys E");
-        let original = producer.output().fingerprint();
-        for stratum in &plan {
-            assert!(stratum.non_recursive_transformations().any(|step| {
-                step.operation().is_join() && step.input_fingerprints().contains(&original)
-            }));
-        }
-        assert_eq!(plan.len(), if expect_adapter { 2 } else { 1 });
-        let mut expected_keys = producer.flow().key().to_vec();
-        if expect_adapter {
-            expected_keys.reverse();
-        }
+            .find(|(_, step)| step.operation().is_join())
+            .expect("A joins Seed with E");
         let mut assignment = LayoutAssignment::default();
-        assignment.layouts.insert(
-            LayoutLocation::Transformation(StepLocation {
-                stratum: 0,
-                scope: StepScope::Static,
-                index,
-            }),
-            LayoutPermutation::try_new(vec![1, 0], vec![0, 1]).unwrap(),
-        );
+        let step = StepLocation {
+            stratum: 0,
+            scope: StepScope::Static,
+            index,
+        };
+        swap_join_keys(&mut assignment, step, join);
+
         apply(
             &mut plan,
             &program,
@@ -1826,19 +1830,109 @@ mod tests {
 
         let steps = plan[0].non_recursive_static_transformations();
         let producer = steps.iter().find(|step| keys_e(step)).unwrap();
-        assert_eq!(producer.flow().key().as_slice(), expected_keys.as_slice());
+        assert_eq!(shown(producer.flow().key()), ["V1", "V0"]);
         let output = producer.output().fingerprint();
-        let adapter = steps.iter().find(|step| {
+        assert!(!steps.iter().any(|step| {
             step.operation() == Operation::KvToKv && step.unary_input().fingerprint() == output
-        });
-        assert_eq!(adapter.is_some(), expect_adapter);
-        let join_input = adapter.map_or(output, |step| step.output().fingerprint());
-        assert!(steps.iter().any(|step| {
-            step.operation().is_join() && step.input_fingerprints().contains(&join_input)
         }));
-        if let Some(later) = plan.get(1) {
-            assert!(later.non_recursive_transformations().any(|step| {
-                step.operation().is_join() && step.input_fingerprints().contains(&join_input)
+        assert!(steps.iter().any(|step| {
+            step.operation().is_join() && step.input_fingerprints().contains(&output)
+        }));
+    }
+
+    #[test]
+    fn a_layout_selected_for_a_row_to_kv_with_one_join_reader_is_rejected() {
+        let source = keying_of_e("");
+        let program = flowlog_parser::test_harness::program(&source);
+        let mut plan = program_planner(&source).into_strata();
+        let steps = plan[0].non_recursive_static_transformations();
+        let (index, producer) = steps
+            .iter()
+            .enumerate()
+            .find(|(_, step)| keys_e(step))
+            .expect("the stratum keys E");
+        let producer = producer.to_string();
+        let mut assignment = LayoutAssignment::default();
+        assignment.layouts.insert(
+            LayoutLocation::Transformation(StepLocation {
+                stratum: 0,
+                scope: StepScope::Static,
+                index,
+            }),
+            LayoutPermutation::try_new(vec![1, 0], vec![0, 1]).unwrap(),
+        );
+
+        let error = apply(
+            &mut plan,
+            &program,
+            &mut BTreeMap::new(),
+            &assignment,
+            &mut None,
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, PlanError::Internal(_)));
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "internal compiler error at stage `planner`: layout rewrite selects \
+                 LayoutPermutation {{ key: [1, 0], value: [0, 1] }} for {producer}, which emits \
+                 the layout of the join that alone reads it"
+            )
+        );
+    }
+
+    /// Two strata join the keying of `E`, so it emits the layout selected
+    /// for itself, and both joins, which select none, read one adapter
+    /// that restores the order they expect.
+    #[test]
+    fn a_row_to_kv_with_several_readers_emits_its_own_layout() {
+        let source = keying_of_e(
+            ".decl B(k:int32,l:int32,a:int32,b:int32)\n.output B\n\
+             B(k,l,a,b) :- A(k,l,_,_), E(k,l,a,b).",
+        );
+        let program = flowlog_parser::test_harness::program(&source);
+        let mut plan = program_planner(&source).into_strata();
+        assert_eq!(plan.len(), 2);
+        let (index, _) = plan[0]
+            .non_recursive_static_transformations()
+            .iter()
+            .enumerate()
+            .find(|(_, step)| keys_e(step))
+            .expect("the first stratum keys E");
+        let mut assignment = LayoutAssignment::default();
+        assignment.layouts.insert(
+            LayoutLocation::Transformation(StepLocation {
+                stratum: 0,
+                scope: StepScope::Static,
+                index,
+            }),
+            LayoutPermutation::try_new(vec![1, 0], vec![0, 1]).unwrap(),
+        );
+
+        apply(
+            &mut plan,
+            &program,
+            &mut BTreeMap::new(),
+            &assignment,
+            &mut None,
+        )
+        .unwrap();
+
+        let steps = plan[0].non_recursive_static_transformations();
+        let producer = steps.iter().find(|step| keys_e(step)).unwrap();
+        assert_eq!(shown(producer.flow().key()), ["V1", "V0"]);
+        let output = producer.output().fingerprint();
+        let adapter = steps
+            .iter()
+            .find(|step| {
+                step.operation() == Operation::KvToKv && step.unary_input().fingerprint() == output
+            })
+            .expect("the joins read the keying through an adapter");
+        let adapted = adapter.output().fingerprint();
+        for stratum in &plan {
+            assert!(stratum.non_recursive_transformations().any(|step| {
+                step.operation().is_join() && step.input_fingerprints().contains(&adapted)
             }));
         }
     }

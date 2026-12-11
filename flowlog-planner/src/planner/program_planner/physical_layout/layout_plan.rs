@@ -31,7 +31,9 @@ pub(super) struct StepLocation {
 pub(super) enum LayoutLocation {
     /// The rows the input relation of this fingerprint is loaded as.
     Input(u64),
-    /// What a step emits.
+    /// What a step emits. Not selected for a keying of rows that only a
+    /// join of its stratum and scope reads, outside a loop: it emits the
+    /// layout of that join's input.
     Transformation(StepLocation),
     /// What a step that is not a map reads as one of its inputs. Input
     /// indices name the original sides: zero is left and one is right.
