@@ -137,13 +137,12 @@ impl PlanGraph {
         input_variable_names: Vec<String>,
         output_variable_name: String,
         fingerprint: u64,
-        is_key_only: bool,
     ) {
         self.push_node(
             name,
             input_variable_names,
             Some(output_variable_name),
-            1 + steps::arrange(is_key_only),
+            1 + steps::ARRANGE,
             Some(fingerprint),
         );
     }
@@ -151,7 +150,7 @@ impl PlanGraph {
     /// Registers a join on no key run as a range lookup that produces the
     /// collection `fingerprint`, its rows `copied` out of their
     /// arrangement or read as they are streamed; then the arrangement of a
-    /// keyed output, `arrange` saying whether it is key-only.
+    /// keyed output, when `arranged`.
     pub fn range_lookup_operator(
         &mut self,
         name: String,
@@ -159,13 +158,14 @@ impl PlanGraph {
         output_variable_name: String,
         fingerprint: u64,
         copied: bool,
-        arrange: Option<bool>,
+        arranged: bool,
     ) {
+        let arrange = if arranged { steps::ARRANGE } else { 0 };
         self.push_node(
             name,
             input_variable_names,
             Some(output_variable_name),
-            steps::range_lookup(copied) + arrange.map_or(0, steps::arrange),
+            steps::range_lookup(copied) + arrange,
             Some(fingerprint),
         );
     }
@@ -179,13 +179,12 @@ impl PlanGraph {
         input_variable_names: Vec<String>,
         output_variable_name: String,
         fingerprint: u64,
-        is_key_only: bool,
     ) {
         self.push_node(
             name,
             input_variable_names,
             Some(output_variable_name),
-            steps::arrange(is_key_only),
+            steps::ARRANGE,
             Some(fingerprint),
         );
     }
@@ -233,14 +232,12 @@ impl PlanGraph {
 
     /// Registers an antijoin, as [`Self::anti_join_operator`], whose output
     /// is then arranged.
-    #[allow(clippy::too_many_arguments)]
     pub fn anti_join_arrange_operator(
         &mut self,
         name: String,
         input_variable_names: Vec<String>,
         output_variable_name: String,
         fingerprint: u64,
-        is_key_only: bool,
         filter: Mutability,
         order: TimeOrder,
     ) {
@@ -248,7 +245,7 @@ impl PlanGraph {
             name,
             input_variable_names,
             Some(output_variable_name),
-            steps::anti_join(filter, order) + steps::arrange(is_key_only),
+            steps::anti_join(filter, order) + steps::ARRANGE,
             Some(fingerprint),
         );
     }
@@ -280,7 +277,7 @@ impl PlanGraph {
     /// along the path `answers` names and produces the collection
     /// `fingerprint`; then the map
     /// applying the step's filter when `filtered`; then the arrangement of
-    /// a keyed output, `arrange` saying whether it is key-only.
+    /// a keyed output, when `arranged`.
     #[allow(clippy::too_many_arguments)]
     pub fn aggregate_operator(
         &mut self,
@@ -292,15 +289,14 @@ impl PlanGraph {
         answers: Answers,
         groups: Groups,
         filtered: bool,
-        arrange: Option<bool>,
+        arranged: bool,
     ) {
+        let arrange = if arranged { steps::ARRANGE } else { 0 };
         self.push_node(
             name,
             input_variable_names,
             Some(output_variable_name),
-            steps::aggregate(operator, answers, groups)
-                + u32::from(filtered)
-                + arrange.map_or(0, steps::arrange),
+            steps::aggregate(operator, answers, groups) + u32::from(filtered) + arrange,
             Some(fingerprint),
         );
     }

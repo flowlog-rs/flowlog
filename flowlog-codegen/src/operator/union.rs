@@ -304,13 +304,13 @@ mod tests {
     #[rstest]
     #[case::same_weight(
         Mutability::Static, None,
-        vec![vec![0, 1], vec![0, 2], vec![0, 3], vec![0, 4]],
-        vec![0, 5],
+        vec![vec![0, 1], vec![0, 2], vec![0, 3]],
+        vec![0, 4],
     )]
     #[case::lift(
         Mutability::Mutable, None,
-        vec![vec![0, 1], vec![0, 2], vec![0, 3], vec![0, 4], vec![0, 5]],
-        vec![0, 6],
+        vec![vec![0, 1], vec![0, 2], vec![0, 3], vec![0, 4]],
+        vec![0, 5],
     )]
     #[case::recursive_lift(
         Mutability::Mutable, Some(LoopTime::Epoch),
@@ -401,7 +401,7 @@ mod tests {
     // Cases: rows weight, loop time, the choice's operators.
     #[rstest]
     #[case::mutable_loop(Mutability::Mutable, Some(LoopTime::Epoch), 9)]
-    #[case::static_loop(Mutability::Static, Some(LoopTime::Once), 5)]
+    #[case::static_loop(Mutability::Static, Some(LoopTime::Once), 4)]
     #[case::mutable_outside_a_loop(Mutability::Mutable, None, 4)]
     fn a_choice_carries_rounds_only_in_a_mutable_loop(
         #[case] rows: Mutability,

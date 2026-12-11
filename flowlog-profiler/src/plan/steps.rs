@@ -23,8 +23,9 @@ use flowlog_parser::Mutability;
 // =============================================================================
 
 /// A combinator that builds a single timely operator: a `unary`, Map,
-/// Inspect, Concatenate, Join, Probe, a `to_stream` source, or an
-/// arrangement's AsCollection.
+/// Inspect, Concatenate, Join, Probe, a `to_stream` source, an
+/// arrangement's AsCollection, or `arrange_keys`, which pairs each key
+/// with `()` in the arrangement's batcher.
 const ONE: u32 = 1;
 
 /// `.consolidate()`: FlatMap + Consolidate + AsCollection.
@@ -33,23 +34,18 @@ const CONSOLIDATE: u32 = 3;
 /// `.threshold(...)`: FlatMap + Arrange: Threshold + Threshold + AsCollection.
 const THRESHOLD: u32 = 4;
 
-/// `.threshold_semigroup(...)` or `.threshold_total(...)`: FlatMap +
-/// Arrange: ThresholdTotal + ThresholdTotal. `first_occurrences` (Map +
-/// Arrange: Dedup + Dedup) counts the same.
-const THRESHOLD_TOTAL: u32 = 3;
+/// `.threshold_semigroup(...)` or `.threshold_total(...)` on keys arranged
+/// by `arrange_keys`: Arrange: ThresholdTotal + ThresholdTotal.
+/// `first_occurrences` (Arrange: Dedup + Dedup) counts the same.
+const THRESHOLD_TOTAL: u32 = 2;
 
 // =============================================================================
 // Patterns
 // =============================================================================
 
-/// Operators from arranging a collection, by arrangement kind (the
-/// `only_key` split in `register_arrangement`):
-///
-/// - key-only `arrange_by_self()` (2): ArrangeBySelf + AsCollection
-/// - key-value `arrange_by_key()` (1): ArrangeByKey
-pub(crate) fn arrange(is_key_only: bool) -> u32 {
-    if is_key_only { 2 * ONE } else { ONE }
-}
+/// Operators from arranging a collection, by key or by self: the
+/// arrangement alone.
+pub(crate) const ARRANGE: u32 = ONE;
 
 /// How the times a step runs at are ordered. A runtime operator can pick
 /// its implementation by its exact time, as a dedup does at `()` and at an
@@ -63,7 +59,7 @@ pub enum TimeOrder {
 }
 
 /// Operators from `operators::dedup` on a collection of weight `mutability`,
-/// at times ordered as `order`. Every implementation builds three, except
+/// at times ordered as `order`. Every implementation builds two, except
 /// for a signed collection at an `EpochLoop`: its `Product<u32, u16>` is
 /// only partially ordered, so it needs the full `.threshold(...)`.
 pub(crate) fn dedup(mutability: Mutability, order: TimeOrder) -> u32 {
@@ -75,13 +71,13 @@ pub(crate) fn dedup(mutability: Mutability, order: TimeOrder) -> u32 {
 }
 
 /// Operators from `operators::input_dedup` on an input of weight `mutability`:
-/// a presence input dedups at the engine's time; a signed one maps each row
-/// to a key, arranges it through the membership latch, and reads the
+/// a presence input dedups at the engine's time; a signed one arranges
+/// its rows as keys through the membership latch and reads the
 /// arrangement back as a collection.
 pub(crate) fn input_dedup(mutability: Mutability) -> u32 {
     match mutability {
         Mutability::Static | Mutability::Append => dedup(mutability, TimeOrder::Total),
-        Mutability::Mutable => 3 * ONE,
+        Mutability::Mutable => ARRANGE + ONE,
     }
 }
 
@@ -115,9 +111,8 @@ pub(crate) fn anti_join(filter: Mutability, order: TimeOrder) -> u32 {
 }
 
 /// Operators from `signed::replace`, answering each key's accumulated
-/// weight: Map + Arrange (`arrange_by_self_named`) + Reduce +
-/// AsCollection (merge).
-const REPLACE: u32 = 4 * ONE;
+/// weight: Arrange (`arrange_keys`) + Reduce + AsCollection (merge).
+const REPLACE: u32 = ARRANGE + 2 * ONE;
 
 /// Operators from a `diff::Mutable` lattice merge, the group-by reduce
 /// pipeline through `reduce_abelian`: Map (row chop) + ArrangeByKey +
@@ -278,13 +273,13 @@ mod tests {
 
     // Cases: operator, answers, groups, operators.
     #[rstest]
-    #[case(AggregationOperator::Count, Answers::Settled, Groups::None, 5)]
-    #[case(AggregationOperator::Count, Answers::Settled, Groups::Key, 7)]
-    #[case(AggregationOperator::Sum, Answers::Settled, Groups::Arranged, 8)]
-    #[case(AggregationOperator::Min, Answers::Settled, Groups::Arranged, 5)]
-    #[case(AggregationOperator::Count, Answers::Replaced, Groups::Key, 7)]
-    #[case(AggregationOperator::Sum, Answers::Replaced, Groups::Arranged, 8)]
-    #[case(AggregationOperator::Mean, Answers::Replaced, Groups::Key, 5)]
+    #[case(AggregationOperator::Count, Answers::Settled, Groups::None, 4)]
+    #[case(AggregationOperator::Count, Answers::Settled, Groups::Key, 6)]
+    #[case(AggregationOperator::Sum, Answers::Settled, Groups::Arranged, 7)]
+    #[case(AggregationOperator::Min, Answers::Settled, Groups::Arranged, 4)]
+    #[case(AggregationOperator::Count, Answers::Replaced, Groups::Key, 6)]
+    #[case(AggregationOperator::Sum, Answers::Replaced, Groups::Arranged, 7)]
+    #[case(AggregationOperator::Mean, Answers::Replaced, Groups::Key, 4)]
     #[case(AggregationOperator::Count, Answers::Reduced, Groups::None, 2)]
     #[case(AggregationOperator::Count, Answers::Reduced, Groups::Key, 4)]
     #[case(AggregationOperator::Sum, Answers::Reduced, Groups::Arranged, 5)]
@@ -300,8 +295,8 @@ mod tests {
 
     // Cases: rows weight, operators.
     #[rstest]
-    #[case(Mutability::Static, 5)]
-    #[case(Mutability::Append, 5)]
+    #[case(Mutability::Static, 4)]
+    #[case(Mutability::Append, 4)]
     #[case(Mutability::Mutable, 4)]
     fn lattice_operators_follow_the_rows_weight(#[case] rows: Mutability, #[case] expected: u32) {
         assert_eq!(lattice(rows), expected);
@@ -311,8 +306,8 @@ mod tests {
     #[rstest]
     #[case(Merge::Lattice, Mutability::Mutable, TimeOrder::Partial, 4)]
     #[case(Merge::Choice, Mutability::Mutable, TimeOrder::Total, 4)]
-    #[case(Merge::Choice, Mutability::Static, TimeOrder::Total, 5)]
-    #[case(Merge::Choice, Mutability::Append, TimeOrder::Partial, 9)]
+    #[case(Merge::Choice, Mutability::Static, TimeOrder::Total, 4)]
+    #[case(Merge::Choice, Mutability::Append, TimeOrder::Partial, 7)]
     #[case(Merge::Choice, Mutability::Mutable, TimeOrder::Partial, 9)]
     fn only_a_choice_at_a_partial_order_carries_rounds_before_its_lattice_merge(
         #[case] kind: Merge,
@@ -338,9 +333,9 @@ mod tests {
     #[rstest]
     #[case(Mutability::Static, TimeOrder::Total, 1)]
     #[case(Mutability::Static, TimeOrder::Partial, 1)]
-    #[case(Mutability::Append, TimeOrder::Total, 9)]
+    #[case(Mutability::Append, TimeOrder::Total, 8)]
     #[case(Mutability::Append, TimeOrder::Partial, 10)]
-    #[case(Mutability::Mutable, TimeOrder::Total, 9)]
+    #[case(Mutability::Mutable, TimeOrder::Total, 8)]
     #[case(Mutability::Mutable, TimeOrder::Partial, 10)]
     fn antijoin_operators_follow_the_filter_weight_and_order(
         #[case] filter: Mutability,
@@ -352,9 +347,9 @@ mod tests {
 
     // Cases: weight, operators.
     #[rstest]
-    #[case(Mutability::Static, 3)]
-    #[case(Mutability::Append, 3)]
-    #[case(Mutability::Mutable, 3)]
+    #[case(Mutability::Static, 2)]
+    #[case(Mutability::Append, 2)]
+    #[case(Mutability::Mutable, 2)]
     fn input_dedup_operators_follow_the_weight(
         #[case] mutability: Mutability,
         #[case] expected: u32,
@@ -364,11 +359,11 @@ mod tests {
 
     // Cases: weight, order, operators.
     #[rstest]
-    #[case(Mutability::Static, TimeOrder::Total, 3)]
-    #[case(Mutability::Static, TimeOrder::Partial, 3)]
-    #[case(Mutability::Append, TimeOrder::Total, 3)]
-    #[case(Mutability::Append, TimeOrder::Partial, 3)]
-    #[case(Mutability::Mutable, TimeOrder::Total, 3)]
+    #[case(Mutability::Static, TimeOrder::Total, 2)]
+    #[case(Mutability::Static, TimeOrder::Partial, 2)]
+    #[case(Mutability::Append, TimeOrder::Total, 2)]
+    #[case(Mutability::Append, TimeOrder::Partial, 2)]
+    #[case(Mutability::Mutable, TimeOrder::Total, 2)]
     #[case(Mutability::Mutable, TimeOrder::Partial, 4)]
     fn dedup_operators_follow_its_weight_and_order(
         #[case] mutability: Mutability,
