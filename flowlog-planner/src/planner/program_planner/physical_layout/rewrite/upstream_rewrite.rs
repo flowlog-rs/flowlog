@@ -75,6 +75,11 @@ pub(super) fn resolve_upstream_output(
 /// physical columns differ from the producer. Keys stay keys and values stay
 /// values; the returned correspondence refers to the original reader slots.
 /// A keyed input remains keyed even when its key block is empty.
+///
+/// # Errors
+///
+/// Returns an internal error if `desired` does not fit the reader's shape
+/// or names a slot the producer's permutation does not hold.
 pub(super) fn adapt_input(
     reader: &Collection,
     upstream: InputRewrite,
@@ -183,11 +188,7 @@ mod tests {
 
     #[test]
     fn matching_nondefault_input_layouts_reuse_the_producer() {
-        let program = program(".decl R(a:int32,b:int32,c:int32)\n.input R\n.output R\n");
-        let reader = Collection::from_relation(
-            &program.relations()[0],
-            program.relations()[0].input_mutability(),
-        );
+        let reader = rows("R");
         let desired = LayoutPermutation::try_new(vec![], vec![2, 0, 1]).unwrap();
         let source = Arc::new(desired.apply(&reader).unwrap());
         let upstream = InputRewrite::try_new(Arc::clone(&source), desired.clone()).unwrap();
@@ -198,11 +199,7 @@ mod tests {
 
     #[test]
     fn input_adapters_compose_requested_and_producer_slot_orders() {
-        let program = program(".decl R(a:int32,b:int32,c:int32)\n.input R\n.output R\n");
-        let reader = Collection::from_relation(
-            &program.relations()[0],
-            program.relations()[0].input_mutability(),
-        );
+        let reader = rows("R");
         let producer = LayoutPermutation::try_new(vec![], vec![1, 2, 0]).unwrap();
         let source = Arc::new(producer.apply(&reader).unwrap());
         let upstream = InputRewrite::try_new(source, producer).unwrap();
