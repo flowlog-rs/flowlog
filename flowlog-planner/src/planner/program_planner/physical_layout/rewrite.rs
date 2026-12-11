@@ -20,10 +20,10 @@ use crate::planner::StratumPlanner;
 use crate::planner::Transformation;
 use crate::planner::TransformationArgument;
 use crate::planner::program_planner::loaded_inputs;
-use crate::planner::program_planner::physical_layout::layout_plan::LayoutAssignment;
-use crate::planner::program_planner::physical_layout::layout_plan::LayoutLocation;
-use crate::planner::program_planner::physical_layout::layout_plan::StepLocation;
-use crate::planner::program_planner::physical_layout::layout_plan::StepScope;
+use crate::planner::program_planner::physical_layout::assignment::LayoutAssignment;
+use crate::planner::program_planner::physical_layout::assignment::LayoutLocation;
+use crate::planner::program_planner::physical_layout::assignment::StepLocation;
+use crate::planner::program_planner::physical_layout::assignment::StepScope;
 
 mod binding_rewrite;
 mod expression_rewrite;

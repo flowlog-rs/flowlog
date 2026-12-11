@@ -1,5 +1,6 @@
-//! Stable native plan locations and candidate choices. Locations refer to the
-//! original plan, before rewriting updates content fingerprints.
+//! The layouts selected for a plan and the locations they are selected at.
+//! Locations refer to the original plan, before rewriting updates content
+//! fingerprints.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
