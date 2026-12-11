@@ -145,12 +145,9 @@ impl Codegen {
                 .chain(groups.as_ref())
                 .map(Ident::to_string)
                 .collect();
-            let (output_name, arrange) = match arrange.as_deref() {
-                Some(_) => (
-                    arrangement_ident(&out).to_string(),
-                    Some(output.is_k_only()),
-                ),
-                None => (out.to_string(), None),
+            let (output_name, arranged) = match arrange.as_deref() {
+                Some(_) => (arrangement_ident(&out).to_string(), true),
+                None => (out.to_string(), false),
             };
             plan_graph.aggregate_operator(
                 name,
@@ -161,7 +158,7 @@ impl Codegen {
                 answers,
                 groups_kind,
                 pred.is_some(),
-                arrange,
+                arranged,
             );
         });
 

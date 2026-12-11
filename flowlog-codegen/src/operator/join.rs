@@ -132,19 +132,18 @@ impl Codegen {
         with_plan_graph(plan_graph, |plan_graph| {
             let inputs = vec![l.to_string(), r.to_string()];
             let fp = output.fingerprint();
-            let arranged = arrange.is_some().then(|| output.is_k_only());
-            let variable = match arranged {
-                Some(_) => arrangement_ident(&out).to_string(),
-                None => out.to_string(),
+            let arranged = arrange.is_some();
+            let variable = if arranged {
+                arrangement_ident(&out).to_string()
+            } else {
+                out.to_string()
             };
             match (&range, arranged) {
                 (Some((_, streamed)), arranged) => plan_graph.range_lookup_operator(
                     name, inputs, variable, fp, /* copied */ !streamed, arranged,
                 ),
-                (None, Some(key_only)) => {
-                    plan_graph.map_join_arrange_operator(name, inputs, variable, fp, key_only);
-                }
-                (None, None) => plan_graph.map_join_operator(name, inputs, variable, fp),
+                (None, true) => plan_graph.map_join_arrange_operator(name, inputs, variable, fp),
+                (None, false) => plan_graph.map_join_operator(name, inputs, variable, fp),
             }
         });
 
@@ -381,8 +380,7 @@ impl Codegen {
             let filter = left.mutability();
             if arrange.is_some() {
                 let arr = arrangement_ident(&out).to_string();
-                let k_only = output.is_k_only();
-                plan_graph.anti_join_arrange_operator(name, inputs, arr, fp, k_only, filter, order);
+                plan_graph.anti_join_arrange_operator(name, inputs, arr, fp, filter, order);
             } else {
                 plan_graph.anti_join_operator(name, inputs, out.to_string(), fp, filter, order);
             }
@@ -499,19 +497,19 @@ mod tests {
                            Reach(y) :- Edge(x, y).\n";
 
     /// An antijoin whose filter grows dedups what it keeps at its time's
-    /// order: in a mutable loop the order is partial, which costs one more
-    /// operator than the total order outside a loop. An antijoin whose
-    /// output a later join reads also arranges it, here key-only, for two
+    /// order: in a mutable loop the order is partial, which costs two more
+    /// operators than the total order outside a loop. An antijoin whose
+    /// output a later join reads also arranges it, here key-only, for one
     /// more.
     // Cases: rule, operators of its only antijoin.
     #[rstest]
     #[case::in_a_mutable_loop("Reach(y) :- Reach(x), Edge(x, y), !Blocked(y).", 10)]
-    #[case::outside_a_loop("Reach(y) :- Edge(x, y), !Blocked(y).", 9)]
+    #[case::outside_a_loop("Reach(y) :- Edge(x, y), !Blocked(y).", 8)]
     #[case::arranged_in_a_mutable_loop(
         "Reach(z) :- Reach(y), Edge(x, y), !Blocked(x), Edge(y, z).",
-        12
+        11
     )]
-    #[case::arranged_outside_a_loop("Reach(z) :- Edge(x, y), !Blocked(x), Edge(y, z).", 11)]
+    #[case::arranged_outside_a_loop("Reach(z) :- Edge(x, y), !Blocked(x), Edge(y, z).", 9)]
     fn an_antijoin_dedups_at_its_times_order(#[case] rule: &str, #[case] expected: usize) {
         let mut codegen = codegen(&format!("{PROGRAM}{rule}\n"));
         let mut plan_graph = Some(PlanGraph::new(/* incremental */ true));
