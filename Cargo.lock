@@ -375,7 +375,7 @@ checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
 
 [[package]]
 name = "flowlog-build"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "codespan-reporting",
  "flowlog-codegen",
@@ -391,7 +391,7 @@ dependencies = [
 
 [[package]]
 name = "flowlog-codegen"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "codespan-reporting",
  "flowlog-common",
@@ -408,7 +408,7 @@ dependencies = [
 
 [[package]]
 name = "flowlog-common"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "codespan-reporting",
  "prettyplease",
@@ -419,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "flowlog-compiler"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "clap",
  "codespan-reporting",
@@ -441,7 +441,7 @@ dependencies = [
 
 [[package]]
 name = "flowlog-parser"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "codespan-reporting",
  "educe",
@@ -457,7 +457,7 @@ dependencies = [
 
 [[package]]
 name = "flowlog-planner"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "codespan-reporting",
  "flowlog-common",
@@ -473,7 +473,7 @@ dependencies = [
 
 [[package]]
 name = "flowlog-profiler"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "flowlog-common",
  "flowlog-parser",
@@ -485,7 +485,7 @@ dependencies = [
 
 [[package]]
 name = "flowlog-runtime"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "boxcar",
  "clap",
