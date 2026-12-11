@@ -35,8 +35,8 @@ pub(super) use transformation_rewrite::JoinOrientation;
 /// The upstream producer for each adapter fingerprint and static/epoch placement.
 type AdapterSources = HashMap<(u64, bool), Arc<Collection>>;
 
-/// Records the location of a producer's sole join reader, when it has one.
-pub(super) type JoinReaders = HashMap<u64, Option<LayoutLocation>>;
+/// Records a producer's join inputs, or `None` when it has another use.
+pub(super) type JoinReaders = HashMap<u64, Option<Vec<LayoutLocation>>>;
 
 #[derive(Default)]
 struct RewriteState {
@@ -53,27 +53,76 @@ struct RewriteLayouts<'a> {
 
 impl RewriteLayouts<'_> {
     fn output(&self, location: StepLocation, producer: &Transformation) -> LayoutPermutation {
-        let choice = output_layout_location(location, producer, self.join_readers);
-        self.assignment.layout(choice, producer.output().arity())
+        let arity = producer.output().arity();
+        let Some([first, rest @ ..]) =
+            adoptable_join_readers(location, producer, self.join_readers)
+        else {
+            return self
+                .assignment
+                .layout(LayoutLocation::Transformation(location), arity);
+        };
+        let first_layout = self.assignment.layout(*first, arity);
+        if rest.is_empty() {
+            return first_layout;
+        }
+
+        // When every join would use an adapter, let the native arrangement
+        // satisfy one of those requests so the plan still has a direct reader.
+        let native = self
+            .assignment
+            .layout(LayoutLocation::Transformation(location), arity);
+        if native == first_layout
+            || rest
+                .iter()
+                .any(|&reader| self.assignment.layout(reader, arity) == native)
+        {
+            native
+        } else {
+            first_layout
+        }
     }
 }
 
-/// A private keying can emit its sole join reader's layout in the same scope.
+/// Gives a private keyed producer and its reader the same layout target.
+/// Shared producers keep their own target during layout selection.
 pub(super) fn output_layout_location(
     location: StepLocation,
     producer: &Transformation,
     join_readers: &JoinReaders,
 ) -> LayoutLocation {
-    if producer.operation() == Operation::RowToKv
-        && let Some(Some(reader @ LayoutLocation::TransformationInput { step, .. })) =
-            join_readers.get(&producer.output().fingerprint())
-        && step.stratum == location.stratum
-        && step.scope == location.scope
-    {
-        *reader
-    } else {
-        LayoutLocation::Transformation(location)
+    if let Some([reader]) = adoptable_join_readers(location, producer, join_readers) {
+        return *reader;
     }
+    LayoutLocation::Transformation(location)
+}
+
+fn adoptable_join_readers<'a>(
+    location: StepLocation,
+    producer: &Transformation,
+    join_readers: &'a JoinReaders,
+) -> Option<&'a [LayoutLocation]> {
+    let operation = producer.operation();
+    if !matches!(
+        operation,
+        Operation::RowToKv | Operation::JoinToKv | Operation::AntiJoinToKv
+    ) {
+        return None;
+    }
+    let readers = join_readers
+        .get(&producer.output().fingerprint())?
+        .as_deref()?;
+    let can_enter_loop = readers.len() == 1
+        && operation == Operation::RowToKv
+        && location.scope == StepScope::Static;
+    let visible = readers.iter().all(|reader| {
+        let LayoutLocation::TransformationInput { step, .. } = reader else {
+            return false;
+        };
+        step.stratum == location.stratum
+            && (step.scope == location.scope
+                || (can_enter_loop && step.scope == StepScope::Recursive))
+    });
+    visible.then_some(readers)
 }
 
 /// Applies choices in evaluation order without rebuilding stratification,
@@ -155,20 +204,29 @@ pub(super) fn join_readers(plan: &[StratumPlanner]) -> JoinReaders {
                     scope,
                     index,
                 };
+                let operation = step.operation();
+                let is_join_reader = operation.is_join()
+                    || matches!(
+                        operation,
+                        Operation::AntiJoinToRow | Operation::AntiJoinToKv
+                    );
                 let (left, right) = step.inputs();
                 let inputs = std::iter::once(left).chain(right).enumerate();
                 for (input, collection) in inputs {
-                    let reader =
-                        step.operation()
-                            .is_join()
-                            .then_some(LayoutLocation::TransformationInput {
+                    let fingerprint = collection.fingerprint();
+                    if is_join_reader {
+                        if let Some(inputs) = readers
+                            .entry(fingerprint)
+                            .or_insert_with(|| Some(Vec::new()))
+                        {
+                            inputs.push(LayoutLocation::TransformationInput {
                                 step: location,
                                 input,
                             });
-                    readers
-                        .entry(collection.fingerprint())
-                        .and_modify(|sole| *sole = None)
-                        .or_insert(reader);
+                        }
+                    } else {
+                        readers.insert(fingerprint, None);
+                    }
                 }
             }
         }
@@ -1207,8 +1265,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn shared_join_arrangements_support_independent_consumer_layouts() {
+    // Cases: same reader layout, producer keys, direct reader count.
+    #[rstest]
+    #[case::same_layout(true, ["V1", "V0"], 2)]
+    #[case::different_layouts(false, ["V0", "V1"], 1)]
+    fn a_shared_keying_absorbs_a_reader_layout_when_needed(
+        #[case] same_layout: bool,
+        #[case] producer_keys: [&str; 2],
+        #[case] direct_readers: usize,
+    ) {
         let source = "\
             .decl E(k:int32,l:int32,a:int32,b:int32)\n.input E\n\
             .decl F(k:int32,l:int32,x:int32)\n.input F\n\
@@ -1218,88 +1283,88 @@ mod tests {
             A(k,l,a,b,x) :- E(k,l,a,b), F(k,l,x).\n\
             B(k,l,a,b,y) :- E(k,l,a,b), G(k,l,y).\n";
         let mut plan = program_planner(source).into_strata();
-        let [stratum] = plan.as_mut_slice() else {
+        let [stratum] = plan.as_slice() else {
             panic!("independent joins share a stratum");
         };
         let steps = stratum.non_recursive_static_transformations();
+        let e = compute_fp("e");
+        let keys_e = |step: &Transformation| {
+            step.operation() == Operation::RowToKv && step.unary_input().fingerprint() == e
+        };
+        let shared = steps.iter().find(|step| keys_e(step)).unwrap().output();
         let joins: Vec<_> = steps
             .iter()
             .enumerate()
-            .filter(|(_, step)| !step.is_unary())
-            .collect();
-        let [(.., first), (index, second)] = joins.as_slice() else {
-            panic!("each rule has one join");
-        };
-        let shared_input = |join: &Transformation| {
-            let (left, right) = join.binary_input();
-            [left, right]
-                .into_iter()
-                .find(|input| input.arity() == (2, 2))
-                .unwrap()
-                .fingerprint()
-        };
-        let shared = shared_input(first);
-        assert_eq!(shared_input(second), shared);
-        let original_count = steps.len();
-        let mut assignment = LayoutAssignment::default();
-        let (left, right) = second.binary_input();
-        for (input, reader) in [left, right].into_iter().enumerate() {
-            let value = if reader.arity().1 == 2 {
-                vec![1, 0]
-            } else {
-                vec![0]
-            };
-            assignment.layouts.insert(
-                LayoutLocation::TransformationInput {
-                    step: StepLocation {
-                        stratum: 0,
-                        scope: StepScope::Static,
-                        index: *index,
-                    },
-                    input,
-                },
-                LayoutPermutation::try_new(vec![1, 0], value).unwrap(),
-            );
-        }
-        rewrite_stratum(stratum, 0, &assignment, &mut initial_inputs(source)).unwrap();
-        let steps = stratum.non_recursive_static_transformations();
-        assert_eq!(steps.len(), original_count + 2);
-        let adapter = steps
-            .iter()
-            .find(|step| {
-                step.is_map()
-                    && step.unary_input().fingerprint() == shared
-                    && step.output().arity() == (2, 2)
+            .filter(|(_, step)| {
+                step.operation().is_join()
+                    && step.input_fingerprints().contains(&shared.fingerprint())
             })
-            .unwrap();
+            .collect();
+        assert_eq!(joins.len(), 2);
+        let mut assignment = LayoutAssignment::default();
+        for (index, join) in joins.into_iter().skip(usize::from(!same_layout)) {
+            let (left, right) = join.binary_input();
+            for (input, reader) in [left, right].into_iter().enumerate() {
+                let value = (0..reader.arity().1).rev().collect();
+                assignment.layouts.insert(
+                    LayoutLocation::TransformationInput {
+                        step: StepLocation {
+                            stratum: 0,
+                            scope: StepScope::Static,
+                            index,
+                        },
+                        input,
+                    },
+                    LayoutPermutation::try_new(vec![1, 0], value).unwrap(),
+                );
+            }
+        }
+        let program = flowlog_parser::test_harness::program(source);
+        apply(
+            &mut plan,
+            &program,
+            &mut BTreeMap::new(),
+            &assignment,
+            &mut None,
+        )
+        .unwrap();
+
+        let steps = plan[0].non_recursive_static_transformations();
+        let producer = steps.iter().find(|step| keys_e(step)).unwrap();
         assert_eq!(
-            adapter
+            producer
                 .flow()
                 .key()
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>(),
-            ["K1", "K0"]
+            producer_keys
         );
-        assert_eq!(
-            adapter
-                .flow()
-                .value()
+        let output = producer.output().fingerprint();
+        let reader_count = |fingerprint| {
+            steps
                 .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>(),
-            ["V1", "V0"]
-        );
-        let consumers: Vec<_> = steps.iter().filter(|step| !step.is_unary()).collect();
-        assert!(
-            consumers
-                .iter()
-                .any(|step| step.input_fingerprints().contains(&shared))
-        );
-        assert!(consumers.iter().any(|step| {
-            step.input_fingerprints()
-                .contains(&adapter.output().fingerprint())
-        }));
+                .filter(|step| {
+                    step.operation().is_join() && step.input_fingerprints().contains(&fingerprint)
+                })
+                .count()
+        };
+        assert_eq!(reader_count(output), direct_readers);
+        let adapters: Vec<_> = steps
+            .iter()
+            .filter(|step| {
+                step.operation() == Operation::KvToKv && step.unary_input().fingerprint() == output
+            })
+            .collect();
+        if same_layout {
+            assert!(adapters.is_empty());
+        } else {
+            let [adapter] = adapters.as_slice() else {
+                panic!("only the reader with a different layout needs an adapter");
+            };
+            assert_eq!(adapter.flow().to_string(), "K:(K1, K0), V:(V1, V0)");
+            assert_eq!(reader_count(adapter.output().fingerprint()), 1);
+        }
     }
 
     // Cases: seed mutability, consumer scope.
@@ -1585,8 +1650,82 @@ mod tests {
         }
     }
 
+    // Cases: negation, producer operation, reader operation, rewritten keys.
+    #[rstest]
+    #[case::join("", Operation::JoinToKv, Operation::JoinToRow, ["RV0", "LK0"])]
+    #[case::antijoin("!", Operation::AntiJoinToKv, Operation::AntiJoinToRow, ["RV0", "RK0"])]
+    fn a_binary_producer_absorbs_its_only_readers_layout(
+        #[case] negation: &str,
+        #[case] producer_operation: Operation,
+        #[case] reader_operation: Operation,
+        #[case] expected_keys: [&str; 2],
+    ) {
+        let source = format!(
+            "\
+            .decl Source(a:int32,b:int32,c:int32)\n.input Source\n\
+            .decl BlockAB(a:int32,b:int32)\n.input BlockAB\n\
+            .decl BlockAC(a:int32,c:int32)\n.input BlockAC\n\
+            .decl Out(a:int32,b:int32,c:int32)\n.output Out\n\
+            Out(a,b,c) :- Source(a,b,c), {negation}BlockAB(a,b), {negation}BlockAC(a,c)."
+        );
+        let program = flowlog_parser::test_harness::program(&source);
+        let mut plan = program_planner(&source).into_strata();
+        let steps = plan[0].non_recursive_static_transformations();
+        let producer = steps
+            .iter()
+            .find(|step| step.operation() == producer_operation)
+            .unwrap();
+        let index = steps
+            .iter()
+            .position(|step| {
+                step.operation() == reader_operation
+                    && step.binary_input().1.fingerprint() == producer.output().fingerprint()
+            })
+            .unwrap();
+        let reader = StepLocation {
+            stratum: 0,
+            scope: StepScope::Static,
+            index,
+        };
+        let mut assignment = LayoutAssignment::default();
+        for (input, value) in [vec![], vec![0]].into_iter().enumerate() {
+            assignment.layouts.insert(
+                LayoutLocation::TransformationInput {
+                    step: reader,
+                    input,
+                },
+                LayoutPermutation::try_new(vec![1, 0], value).unwrap(),
+            );
+        }
+        apply(
+            &mut plan,
+            &program,
+            &mut BTreeMap::new(),
+            &assignment,
+            &mut None,
+        )
+        .unwrap();
+
+        let steps = plan[0].non_recursive_static_transformations();
+        let producer = steps
+            .iter()
+            .find(|step| step.operation() == producer_operation)
+            .unwrap();
+        let keys: Vec<_> = producer
+            .flow()
+            .key()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(keys, expected_keys);
+        let output = producer.output().fingerprint();
+        assert!(steps.iter().any(|step| {
+            step.operation() == reader_operation && step.binary_input().1.fingerprint() == output
+        }));
+    }
+
     #[test]
-    fn a_recursive_keying_absorbs_its_only_join_readers_layout() {
+    fn private_keyings_absorb_their_only_recursive_join_readers_layout() {
         let source = "\
             .decl Reach(a:int32,b:int32,v:int32)\n.input Reach\n.output Reach\n\
             .decl Step(a:int32,b:int32,next_a:int32,next_b:int32)\n.input Step\n\
@@ -1610,7 +1749,7 @@ mod tests {
         let (left, right) = recursive[index].inputs();
         let mut assignment = LayoutAssignment::default();
         for (input, collection) in [left, right.unwrap()].into_iter().enumerate() {
-            let value = (0..collection.arity().1).collect();
+            let value = (0..collection.arity().1).rev().collect();
             let permutation = LayoutPermutation::try_new(vec![1, 0], value).unwrap();
             assignment.layouts.insert(
                 LayoutLocation::TransformationInput { step, input },
@@ -1650,6 +1789,36 @@ mod tests {
             step.operation().is_join() && step.input_fingerprints().contains(&output)
         }));
         assert!(!steps.iter().any(|step| {
+            step.operation() == Operation::KvToKv && step.unary_input().fingerprint() == output
+        }));
+
+        let step_relation = compute_fp("step");
+        let prelude = planned.non_recursive_static_transformations();
+        let keying = prelude
+            .iter()
+            .find(|step| {
+                step.operation() == Operation::RowToKv
+                    && step.unary_input().fingerprint() == step_relation
+            })
+            .unwrap();
+        let values: Vec<_> = keying
+            .flow()
+            .value()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(values, ["V3", "V2"]);
+        let output = keying.output().fingerprint();
+        assert!(
+            planned
+                .recursion_enter_collections()
+                .iter()
+                .any(|collection| collection.fingerprint() == output)
+        );
+        assert!(steps.iter().any(|step| {
+            step.operation().is_join() && step.input_fingerprints().contains(&output)
+        }));
+        assert!(!prelude.iter().any(|step| {
             step.operation() == Operation::KvToKv && step.unary_input().fingerprint() == output
         }));
     }
