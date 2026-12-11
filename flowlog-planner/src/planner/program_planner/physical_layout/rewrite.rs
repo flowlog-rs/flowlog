@@ -32,8 +32,16 @@ pub(super) use permutation::LayoutPermutation;
 pub(super) use transformation_rewrite::InputRewrite;
 pub(super) use transformation_rewrite::JoinOrientation;
 
-/// The upstream producer for each adapter fingerprint and static/epoch placement.
-type AdapterSources = HashMap<(u64, bool), Arc<Collection>>;
+/// An adapter as its prelude holds it: by output fingerprint, in the static
+/// steps or in the ones that run each epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct AdapterKey {
+    fingerprint: u64,
+    is_static: bool,
+}
+
+/// The upstream producer each prelude adapter reads.
+type AdapterSources = HashMap<AdapterKey, Arc<Collection>>;
 
 /// Records the location of a producer's sole join reader, when it has one.
 type JoinReaders = HashMap<u64, Option<LayoutLocation>>;
@@ -138,9 +146,11 @@ fn scoped_transformations(planned: &StratumPlanner) -> [(StepScope, &[Transforma
 
 fn join_readers(plan: &[StratumPlanner]) -> JoinReaders {
     let mut readers = JoinReaders::new();
-    for (stratum, planned) in plan.iter().enumerate() {
+    let strata = plan.iter().enumerate();
+    for (stratum, planned) in strata {
         for (scope, steps) in scoped_transformations(planned) {
-            for (index, step) in steps.iter().enumerate() {
+            let indexed_steps = steps.iter().enumerate();
+            for (index, step) in indexed_steps {
                 let location = StepLocation {
                     stratum,
                     scope,
@@ -165,7 +175,8 @@ fn join_readers(plan: &[StratumPlanner]) -> JoinReaders {
         }
         for binding in planned.relation_bindings().values() {
             let seed = binding.input_seed().map(Collection::fingerprint);
-            for fingerprint in binding.input_contributor_fingerprints().chain(seed) {
+            let binding_inputs = binding.input_contributor_fingerprints().chain(seed);
+            for fingerprint in binding_inputs {
                 readers.insert(fingerprint, None);
             }
         }
@@ -223,7 +234,8 @@ fn replace_rule_plans(
 ) -> Result<(), PlanError> {
     let mut preludes = Vec::new();
     let mut rule_index = 0;
-    for (planned, heads) in plan.iter().zip(contributors) {
+    let strata_with_heads = plan.iter().zip(contributors);
+    for (planned, heads) in strata_with_heads {
         let pipeline: Vec<_> = preludes
             .iter()
             .copied()
@@ -399,7 +411,10 @@ fn rewrite_stratum(
                 if scope != StepScope::Recursive
                     && let Some(source) = visible_producer(contributor.fingerprint())
                 {
-                    let key = (adapter.output().fingerprint(), scope == StepScope::Static);
+                    let key = AdapterKey {
+                        fingerprint: adapter.output().fingerprint(),
+                        is_static: scope == StepScope::Static,
+                    };
                     adapter_sources
                         .entry(key)
                         .or_insert_with(|| Arc::clone(&source.collection));
@@ -496,7 +511,7 @@ fn rewrite_stratum(
     *planned.recursion_feedback_collections_mut() = feedback;
     for (&relation, binding) in &bindings {
         if !recursive || leaving.contains(&relation) {
-            let permutation = if binding.collapse() == binding.output() {
+            let permutation = if Arc::ptr_eq(binding.collapse(), binding.output()) {
                 assignment.layout(
                     LayoutLocation::BindingCollapse { stratum, relation },
                     binding.collapse().arity(),
@@ -516,6 +531,9 @@ fn rewrite_stratum(
     *planned.relation_bindings_mut() = bindings;
     share_prelude_adapters(planned, &adapter_sources, &mut state.emitted_adapters);
     planned.build_non_static_enter_collections();
+    for (_, steps) in scoped_transformations(planned) {
+        Transformation::debug_assert_named_by_content(steps, "layout rewrite");
+    }
     Ok(())
 }
 
@@ -551,7 +569,10 @@ fn share_prelude_adapters(
     for is_static in [true, false] {
         let steps = prelude_steps_mut(planned, is_static);
         steps.retain(|step| {
-            let key = (step.output().fingerprint(), is_static);
+            let key = AdapterKey {
+                fingerprint: step.output().fingerprint(),
+                is_static,
+            };
             let Some(source) = sources.get(&key) else {
                 return true;
             };
@@ -572,6 +593,7 @@ fn share_prelude_adapters(
 /// an enclosing scope so they can read the producer's original collection.
 ///
 /// # Errors
+///
 /// Returns an internal error if an input cannot be resolved or a selected
 /// layout is incompatible with its transformation.
 fn rewrite_steps(
@@ -628,7 +650,10 @@ fn rewrite_steps(
                         && let Some(producer) = producer
                     {
                         let output = adapter.output();
-                        let key = (output.fingerprint(), output.mutability().is_static());
+                        let key = AdapterKey {
+                            fingerprint: output.fingerprint(),
+                            is_static: output.mutability().is_static(),
+                        };
                         adapter_sources
                             .entry(key)
                             .or_insert_with(|| Arc::clone(&producer.collection));

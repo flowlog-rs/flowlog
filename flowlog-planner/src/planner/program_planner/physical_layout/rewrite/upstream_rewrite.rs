@@ -28,8 +28,9 @@ pub(super) struct RewrittenOutput {
 /// column names. The unit input uses its own layout.
 ///
 /// # Errors
-/// Returns an internal error if a non-unit input has no producer or its
-/// producer changes arity.
+///
+/// Returns an internal error if a non-unit input has no producer, or its
+/// producer changes arity or computes another query.
 pub(super) fn resolve_upstream_output(
     reader: &Collection,
     source: Option<&RewrittenOutput>,
@@ -56,6 +57,17 @@ pub(super) fn resolve_upstream_output(
         .permutation
         .apply(reader)?
         .renamed(source.collection.fingerprint());
+    // `local` is derived from the reader's own copy, so the checks of a
+    // transformation rewrite cannot see a producer that emits something
+    // else. A canonical form does not carry the reader's column names.
+    if local.canonical() != source.collection.canonical() {
+        return Err(PlanError::internal(format!(
+            "reader {reader} expects {} from its producer {}, which computes {}",
+            local.canonical(),
+            source.collection,
+            source.collection.canonical(),
+        )));
+    }
     InputRewrite::try_new(Arc::new(local), source.permutation.clone())
 }
 
@@ -118,6 +130,56 @@ mod tests {
     use flowlog_parser::test_harness::program;
 
     use super::*;
+
+    /// The rows of relation `name`, declared `(a, b, c)`.
+    fn rows(name: &str) -> Collection {
+        let program = program(&format!(
+            ".decl {name}(a:int32,b:int32,c:int32)\n.input {name}\n.output {name}\n"
+        ));
+        Collection::from_relation(
+            &program.relations()[0],
+            program.relations()[0].input_mutability(),
+        )
+    }
+
+    #[test]
+    fn a_reader_takes_its_producers_order_and_fingerprint() {
+        let reader = rows("R");
+        let permutation = LayoutPermutation::try_new(vec![], vec![2, 0, 1]).unwrap();
+        let produced = permutation.apply(&reader).unwrap().renamed(7);
+        let source = RewrittenOutput {
+            collection: Arc::new(produced.clone()),
+            permutation: permutation.clone(),
+        };
+
+        let input = resolve_upstream_output(&reader, Some(&source)).unwrap();
+
+        assert_eq!(input.collection().as_ref(), &produced);
+        assert_eq!(input.permutation(), &permutation);
+    }
+
+    #[test]
+    fn a_reader_rejects_a_producer_computing_another_query() {
+        let reader = rows("R");
+        let permutation = LayoutPermutation::identity((0, 3));
+        let source = RewrittenOutput {
+            collection: Arc::new(rows("S")),
+            permutation,
+        };
+
+        let error = resolve_upstream_output(&reader, Some(&source)).unwrap_err();
+
+        assert!(matches!(error, PlanError::Internal(_)));
+        assert!(error.to_string().contains("from its producer"));
+    }
+
+    #[test]
+    fn a_reader_without_a_producer_is_rejected() {
+        let error = resolve_upstream_output(&rows("R"), None).unwrap_err();
+
+        assert!(matches!(error, PlanError::Internal(_)));
+        assert!(error.to_string().contains("cannot resolve upstream"));
+    }
 
     #[test]
     fn matching_nondefault_input_layouts_reuse_the_producer() {
