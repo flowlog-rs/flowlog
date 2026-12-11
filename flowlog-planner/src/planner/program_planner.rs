@@ -3,9 +3,10 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::HashSet;
+use std::sync::Arc;
 
 use flowlog_common::BoxError;
-use flowlog_parser::Mutability;
 use flowlog_parser::Program;
 use flowlog_parser::Relation;
 use flowlog_profiler::PlanGraph;
@@ -24,6 +25,9 @@ mod physical_layout;
 #[derive(Debug)]
 pub struct ProgramPlanner {
     strata: Vec<StratumPlanner>,
+    /// For each relation with an `.input` or inline facts, the fingerprint
+    /// of the collection it is loaded as.
+    input_fingerprints: BTreeMap<u64, u64>,
     /// For each relation with an `.input` or inline facts, where its
     /// declared columns sit in the rows it is loaded as.
     input_layouts: BTreeMap<u64, Vec<TransformationArgument>>,
@@ -35,8 +39,8 @@ pub struct ProgramPlanner {
 impl ProgramPlanner {
     /// Runs the full planner pipeline against `program`: stratify, then
     /// build a [`StratumPlanner`] per stratum in order, each sharing the
-    /// collections the preludes before it compute. Earlier relation
-    /// bindings are retained as fully resolved relation seeds.
+    /// collections the preludes before it compute and seeding each relation
+    /// it binds with what the relation's input or an earlier stratum left.
     ///
     /// # Errors
     ///
@@ -55,10 +59,12 @@ impl ProgramPlanner {
         let mut optimizer = Optimizer::new();
         let mut preludes: Vec<Transformation> = Vec::new();
         let mut strata = Vec::with_capacity(stratifier.strata().len());
-        let mut bound_relations: HashMap<u64, Mutability> = program
-            .edbs()
-            .into_iter()
-            .map(|relation| (relation.fingerprint(), relation.input_mutability()))
+        let inputs = loaded_inputs(program);
+        // What each relation holds so far: what it is loaded as, then what
+        // the latest stratum binding it left, which seeds its next binding.
+        let mut bound_relations: HashMap<u64, Arc<Collection>> = inputs
+            .iter()
+            .map(|(relation, loaded)| (relation.fingerprint(), Arc::clone(loaded)))
             .collect();
         for stratum in stratifier.strata() {
             let planned = StratumPlanner::from_stratum(
@@ -71,23 +77,23 @@ impl ProgramPlanner {
                 &bound_relations,
             )
             .map_err(BoxError::from)?;
-            for relation in planned.output_relations() {
-                let mutability = planned.mutability(relation).ok_or_else(|| {
-                    BoxError::from(PlanError::internal(format!(
-                        "relation 0x{relation:016x} has no planned binding mutability"
-                    )))
-                })?;
-                bound_relations.insert(relation, mutability);
+            for (&relation, binding) in planned.relation_bindings() {
+                bound_relations.insert(relation, Arc::clone(binding.output()));
             }
             preludes.extend(planned.non_recursive_transformations().cloned());
             strata.push(planned);
         }
 
-        let input_layouts = infer_input_layouts(program).map_err(BoxError::from)?;
+        let input_fingerprints = inputs
+            .iter()
+            .map(|(relation, loaded)| (relation.fingerprint(), loaded.fingerprint()))
+            .collect();
+        let input_layouts = infer_input_layouts(&inputs).map_err(BoxError::from)?;
         let output_layouts = infer_output_layouts(program, &declarations, &input_layouts, &strata)
             .map_err(BoxError::from)?;
         Ok(Self {
             strata,
+            input_fingerprints,
             input_layouts,
             output_layouts,
         })
@@ -95,6 +101,22 @@ impl ProgramPlanner {
 
     pub fn strata(&self) -> &[StratumPlanner] {
         &self.strata
+    }
+
+    /// Consumes the plan, retaining its strata in execution order.
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn into_strata(self) -> Vec<StratumPlanner> {
+        self.strata
+    }
+
+    /// The fingerprint of the collection `relation` is loaded as: the
+    /// relation's own, or an incomplete binding's when rules add to what is
+    /// loaded; `None` for a relation with neither an `.input` nor inline
+    /// facts.
+    #[must_use]
+    pub fn input_fingerprint(&self, relation: u64) -> Option<u64> {
+        self.input_fingerprints.get(&relation).copied()
     }
 
     /// Where each declared column of `relation` sits in the rows it is
@@ -115,8 +137,34 @@ impl ProgramPlanner {
     }
 }
 
-/// Returns where each relation of `program` with an `.input` or inline
-/// facts holds its declared columns as it is loaded: today every one as a
+/// Returns each relation of `program` with an `.input` or inline facts,
+/// beside the collection it is loaded as: a row in declared order at the
+/// input's mutability, holding all of the relation when no rule derives
+/// it and an incomplete binding of it otherwise.
+#[must_use]
+pub(super) fn loaded_inputs(program: &Program) -> Vec<(&Relation, Arc<Collection>)> {
+    let derived: HashSet<u64> = program
+        .rules()
+        .iter()
+        .map(|rule| rule.head().head_fingerprint())
+        .collect();
+    program
+        .edbs()
+        .into_iter()
+        .map(|relation| {
+            let mutability = relation.input_mutability();
+            let loaded = if derived.contains(&relation.fingerprint()) {
+                Collection::incomplete_from_input(relation, mutability)
+            } else {
+                Collection::from_relation(relation, mutability)
+            };
+            (relation, Arc::new(loaded))
+        })
+        .collect()
+}
+
+/// Returns where each of `inputs`, a relation beside the collection it is
+/// loaded as, holds the relation's declared columns: today every one as a
 /// row in declared order.
 ///
 /// # Errors
@@ -124,13 +172,11 @@ impl ProgramPlanner {
 /// Returns an internal error if a loaded collection does not hold each
 /// declared column of its relation once.
 fn infer_input_layouts(
-    program: &Program,
+    inputs: &[(&Relation, Arc<Collection>)],
 ) -> Result<BTreeMap<u64, Vec<TransformationArgument>>, PlanError> {
-    program
-        .edbs()
-        .into_iter()
-        .map(|relation| {
-            let loaded = Collection::from_relation(relation, relation.input_mutability());
+    inputs
+        .iter()
+        .map(|(relation, loaded)| {
             Ok((
                 relation.fingerprint(),
                 loaded.relation_layout(relation.arity()).ok_or_else(|| {
@@ -745,6 +791,89 @@ mod tests {
     fn a_relation_not_input_has_no_input_layout(#[case] relation: &str) {
         let pp = program_planner(OUTPUT_LAYOUTS);
         assert_eq!(pp.input_layout(compute_fp(relation)), None);
+    }
+
+    /// What is loaded is all of an input no rule derives, whether it has
+    /// an `.input` or only inline facts.
+    // Cases: relation.
+    #[rstest]
+    #[case::output("e")]
+    #[case::not_output("f")]
+    #[case::inline_facts_only("facts")]
+    fn an_input_without_rules_is_loaded_under_its_relations_fingerprint(#[case] relation: &str) {
+        let pp = program_planner(OUTPUT_LAYOUTS);
+        let relation = compute_fp(relation);
+        assert_eq!(pp.input_fingerprint(relation), Some(relation));
+    }
+
+    /// `Both`'s rule adds to what is loaded, so what is loaded is not all
+    /// of `Both`.
+    #[test]
+    fn an_input_with_rules_is_loaded_under_a_fingerprint_of_its_own() {
+        let pp = program_planner(OUTPUT_LAYOUTS);
+        let relation = compute_fp("both");
+        let loaded = pp.input_fingerprint(relation).expect("Both is loaded");
+        assert_ne!(loaded, relation);
+    }
+
+    // Cases: relation that is not input.
+    #[rstest]
+    #[case::derived("r")]
+    #[case::lattice("l")]
+    #[case::never_held("unused")]
+    fn a_relation_not_input_has_no_input_fingerprint(#[case] relation: &str) {
+        let pp = program_planner(OUTPUT_LAYOUTS);
+        assert_eq!(pp.input_fingerprint(compute_fp(relation)), None);
+    }
+
+    /// `R` is loaded, derived by two strata that `Aux` separates, and
+    /// then by its loop: four bindings, the last of them all of `R`.
+    const BOUND_FOUR_TIMES: &str = ".decl E(a: int32, b: int32)\n.input E\n\
+        .decl Aux(a: int32, b: int32)\n\
+        .decl R(a: int32, b: int32)\n.input R\n.output R\n\
+        R(a, b) :- E(a, b).\nAux(a, b) :- E(b, a).\n\
+        R(a, b) :- Aux(a, b), E(a, b).\n\
+        R(a, c) :- R(a, b), E(b, c).\n";
+
+    /// The fingerprint each binding of `R` in [`BOUND_FOUR_TIMES`] leaves
+    /// it under, what is loaded first.
+    fn bindings_of_r(pp: &ProgramPlanner) -> Vec<u64> {
+        let relation = compute_fp("r");
+        let loaded = pp.input_fingerprint(relation).expect("R is loaded");
+        let strata = pp.strata().iter();
+        let left = strata.map(|stratum| stratum.relation_bindings()[&relation].output());
+        std::iter::once(loaded)
+            .chain(left.map(|output| output.fingerprint()))
+            .collect()
+    }
+
+    #[test]
+    fn no_two_bindings_of_a_relation_share_a_fingerprint() {
+        let pp = program_planner(BOUND_FOUR_TIMES);
+        let bindings = bindings_of_r(&pp);
+        let distinct: HashSet<u64> = bindings.iter().copied().collect();
+        assert_eq!((bindings.len(), distinct.len()), (4, 4));
+    }
+
+    #[test]
+    fn the_last_binding_of_a_relation_carries_its_fingerprint() {
+        let pp = program_planner(BOUND_FOUR_TIMES);
+        assert_eq!(bindings_of_r(&pp).last(), Some(&compute_fp("r")));
+    }
+
+    #[test]
+    fn each_binding_of_a_relation_is_seeded_with_the_one_before_it() {
+        let pp = program_planner(BOUND_FOUR_TIMES);
+        let relation = compute_fp("r");
+        let seeds: Vec<u64> = pp
+            .strata()
+            .iter()
+            .map(|stratum| {
+                let seed = stratum.relation_bindings()[&relation].input_seed();
+                seed.expect("R is bound before every stratum").fingerprint()
+            })
+            .collect();
+        assert_eq!(seeds, bindings_of_r(&pp)[..3]);
     }
 
     /// Today every output relation is output as a row in declared order: an

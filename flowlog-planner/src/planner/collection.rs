@@ -7,6 +7,7 @@
 
 use std::fmt;
 
+use flowlog_common::compute_fp;
 use flowlog_parser::Mutability;
 use flowlog_parser::Relation;
 
@@ -19,8 +20,10 @@ use crate::planner::TransformationArgument;
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub struct Collection {
     /// Identity of this collection in the plan graph, which readers name
-    /// their inputs by. A relation's is its name's hash; any other is its
-    /// producing step's (see
+    /// their inputs by. A relation's is its name's hash, and names all of
+    /// its rows; inside the loop deriving it, the rows derived so far. A
+    /// incomplete binding of a relation has one of its own (see
+    /// [`Self::incomplete_from_input`]). Any other is its producing step's (see
     /// [`crate::planner::Transformation::content_fingerprint`]), so equal
     /// fingerprints mean the same step over the same inputs in the same
     /// shape, and nothing about rows: the same rows reached through
@@ -47,9 +50,8 @@ pub struct Collection {
 }
 
 impl Collection {
-    /// Returns `relation`'s rows in declared column order at `mutability`,
-    /// the weight of the binding being read, which a later binding of the
-    /// same relation may raise.
+    /// Returns all of `relation`'s rows in declared column order at
+    /// `mutability`, under the relation's own fingerprint.
     #[must_use]
     pub(crate) fn from_relation(relation: &Relation, mutability: Mutability) -> Self {
         let canonical = CanonicalForm::relation(relation.name(), relation.arity());
@@ -60,6 +62,42 @@ impl Collection {
             canonical,
             mutability,
         )
+    }
+
+    /// Returns the rows the input `relation` is loaded with, when rules add
+    /// more: an incomplete binding of `relation`.
+    ///
+    /// A relation is bound once by its loading and once by each stratum
+    /// with rules for it. Every binding but the last holds part of its rows
+    /// and is an incomplete binding: it has a fingerprint and a name of its
+    /// own, and is the relation's in everything else. Rules read the
+    /// relation's fingerprint, which names all of its rows; an incomplete
+    /// binding is read only as the seed of the next binding.
+    #[must_use]
+    pub(crate) fn incomplete_from_input(relation: &Relation, mutability: Mutability) -> Self {
+        Self {
+            fingerprint: compute_fp(("input_binding", relation.fingerprint())),
+            name: format!("{}@input", relation.name()),
+            ..Self::from_relation(relation, mutability)
+        }
+    }
+
+    /// Returns the rows the stratum at position `stratum` leaves
+    /// `relation` with, in declared column order at `mutability`, where a
+    /// later stratum's rules add to them: an incomplete binding, as
+    /// [`Self::incomplete_from_input`] describes, with a fingerprint of its
+    /// own for each stratum.
+    #[must_use]
+    pub(crate) fn incomplete_from_stratum(
+        relation: &Relation,
+        stratum: usize,
+        mutability: Mutability,
+    ) -> Self {
+        Self {
+            fingerprint: compute_fp(("stratum_binding", relation.fingerprint(), stratum)),
+            name: format!("{}@{stratum}", relation.name()),
+            ..Self::from_relation(relation, mutability)
+        }
     }
 
     /// Creates a new collection with the given fingerprint, name, layout,
@@ -204,8 +242,11 @@ impl fmt::Display for Collection {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use flowlog_parser::Constant;
     use flowlog_parser::DataType;
+    use flowlog_parser::test_harness::program;
     use rstest::rstest;
 
     use super::*;
@@ -281,5 +322,87 @@ mod tests {
         #[case] value: Vec<ArithmeticPos>,
     ) {
         assert_eq!(held(Vec::new(), value).relation_layout(3), None);
+    }
+
+    /// All of a relation's rows, what it is loaded with, and what each
+    /// stratum leaves it with are four collections.
+    #[test]
+    fn each_binding_of_a_relation_has_a_fingerprint_of_its_own() {
+        let program = program(".decl R(a: int32)\n.input R\n.output R\n");
+        let relation = &program.relations()[0];
+        let bindings = [
+            Collection::from_relation(relation, Mutability::Static),
+            Collection::incomplete_from_input(relation, Mutability::Static),
+            Collection::incomplete_from_stratum(relation, 0, Mutability::Static),
+            Collection::incomplete_from_stratum(relation, 1, Mutability::Static),
+        ];
+        let fingerprints: HashSet<u64> = bindings.iter().map(Collection::fingerprint).collect();
+        assert_eq!(fingerprints.len(), 4);
+    }
+
+    #[test]
+    fn incomplete_bindings_of_two_relations_have_different_fingerprints() {
+        let program = program(
+            ".decl R(a: int32)\n.input R\n.output R\n\
+             .decl S(a: int32)\n.input S\n.output S\n",
+        );
+        let [r, s] = program.relations() else {
+            panic!("the program declares R and S");
+        };
+        assert_ne!(
+            Collection::incomplete_from_input(r, Mutability::Static).fingerprint(),
+            Collection::incomplete_from_input(s, Mutability::Static).fingerprint()
+        );
+        assert_ne!(
+            Collection::incomplete_from_stratum(r, 0, Mutability::Static).fingerprint(),
+            Collection::incomplete_from_stratum(s, 0, Mutability::Static).fingerprint()
+        );
+    }
+
+    /// An incomplete binding differs from all of its relation's rows in its
+    /// fingerprint and its name alone: its layout, its form, and its
+    /// mutability are theirs.
+    // Cases: whether the incomplete binding is what is loaded.
+    #[rstest]
+    #[case::loaded(true)]
+    #[case::left_by_a_stratum(false)]
+    fn an_incomplete_binding_is_shaped_as_all_of_its_relation_is(#[case] loaded: bool) {
+        let program = program(".decl R(a: int32, b: int32)\n.input R\n.output R\n");
+        let relation = &program.relations()[0];
+        let whole = Collection::from_relation(relation, Mutability::Append);
+        let incomplete = if loaded {
+            Collection::incomplete_from_input(relation, Mutability::Append)
+        } else {
+            Collection::incomplete_from_stratum(relation, 0, Mutability::Append)
+        };
+        assert_eq!(
+            (
+                incomplete.kv_layout(),
+                incomplete.canonical(),
+                incomplete.mutability()
+            ),
+            (whole.kv_layout(), whole.canonical(), whole.mutability())
+        );
+    }
+
+    /// A plan dump tells an incomplete binding from all of its relation's rows
+    /// by its name, which says where the binding comes from.
+    // Cases: whether the incomplete binding is what is loaded, its name.
+    #[rstest]
+    #[case::loaded(true, "r@input")]
+    #[case::left_by_a_stratum(false, "r@3")]
+    fn an_incomplete_binding_is_displayed_with_where_it_comes_from(
+        #[case] loaded: bool,
+        #[case] name: &str,
+    ) {
+        let program = program(".decl R(a: int32)\n.input R\n.output R\n");
+        let relation = &program.relations()[0];
+        let incomplete = if loaded {
+            Collection::incomplete_from_input(relation, Mutability::Static)
+        } else {
+            Collection::incomplete_from_stratum(relation, 3, Mutability::Static)
+        };
+        let shown = incomplete.to_string();
+        assert_eq!(shown.split(' ').next(), Some(name));
     }
 }

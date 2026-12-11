@@ -161,7 +161,7 @@ impl Codegen {
             // The collection binding comes from the global ident map,
             // never re-derived from the name, so it always matches the
             // ident every downstream flow resolves via fingerprint.
-            let coll = self.find_global_ident(rel.fingerprint());
+            let coll = self.find_global_ident(self.loaded_fingerprint(rel.fingerprint()));
 
             with_plan_graph(plan_graph, |plan_graph| {
                 plan_graph.input_edb_operator(rel.raw_name().to_string(), coll.to_string());
@@ -257,6 +257,32 @@ mod tests {
         assert_eq!(
             codegen
                 .gen_input(outer_time, &mut None)
+                .declarations
+                .to_string(),
+            expected.to_string()
+        );
+    }
+
+    /// `A` is loaded and derived, so what is loaded is not all of `A` and
+    /// binds apart from it; `B`, which no rule derives, binds as itself.
+    #[test]
+    fn an_input_that_rules_add_to_binds_as_its_incomplete_binding() {
+        let mut codegen = codegen(
+            ".decl A(x: int32)\n.input A\n.output A\n\
+             .decl B(x: int32)\n.input B\nA(x) :- B(x).\n",
+        );
+        let weight = quote! { ::flowlog_runtime::diff::Static };
+        let expected = quote! {
+            let (ha, rel_0_a_input) = scope
+                .new_collection::<<Rela as ::flowlog_runtime::io::Relation>::Loaded, #weight>();
+            let rel_0_a_input = ::flowlog_runtime::operators::input_dedup(rel_0_a_input);
+            let (hb, rel_1_b) = scope
+                .new_collection::<<Relb as ::flowlog_runtime::io::Relation>::Loaded, #weight>();
+            let rel_1_b = ::flowlog_runtime::operators::input_dedup(rel_1_b);
+        };
+        assert_eq!(
+            codegen
+                .gen_input(OuterTime::Once, &mut None)
                 .declarations
                 .to_string(),
             expected.to_string()

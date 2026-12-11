@@ -268,4 +268,31 @@ mod tests {
         assert!(entered.iter().any(|b| b.ends_with("_arr")), "{entered:?}");
         assert!(entered.iter().any(|b| !b.ends_with("_arr")), "{entered:?}");
     }
+
+    /// `Reach` is bound from static links, then by a loop over mutable
+    /// edges. What the first binding leaves is static and seeds the loop,
+    /// so it enters the `Epoch` scope under its own binding; `Reach`
+    /// itself is bound only there, and never enters.
+    #[test]
+    fn a_static_seed_enters_the_epoch_scope_as_its_incomplete_binding() {
+        let mut codegen = codegen(
+            ".decl Link(x: int32, y: int32)\n.input Link\n\
+             .decl Edge(x: int32, y: int32) mutable\n.input Edge\n\
+             .decl Reach(x: int32, y: int32)\n.output Reach\n\
+             Reach(x, y) :- Link(x, y).\n\
+             Reach(x, z) :- Reach(x, y), Edge(y, z).\n",
+        );
+        let planner = ProgramPlanner::from_program(&codegen.program, &mut None).expect("plans");
+        let dataflow = codegen
+            .generate(&planner, &mut None)
+            .expect("generates")
+            .dataflow;
+        let body = epoch_body(dataflow)
+            .expect("an incremental engine nests a scope")
+            .to_string();
+
+        let enters = |binding: &str| body.contains(&format!("{binding} . enter (scope)"));
+        assert!(enters("rel_2_reach_stratum_0"), "{body}");
+        assert!(!enters("rel_2_reach"), "{body}");
+    }
 }

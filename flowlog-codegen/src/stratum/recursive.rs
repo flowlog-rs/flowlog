@@ -57,8 +57,7 @@ struct Recursion {
     /// its binding's collapse: the variable holding it, which its rules
     /// read.
     variables: HashMap<u64, Ident>,
-    /// Every binding a body reads: the entered ones, then the variables,
-    /// which shadow an entered feedback relation.
+    /// Every binding a body reads: the entered ones and the variables.
     local_fp_to_ident: HashMap<u64, Ident>,
     /// `next_X` for each relation once its binding has been built, by the
     /// fingerprint of the binding's collapse: the union of its rule results
@@ -167,10 +166,9 @@ impl Codegen {
         // prelude left in the outer cache, so the loop never rebuilds it.
         let enter_stmts = self.gen_enter(stratum, &mut recursion, plan_graph);
 
-        // Phase 2: feedback variables, after the entered bindings so that a
-        // variable shadows the entered binding of its own relation.
-        // Their physical types must be known before the bodies can record
-        // the types of the contributors that will fill them.
+        // Phase 2: feedback variables. Their physical types must be known
+        // before the bodies can record the types of the contributors that
+        // will fill them.
         let bindings = stratum.relation_bindings().values();
         for binding in bindings {
             self.record_collapse_type(binding)?;
@@ -658,7 +656,7 @@ mod tests {
     }
 
     /// A static input `R` re-deriving itself: its recursive stratum binds
-    /// `R` from the entered `R` as seed and one loop result.
+    /// `R` from what is loaded, entered as seed, and one loop result.
     const SELF_RECURSIVE: &str = ".decl R(a:int32)\n.input R\n.output R\nR(a+1) :- R(a), a < 2.\n";
 
     /// Returns `R`'s binding in the recursive stratum of a
@@ -680,11 +678,17 @@ mod tests {
         let plan = ProgramPlanner::from_program(&codegen.program, &mut None).expect("plans");
         let binding = self_recursive_binding(&plan);
         let r = compute_fp("r");
+        let loaded = binding.input_seed().expect("R is loaded").fingerprint();
         let head = binding.input_contributors()[0].fingerprint();
         let mut recursion = Recursion::new(Mutability::Static);
-        recursion.entered.insert(r, ident("in_r"));
+        recursion.entered.insert(loaded, ident("in_r_input"));
         recursion.variables.insert(r, ident("recursive_r"));
-        recursion.local_fp_to_ident = [(r, ident("recursive_r")), (head, ident("t_head"))].into();
+        recursion.local_fp_to_ident = [
+            (loaded, ident("in_r_input")),
+            (r, ident("recursive_r")),
+            (head, ident("t_head")),
+        ]
+        .into();
 
         let parts = Codegen::recursive_parts(
             &recursion,
@@ -695,7 +699,7 @@ mod tests {
         assert_eq!(
             parts,
             vec![
-                (ident("in_r"), Mutability::Static),
+                (ident("in_r_input"), Mutability::Static),
                 (ident("t_head"), Mutability::Static),
             ]
         );
@@ -722,6 +726,7 @@ mod tests {
         let codegen = codegen(SELF_RECURSIVE);
         let plan = ProgramPlanner::from_program(&codegen.program, &mut None).expect("plans");
         let binding = self_recursive_binding(&plan);
+        let loaded = binding.input_seed().expect("R is loaded").fingerprint();
         let recursion = Recursion::new(Mutability::Static);
 
         let error = Codegen::recursive_parts(
@@ -733,8 +738,7 @@ mod tests {
         assert!(matches!(&error, CodegenError::Internal(_)));
         assert!(
             error.to_string().contains(&format!(
-                "planned relation seed 0x{:016x} has no entered binding",
-                compute_fp("r")
+                "planned relation seed 0x{loaded:016x} has no entered binding"
             )),
             "{error}"
         );

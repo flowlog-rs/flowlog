@@ -56,6 +56,11 @@ impl InputRewrite {
     ) -> &Arc<Collection> {
         &self.collection
     }
+
+    #[must_use]
+    pub(super) fn permutation(&self) -> &LayoutPermutation {
+        &self.permutation
+    }
 }
 
 /// Whether a rewritten step reads its inputs on the sides it had. Only an
