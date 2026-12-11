@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use flowlog_parser::Program;
@@ -17,6 +18,7 @@ use crate::planner::PlanError;
 use crate::planner::StratumPlanner;
 use crate::planner::Transformation;
 use crate::planner::TransformationArgument;
+use crate::planner::program_planner::loaded_inputs;
 use crate::planner::program_planner::physical_layout::layout_plan::LayoutAssignment;
 use crate::planner::program_planner::physical_layout::layout_plan::LayoutLocation;
 use crate::planner::program_planner::physical_layout::layout_plan::StepLocation;
@@ -32,16 +34,11 @@ pub(super) use permutation::LayoutPermutation;
 pub(super) use transformation_rewrite::InputRewrite;
 pub(super) use transformation_rewrite::JoinOrientation;
 
-/// An adapter as its prelude holds it: by output fingerprint, in the static
-/// steps or in the ones that run each epoch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct AdapterKey {
-    fingerprint: u64,
-    is_static: bool,
-}
-
-/// The upstream producer each prelude adapter reads.
-type AdapterSources = HashMap<AdapterKey, Arc<Collection>>;
+/// The output fingerprints of the layout adapters that preludes hold. An
+/// adapter is named by what it reads and how it lays it out, and outside a
+/// loop a fingerprint names one collection, so two of one fingerprint are
+/// one step.
+type PreludeAdapters = HashSet<u64>;
 
 /// Records the location of a producer's sole join reader, when it has one.
 type JoinReaders = HashMap<u64, Option<LayoutLocation>>;
@@ -50,7 +47,7 @@ type JoinReaders = HashMap<u64, Option<LayoutLocation>>;
 struct RewriteState {
     /// Inputs, rewritten preludes, and relation bindings visible outside loops.
     outer_producers: HashMap<u64, RewrittenOutput>,
-    emitted_adapters: AdapterSources,
+    emitted_adapters: PreludeAdapters,
     join_readers: JoinReaders,
 }
 
@@ -60,7 +57,8 @@ struct RewriteLayouts<'a> {
 }
 
 impl RewriteLayouts<'_> {
-    /// A private keying in the same prelude can emit its join's layout directly.
+    /// A private keying in the same prelude can emit its join's layout
+    /// directly.
     fn output(&self, location: StepLocation, producer: &Transformation) -> LayoutPermutation {
         let output = producer.output();
         let choice = if producer.operation() == Operation::RowToKv
@@ -92,8 +90,7 @@ pub(in crate::planner::program_planner::physical_layout) fn apply(
         join_readers: join_readers(plan),
         ..RewriteState::default()
     };
-    for relation in program.edbs() {
-        let original = Collection::from_relation(relation, relation.input_mutability());
+    for (relation, original) in loaded_inputs(program) {
         let location = LayoutLocation::Input(relation.fingerprint());
         let permutation = assignment.layout(location, original.arity());
         let collection = Arc::new(permutation.apply(&original)?);
@@ -104,7 +101,7 @@ pub(in crate::planner::program_planner::physical_layout) fn apply(
             })?;
         input_layouts.insert(relation.fingerprint(), slots);
         state.outer_producers.insert(
-            relation.fingerprint(),
+            original.fingerprint(),
             RewrittenOutput {
                 collection,
                 permutation,
@@ -291,7 +288,7 @@ fn rewrite_stratum(
         assignment,
         join_readers: &state.join_readers,
     };
-    let mut adapter_sources = AdapterSources::new();
+    let mut prelude_adapters = PreludeAdapters::new();
     let producer_scopes: HashMap<_, _> = scoped_transformations(planned)
         .into_iter()
         .flat_map(|(scope, steps)| {
@@ -307,7 +304,7 @@ fn rewrite_stratum(
         &layouts,
         outer_producers,
         None,
-        &mut adapter_sources,
+        &mut prelude_adapters,
     )?;
     let static_adapters = rewrite_steps(
         planned.non_recursive_non_static_transformations_mut(),
@@ -316,7 +313,7 @@ fn rewrite_stratum(
         &layouts,
         outer_producers,
         None,
-        &mut adapter_sources,
+        &mut prelude_adapters,
     )?;
     for adapter in static_adapters {
         push_prelude_adapter(planned, adapter);
@@ -350,14 +347,14 @@ fn rewrite_stratum(
         }
         bindings.insert(relation, rewritten);
     }
-    let prelude_adapters = rewrite_steps(
+    let hoisted_adapters = rewrite_steps(
         planned.recursive_transformations_mut(),
         stratum,
         StepScope::Recursive,
         &layouts,
         &mut loop_producers,
         Some(outer_producers),
-        &mut adapter_sources,
+        &mut prelude_adapters,
     )?;
 
     let visible_producer = |fingerprint| {
@@ -408,16 +405,8 @@ fn rewrite_stratum(
                     StepScope::NonStatic => planned.non_recursive_non_static_transformations_mut(),
                     StepScope::Recursive => planned.recursive_transformations_mut(),
                 };
-                if scope != StepScope::Recursive
-                    && let Some(source) = visible_producer(contributor.fingerprint())
-                {
-                    let key = AdapterKey {
-                        fingerprint: adapter.output().fingerprint(),
-                        is_static: scope == StepScope::Static,
-                    };
-                    adapter_sources
-                        .entry(key)
-                        .or_insert_with(|| Arc::clone(&source.collection));
+                if scope != StepScope::Recursive {
+                    prelude_adapters.insert(adapter.output().fingerprint());
                 }
                 if !steps
                     .iter()
@@ -428,8 +417,8 @@ fn rewrite_stratum(
             }
             contributors.push(Arc::clone(input.collection()));
         }
-        // Do not publish this stratum's outputs until every seed has read the
-        // preceding binding, even when feedback uses the same fingerprint.
+        // A seed is what an earlier stratum or the input left of the
+        // relation, so only an outer producer holds it.
         let seed = if let Some(seed) = binding.input_seed() {
             let upstream = resolve_upstream_output(seed, outer_producers.get(&seed.fingerprint()))?;
             if let Some(adapter) =
@@ -492,7 +481,7 @@ fn rewrite_stratum(
             entered.insert(collection.fingerprint(), Arc::clone(collection));
         }
     }
-    for adapter in prelude_adapters {
+    for adapter in hoisted_adapters {
         let output = adapter.output();
         if needed.contains(&output.fingerprint()) {
             entered.insert(output.fingerprint(), Arc::clone(output));
@@ -510,7 +499,11 @@ fn rewrite_stratum(
     *planned.recursion_enter_collections_mut() = entered.into_values().collect();
     *planned.recursion_feedback_collections_mut() = feedback;
     for (&relation, binding) in &bindings {
-        if !recursive || leaving.contains(&relation) {
+        // A rewrite keeps the fingerprint a binding leaves its relation
+        // under, which is how its readers name it: the relation's own, or
+        // an incomplete binding's for the next binding's seed.
+        let output = binding.output().fingerprint();
+        if !recursive || leaving.contains(&output) {
             let permutation = if Arc::ptr_eq(binding.collapse(), binding.output()) {
                 assignment.layout(
                     LayoutLocation::BindingCollapse { stratum, relation },
@@ -520,7 +513,7 @@ fn rewrite_stratum(
                 LayoutPermutation::identity(binding.output().arity())
             };
             outer_producers.insert(
-                relation,
+                output,
                 RewrittenOutput {
                     collection: Arc::clone(binding.output()),
                     permutation,
@@ -529,7 +522,7 @@ fn rewrite_stratum(
         }
     }
     *planned.relation_bindings_mut() = bindings;
-    share_prelude_adapters(planned, &adapter_sources, &mut state.emitted_adapters);
+    share_prelude_adapters(planned, &prelude_adapters, &mut state.emitted_adapters);
     planned.build_non_static_enter_collections();
     for (_, steps) in scoped_transformations(planned) {
         Transformation::debug_assert_named_by_content(steps, "layout rewrite");
@@ -556,35 +549,22 @@ fn prelude_steps_mut(planned: &mut StratumPlanner, is_static: bool) -> &mut Vec<
     }
 }
 
-/// Retains the first outer producer of each adapter over the same binding.
-/// Recursive readers already name the output in their enter lists.
+/// Drops each of `adapters`, this stratum's prelude adapters, that an
+/// earlier stratum `emitted`, and records the others as emitted. Recursive
+/// readers already name the output in their enter lists.
 fn share_prelude_adapters(
     planned: &mut StratumPlanner,
-    sources: &AdapterSources,
-    emitted: &mut AdapterSources,
+    adapters: &PreludeAdapters,
+    emitted: &mut PreludeAdapters,
 ) {
-    if sources.is_empty() {
+    if adapters.is_empty() {
         return;
     }
     for is_static in [true, false] {
         let steps = prelude_steps_mut(planned, is_static);
         steps.retain(|step| {
-            let key = AdapterKey {
-                fingerprint: step.output().fingerprint(),
-                is_static,
-            };
-            let Some(source) = sources.get(&key) else {
-                return true;
-            };
-            // A relation can keep its fingerprint across bindings.
-            if emitted
-                .get(&key)
-                .is_some_and(|old| Arc::ptr_eq(old, source))
-            {
-                return false;
-            }
-            emitted.insert(key, Arc::clone(source));
-            true
+            let fingerprint = step.output().fingerprint();
+            !adapters.contains(&fingerprint) || emitted.insert(fingerprint)
         });
     }
 }
@@ -603,10 +583,10 @@ fn rewrite_steps(
     layouts: &RewriteLayouts<'_>,
     scope_producers: &mut HashMap<u64, RewrittenOutput>,
     outer_producers: Option<&HashMap<u64, RewrittenOutput>>,
-    adapter_sources: &mut AdapterSources,
+    prelude_adapters: &mut PreludeAdapters,
 ) -> Result<Vec<Transformation>, PlanError> {
     let assignment = layouts.assignment;
-    let mut prelude_adapters = Vec::new();
+    let mut entering_adapters = Vec::new();
     let originals = std::mem::take(steps).into_iter().enumerate();
     for (index, original) in originals {
         let location = StepLocation {
@@ -619,9 +599,9 @@ fn rewrite_steps(
         let readers = std::iter::once(left).chain(right).enumerate();
         for (input, reader) in readers {
             let fingerprint = reader.fingerprint();
+            let scope_producer = scope_producers.get(&fingerprint);
             let outer_producer = outer_producers.and_then(|producers| producers.get(&fingerprint));
-            let producer = scope_producers.get(&fingerprint).or(outer_producer);
-            let upstream = resolve_upstream_output(reader, producer)?;
+            let upstream = resolve_upstream_output(reader, scope_producer.or(outer_producer))?;
             let rewritten = if original.is_map() {
                 upstream
             } else {
@@ -638,28 +618,15 @@ fn rewrite_steps(
                     let enters_scope = match scope {
                         StepScope::Static => false,
                         StepScope::NonStatic => adapter.unary_input().mutability().is_static(),
-                        StepScope::Recursive => {
-                            outer_producer
-                                .zip(producer)
-                                .is_some_and(|(external, selected)| {
-                                    Arc::ptr_eq(&external.collection, &selected.collection)
-                                })
-                        }
+                        // What the loop does not produce it reads from
+                        // outside, where an adapter of it runs once.
+                        StepScope::Recursive => scope_producer.is_none(),
                     };
-                    if (scope != StepScope::Recursive || enters_scope)
-                        && let Some(producer) = producer
-                    {
-                        let output = adapter.output();
-                        let key = AdapterKey {
-                            fingerprint: output.fingerprint(),
-                            is_static: output.mutability().is_static(),
-                        };
-                        adapter_sources
-                            .entry(key)
-                            .or_insert_with(|| Arc::clone(&producer.collection));
+                    if scope != StepScope::Recursive || enters_scope {
+                        prelude_adapters.insert(adapter.output().fingerprint());
                     }
                     if enters_scope {
-                        prelude_adapters.push(adapter);
+                        entering_adapters.push(adapter);
                     } else {
                         steps.push(adapter);
                     }
@@ -694,7 +661,7 @@ fn rewrite_steps(
     // old reference above, but emit the step once within this execution scope.
     let mut emitted = BTreeSet::new();
     steps.retain(|step| emitted.insert(step.output().fingerprint()));
-    Ok(prelude_adapters)
+    Ok(entering_adapters)
 }
 
 #[cfg(test)]
@@ -751,16 +718,11 @@ mod tests {
 
     fn initial_inputs(source: &str) -> RewriteState {
         let program = flowlog_parser::test_harness::program(source);
-        let outer_producers = program
-            .edbs()
+        let outer_producers = loaded_inputs(&program)
             .into_iter()
-            .map(|relation| {
-                let collection = Arc::new(Collection::from_relation(
-                    relation,
-                    relation.input_mutability(),
-                ));
+            .map(|(_, collection)| {
                 (
-                    relation.fingerprint(),
+                    collection.fingerprint(),
                     RewrittenOutput {
                         permutation: LayoutPermutation::identity(collection.arity()),
                         collection,
@@ -862,7 +824,7 @@ mod tests {
             },
             &mut producers,
             None,
-            &mut AdapterSources::new(),
+            &mut PreludeAdapters::new(),
         )
         .unwrap();
 
@@ -938,10 +900,13 @@ mod tests {
         let mut state = initial_inputs(TC);
         rewrite_stratum(&mut plan[0], 0, &assignment, &mut state).unwrap();
         rewrite_stratum(&mut plan[1], 1, &assignment, &mut state).unwrap();
-        let rewritten = &plan[1];
+        let [base, rewritten] = plan.as_slice() else {
+            panic!("Reach has a base stratum and a recursive stratum");
+        };
+        let earlier = base.relation_bindings()[&compute_fp("reach")].output();
         let binding = &rewritten.relation_bindings()[&compute_fp("reach")];
         let seed = binding.input_seed().unwrap();
-        assert_ne!(seed.fingerprint(), compute_fp("reach"));
+        assert_ne!(seed.fingerprint(), earlier.fingerprint());
         assert_eq!(
             rewritten.non_recursive_static_transformations().len(),
             original_static_steps + 1
@@ -956,7 +921,7 @@ mod tests {
             !rewritten
                 .recursion_enter_collections()
                 .iter()
-                .any(|input| input.fingerprint() == compute_fp("reach"))
+                .any(|input| input.fingerprint() == earlier.fingerprint())
         );
         assert_eq!(
             binding.collapse().relation_layout(2).unwrap(),
@@ -981,15 +946,64 @@ mod tests {
         let mut state = initial_inputs(TC);
         rewrite_stratum(&mut plan[0], 0, &assignment, &mut state).unwrap();
         rewrite_stratum(&mut plan[1], 1, &assignment, &mut state).unwrap();
-        let rewritten = &plan[1];
+        let [base, rewritten] = plan.as_slice() else {
+            panic!("Reach has a base stratum and a recursive stratum");
+        };
+        let earlier = base.relation_bindings()[&compute_fp("reach")].output();
         let binding = &rewritten.relation_bindings()[&compute_fp("reach")];
         assert_eq!(
             binding.input_seed().unwrap().fingerprint(),
-            compute_fp("reach")
+            earlier.fingerprint()
         );
         assert_eq!(
             rewritten.non_recursive_static_transformations().len(),
             original_static_steps
+        );
+    }
+
+    /// `Reach` is derived from the edges, then from `Hop`, which waits for
+    /// the first stratum, then by its loop: three strata bind it.
+    const BOUND_BY_THREE_STRATA: &str = "\
+        .decl Edge(x: int32, y: int32)\n.input Edge\n\
+        .decl Hop(x: int32, y: int32)\n\
+        .decl Reach(x: int32, y: int32)\n.output Reach\n\
+        Reach(x, y) :- Edge(x, y).\n\
+        Hop(x, y) :- Edge(y, x).\n\
+        Reach(x, y) :- Hop(x, y).\n\
+        Reach(x, y) :- Reach(x, z), Edge(z, y).\n";
+
+    /// Only the middle binding collapses to another layout, so it and the
+    /// loop after it each adapt their seed. Both adapters swap the same two
+    /// columns, yet each is a step of its own stratum's prelude, reading
+    /// what the binding before it left.
+    #[test]
+    fn each_binding_adapts_the_seed_that_the_binding_before_it_left() {
+        let mut plan = program_planner(BOUND_BY_THREE_STRATA).into_strata();
+        assert_eq!(plan.len(), 3);
+        let mut assignment = LayoutAssignment::default();
+        select_binding(&mut assignment, &plan, 1);
+        let mut state = initial_inputs(BOUND_BY_THREE_STRATA);
+        let strata = plan.iter_mut().enumerate();
+        for (stratum, planned) in strata {
+            rewrite_stratum(planned, stratum, &assignment, &mut state).unwrap();
+        }
+
+        let relation = compute_fp("reach");
+        let left = |stratum: usize| plan[stratum].relation_bindings()[&relation].output();
+        let adapted = [1, 2].map(|stratum| {
+            let seed = plan[stratum].relation_bindings()[&relation]
+                .input_seed()
+                .expect("an earlier stratum binds Reach");
+            let reads: Vec<u64> = plan[stratum]
+                .non_recursive_transformations()
+                .filter(|step| step.output().fingerprint() == seed.fingerprint())
+                .flat_map(Transformation::input_fingerprints)
+                .collect();
+            reads
+        });
+        assert_eq!(
+            adapted,
+            [vec![left(0).fingerprint()], vec![left(1).fingerprint()]]
         );
     }
 
@@ -1216,6 +1230,74 @@ mod tests {
                 .recursion_enter_collections()
                 .iter()
                 .any(|input| input.fingerprint() == contributor.fingerprint())
+        );
+    }
+
+    /// The loop's join reads its own keying of `A` and a keying of `E` from
+    /// outside, both with their key columns swapped. The loop produces the
+    /// first anew each round, so its adapter runs inside the loop, and
+    /// neither is a prelude step nor enters.
+    #[test]
+    fn an_adapter_of_what_its_loop_produces_stays_inside_the_loop() {
+        let source = ".decl Seed(k:int32,l:int32)\n.input Seed\n\
+                      .decl E(k:int32,l:int32,a:int32,b:int32)\n.input E\n\
+                      .decl A(k:int32,l:int32)\n.output A\n\
+                      A(k,l) :- Seed(k,l).\n\
+                      A(a,b) :- A(k,l), E(k,l,a,b).\n";
+        let program = flowlog_parser::test_harness::program(source);
+        let mut plan = program_planner(source).into_strata();
+        let (index, join) = plan[1]
+            .recursive_transformations()
+            .iter()
+            .enumerate()
+            .find(|(_, step)| !step.is_unary())
+            .expect("the loop joins A with E");
+        let (left, right) = join.binary_input();
+        let inputs = [left, right];
+        let keyed = inputs
+            .iter()
+            .find(|input| input.arity() == (2, 0))
+            .expect("the loop keys A by both of its columns")
+            .fingerprint();
+        let mut assignment = LayoutAssignment::default();
+        for (input, collection) in inputs.into_iter().enumerate() {
+            assignment.layouts.insert(
+                LayoutLocation::TransformationInput {
+                    step: StepLocation {
+                        stratum: 1,
+                        scope: StepScope::Recursive,
+                        index,
+                    },
+                    input,
+                },
+                LayoutPermutation::try_new(vec![1, 0], (0..collection.arity().1).collect())
+                    .unwrap(),
+            );
+        }
+
+        apply(
+            &mut plan,
+            &program,
+            &mut BTreeMap::new(),
+            &assignment,
+            &mut None,
+        )
+        .unwrap();
+
+        let rewritten = &plan[1];
+        let adapts_keyed =
+            |step: &Transformation| step.is_map() && step.input_fingerprints() == [keyed];
+        let adapter = rewritten
+            .recursive_transformations()
+            .iter()
+            .find(|step| adapts_keyed(step))
+            .expect("the loop adapts its own keying");
+        assert!(!rewritten.non_recursive_transformations().any(adapts_keyed));
+        assert!(
+            !rewritten
+                .recursion_enter_collections()
+                .iter()
+                .any(|input| input.fingerprint() == adapter.output().fingerprint())
         );
     }
 
@@ -1697,6 +1779,64 @@ mod tests {
             .find(|step| step.input_fingerprints() == [input])
             .expect("the projection reads E directly");
         let expressions: Vec<_> = reader
+            .flow()
+            .value()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(expressions, ["V1", "V0"]);
+    }
+
+    /// Rules add to the input `R`, so it is loaded as an incomplete binding,
+    /// under a fingerprint of its own. The layout chosen for the input is
+    /// still the one its rows are loaded in, and the seed of its first
+    /// binding, which reads them, restores the declared order from it.
+    #[test]
+    fn the_seed_of_an_input_that_rules_add_to_follows_its_loaded_layout() {
+        let program = flowlog_parser::test_harness::program(
+            ".decl E(a:int32,b:symbol)\n.input E\n\
+             .decl R(a:int32,b:symbol)\n.input R\n.output R\n\
+             R(a,b) :- E(a,b).",
+        );
+        let mut plan = crate::planner::ProgramPlanner::from_program(&program, &mut None)
+            .unwrap()
+            .into_strata();
+        let relation = compute_fp("r");
+        let seed_of_r = |plan: &[StratumPlanner]| {
+            let seed = plan[0].relation_bindings()[&relation].input_seed();
+            seed.expect("what is loaded seeds the binding")
+                .fingerprint()
+        };
+        let loaded = seed_of_r(&plan);
+        let mut input_layouts = BTreeMap::new();
+        let mut assignment = LayoutAssignment::default();
+        assignment.layouts.insert(
+            LayoutLocation::Input(relation),
+            LayoutPermutation::try_new(vec![], vec![1, 0]).unwrap(),
+        );
+        apply(
+            &mut plan,
+            &program,
+            &mut input_layouts,
+            &assignment,
+            &mut None,
+        )
+        .unwrap();
+
+        assert_eq!(
+            input_layouts[&relation],
+            [
+                TransformationArgument::KV((false, 1)),
+                TransformationArgument::KV((false, 0)),
+            ]
+        );
+        let seed = seed_of_r(&plan);
+        let adapter = plan[0]
+            .non_recursive_transformations()
+            .find(|step| step.output().fingerprint() == seed)
+            .expect("the seed is adapted to the collapse's layout");
+        assert_eq!(adapter.input_fingerprints(), [loaded]);
+        let expressions: Vec<_> = adapter
             .flow()
             .value()
             .iter()

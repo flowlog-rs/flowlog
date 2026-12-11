@@ -1,8 +1,9 @@
 //! Ident lookup for relation fingerprints.
 //!
-//! "Global" idents are stable across strata (one entry per EDB/IDB), while
-//! "local" idents belong to a recursion scope: collections that entered
-//! the scope get a fresh binding inside it.
+//! "Global" idents are stable across strata (one entry per EDB/IDB and
+//! one per incomplete binding of one, below), while "local" idents belong to
+//! a recursion scope: collections that entered the scope get a fresh
+//! binding inside it.
 //!
 //! Global binding idents are *synthetic*: `rel_<N>_<name>`, where `<N>` is
 //! the relation's declaration index. The `rel_<N>` prefix alone makes the
@@ -12,20 +13,29 @@
 //! purely cosmetic, kept (after sanitization) so generated code stays
 //! greppable against the source program.
 //!
+//! That ident binds all of the relation's rows. A relation that is loaded
+//! and derived, or derived by more than one stratum, holds part of its
+//! rows after each binding but the last; such an incomplete binding has a
+//! fingerprint of its own, and binds as the relation's ident with `_input`
+//! or `_stratum_<index>` appended, for what is loaded and for what the
+//! stratum at that index leaves.
+//!
 //! An intermediate collection, one no relation declares, binds as
 //! `t_<fp>` ([`intermediate_ident`]), and the unit, the one-row collection
 //! a body without rows reads, as `unit` ([`unit_ident`]).
 //!
 //! Human-facing output (profiler labels, diagnostics) never shows a
 //! relation's binding ident; it goes through [`Codegen::display_name`],
-//! which resolves the fingerprint back to the declaration and uses the
-//! user's original spelling ([`Relation::raw_name`]).
+//! which resolves the fingerprint, an incomplete binding's too, back to the
+//! declaration and uses the user's original spelling
+//! ([`Relation::raw_name`]).
 //!
 //! [`Relation::raw_name`]: flowlog_parser::Relation::raw_name
 
 use std::collections::HashMap;
 
 use flowlog_parser::Atom;
+use flowlog_planner::planner::ProgramPlanner;
 use proc_macro2::Ident;
 use quote::format_ident;
 
@@ -120,8 +130,58 @@ impl Codegen {
             .collect();
     }
 
+    /// Records each incomplete binding `program_planner` plans: its relation
+    /// and its binding ident (see the module docs). Requires the relations'
+    /// idents seeded.
+    pub(super) fn seed_incomplete_bindings(&mut self, program_planner: &ProgramPlanner) {
+        self.incomplete_fp_to_relation.clear();
+        self.incomplete_inputs.clear();
+        for rel in self.program.edbs() {
+            let relation = rel.fingerprint();
+            let loaded = program_planner.input_fingerprint(relation);
+            if let Some(incomplete) = loaded.filter(|&loaded| loaded != relation) {
+                let ident = format_ident!("{}_input", self.find_global_ident(relation));
+                self.global_fp_to_ident.insert(incomplete, ident);
+                self.incomplete_fp_to_relation.insert(incomplete, relation);
+                self.incomplete_inputs.insert(relation, incomplete);
+            }
+        }
+        let strata = program_planner.strata().iter().enumerate();
+        for (index, stratum) in strata {
+            for (relation, binding) in stratum.incomplete_relation_bindings() {
+                let incomplete = binding.output().fingerprint();
+                let ident = format_ident!("{}_stratum_{}", self.find_global_ident(relation), index);
+                self.global_fp_to_ident.insert(incomplete, ident);
+                self.incomplete_fp_to_relation.insert(incomplete, relation);
+            }
+        }
+    }
+
+    /// Returns the fingerprint of the collection the input `relation` is
+    /// loaded as: an incomplete binding's when rules add to what is loaded,
+    /// and the relation's own otherwise.
+    #[must_use]
+    pub(super) fn loaded_fingerprint(&self, relation: u64) -> u64 {
+        self.incomplete_inputs
+            .get(&relation)
+            .copied()
+            .unwrap_or(relation)
+    }
+
+    /// Returns the relation that a binding leaving its rows under `output`
+    /// binds: an incomplete binding's relation, and otherwise `output`, a
+    /// relation's own fingerprint.
+    #[must_use]
+    pub(super) fn bound_relation(&self, output: u64) -> u64 {
+        self.incomplete_fp_to_relation
+            .get(&output)
+            .copied()
+            .unwrap_or(output)
+    }
+
     /// Returns the global ident of fingerprint `fp`: its relation's binding,
-    /// or [`intermediate_ident`] for a collection no relation declares.
+    /// an incomplete binding's, or [`intermediate_ident`] for a collection no
+    /// relation declares.
     pub(super) fn find_global_ident(&self, fp: u64) -> Ident {
         self.global_fp_to_ident
             .get(&fp)
@@ -169,15 +229,16 @@ pub(crate) fn find_local_ident(local_fp_to_ident: &HashMap<u64, Ident>, fp: u64)
 impl Codegen {
     /// Returns the human-facing name of fingerprint `fp` (profiler labels,
     /// diagnostics): the declared relation's original spelling
-    /// ([`Relation::raw_name`](flowlog_parser::Relation::raw_name)), the
-    /// unit's name ([`Atom::UNIT_NAME`]), or the binding ident's text for
-    /// an intermediate collection.
+    /// ([`Relation::raw_name`](flowlog_parser::Relation::raw_name)), for
+    /// each of its incomplete bindings as for all of its rows, the unit's
+    /// name ([`Atom::UNIT_NAME`]), or the binding ident's text for an
+    /// intermediate collection.
     pub(super) fn display_name(&self, fp: u64) -> String {
         if fp == Atom::unit_fingerprint() {
             return Atom::UNIT_NAME.to_string();
         }
         self.program
-            .relation_by_fingerprint(fp)
+            .relation_by_fingerprint(self.bound_relation(fp))
             .map(|rel| rel.raw_name().to_string())
             .unwrap_or_else(|| self.find_global_ident(fp).to_string())
     }
@@ -185,6 +246,7 @@ impl Codegen {
 
 #[cfg(test)]
 mod tests {
+    use flowlog_common::compute_fp;
     use quote::quote;
     use syn::Block;
     use syn::parse2;
@@ -259,5 +321,66 @@ mod tests {
         let codegen = codegen(".decl Edge(x: int32)\n.input Edge\n.output Edge\n");
 
         assert_eq!(codegen.display_name(Atom::unit_fingerprint()), "@unit");
+    }
+
+    /// Returns a code generator over a program that binds `R` three
+    /// times, then the fingerprint `R` is loaded as and the one its first
+    /// stratum leaves it under. `Aux` holds `R`'s second rule back to a
+    /// second stratum, which leaves all of `R`.
+    fn bound_three_times() -> (Codegen, u64, u64) {
+        let codegen = codegen(
+            ".decl E(x: int32)\n.input E\n\
+             .decl Aux(x: int32)\n\
+             .decl R(x: int32)\n.input R\n.output R\n\
+             Aux(x) :- E(x).\nR(x) :- E(x).\nR(x) :- Aux(x).\n",
+        );
+        let plan = ProgramPlanner::from_program(&codegen.program, &mut None).expect("plans");
+        let r = compute_fp("r");
+        let loaded = plan.input_fingerprint(r).expect("R is loaded");
+        let left = plan.strata()[0].relation_bindings()[&r].output();
+        (codegen, loaded, left.fingerprint())
+    }
+
+    #[test]
+    fn an_incomplete_binding_binds_as_its_relations_ident_with_its_source_appended() {
+        let (codegen, loaded, left) = bound_three_times();
+        let idents = [loaded, left, compute_fp("r")].map(|fp| codegen.find_global_ident(fp));
+
+        assert_eq!(
+            idents.map(|ident| ident.to_string()),
+            ["rel_2_r_input", "rel_2_r_stratum_0", "rel_2_r"]
+        );
+    }
+
+    #[test]
+    fn an_incomplete_binding_displays_as_its_relation() {
+        let (codegen, loaded, left) = bound_three_times();
+
+        assert_eq!(codegen.display_name(loaded), "R");
+        assert_eq!(codegen.display_name(left), "R");
+    }
+
+    /// `R` has rules and `E` has none, so its plan loads `R` as an incomplete
+    /// binding and `E` as itself.
+    #[test]
+    fn an_input_resolves_to_the_fingerprint_its_plan_loads_it_as() {
+        let (codegen, loaded, _) = bound_three_times();
+        let (r, e) = (compute_fp("r"), compute_fp("e"));
+
+        assert_eq!(
+            [r, e].map(|relation| codegen.loaded_fingerprint(relation)),
+            [loaded, e]
+        );
+    }
+
+    #[test]
+    fn each_binding_of_a_relation_resolves_to_that_relation() {
+        let (codegen, loaded, left) = bound_three_times();
+        let r = compute_fp("r");
+
+        assert_eq!(
+            [loaded, left, r].map(|fp| codegen.bound_relation(fp)),
+            [r, r, r]
+        );
     }
 }

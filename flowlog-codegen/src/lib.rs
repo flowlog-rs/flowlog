@@ -79,12 +79,19 @@ pub struct Codegen {
     /// earlier stratum's prelude. Reset at the start of every `generate`.
     pub(crate) outer_fp_to_arrangement: HashMap<u64, Ident>,
 
-    /// Fingerprint -> mutability of each emitted collection and of each
-    /// relation's current binding; a later stratum that rebinds a relation
-    /// overwrites its entry. An entry only rises: a collection's never
-    /// changes, and a rebinding unions the earlier binding in. Seeded from
-    /// the inputs' declarations in `generate`.
+    /// Fingerprint -> mutability of each emitted collection, a relation's
+    /// incomplete bindings among them: each binding of a relation has its own
+    /// entry, and a relation's is its last binding's. Seeded from the
+    /// inputs' declarations in `generate`.
     pub(crate) global_fp_to_mutability: HashMap<u64, Mutability>,
+
+    /// Fingerprint of each incomplete binding ([`crate::ident`] says what one
+    /// is) -> its relation's. Seeded from the plan in `generate`.
+    pub(crate) incomplete_fp_to_relation: HashMap<u64, u64>,
+
+    /// Relation -> fingerprint of the incomplete binding it is loaded as, for
+    /// each input that rules add to. Seeded from the plan in `generate`.
+    pub(crate) incomplete_inputs: HashMap<u64, u64>,
 }
 
 impl Codegen {
@@ -96,27 +103,34 @@ impl Codegen {
             global_fp_to_type: HashMap::new(),
             outer_fp_to_arrangement: HashMap::new(),
             global_fp_to_mutability: HashMap::new(),
+            incomplete_fp_to_relation: HashMap::new(),
+            incomplete_inputs: HashMap::new(),
         }
     }
 
     /// Run every code-generation pass and return the resulting [`Skeleton`].
     ///
-    /// Every table is reseeded from the program first, so running twice
-    /// over the same planner yields the same skeleton.
+    /// Every table is reseeded from the program and `program_planner`
+    /// first, so running twice over the same planner yields the same
+    /// skeleton.
     pub fn generate(
         &mut self,
         program_planner: &ProgramPlanner,
         plan_graph: &mut Option<PlanGraph>,
     ) -> Result<Skeleton, CodegenError> {
         self.seed_global_types();
-        self.seed_input_types(program_planner)?;
         self.seed_global_idents();
+        self.seed_incomplete_bindings(program_planner);
+        self.seed_input_types(program_planner)?;
         self.outer_fp_to_arrangement.clear();
         self.global_fp_to_mutability = self
             .program
             .edbs()
             .into_iter()
-            .map(|rel| (rel.fingerprint(), rel.input_mutability()))
+            .map(|rel| {
+                let loaded = self.loaded_fingerprint(rel.fingerprint());
+                (loaded, rel.input_mutability())
+            })
             .collect();
         self.gen_skeleton(program_planner.strata(), plan_graph)
     }
