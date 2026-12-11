@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/flowlog-rs/flowlog/compare/flowlog-codegen-v0.2.1...flowlog-codegen-v0.3.0) - 2026-12-11
+
+### Added
+
+- [**breaking**] set a recursion limit, and return at it with a warning ([#664](https://github.com/flowlog-rs/flowlog/pull/664))
+- read algebraic data types with fieldless variants from inputs ([#708](https://github.com/flowlog-rs/flowlog/pull/708))
+- compile algebraic data types with fieldless variants ([#705](https://github.com/flowlog-rs/flowlog/pull/705))
+- *(parser)* accept algebraic data types with fieldless variants ([#704](https://github.com/flowlog-rs/flowlog/pull/704))
+- [**breaking**] let an input hold its rows in another column order ([#656](https://github.com/flowlog-rs/flowlog/pull/656))
+
+### Fixed
+
+- *(codegen)* [**breaking**] write the profile before a failure stops the run ([#667](https://github.com/flowlog-rs/flowlog/pull/667))
+- [**breaking**] fail a loop that runs out of iterations instead of truncating it ([#663](https://github.com/flowlog-rs/flowlog/pull/663))
+- *(planner)* name each planned step by what it computes ([#624](https://github.com/flowlog-rs/flowlog/pull/624))
+
+### Other
+
+- *(codegen)* look up the range a join on no key is filtered to ([#719](https://github.com/flowlog-rs/flowlog/pull/719))
+- *(codegen)* prepare types from physical binding layouts ([#694](https://github.com/flowlog-rs/flowlog/pull/694))
+- *(codegen)* [**breaking**] look a loop variable's keying up in static arrangements ([#687](https://github.com/flowlog-rs/flowlog/pull/687))
+- *(codegen)* [**breaking**] check for a failure only where results are read ([#684](https://github.com/flowlog-rs/flowlog/pull/684))
+- *(profiler)* [**breaking**] count a loop's operators by how its times are ordered ([#661](https://github.com/flowlog-rs/flowlog/pull/661))
+- *(codegen)* [**breaking**] give each loop's time a type that knows its order ([#659](https://github.com/flowlog-rs/flowlog/pull/659))
+- name module entries foo.rs, not foo/mod.rs ([#686](https://github.com/flowlog-rs/flowlog/pull/686))
+- fix stale references and check private rustdoc links in CI ([#660](https://github.com/flowlog-rs/flowlog/pull/660))
+- *(codegen)* [**breaking**] compute an incremental engine's static part once, at `()` ([#658](https://github.com/flowlog-rs/flowlog/pull/658))
+- *(planner)* [**breaking**] carry a step's operation as a field ([#654](https://github.com/flowlog-rs/flowlog/pull/654))
+- *(runtime)* require an abelian semiring to fold a match out ([#625](https://github.com/flowlog-rs/flowlog/pull/625))
+- *(parser)* [**breaking**] keep each lattice's facts in one table ([#628](https://github.com/flowlog-rs/flowlog/pull/628))
+- *(runtime)* [**breaking**] drop the flowlog_ prefix from operators ([#630](https://github.com/flowlog-rs/flowlog/pull/630))
+
 ## [0.2.1](https://github.com/flowlog-rs/flowlog/compare/flowlog-codegen-v0.2.0...flowlog-codegen-v0.2.1) - 2026-11-23
 
 ### Added
