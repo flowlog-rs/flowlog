@@ -3,13 +3,17 @@
 //! Relation names determine the generated `rel` tuple aliases and result
 //! fields. Validation rejects names that Rust cannot represent or that
 //! collide after conversion. Runtime loaders and emitters convert between
-//! engine storage and these public tuple types.
+//! engine storage and these public tuple types. `INPUTS` and `OUTPUTS`
+//! list the relations by the names their `.decl`s spell, with their
+//! columns.
 
 use std::collections::HashMap;
 use std::io;
 
 use flowlog_codegen::user_tuple_tokens;
 use flowlog_common::is_plain_rust_ident;
+use flowlog_parser::Attribute;
+use flowlog_parser::InputSource;
 use flowlog_parser::Program;
 use flowlog_parser::Relation;
 use proc_macro2::Ident;
@@ -112,6 +116,41 @@ fn collect_user_rels(program: &Program) -> Vec<&Relation> {
         }
     }
     seen
+}
+
+// =============================================================================
+// Manifest
+// =============================================================================
+
+/// Emits `INPUTS` and `OUTPUTS`, which list the program's inputs and
+/// outputs with their columns, for a host that moves rows by name.
+pub(super) fn gen_manifest(program: &Program) -> TokenStream {
+    let inputs = program.edbs().into_iter().filter_map(|rel| {
+        let file = match rel.input()? {
+            InputSource::File { filename, .. } => quote! { Some(#filename) },
+            InputSource::Command { .. } | InputSource::Sqlite { .. } => quote! { None },
+        };
+        let name = rel.raw_name();
+        let columns = rel.attributes().iter().map(Attribute::name);
+        Some(quote! {
+            ::flowlog_runtime::io::InputRelation { name: #name, columns: &[#(#columns),*], file: #file }
+        })
+    });
+    let outputs = program.output_idbs().into_iter().map(|rel| {
+        let name = rel.raw_name();
+        let columns = rel.attributes().iter().map(Attribute::name);
+        quote! {
+            ::flowlog_runtime::io::OutputRelation { name: #name, columns: &[#(#columns),*] }
+        }
+    });
+    quote! {
+        /// The program's inputs in declaration order: every relation an
+        /// `.input` reads and some output needs.
+        pub const INPUTS: &[::flowlog_runtime::io::InputRelation] = &[#(#inputs),*];
+
+        /// The program's outputs in declaration order.
+        pub const OUTPUTS: &[::flowlog_runtime::io::OutputRelation] = &[#(#outputs),*];
+    }
 }
 
 // =============================================================================
@@ -367,5 +406,48 @@ mod tests {
             gen_public_rel_module(&program).to_string(),
             expected.to_string()
         );
+    }
+
+    /// `INPUTS` gives each input as its `.decl` spells it, its columns in
+    /// lowercase, and the text file its `.input` reads, if any.
+    // Cases: directive, file.
+    #[rstest]
+    #[case::named_file(".input Edge(filename=\"e.tsv\")", quote! { Some("e.tsv") })]
+    #[case::default_file(".input Edge", quote! { Some("Edge.facts") })]
+    #[case::command(".input Edge(IO=\"command\")", quote! { None })]
+    #[case::sqlite(".input Edge(IO=\"sqlite\")", quote! { None })]
+    fn inputs_name_the_text_file_each_reads(#[case] input: &str, #[case] file: TokenStream) {
+        let program = program(&format!(
+            ".decl Edge(Src: int32, dst: int32)\n{input}\n.output Edge\n"
+        ));
+        let expected = quote! {
+            pub const INPUTS: &[::flowlog_runtime::io::InputRelation] = &[
+                ::flowlog_runtime::io::InputRelation { name: "Edge", columns: &["src", "dst"], file: #file }
+            ];
+        };
+        let manifest = gen_manifest(&program).to_string();
+        assert!(manifest.contains(&expected.to_string()), "{manifest}");
+    }
+
+    /// A relation only the program's facts give is not an input, and one
+    /// only `.printsize` counts is not an output.
+    #[test]
+    fn the_manifest_omits_fact_only_inputs_and_counted_outputs() {
+        let program = program(
+            ".decl Seed(x: int32)\nSeed(1).\n\
+             .decl Reach(X: int32)\nReach(x) :- Seed(x).\n.output Reach\n\
+             .decl Count(x: int32)\nCount(x) :- Seed(x).\n.printsize Count\n",
+        );
+        let inputs = quote! {
+            pub const INPUTS: &[::flowlog_runtime::io::InputRelation] = &[];
+        };
+        let outputs = quote! {
+            pub const OUTPUTS: &[::flowlog_runtime::io::OutputRelation] = &[
+                ::flowlog_runtime::io::OutputRelation { name: "Reach", columns: &["x"] }
+            ];
+        };
+        let manifest = gen_manifest(&program).to_string();
+        assert!(manifest.contains(&inputs.to_string()), "{manifest}");
+        assert!(manifest.contains(&outputs.to_string()), "{manifest}");
     }
 }
