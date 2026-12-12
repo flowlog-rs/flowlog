@@ -19,8 +19,8 @@ use tracing::level_filters::LevelFilter;
 use tracing::span;
 use tracing::subscriber::with_default;
 
-/// Runs `compile`, printing each line of each warning it logs as a
-/// `cargo:warning`, which cargo shows under the crate being built.
+/// Runs `compile`, printing each line of each warning or error it logs as
+/// a `cargo:warning`, which cargo shows under the crate being built.
 pub(crate) fn as_cargo_warnings<T>(compile: impl FnOnce() -> T) -> T {
     forward(|line: &str| println!("cargo:warning={line}"), compile)
 }
