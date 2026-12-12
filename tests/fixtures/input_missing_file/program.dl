@@ -1,4 +1,4 @@
-// ════════════════════════════════════════════════════════════════════════════
+// ============================================================================
 // Suite   : input_missing_file
 // Feature : file inputs that cannot be opened
 // Covers  : the run fails and names `Edge`'s file but not `Node`'s: as in
@@ -7,7 +7,7 @@
 //           are absolute, so that the binary's fact directory and a library
 //           engine's `load_inputs` directory resolve them alike; by
 //           convention, no system has a `/nonexistent`.
-// ════════════════════════════════════════════════════════════════════════════
+// ============================================================================
 
 .decl Edge(src: int32, dst: int32)
 .input Edge(IO="file", filename="/nonexistent/Edge.csv", delimiter=",")
