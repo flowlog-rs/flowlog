@@ -14,7 +14,8 @@ use super::Variable;
 use crate::error::ParseError;
 use crate::types::DataType;
 
-/// Built-in operator kinds; one per reserved keyword in `grammar.pest`.
+/// Built-in value functions. Each name is reserved: a call by it reaches
+/// the built-in, and no `.extern fn` may take it.
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub enum BuiltinOperator {
     /// `strlen(s) -> int32`: character count.

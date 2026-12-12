@@ -7,7 +7,7 @@
 .extern fn upper(s: string) -> string
 .extern fn reverse(s: string) -> string
 .extern fn join_str(a: string, sep: string, b: string) -> string
-.extern fn strlen(s: string) -> int32
+.extern fn byte_len(s: string) -> int32
 .extern fn take_n(s: string, n: int32) -> string
 .extern fn starts_with(s: string, prefix: string) -> int32
 .extern fn replace_str(s: string, from: string, to: string) -> string
@@ -32,12 +32,12 @@ NameAtDept(id, join_str(name, " @ ", dept)) :- Person(id, name, dept, _).
 
 // string→int with comparison filter (Spur arg, int return in predicate)
 .decl LongName(id: int32, name: string)
-LongName(id, name) :- Person(id, name, _, _), strlen(name) > 4.
+LongName(id, name) :- Person(id, name, _, _), byte_len(name) > 4.
 .output LongName
 
 // arithmetic on string→int results (two UDF calls in one expression)
 .decl NameDeptLen(id: int32, total: int32)
-NameDeptLen(id, strlen(name) + strlen(dept)) :- Person(id, name, dept, _).
+NameDeptLen(id, byte_len(name) + byte_len(dept)) :- Person(id, name, dept, _).
 .output NameDeptLen
 
 // mixed param types: string + int (Spur for string, plain int)
