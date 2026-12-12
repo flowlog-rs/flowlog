@@ -58,8 +58,7 @@ impl Failure {
         self.lock().iter().cloned().collect()
     }
 
-    /// Returns `Ok` if nothing has failed, for a library engine to hand
-    /// over its results.
+    /// Returns `Ok` if nothing has failed.
     ///
     /// # Errors
     ///
