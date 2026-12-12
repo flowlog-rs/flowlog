@@ -142,8 +142,8 @@ pub enum RuntimeError {
     #[error("relation `{relation}` is append and accepts no deletion")]
     AppendRelation { relation: &'static str },
 
-    /// A run that failed, with what failed it: each message once, in
-    /// order, one per line, as [`crate::Failure`] recorded them.
+    /// A run that failed, with the messages [`crate::Failure`] recorded:
+    /// each once, sorted, one per line.
     #[error("{}", messages.join("\n"))]
     Run { messages: Vec<String> },
 
