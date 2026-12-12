@@ -9,39 +9,81 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use regex::Regex;
+use regex::RegexBuilder;
 use rustc_hash::FxHashMap;
 
 /// Compiles `pattern` to match only a whole string, or returns `None` if
 /// `pattern` is not a valid regular expression.
 #[must_use]
 pub fn compile(pattern: &str) -> Option<Regex> {
-    // A regex search matches anywhere in the text, so the anchors make the
-    // match whole. The group makes them bind the whole pattern: without it,
-    // `a|b` would anchor as `^a|b$`, which accepts "ab".
-    Regex::new(&format!("^(?:{pattern})$")).ok()
+    Regex::new(&anchored(pattern)).ok()
 }
 
 /// Returns `pattern` compiled as by [`compile`], from this thread's cache.
 ///
 /// Each thread keeps the patterns it compiles, so rows that share a pattern
-/// compile it about once per thread rather than once per row. Returning the
-/// regex, rather than testing a string, leaves the caller to compute the
-/// string only for a pattern that compiles.
+/// compile it about once per thread rather than once per row; a pattern too
+/// large to keep compiles on every call. Returning the regex, rather than
+/// testing a string, leaves the caller to compute the string only for a
+/// pattern that compiles.
 #[must_use]
 pub fn cached(pattern: &str) -> Option<Rc<Regex>> {
-    CACHE.with_borrow_mut(|cache| {
-        if let Some(regex) = cache.get(pattern) {
-            return regex.clone();
-        }
-        if cache.len() == CACHE_CAPACITY
-            && let Some(evicted) = cache.keys().next().cloned()
+    let compiled = if pattern.len() > MAX_KEPT_PATTERN_BYTES {
+        Compiled::TooLarge
+    } else {
+        CACHE.with_borrow_mut(|cache| {
+            if let Some(compiled) = cache.get(pattern) {
+                return compiled.clone();
+            }
+            if cache.len() == CACHE_CAPACITY
+                && let Some(evicted) = cache.keys().next().cloned()
+            {
+                cache.remove(&evicted);
+            }
+            let compiled = Compiled::new(pattern);
+            cache.insert(pattern.into(), compiled.clone());
+            compiled
+        })
+    };
+    match compiled {
+        Compiled::Regex(regex) => Some(regex),
+        Compiled::Invalid => None,
+        Compiled::TooLarge => compile(pattern).map(Rc::new),
+    }
+}
+
+/// Returns `pattern` anchored to match only a whole string.
+fn anchored(pattern: &str) -> String {
+    // A regex search matches anywhere in the text, so the anchors make the
+    // match whole. The group makes them bind the whole pattern: without it,
+    // `a|b` would anchor as `^a|b$`, which accepts "ab".
+    format!("^(?:{pattern})$")
+}
+
+/// What compiling a pattern gave, as a thread keeps it.
+#[derive(Clone)]
+enum Compiled {
+    /// The pattern, compiled within [`MAX_KEPT_REGEX_BYTES`].
+    Regex(Rc<Regex>),
+    /// The pattern is not a valid regular expression.
+    Invalid,
+    /// The pattern is too large to keep, so it compiles on every use.
+    TooLarge,
+}
+
+impl Compiled {
+    /// Compiles `pattern` within the size a thread keeps.
+    fn new(pattern: &str) -> Self {
+        match RegexBuilder::new(&anchored(pattern))
+            .size_limit(MAX_KEPT_REGEX_BYTES)
+            .dfa_size_limit(MAX_KEPT_REGEX_BYTES)
+            .build()
         {
-            cache.remove(&evicted);
+            Ok(regex) => Self::Regex(Rc::new(regex)),
+            Err(regex::Error::CompiledTooBig(_)) => Self::TooLarge,
+            Err(_) => Self::Invalid,
         }
-        let regex = compile(pattern).map(Rc::new);
-        cache.insert(pattern.into(), regex.clone());
-        regex
-    })
+    }
 }
 
 // A computed pattern is a value of the row, and compiling a pattern costs
@@ -58,17 +100,38 @@ pub fn cached(pattern: &str) -> Option<Rc<Regex>> {
 // set outgrows the cache, evicting the oldest entry, or clearing the
 // cache, would then miss on every row. The first entry the map yields
 // churns while the others stay, so most rows still hit.
+//
+// Capacity alone does not bound what a cache keeps: a pattern of a few
+// bytes, such as `\w{100}`, compiles to MiBs, and searches grow a regex's
+// cache of DFA states. So a thread keeps a pattern only up to
+// `MAX_KEPT_PATTERN_BYTES`, compiled within `MAX_KEPT_REGEX_BYTES`, and
+// compiles any other on every use, with the default limits of `compile`,
+// so that a pattern matches the same whether kept or not.
 
-/// Number of compiled patterns each thread keeps.
-// An entry holds a compiled regex: about 10 KiB for a simple pattern, and
-// over 100 KiB for one with a Unicode class such as `\w`. A full cache thus
-// holds a few MiB per thread, and tens of MiB with such classes. Tests use
-// a handful of entries, so that a few patterns already fill it.
+/// Number of patterns each thread keeps.
+// An entry keeps about 10 KiB for a simple pattern, and up to about
+// 1.2 MiB for one with Unicode classes such as `\w`, most of it in the
+// one-pass DFA that the regex crate builds, within 1 MiB, for a pattern
+// with groups. A full cache thus keeps a few MiB per thread for simple
+// patterns, and about 300 MiB at most. Tests use a handful of entries, so
+// that a few patterns already fill it.
 const CACHE_CAPACITY: usize = if cfg!(test) { 1 << 2 } else { 1 << 8 };
 
+/// Longest pattern, in bytes, that a thread keeps.
+// A pattern is its own key, kept even when it keeps no regex, as when it
+// is invalid; the limit bounds the keys of a full cache to 1 MiB.
+const MAX_KEPT_PATTERN_BYTES: usize = 1 << 12;
+
+/// Size limit, in bytes, of a regex that a thread keeps, and capacity of
+/// the cache of DFA states that its searches build.
+// Common patterns compile within it, and search as fast as with the
+// default 2 MiB of DFA states; with 64 KiB, a pattern with a few Unicode
+// classes searches several times slower.
+const MAX_KEPT_REGEX_BYTES: usize = 1 << 18;
+
 thread_local! {
-    /// Each pattern this thread compiled, `None` for one that is invalid.
-    static CACHE: RefCell<FxHashMap<Box<str>, Option<Rc<Regex>>>> = RefCell::default();
+    /// Each pattern this thread compiled, with what compiling it gave.
+    static CACHE: RefCell<FxHashMap<Box<str>, Compiled>> = RefCell::default();
 }
 
 #[cfg(test)]
@@ -103,7 +166,8 @@ mod tests {
         assert_eq!(is_match(pattern, s), expected);
     }
 
-    /// A pattern that does not compile matches nothing, not even itself.
+    /// A pattern that does not compile matches nothing, not even itself,
+    /// whether compiled anew or found in the cache.
     #[test]
     fn an_invalid_pattern_matches_nothing() {
         assert!(compile("(").is_none());
@@ -123,7 +187,27 @@ mod tests {
             let mut patterns: Vec<&str> = cache.keys().map(AsRef::as_ref).collect();
             patterns.sort_unstable();
             assert_eq!(patterns, ["(", "a.*", "b.*"]);
-            assert!(cache["("].is_none());
+            assert!(matches!(cache["a.*"], Compiled::Regex(_)));
+            assert!(matches!(cache["("], Compiled::Invalid));
+        });
+    }
+
+    /// A pattern too long to keep, or one that compiles too large, matches
+    /// as a kept one would; only the large one leaves an entry, and that
+    /// entry keeps no regex.
+    #[test]
+    fn a_pattern_too_large_to_keep_matches_the_same() {
+        let long = "a".repeat(MAX_KEPT_PATTERN_BYTES + 1);
+        assert!(is_match(&long, &long));
+        assert!(!is_match(&long, "a"));
+        assert!(!is_match(&format!("({long}"), &long));
+        // Each `\w` compiles to tens of KiB, as it spans all of Unicode.
+        let large = r"\w{20}";
+        assert!(is_match(large, &"é".repeat(20)));
+        assert!(!is_match(large, &"é".repeat(19)));
+        CACHE.with_borrow(|cache| {
+            assert_eq!(cache.len(), 1);
+            assert!(matches!(cache[large], Compiled::TooLarge));
         });
     }
 

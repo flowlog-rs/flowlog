@@ -198,8 +198,8 @@ fn contains_predicate(
 /// whole `haystack` string, or the opposite when `negated`. A pattern that
 /// fails to compile matches nothing, and `haystack` is computed only for a
 /// pattern that compiles. `pattern_arg` is the pattern before lowering; a
-/// string literal compiles once, and a computed pattern once per thread
-/// that tests it, rather than on every row.
+/// string literal compiles once, and a computed pattern goes through the
+/// runtime's per-thread cache rather than compiling on every row.
 fn match_predicate(
     negated: bool,
     pattern_arg: &ArithmeticArgument,
