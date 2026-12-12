@@ -399,8 +399,9 @@ fn factor_operand_use(
     bindings: &Bindings,
 ) -> Result<Option<DataType>, ParseError> {
     // The expressions `factor` holds and, for a call, the type each
-    // parameter fixes for its argument. A built-in parameter that accepts
-    // several types fixes none, and neither does a tuple's field.
+    // parameter fixes for its argument, as a variant's field does for its
+    // value. A built-in parameter that accepts several types fixes none,
+    // and neither does a tuple's field.
     let (nested, params): (&[Arithmetic], Vec<Option<&DataType>>) = match factor {
         Factor::Cast(cast) if takes_type_of(cast.inner(), var) => {
             return Ok(match infer_factor(cast.inner(), bindings, udfs)? {
@@ -431,6 +432,10 @@ fn factor_operand_use(
                 })
                 .collect();
             (call.args(), params)
+        }
+        Factor::Variant(variant) => {
+            let params = variant.field_types()?.iter().map(Some).collect();
+            (variant.fields(), params)
         }
         Factor::Tuple(fields) => (fields, Vec::new()),
         Factor::Var(_) | Factor::Const(_) | Factor::Placeholder | Factor::Aggregate(_) => {
@@ -464,7 +469,7 @@ fn expr_takes_type_of(expr: &Arithmetic, var: &Variable) -> bool {
 
 /// Returns `true` if `factor` has the type of `var` because `var` is one of
 /// its terms, inside parentheses or not: arithmetic gives all its terms one
-/// type, while a call, cast, or tuple has a type of its own.
+/// type, while a call, cast, variant, or tuple has a type of its own.
 #[must_use]
 fn takes_type_of(factor: &Factor, var: &Variable) -> bool {
     match factor {
@@ -474,6 +479,7 @@ fn takes_type_of(factor: &Factor, var: &Variable) -> bool {
         | Factor::FnCall(_)
         | Factor::Builtin(_)
         | Factor::Cast(_)
+        | Factor::Variant(_)
         | Factor::Tuple(_)
         | Factor::TupleProj { .. }
         | Factor::Placeholder

@@ -43,7 +43,7 @@ copy_fields!(i8, i16, i32, i64, u8, u16, u32, u64, bool);
 impl<A: Adt> DecodeField<A> for A {
     #[inline]
     fn decode_field(field: &A) -> Self {
-        *field
+        field.clone()
     }
 }
 

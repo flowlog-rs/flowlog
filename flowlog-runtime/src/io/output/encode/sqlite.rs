@@ -1,5 +1,7 @@
 //! SQLite column layouts and parameter binding from borrowed dataflow values.
 
+use std::fmt::Write as _;
+
 use ordered_float::OrderedFloat;
 use rusqlite::Statement;
 use rusqlite::ToSql;
@@ -122,16 +124,16 @@ impl EncodeField for String {
     }
 }
 
-/// A value without fields is stored as text file output writes it: `$`
-/// and its variant's name.
+/// A value is stored as the text file output writes for it: `$Top`,
+/// `$Cst(3)`.
 impl<A: Adt> EncodeField for A {
     fn columns(name: &str, columns: &mut Vec<(String, Column)>) {
         columns.push((name.to_owned(), Column::Text));
     }
     fn write(&self, encoder: &mut SqliteEncoder<'_, '_>) -> Result<(), RuntimeError> {
         encoder.bind_text(|text| {
-            text.push('$');
-            text.push_str(self.variant());
+            write!(text, "{self}")
+                .expect("a `String` takes any text, and a generated `Display` returns no error");
         })
     }
 }

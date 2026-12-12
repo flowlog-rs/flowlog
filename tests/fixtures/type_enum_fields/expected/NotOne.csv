@@ -1,0 +1,12 @@
+a	$Cst(3)
+a	$Cst(13)
+b	$Cst(-1)
+b	$Pair(-1, b)
+c	$Top
+c	$Cst(0)
+c	$Pair(0, zero)
+d	$Cst(7)
+d	$Cst(17)
+e	$Cst(11)
+f	$Cst(3)
+f	$Cst(13)

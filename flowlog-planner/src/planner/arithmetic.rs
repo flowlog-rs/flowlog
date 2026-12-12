@@ -3,7 +3,9 @@
 //! input collection.
 
 use std::fmt;
+use std::sync::Arc;
 
+use flowlog_parser::AdtType;
 use flowlog_parser::ArithmeticOperator;
 use flowlog_parser::BuiltinOperator;
 use flowlog_parser::Constant;
@@ -32,6 +34,14 @@ pub enum FactorArgument {
     Builtin {
         op: BuiltinOperator,
         args: Vec<ArithmeticArgument>,
+    },
+
+    /// Construction of the value of `adt` whose variant is `variant`,
+    /// from one expression per field (`$Variant(e0, ...)`).
+    Variant {
+        adt: Arc<AdtType>,
+        variant: String,
+        fields: Vec<ArithmeticArgument>,
     },
 
     /// Parenthesised sub-expression, preserving its grouping.
@@ -70,6 +80,15 @@ impl FactorArgument {
                 op: *op,
                 args: args(inner)?,
             },
+            FactorPos::Variant {
+                adt,
+                variant,
+                fields,
+            } => Self::Variant {
+                adt: Arc::clone(adt),
+                variant: variant.clone(),
+                fields: args(fields)?,
+            },
             FactorPos::Group(inner) => Self::Group(Box::new(
                 ArithmeticArgument::from_arithmetic_pos(inner, column)?,
             )),
@@ -84,7 +103,7 @@ impl FactorArgument {
     }
 
     /// Returns all transformation arguments referenced in this factor
-    /// (including nested in FnCall / Builtin args).
+    /// (including nested in FnCall / Builtin / Variant / Tuple args).
     pub fn transformation_arguments(&self) -> Vec<&TransformationArgument> {
         match self {
             Self::Var(arg) => vec![arg],
@@ -94,7 +113,7 @@ impl FactorArgument {
                 .flat_map(|a| a.transformation_arguments())
                 .collect(),
             Self::Group(a) => a.transformation_arguments(),
-            Self::Tuple { fields } => fields
+            Self::Variant { fields, .. } | Self::Tuple { fields } => fields
                 .iter()
                 .flat_map(|a| a.transformation_arguments())
                 .collect(),
@@ -116,6 +135,9 @@ impl fmt::Display for FactorArgument {
             Self::Const(constant) => write!(f, "{constant}"),
             Self::FnCall { name, args } => write!(f, "{name}({})", list(args)),
             Self::Builtin { op, args } => write!(f, "{op}({})", list(args)),
+            Self::Variant {
+                variant, fields, ..
+            } => write!(f, "${variant}({})", list(fields)),
             Self::Group(inner) => write!(f, "({inner})"),
             Self::Tuple { fields } => write!(f, "[{}]", list(fields)),
             Self::TupleProj { tuple, index } => write!(f, "({tuple}).{index}"),

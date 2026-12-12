@@ -16,6 +16,7 @@ use syn::Index;
 
 use crate::Codegen;
 use crate::CodegenError;
+use crate::adt::adt_variant_tokens;
 use crate::expr::term::builtin::lowers_to_cast;
 use crate::expr::term::constant::const_to_token;
 use crate::row_tokens;
@@ -183,6 +184,7 @@ impl Codegen {
             FactorArgument::Var(_)
             | FactorArgument::Const(_)
             | FactorArgument::FnCall { .. }
+            | FactorArgument::Variant { .. }
             | FactorArgument::Tuple { .. }
             | FactorArgument::TupleProj { .. } => {
                 self.factor_to_token(factor, string_intern, resolve_var)
@@ -213,6 +215,18 @@ impl Codegen {
                 } else {
                     call
                 })
+            }
+            FactorArgument::Variant {
+                adt,
+                variant,
+                fields,
+            } => {
+                let build = adt_variant_tokens(adt, variant);
+                let field_toks = fields
+                    .iter()
+                    .map(|f| self.arithmetic_to_argument(f, string_intern, resolve_var))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(quote! { #build(#(#field_toks),*) })
             }
             FactorArgument::Group(a) => {
                 let inner = self.arithmetic_to_token(a, string_intern, resolve_var)?;
@@ -299,9 +313,10 @@ impl Codegen {
                     proj
                 })
             }
-            // A whole tuple is not a string, so typecheck rejects it in a
-            // `cat`; the value lowering keeps the match total (unreached).
-            FactorArgument::Tuple { .. } => {
+            // Neither a whole tuple nor a value of an algebraic data type
+            // is a string, so typecheck rejects both in a `cat`; the value
+            // lowering keeps the match total (unreached).
+            FactorArgument::Variant { .. } | FactorArgument::Tuple { .. } => {
                 self.factor_to_token(factor, string_intern, resolve_var)
             }
         }
@@ -659,6 +674,33 @@ mod tests {
             .kv_arithmetic(&expr(proj, Vec::new()), false, &input_type)
             .expect("tuple projection");
         assert_eq!(tokens.to_string(), quote! { v.0.clone().1 }.to_string());
+    }
+
+    /// The fields are whole arguments of the variant's constructor, so a
+    /// grouped one keeps no parentheses.
+    #[test]
+    fn a_variant_expr_builds_its_enum_variant_from_its_fields() {
+        let source = ".type Val = Top {} | Pair { a: int32, b: int32 }\n\
+                      .decl R(v: Val)\nR($Top()).\n.output R\n";
+        let mut codegen = codegen(source);
+        let DataType::Adt(adt) = codegen.program.relations()[0].data_type().remove(0) else {
+            panic!("expected `R`'s column to be an algebraic data type");
+        };
+        let sum = expr(value(0), vec![(ArithmeticOperator::BitAnd, value(1))]);
+        let pair = FactorArgument::Variant {
+            adt,
+            variant: "Pair".to_string(),
+            fields: vec![
+                expr(FactorArgument::Group(Box::new(sum)), Vec::new()),
+                expr(value(2), Vec::new()),
+            ],
+        };
+        let input_type: KvTypes = (Vec::new(), vec![DataType::Int32; 3]);
+        let tokens = codegen
+            .kv_arithmetic(&expr(pair, Vec::new()), false, &input_type)
+            .expect("variant expression");
+        let expected = quote! { adt::Val::Pair(v.0 & v.1, v.2) };
+        assert_eq!(tokens.to_string(), expected.to_string());
     }
 
     // --- Display lowering for `cat` ---

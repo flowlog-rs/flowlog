@@ -135,12 +135,13 @@ string_type = { "string" | "symbol" }
 bool_type = { "bool" }
 
 // Constant values
-constant = { boolean | float | integer | string | variant_constant }
+constant = { boolean | float | integer | string }
 
-// A value of an algebraic data type, named by its variant: `$Pos()`. The
-// parentheses are required, as in Souffle, and hold nothing while a
-// variant has no fields.
-variant_constant = { "$" ~ identifier ~ "(" ~ ")" }
+// A value of an algebraic data type, named by its variant and built from
+// one value per field of the variant: `$Pos()`, `$Cst(x + 1)`. The
+// parentheses are required, as in Souffle, and hold nothing for a variant
+// without fields, which lowering makes a constant.
+variant = { "$" ~ identifier ~ "(" ~ (arithmetic_expr ~ ("," ~ arithmetic_expr)*)? ~ ")" }
 
 // Float with optional sign, must contain a decimal point
 // Examples: 1.5, -3.14, +0.0
@@ -285,7 +286,7 @@ arithmetic_expr = { factor ~ (arithmetic_op ~ factor)* }
 // and tuple patterns, not to arithmetic. Casts have their own argument
 // grammar; excluding `as` from identifiers prevents a failed cast from
 // retrying its recursive operand as a function call (issue #298).
-factor = { as_cast | constant | call_expr | aggregate_expr | paren_factor | variable }
+factor = { as_cast | constant | variant | call_expr | aggregate_expr | paren_factor | variable }
 
 // `as(factor, TargetType)` is an explicit cast and a runtime no-op. The
 // typechecker removes it after validating the subtype relationship. Its
@@ -470,9 +471,11 @@ call_arg = _{ arithmetic_expr | placeholder }
 // ATOMS (RELATION REFERENCES)
 // =============================================================================
 // Relation arguments are constants, variables, or `_`; they cannot contain
-// nested calls or arithmetic. This branch has no expression recursion.
+// nested calls or arithmetic. A variant is parsed with its fields, so that
+// lowering can refuse one that has any by name; its `$` commits the
+// choice, so the expressions inside are never retried as another argument.
 atom = { relation_ref ~ "(" ~ (atom_arg ~ ("," ~ atom_arg)*)? ~ ")" }
-atom_arg = { constant | variable | placeholder }
+atom_arg = { constant | variant | variable | placeholder }
 
 // Negation as failure applies to one atom. A single redundant wrapper is
 // accepted for Souffle compatibility: !edge(x) and !(edge(x)) are equivalent.

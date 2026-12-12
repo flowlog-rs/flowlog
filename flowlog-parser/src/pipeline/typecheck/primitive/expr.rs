@@ -1,5 +1,7 @@
 //! Infer and pin an expression (`Arithmetic`/`Factor`).
 
+use std::sync::Arc;
+
 use flowlog_common::Span;
 
 use crate::Arithmetic;
@@ -9,6 +11,7 @@ use crate::DataType;
 use crate::Factor;
 use crate::FnCall;
 use crate::ParseError;
+use crate::VariantExpr;
 use crate::error::grammar_bug;
 use crate::pipeline::typecheck::env::UdfSigs;
 use crate::pipeline::typecheck::primitive::Bindings;
@@ -92,6 +95,7 @@ pub(super) fn infer_factor(
             }
             None => None,
         },
+        Factor::Variant(variant) => Some(infer_variant(variant, bindings, udfs)?),
         Factor::Group(expr) => infer_expr(expr, bindings, udfs)?,
         // Tuple construct `(e0, ...)`: the type is the fixed tuple of the
         // fields' concrete types.
@@ -230,6 +234,42 @@ fn infer_fn_call(
     Ok(ret_ty.clone())
 }
 
+/// Type-checks a variant expression against the fields its variant
+/// declares: as many values, each of its field's type. The expression has
+/// the variant's algebraic data type.
+fn infer_variant(
+    variant: &VariantExpr,
+    bindings: &Bindings,
+    udfs: &UdfSigs,
+) -> Result<DataType, ParseError> {
+    let field_types = variant.field_types()?;
+    if variant.fields().len() != field_types.len() {
+        return Err(ParseError::VariantArity {
+            span: variant.span(),
+            variant: variant.variant().to_string(),
+            expected: field_types.len(),
+            found: variant.fields().len(),
+        });
+    }
+    let typed_fields = variant.fields().iter().zip(field_types).enumerate();
+    for (index, (field, expected)) in typed_fields {
+        // An unbound variable is reported by the range-restriction pass.
+        let Some(kind) = infer_expr(field, bindings, udfs)? else {
+            continue;
+        };
+        if !kind.fits(expected) {
+            return Err(ParseError::VariantFieldType {
+                span: field.span(),
+                variant: variant.variant().to_string(),
+                index,
+                expected: expected.clone(),
+                found: kind.defaulted(),
+            });
+        }
+    }
+    Ok(DataType::Adt(Arc::clone(variant.adt()?)))
+}
+
 /// Numeric ops (`+`, `-`, `*`, `/`, `%`, `^`) require numeric factors;
 /// the bitwise ops require integer factors. String / bool / tuple
 /// factors can't appear in arithmetic.
@@ -289,6 +329,16 @@ fn pin_factor(
         // operand, the tuple's own type for a tuple. Either way `target` is
         // the width the operand's literals take.
         Factor::Cast(cast) => pin_factor(cast.inner_mut(), target, span, bindings, udfs),
+        // A field's literals take the width the variant declares for the
+        // field, whatever the enclosing context asks of the whole value.
+        Factor::Variant(variant) => {
+            let field_types = variant.field_types()?.to_vec();
+            let typed_fields = variant.fields_mut().iter_mut().zip(&field_types);
+            for (field, field_type) in typed_fields {
+                pin_expr(field, field_type, bindings, udfs)?;
+            }
+            Ok(())
+        }
         Factor::Group(expr) => pin_expr(expr, target, bindings, udfs),
         // Tuple construct: pin each field against its declared field type.
         Factor::Tuple(fields) => {
@@ -379,6 +429,7 @@ fn holds_tuple(factor: &Factor) -> bool {
         | Factor::Const(_)
         | Factor::FnCall(_)
         | Factor::Builtin(_)
+        | Factor::Variant(_)
         | Factor::Group(_)
         | Factor::TupleProj { .. }
         | Factor::Placeholder
@@ -401,6 +452,7 @@ fn pin_numbered_tuple(
         | Factor::Const(_)
         | Factor::FnCall(_)
         | Factor::Builtin(_)
+        | Factor::Variant(_)
         | Factor::Group(_)
         | Factor::TupleProj { .. }
         | Factor::Placeholder
@@ -452,6 +504,83 @@ mod tests {
             .output Out\n\
             Out(pts + 5.0) :- Score(pts).\n";
         assert_err!(checked(src), ParseError::ArithmeticTypeMismatch { .. });
+    }
+
+    // --- Variant expressions ---
+
+    /// A program over the type `Val` whose rule derives `Out(<head>)` from
+    /// `In(x: int32, s: string)`.
+    fn val_program(head: &str) -> String {
+        format!(
+            ".type Val = Top {{}} | Cst {{ v: int64 }} | Pair {{ a: int32, s: string }}\n\
+             .type Wrap = W {{ inner: Val }}\n\
+             .decl In(x: int32, s: string)\n\
+             .decl Out(v: Val)\n\
+             .decl Wrapped(w: Wrap)\n\
+             .input In(IO=\"file\", filename=\"In.csv\", delimiter=\",\")\n\
+             .output Out\n\
+             .output Wrapped\n\
+             {head} :- In(x, s).\n"
+        )
+    }
+
+    #[rstest]
+    #[case::fields_of_its_own("Out($Pair(x + 1, s))")]
+    #[case::a_field_of_another_adt("Wrapped($W($Top()))")]
+    fn a_variant_expr_of_its_fields_types_checks(#[case] head: &str) {
+        checked(&val_program(head)).unwrap();
+    }
+
+    /// A literal has no width of its own: the field's declared type gives
+    /// it one, whatever the type of the column the value goes to.
+    #[test]
+    fn a_literal_field_takes_the_width_its_variant_declares() {
+        let program = checked(&val_program("Out($Cst(7))")).unwrap();
+        let HeadArg::Arith(arith) = &program.rules()[0].head().head_arguments()[0] else {
+            panic!("expected an expression as the head's argument");
+        };
+        let Factor::Variant(variant) = arith.init() else {
+            panic!("expected a variant expression, got {arith}");
+        };
+        assert_eq!(
+            variant.fields()[0].init(),
+            &Factor::Const(Constant::new(DataType::Int64, "7"))
+        );
+    }
+
+    // Cases: head, the variant, its number of fields, the number given.
+    #[rstest]
+    #[case::too_few("Out($Pair(x))", "Pair", 2, 1)]
+    #[case::fields_for_a_variant_without_any("Out($Top(x))", "Top", 0, 1)]
+    #[case::none_for_a_variant_with_fields("Out($Cst())", "Cst", 1, 0)]
+    fn a_variant_expr_of_another_number_of_fields_is_rejected(
+        #[case] head: &str,
+        #[case] of: &str,
+        #[case] declared: usize,
+        #[case] given: usize,
+    ) {
+        assert_err!(
+            checked(&val_program(head)),
+            ParseError::VariantArity { variant, expected, found, .. }
+                if variant == of && *expected == declared && *found == given
+        );
+    }
+
+    // Cases: head, the field's position, its declared type.
+    #[rstest]
+    #[case::another_integer_width("Out($Cst(x))", 0, "int64")]
+    #[case::the_second_field("Out($Pair(x, x))", 1, "string")]
+    #[case::another_adt("Wrapped($W($W($Top())))", 0, "Val")]
+    fn a_field_of_another_type_is_rejected(
+        #[case] head: &str,
+        #[case] at: usize,
+        #[case] declared: &str,
+    ) {
+        assert_err!(
+            checked(&val_program(head)),
+            ParseError::VariantFieldType { index, expected, .. }
+                if *index == at && expected.to_string() == declared
+        );
     }
 
     /// A call to a function with no `.extern fn` declaration is rejected.

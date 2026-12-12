@@ -413,6 +413,7 @@ fn infer_expr(
         Factor::Const(_)
         | Factor::FnCall(_)
         | Factor::Builtin(_)
+        | Factor::Variant(_)
         | Factor::Group(_)
         | Factor::Placeholder
         | Factor::Tuple(_)
@@ -475,6 +476,10 @@ fn check_factor_casts(
             .args()
             .iter()
             .try_for_each(|arg| check_expr_casts(arg, env, bindings)),
+        Factor::Variant(variant) => variant
+            .fields()
+            .iter()
+            .try_for_each(|field| check_expr_casts(field, env, bindings)),
         Factor::Cast(cast) => {
             if let Some(inner) = factor_primitive_root(cast.inner(), env, bindings)?
                 && &inner != cast.target()?.root()
@@ -514,7 +519,7 @@ fn factor_primitive_root(
             .get(var)
             .and_then(|(held, _)| held.first())
             .map(|&id| env.registry.root_primitive(id)),
-        Factor::Const(_) | Factor::FnCall(_) | Factor::Builtin(_) => None,
+        Factor::Const(_) | Factor::FnCall(_) | Factor::Builtin(_) | Factor::Variant(_) => None,
         Factor::Cast(cast) => Some(cast.target()?.root().clone()),
         // A grouped expression drops subtype identity, like multi-factor
         // arithmetic; the primitive pass already validated its contents.

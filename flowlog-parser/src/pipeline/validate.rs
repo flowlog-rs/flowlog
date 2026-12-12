@@ -10,6 +10,8 @@
 //! - every variable of a negated atom or a comparison is bound (range
 //!   restriction);
 //! - only an EDB declares a mutability;
+//! - no input holds an algebraic data type with a variant that has
+//!   fields, which the runtime cannot read yet;
 //! - no two SQLite outputs of one database are named `X` and `_X`, and
 //!   none is named `_SymbolTable`.
 //!
@@ -21,6 +23,7 @@
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 
+use crate::DataType;
 use crate::OutputSink;
 use crate::Relation;
 use crate::ast::FlowLogRule;
@@ -50,6 +53,7 @@ pub(crate) fn validate(program: &Program) -> Result<(), ParseError> {
         check_body_vars_bound(rule, &body_bound)?;
     }
     check_mutability_on_edbs_only(program)?;
+    check_no_fielded_adt_inputs(program)?;
     check_sqlite_outputs_distinct(program)?;
     Ok(())
 }
@@ -223,6 +227,30 @@ fn check_mutability_on_edbs_only(program: &Program) -> Result<(), ParseError> {
                 name: rel.raw_name().to_string(),
                 mutability,
             });
+        }
+    }
+    Ok(())
+}
+
+/// Rejects an `.input` relation with a column of an algebraic data type
+/// one of whose variants has fields, wherever in the column's type it
+/// sits. A relation the program's own rules fill may hold one.
+// TODO: remove with `ParseError::AdtFieldsInput` once flowlog-runtime
+// decodes a variant's fields from a file's cell, a shell's tuple, and a
+// SQLite column.
+fn check_no_fielded_adt_inputs(program: &Program) -> Result<(), ParseError> {
+    let has_fields =
+        |scalar: &DataType| matches!(scalar, DataType::Adt(adt) if !adt.is_fieldless());
+    let inputs = program.relations().iter().filter(|rel| rel.has_input());
+    for rel in inputs {
+        for attribute in rel.attributes() {
+            if attribute.data_type().any_scalar(&has_fields) {
+                return Err(ParseError::AdtFieldsInput {
+                    span: attribute.type_span(),
+                    relation: rel.raw_name().to_string(),
+                    column: attribute.name().to_string(),
+                });
+            }
         }
     }
     Ok(())
@@ -538,6 +566,45 @@ mod tests {
             ),
             ParseError::MutabilityOnDerivedRelation { name, .. } if name == "R"
         );
+    }
+
+    // --- Algebraic data types ---
+
+    /// The directive that reads [`adt_program`]'s relation `R` from a file.
+    const INPUT_R: &str = ".input R(IO=\"file\", filename=\"R.csv\", delimiter=\",\")";
+
+    /// The program whose relation `R` holds a `column_type`, with
+    /// `directive` beside its declaration.
+    fn adt_program(column_type: &str, directive: &str) -> String {
+        format!(
+            ".type Sign = Neg {{}} | Pos {{}}\n\
+             .type Val = Top {{}} | Cst {{ v: int32 }}\n\
+             .type Wrap = W {{ inner: Val }}\n\
+             .decl R(x: int32, c: {column_type})\n\
+             {directive}\n\
+             .output R\n\
+             R(x, c) :- R(x, c).\n"
+        )
+    }
+
+    #[rstest]
+    #[case::alone("Val")]
+    #[case::in_another_adt("Wrap")]
+    fn an_input_holding_an_adt_with_fields_is_rejected(#[case] column_type: &str) {
+        assert_err!(
+            validated(&adt_program(column_type, INPUT_R)),
+            ParseError::AdtFieldsInput { relation, column, .. } if relation == "R" && column == "c"
+        );
+    }
+
+    #[test]
+    fn an_input_may_hold_an_adt_without_fields() {
+        validated(&adt_program("Sign", INPUT_R)).unwrap();
+    }
+
+    #[test]
+    fn a_relation_the_program_fills_may_hold_an_adt_with_fields() {
+        validated(&adt_program("Val", "")).unwrap();
     }
 
     // --- SQLite output names ---

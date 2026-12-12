@@ -48,22 +48,27 @@ impl TypeDecl {
     }
 
     /// The name of every type this declaration refers to: the parent of
-    /// an alias or subtype, each field type of a tuple, or each member of
-    /// a union. An algebraic data type refers to none.
+    /// an alias or subtype, each field type of a tuple or of a variant, or
+    /// each member of a union.
     pub(crate) fn type_names(&self) -> impl Iterator<Item = &str> {
-        // A declaration has a parent, fields or members, never two of them,
-        // so at most one of the three parts below holds a name.
-        let (parent, fields, members) = match &self.kind {
+        // A declaration has a parent, fields, members or variants, never
+        // two of them, so at most one of the four parts below holds a name.
+        let (parent, fields, members, variants) = match &self.kind {
             TypeDeclKind::Alias(parent) | TypeDeclKind::Subtype(parent) => {
-                (Some(parent), None, None)
+                (Some(parent), None, None, None)
             }
-            TypeDeclKind::Tuple(fields) => (None, Some(fields), None),
-            TypeDeclKind::Union(members) => (None, None, Some(members)),
-            TypeDeclKind::Adt(_) => (None, None, None),
+            TypeDeclKind::Tuple(fields) => (None, Some(fields), None, None),
+            TypeDeclKind::Union(members) => (None, None, Some(members), None),
+            TypeDeclKind::Adt(variants) => (None, None, None, Some(variants)),
         };
+        let variant_fields = variants
+            .into_iter()
+            .flatten()
+            .flat_map(|variant| &variant.fields);
         let field_types = fields
             .into_iter()
             .flatten()
+            .chain(variant_fields)
             .map(|(_, field_type)| field_type);
         let members = members.into_iter().flatten();
         let names = parent.into_iter().chain(field_types).chain(members);
@@ -72,19 +77,24 @@ impl TypeDecl {
 
     /// [`Self::type_names`], mutably.
     pub(crate) fn type_names_mut(&mut self) -> impl Iterator<Item = &mut String> {
-        // A declaration has a parent, fields or members, never two of them,
-        // so at most one of the three parts below holds a name.
-        let (parent, fields, members) = match &mut self.kind {
+        // A declaration has a parent, fields, members or variants, never
+        // two of them, so at most one of the four parts below holds a name.
+        let (parent, fields, members, variants) = match &mut self.kind {
             TypeDeclKind::Alias(parent) | TypeDeclKind::Subtype(parent) => {
-                (Some(parent), None, None)
+                (Some(parent), None, None, None)
             }
-            TypeDeclKind::Tuple(fields) => (None, Some(fields), None),
-            TypeDeclKind::Union(members) => (None, None, Some(members)),
-            TypeDeclKind::Adt(_) => (None, None, None),
+            TypeDeclKind::Tuple(fields) => (None, Some(fields), None, None),
+            TypeDeclKind::Union(members) => (None, None, Some(members), None),
+            TypeDeclKind::Adt(variants) => (None, None, None, Some(variants)),
         };
+        let variant_fields = variants
+            .into_iter()
+            .flatten()
+            .flat_map(|variant| &mut variant.fields);
         let field_types = fields
             .into_iter()
             .flatten()
+            .chain(variant_fields)
             .map(|(_, field_type)| field_type);
         let members = members.into_iter().flatten();
         parent.into_iter().chain(field_types).chain(members)
@@ -114,7 +124,7 @@ impl Lexeme for TypeDecl {
             if op != Rule::alias_op {
                 return Err(ParseError::AdtSubtypeDecl { span, name });
             }
-            TypeDeclKind::Adt(parse_adt_variants(rhs, &name)?)
+            TypeDeclKind::Adt(parse_adt_variants(rhs)?)
         } else if rhs.rule() == Rule::union_type {
             // A union names no one parent, so it must be defined with `=`.
             if op != Rule::alias_op {
@@ -130,7 +140,7 @@ impl Lexeme for TypeDecl {
             if op != Rule::alias_op {
                 return Err(ParseError::TupleSubtypeDecl { span, name });
             }
-            TypeDeclKind::Tuple(parse_tuple_fields(tuple_type)?)
+            TypeDeclKind::Tuple(parse_fields(tuple_type.children())?)
         } else {
             match op {
                 Rule::alias_op => TypeDeclKind::Alias(rhs_text),
@@ -142,15 +152,16 @@ impl Lexeme for TypeDecl {
     }
 }
 
-/// Parse a `tuple_type` node into the field pairs of a
-/// [`TypeDeclKind::Tuple`].
-fn parse_tuple_fields(tuple_type: Node) -> Result<Vec<(String, String)>, ParseError> {
-    debug_assert_eq!(tuple_type.rule(), Rule::tuple_type);
+/// Parses `tuple_field` nodes, the fields of a tuple type or of a variant,
+/// into `(field_name, field_type)` pairs in source order.
+fn parse_fields<'a>(
+    nodes: impl Iterator<Item = Node<'a>>,
+) -> Result<Vec<(String, String)>, ParseError> {
     let mut fields = Vec::new();
-    for field in tuple_type.children() {
+    for field in nodes {
         if field.rule() != Rule::tuple_field {
             return Err(grammar_bug(format!(
-                "unexpected child of tuple_type: {:?}",
+                "unexpected child where a field was expected: {:?}",
                 field.rule()
             )));
         }
@@ -162,26 +173,17 @@ fn parse_tuple_fields(tuple_type: Node) -> Result<Vec<(String, String)>, ParseEr
     Ok(fields)
 }
 
-/// Parses an `adt_type` node of the type `name` into the variant names of
-/// a [`TypeDeclKind::Adt`].
-///
-/// Errors if a variant has fields, which a variant cannot hold yet.
-fn parse_adt_variants(adt_type: Node, name: &str) -> Result<Vec<AdtVariant>, ParseError> {
+/// Parses an `adt_type` node into the variants of a [`TypeDeclKind::Adt`].
+fn parse_adt_variants(adt_type: Node) -> Result<Vec<AdtVariant>, ParseError> {
     debug_assert_eq!(adt_type.rule(), Rule::adt_type);
     let mut variants = Vec::new();
     for variant in adt_type.children() {
         let span = variant.span();
         let mut parts = variant.children();
-        let variant_name = parts.next_any("variant name")?.text().to_string();
-        if parts.next().is_some() {
-            return Err(ParseError::AdtVariantFields {
-                span,
-                name: name.to_string(),
-                variant: variant_name,
-            });
-        }
+        let name = parts.next_any("variant name")?.text().to_string();
         variants.push(AdtVariant {
-            name: variant_name,
+            name,
+            fields: parse_fields(parts)?,
             span,
         });
     }
@@ -204,7 +206,7 @@ pub(crate) enum TypeDeclKind {
     Tuple(Vec<(String, String)>),
     /// `.type X = A | B`, as its members in source order.
     Union(Vec<String>),
-    /// `.type X = A {} | B {}`, as its variants in source order.
+    /// `.type X = A {} | B { f0: T0 }`, as its variants in source order.
     Adt(Vec<AdtVariant>),
 }
 
@@ -216,6 +218,8 @@ pub(crate) enum TypeDeclKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AdtVariant {
     pub(crate) name: String,
+    /// `(field_name, field_type)` pairs in source order.
+    pub(crate) fields: Vec<(String, String)>,
     pub(crate) span: Span,
 }
 
@@ -361,17 +365,28 @@ mod tests {
         );
     }
 
-    /// Whatever type a field names: a primitive, a type whose name begins
-    /// as one is spelled, or a tuple that holds such a type.
-    #[rstest]
-    #[case::of_a_primitive("v: number")]
-    #[case::of_a_type_spelled_like_a_primitive("v: numberTag")]
-    #[case::of_a_tuple("p: (v: numberTag)")]
-    fn a_variant_with_fields_is_rejected(#[case] field: &str) {
-        assert_err!(
-            type_decl(&format!(".type Const = Top {{}} | Cst {{ {field} }}")),
-            ParseError::AdtVariantFields { name, variant, .. } if name == "Const" && variant == "Cst"
-        );
+    #[test]
+    fn a_variant_holds_its_fields_in_source_order() {
+        let decl = type_decl(".type Val = Top {} | Pair { a: number, s: symbol }").unwrap();
+        let TypeDeclKind::Adt(variants) = decl.kind() else {
+            panic!("expected an algebraic data type, got {:?}", decl.kind());
+        };
+        let fields: Vec<&[(String, String)]> = variants
+            .iter()
+            .map(|variant| variant.fields.as_slice())
+            .collect();
+        let pair = [
+            ("a".to_string(), "number".to_string()),
+            ("s".to_string(), "symbol".to_string()),
+        ];
+        assert_eq!(fields, [&[][..], &pair[..]]);
+    }
+
+    #[test]
+    fn a_declaration_refers_to_the_types_of_its_variants_fields() {
+        let decl = type_decl(".type Wrap = W { inner: Val, n: number }").unwrap();
+        let names: Vec<&str> = decl.type_names().collect();
+        assert_eq!(names, ["Val", "number"]);
     }
 
     #[test]
