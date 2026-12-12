@@ -22,6 +22,24 @@
 //! let results = engine.run()?;
 //! ```
 //!
+//! # Input files
+//!
+//! A batch engine reads the text files its program's `.input` directives
+//! name from the directory `load_inputs` gives, as the compiler binary
+//! reads its fact directory, with each directive's `delimiter` and
+//! `header`. Rows staged with `insert_*` are loaded beside them:
+//!
+//! ```ignore
+//! let mut engine = BatchEngine::new(4);
+//! engine.load_inputs("facts"); // `.input Edge` reads facts/Edge.facts
+//! engine.insert_edge(vec![(3, 4)]);
+//! let results = engine.run()?;
+//! ```
+//!
+//! `run` returns `RuntimeError::Run` if a file cannot be opened or holds a
+//! row that cannot be decoded. Only a program with such inputs has the
+//! method; a SQLite input is still staged with `insert_*`.
+//!
 //! # Recursion limit
 //!
 //! A loop runs until its rows stop changing, and fails the run if it still

@@ -2,21 +2,24 @@
 //!
 //! The generated engine is a host-side buffer with a terminal `run()`
 //! method. Users stage typed tuples via `insert_<rel>(Vec<rel::Foo>)` (or
-//! `set_<rel>()` for nullary presence facts); `run()` spins up timely
-//! workers, builds the dataflow, steps to fixpoint, and drains the shared
-//! output buffers into `BatchResults`, beside the warnings of any loop that
-//! returned at the recursion limit, or returns the error of one that failed
-//! at it.
+//! `set_<rel>()` for nullary presence facts), or name the directory
+//! `load_inputs` reads the program's text-file inputs from; `run()` spins
+//! up timely workers, builds the dataflow, steps to fixpoint, and drains
+//! the shared output buffers into `BatchResults`, beside the warnings of
+//! any loop that returned at the recursion limit. It returns the error of
+//! a loop that failed at it, or of a file that could not be read.
 //!
-//! Runtime loaders partition and convert the staged rows on each worker.
-//! Library mode has no file I/O; users load their own data. See the
-//! top-level crate docs for the typical `build.rs` + `include!()` pattern.
+//! Runtime loaders partition and convert the staged rows on each worker,
+//! and read each worker's share of an input file as the compiler binary's
+//! loaders do. See the top-level crate docs for the typical `build.rs` +
+//! `include!()` pattern.
 
 use flowlog_codegen::Skeleton;
 use flowlog_codegen::input_field_ident;
 use flowlog_codegen::input_handle_ident;
 use flowlog_codegen::output_emitter_ident;
 use flowlog_codegen::user_tuple_tokens;
+use flowlog_parser::InputSource;
 use flowlog_parser::Program;
 use flowlog_parser::Relation;
 use proc_macro2::Ident;
@@ -35,11 +38,22 @@ pub(crate) fn gen_lib_engine(
     skeleton: &Skeleton,
 ) -> TokenStream {
     let edbs = program.edbs();
+    let files = text_file_inputs(program);
 
-    let struct_def = gen_engine_struct(&edbs);
-    let new_body = gen_new_body(&edbs);
+    let struct_def = gen_engine_struct(&edbs, &files);
+    let new_body = gen_new_body(&edbs, &files);
     let method_blocks = edbs.iter().map(|rel| gen_one_rel_methods(rel));
-    let run_body = gen_run_body(program, &edbs, skeleton, uses_ord);
+    let load_inputs = gen_load_inputs(&files);
+    // Only a program with files to read has a `load_inputs` to name.
+    let file_errors = (!files.is_empty()).then(|| {
+        quote! {
+            ///
+            /// It returns `RuntimeError::Run` too if an input file in the
+            /// directory `load_inputs` names cannot be opened, or holds a
+            /// row that cannot be decoded, with a message for each.
+        }
+    });
+    let run_body = gen_run_body(program, &edbs, &files, skeleton, uses_ord);
 
     quote! {
         #struct_def
@@ -65,6 +79,8 @@ pub(crate) fn gen_lib_engine(
 
             #(#method_blocks)*
 
+            #load_inputs
+
             /// Runs the dataflow over the staged inputs, each loop to its
             /// fixpoint or its recursion limit, and returns every output.
             ///
@@ -74,6 +90,7 @@ pub(crate) fn gen_lib_engine(
             /// limit, still changing in its last iteration under
             /// `RecursionLimit::error_at`: it needs more iterations to
             /// reach its fixpoint, or never reaches one.
+            #file_errors
             pub fn run(self) -> Result<BatchResults, ::flowlog_runtime::RuntimeError> {
                 #run_body
             }
@@ -85,7 +102,7 @@ pub(crate) fn gen_lib_engine(
 // Staged inputs
 // =============================================================================
 
-fn gen_engine_struct(edbs: &[&Relation]) -> TokenStream {
+fn gen_engine_struct(edbs: &[&Relation], files: &[(&Relation, &str)]) -> TokenStream {
     let fields: Vec<TokenStream> = edbs
         .iter()
         .map(|rel| {
@@ -94,17 +111,20 @@ fn gen_engine_struct(edbs: &[&Relation]) -> TokenStream {
             quote! { #field: Vec<#tuple_ty> }
         })
         .collect();
+    // Only `run` reads it, and only where the program has files to read.
+    let fact_dir = (!files.is_empty()).then(|| quote! { fact_dir: Option<std::path::PathBuf>, });
 
     quote! {
         pub struct BatchEngine {
             #(#fields,)*
+            #fact_dir
             workers: usize,
             recursion_limit: ::flowlog_runtime::RecursionLimit,
         }
     }
 }
 
-fn gen_new_body(edbs: &[&Relation]) -> TokenStream {
+fn gen_new_body(edbs: &[&Relation], files: &[(&Relation, &str)]) -> TokenStream {
     let inits: Vec<TokenStream> = edbs
         .iter()
         .map(|rel| {
@@ -112,13 +132,25 @@ fn gen_new_body(edbs: &[&Relation]) -> TokenStream {
             quote! { #f: Vec::new() }
         })
         .collect();
+    let fact_dir = (!files.is_empty()).then(|| quote! { fact_dir: None, });
     quote! {
         Self {
             #(#inits,)*
+            #fact_dir
             workers,
             recursion_limit,
         }
     }
+}
+
+/// The program's inputs that a text file holds, each beside the filename
+/// its `.input` gives. A SQLite input is not among them: reading one needs
+/// the runtime's `sqlite` feature, which a library crate may not enable.
+fn text_file_inputs(program: &Program) -> Vec<(&Relation, &str)> {
+    program
+        .file_inputs()
+        .filter(|(rel, _)| matches!(rel.input(), Some(InputSource::File { .. })))
+        .collect()
 }
 
 // =============================================================================
@@ -151,6 +183,24 @@ fn gen_one_rel_methods(rel: &Relation) -> TokenStream {
     }
 }
 
+/// `load_inputs`, for a program with files to read.
+fn gen_load_inputs(files: &[(&Relation, &str)]) -> Option<TokenStream> {
+    (!files.is_empty()).then(|| {
+        quote! {
+            /// Reads the program's text-file inputs from `fact_dir` when
+            /// `run()` starts the workers, as the compiler binary reads its
+            /// fact directory: each relation whose `.input` reads a text
+            /// file gets the rows of the file the directive names, beside
+            /// any staged with `insert_*`. A relation read from SQLite is
+            /// still staged with `insert_*`. A later call replaces
+            /// `fact_dir`.
+            pub fn load_inputs(&mut self, fact_dir: impl Into<std::path::PathBuf>) {
+                self.fact_dir = Some(fact_dir.into());
+            }
+        }
+    })
+}
+
 // =============================================================================
 // Run assembly
 // =============================================================================
@@ -158,6 +208,7 @@ fn gen_one_rel_methods(rel: &Relation) -> TokenStream {
 fn gen_run_body(
     program: &Program,
     edbs: &[&Relation],
+    files: &[(&Relation, &str)],
     skeleton: &Skeleton,
     uses_ord: bool,
 ) -> TokenStream {
@@ -179,16 +230,22 @@ fn gen_run_body(
         .has_inputs()
         .then(|| quote! { worker.peers(), worker.index(), #uses_ord, });
     let typed_ingest = gen_typed_ingest(edbs);
+    let file_reads = gen_file_reads(files);
     let drain_locals = gen_drain_blocks(program);
     let result_fields = gen_result_fields(program);
     let warnings = warnings_field_ident();
     // Only a dataflow with loops names them.
     let capture_loops = has_loops.then(|| quote! { let loops = loops.clone(); });
+    // Only a worker that reads files records a failure itself.
+    let reads_files = !files.is_empty();
+    let stage_fact_dir = reads_files.then(|| quote! { let fact_dir = self.fact_dir; });
+    let capture_failure = reads_files.then(|| quote! { let failure = failure.clone(); });
 
     quote! {
         let workers = self.workers;
         let recursion_limit = self.recursion_limit;
         #(#staged_inputs)*
+        #stage_fact_dir
         let failure = ::flowlog_runtime::Failure::new();
         let loops = ::flowlog_runtime::Loops::new(recursion_limit, &failure);
 
@@ -196,6 +253,7 @@ fn gen_run_body(
 
         ::flowlog_runtime::timely::execute(::flowlog_runtime::timely::Config::process(workers), {
             #capture_loops
+            #capture_failure
             #emitter_captures
 
             move |worker| {
@@ -207,6 +265,7 @@ fn gen_run_body(
                     #(#inputs_new_args,)* #coordinates
                 ).expect("invalid input worker coordinates");
                 #(#typed_ingest)*
+                #file_reads
                 inputs.apply_inline_all();
                 inputs.close_static();
 
@@ -254,6 +313,33 @@ fn gen_typed_ingest(edbs: &[&Relation]) -> Vec<TokenStream> {
         .collect()
 }
 
+/// Reads each worker's share of every text-file input under `fact_dir`.
+fn gen_file_reads(files: &[(&Relation, &str)]) -> Option<TokenStream> {
+    // Closing the inputs, all static in a batch engine, is what lets the
+    // dataflow drain, so a worker whose read failed still closes them and
+    // drains like the others, as in the compiler binary, and `run` returns
+    // the recorded errors after. Each file records its own, so one run
+    // names every file it could not read.
+    let reads = files.iter().map(|(rel, filename)| {
+        let field = input_field_ident(rel.name());
+        quote! {
+            if let Err(error) = inputs.#field.load_file(
+                &fact_dir.join(#filename),
+                ::flowlog_runtime::diff::Weight::one(),
+            ) {
+                failure.record(error.to_string());
+            }
+        }
+    });
+    (!files.is_empty()).then(|| {
+        quote! {
+            if let Some(fact_dir) = &fact_dir {
+                #(#reads)*
+            }
+        }
+    })
+}
+
 // =========================================================================
 // Result assembly: post-`timely::execute`, drain shared buffers into typed
 // locals on the host thread, then fold them into `BatchResults`.
@@ -294,4 +380,36 @@ fn gen_drain_blocks(program: &Program) -> Vec<TokenStream> {
 
 fn data_field_ident(rel: &Relation) -> Ident {
     format_ident!("{}_data", rel.name())
+}
+
+#[cfg(test)]
+mod tests {
+    use flowlog_parser::test_harness::program;
+    use rstest::rstest;
+
+    use super::*;
+
+    /// A program has `load_inputs` exactly when it reads a text file: a
+    /// SQLite input is still staged, so it gives none.
+    #[rstest]
+    #[case::named_file(".input E(filename=\"e.tsv\")", true)]
+    #[case::default_file(".input E", true)]
+    #[case::sqlite(".input E(IO=\"sqlite\")", false)]
+    #[case::no_input("E(1).", false)]
+    fn only_text_file_inputs_give_load_inputs(#[case] input: &str, #[case] has_method: bool) {
+        let source = format!(
+            ".decl E(x: int32)\n{input}\n.decl Out(x: int32)\nOut(x) :- E(x).\n.output Out\n"
+        );
+        let skeleton = Skeleton {
+            declarations: TokenStream::new(),
+            emitters: TokenStream::new(),
+            emitter_captures: TokenStream::new(),
+            worker_init: TokenStream::new(),
+            dataflow: TokenStream::new(),
+            has_loops: false,
+            step_and_publish: TokenStream::new(),
+        };
+        let engine = gen_lib_engine(&program(&source), /* uses_ord */ false, &skeleton).to_string();
+        assert_eq!(engine.contains("fn load_inputs"), has_method, "{engine}");
+    }
 }

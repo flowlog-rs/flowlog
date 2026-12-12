@@ -120,7 +120,7 @@ main() {
         mapfile -t dirs < <(all_test_dirs)
     fi
 
-    # SQLite fixtures need the compiler's I/O; library engines use host I/O.
+    # SQLite fixtures need the compiler's I/O; library engines read text files.
     local -a tasks=()
     local test_dir mode
     for test_dir in "${dirs[@]}"; do

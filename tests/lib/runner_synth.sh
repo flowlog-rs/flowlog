@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 #
 # Lib-mode runner crate synthesis; shared between fixture (L1) and oracle
-# (L2) test runners. The library API has no file I/O, so each test driver
-# synthesizes a small Rust crate that uses `flowlog-build` to compile the
-# .dl into a typed engine, parses CSVs, drives the engine, and writes
-# outputs.
+# (L2) test runners. Each test driver synthesizes a small Rust crate that
+# uses `flowlog-build` to compile the .dl into a typed engine, drives the
+# engine over the inputs under `data/`, and writes outputs. A batch engine
+# reads them itself, as the binary reads its fact directory; the
+# incremental driver parses each file a command names.
 #
 # Caller contract:
 #
@@ -63,19 +64,20 @@ parse_input_relations() {
         | sort -u
 }
 
-# Resolve the data filename for `.input <rel>` across the .dl + every
-# sibling include file. Wraps [`input_filename_for`] from `tests/lib/shared.sh`
-# with the include-walk; falls back to `<rel>.csv` if no .input is found.
-parse_input_filename() {
-    local dl_file="$1" rel="$2"
+# Succeed when the program reads an input from a text file, an `.input`
+# whose `IO=` is absent or "file", across the .dl and every sibling
+# include file: exactly such a program's batch engine has `load_inputs`.
+has_text_file_inputs() {
+    local dl_file="$1"
+    local f
     while IFS= read -r f; do
         [[ -f "$f" ]] || continue
-        if grep -qiE "^[[:space:]]*\.input[[:space:]]+${rel}([[:space:]]|\\()" "$f" 2>/dev/null; then
-            input_filename_for "$f" "$rel"
-            return 0
-        fi
+        awk '{ line = tolower($0) }
+             line ~ /^[ \t]*\.input[ \t]/ &&
+             line !~ /io[ \t]*=[ \t]*"(sqlite|command)"/ { found = 1; exit }
+             END { exit !found }' "$f" && return 0
     done < <(all_dl_files "$dl_file")
-    echo "${rel}.csv"
+    return 1
 }
 
 # Extract `.output` relation names (lowercase, one per line) from a .dl file
@@ -452,82 +454,6 @@ EOF
 # main.rs synthesis
 ###############################################################################
 
-# Emit a block that reads `data/<csv>`, parses each line into the relation's
-# user struct, and pushes the resulting Vec through `insert_batch_<rel>`.
-gen_csv_loader() {
-    local dl_file="$1"
-    local lower_name="$2"
-    local csv="$3"
-
-    local typed_fields
-    typed_fields=$(parse_decl_typed_fields "$dl_file" "$lower_name") || {
-        echo "// no decl for $lower_name" >&2
-        return 1
-    }
-
-    local pascal
-    pascal=$(pascal_case "$lower_name")
-
-    # Build a positional row literal: `(parse_col_0, parse_col_1, ...)`, or
-    # `RowN(...)` past 12 columns. The user-facing type `rel::<Pascal>` is a
-    # row alias; no named fields, no keyword-collision concerns.
-    local tuple_exprs=""
-    local first=1
-    local arity=0
-    for pair in $typed_fields; do
-        local dltype="${pair#*:}"
-        local expr
-        expr=$(parse_col_expr "$dl_file" "cols.next().unwrap().trim()" "$dltype")
-        if (( first )); then
-            tuple_exprs="${expr}"
-            first=0
-        else
-            tuple_exprs+=", ${expr}"
-        fi
-        arity=$((arity + 1))
-    done
-    # A nullary relation has no rows to push: every line decodes as the
-    # fact, a blank one included, as in the binary, so a file with any line
-    # sets it.
-    if (( arity == 0 )); then
-        cat <<EOF
-    {
-        let __src = std::fs::read_to_string("data/${csv}")
-            .expect("read data/${csv}");
-        if __src.lines().next().is_some() {
-            engine.set_${lower_name}();
-        }
-    }
-EOF
-        return 0
-    fi
-    if (( arity == 1 )); then
-        tuple_exprs+=","
-    fi
-
-    # Splice the .input `delimiter=` value directly into a Rust char literal.
-    # Both flowlog `.dl` source and Rust use the same `\t`/`\n`/`\r`/`\\`/`\0`
-    # escape spelling, so the raw param is already valid Rust char syntax.
-    local delim
-    delim=$(input_delimiter_for "$dl_file" "$lower_name")
-
-    cat <<EOF
-    {
-        let __src = std::fs::read_to_string("data/${csv}")
-            .expect("read data/${csv}");
-        let __items: Vec<${pascal}> = __src
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| {
-                let mut cols = l.split('${delim}');
-                $(_row_ctor "$arity")(${tuple_exprs})
-            })
-            .collect();
-        engine.insert_${lower_name}(__items);
-    }
-EOF
-}
-
 # Build the writer block for one output relation.
 #
 # The caller controls the output filename via `output_basename` (3rd arg).
@@ -653,17 +579,13 @@ write_main_rs() {
     local dl_file="$1"
     local main_rs="${LIB_RUNNER_DIR}/src/main.rs"
 
-    # Inputs: for each .input relation, find its data file (honouring any
-    # `filename="..."` override on the .input directive) and emit a loader.
-    local load_calls=""
-    while IFS= read -r rel; do
-        [[ -n "$rel" ]] || continue
-        local declared_csv csv_path
-        declared_csv=$(parse_input_filename "$dl_file" "$rel")
-        csv_path=$(find_csv_case_insensitive "${LIB_RUNNER_DIR}/data" "$declared_csv")
-        [[ -n "$csv_path" ]] || continue
-        load_calls+=$(gen_csv_loader "$dl_file" "$rel" "$(basename "$csv_path")")$'\n'
-    done < <(parse_input_relations "$dl_file")
+    # Inputs: the engine reads each `.input` file from `data/`, with the
+    # filename, delimiter, and header its directive gives, as the binary
+    # reads its fact directory.
+    local load_inputs=""
+    if has_text_file_inputs "$dl_file"; then
+        load_inputs='    engine.load_inputs("data");'
+    fi
 
     # Output writers; one block per `.output` relation. File name
     # is the case-preserved `<RawName>.csv` (via output_filename_for), matching
@@ -703,7 +625,7 @@ fn main() {
         .unwrap_or(1);
 
     let mut engine = BatchEngine::with_recursion_limit(workers, recursion_limit());
-${load_calls}
+${load_inputs}
     let results = engine.run().unwrap_or_else(exit_on_failure);
     write_warnings(&results.warnings);
 
