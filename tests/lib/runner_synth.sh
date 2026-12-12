@@ -599,7 +599,8 @@ EOF
 }
 
 # Rust helpers that both synthesized mains share: the recursion limit in
-# `RECURSION_LIMIT`, and the writer of `output/warnings`.
+# `RECURSION_LIMIT`, the writer of `output/warnings`, and the exit of a
+# failed run.
 gen_runtime_fns() {
     cat <<'EOF'
 /// The recursion limit in `RECURSION_LIMIT`: `error:N` or `return:N`, as
@@ -634,6 +635,12 @@ fn write_warnings(warnings: &[std::string::String]) {
     for warning in warnings {
         writeln!(file, "warning: {warning}").expect("write a warning");
     }
+}
+
+/// Prints a failed run's error and exits 1, as the binary does.
+fn exit_on_failure<T>(error: flowlog_runtime::RuntimeError) -> T {
+    eprintln!("{error}");
+    std::process::exit(1);
 }
 EOF
 }
@@ -697,7 +704,7 @@ fn main() {
 
     let mut engine = BatchEngine::with_recursion_limit(workers, recursion_limit());
 ${load_calls}
-    let results = engine.run();
+    let results = engine.run().unwrap_or_else(exit_on_failure);
     write_warnings(&results.warnings);
 
 ${writer_blocks}
@@ -1123,7 +1130,7 @@ EOF
         engine.begin();
 ${preload_inserts}
         commit_num += 1;
-        let results = engine.commit();
+        let results = engine.commit().unwrap_or_else(exit_on_failure);
         write_warnings(&results.warnings);
 ${delta_blocks}
     }
@@ -1173,7 +1180,7 @@ ${preload_block}
             "begin" | "txn" => engine.begin(),
             "commit" | "done" => {
                 commit_num += 1;
-                let results = engine.commit();
+                let results = engine.commit().unwrap_or_else(exit_on_failure);
                 write_warnings(&results.warnings);
 ${delta_blocks}
             }

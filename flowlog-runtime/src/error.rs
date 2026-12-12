@@ -1,6 +1,7 @@
 //! Runtime I/O and memory profiling errors. [`Origin`] names where an input
 //! came from; [`Position`] locates a rejected row. [`RuntimeError`] also
-//! covers SQLite operations and worker registration for heap accounting.
+//! covers SQLite operations, worker registration for heap accounting, and
+//! a run that failed.
 
 use std::fmt;
 use std::io;
@@ -74,7 +75,7 @@ impl fmt::Display for Origin {
 // RuntimeError
 // =============================================================================
 
-/// A failure in runtime I/O or memory profiling registration.
+/// A failure in runtime I/O, in memory profiling registration, or of a run.
 ///
 /// A row error carries the row's own coordinates only; the loader wraps it
 /// in [`RuntimeError::Load`] with the relation and origin it was read for,
@@ -140,6 +141,11 @@ pub enum RuntimeError {
     /// A deletion from an append relation, which accepts insertions only.
     #[error("relation `{relation}` is append and accepts no deletion")]
     AppendRelation { relation: &'static str },
+
+    /// A run that failed, with what failed it: each message once, in
+    /// order, one per line, as [`crate::Failure`] recorded them.
+    #[error("{}", messages.join("\n"))]
+    Run { messages: Vec<String> },
 
     /// A failed `std::io` call. The caller adds relation or path context.
     #[error(transparent)]
