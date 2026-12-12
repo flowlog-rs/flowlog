@@ -196,9 +196,10 @@ fn contains_predicate(
 
 /// Returns `match`: `true` when the `pattern` regular expression matches the
 /// whole `haystack` string, or the opposite when `negated`. A pattern that
-/// fails to compile matches nothing. `pattern_arg` is the pattern before
-/// lowering; a string literal compiles once, and a computed pattern once
-/// per thread that tests it, rather than on every row.
+/// fails to compile matches nothing, and `haystack` is computed only for a
+/// pattern that compiles. `pattern_arg` is the pattern before lowering; a
+/// string literal compiles once, and a computed pattern once per thread
+/// that tests it, rather than on every row.
 fn match_predicate(
     negated: bool,
     pattern_arg: &ArithmeticArgument,
@@ -224,7 +225,10 @@ fn match_predicate(
         }}
     } else {
         let pattern = as_str(pattern, string_intern);
-        quote! { #neg ::flowlog_runtime::pattern::is_match(#pattern, #haystack) }
+        quote! {
+            #neg ::flowlog_runtime::pattern::cached(#pattern)
+                .is_some_and(|re| re.is_match(#haystack))
+        }
     }
 }
 
@@ -430,7 +434,8 @@ mod tests {
     }
 
     /// A pattern read from a column goes through the runtime's per-thread
-    /// cache, rather than compiling on every row.
+    /// cache, rather than compiling on every row, and the string is
+    /// computed only for a pattern that compiles.
     #[test]
     fn a_computed_match_pattern_uses_the_runtime_cache() {
         assert_eq!(
@@ -441,10 +446,8 @@ mod tests {
                 false
             ),
             quote! {
-                ::flowlog_runtime::pattern::is_match(
-                    v.0.clone().as_str(),
-                    v.1.clone().as_str()
-                )
+                ::flowlog_runtime::pattern::cached(v.0.clone().as_str())
+                    .is_some_and(|re| re.is_match(v.1.clone().as_str()))
             }
             .to_string()
         );

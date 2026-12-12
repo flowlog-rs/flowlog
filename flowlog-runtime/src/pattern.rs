@@ -3,9 +3,10 @@
 //! `match(pattern, s)` holds when `pattern` matches the whole of `s`, as in
 //! Souffle, and a pattern that is not a valid regular expression matches
 //! nothing. Generated code compiles a literal pattern once, through
-//! [`compile`], and tests a pattern computed per row through [`is_match`].
+//! [`compile`], and a pattern computed per row through [`cached`].
 
 use std::cell::RefCell;
+use std::rc::Rc;
 
 use regex::Regex;
 use rustc_hash::FxHashMap;
@@ -20,30 +21,31 @@ pub fn compile(pattern: &str) -> Option<Regex> {
     Regex::new(&format!("^(?:{pattern})$")).ok()
 }
 
-/// Returns whether `pattern` matches the whole of `s`.
+/// Returns `pattern` compiled as by [`compile`], from this thread's cache.
 ///
 /// Each thread keeps the patterns it compiles, so rows that share a pattern
-/// compile it about once per thread rather than once per row.
+/// compile it about once per thread rather than once per row. Returning the
+/// regex, rather than testing a string, leaves the caller to compute the
+/// string only for a pattern that compiles.
 #[must_use]
-pub fn is_match(pattern: &str, s: &str) -> bool {
+pub fn cached(pattern: &str) -> Option<Rc<Regex>> {
     CACHE.with_borrow_mut(|cache| {
         if let Some(regex) = cache.get(pattern) {
-            return regex.as_ref().is_some_and(|regex| regex.is_match(s));
+            return regex.clone();
         }
         if cache.len() == CACHE_CAPACITY
             && let Some(evicted) = cache.keys().next().cloned()
         {
             cache.remove(&evicted);
         }
-        let regex = compile(pattern);
-        let matched = regex.as_ref().is_some_and(|regex| regex.is_match(s));
-        cache.insert(pattern.into(), regex);
-        matched
+        let regex = compile(pattern).map(Rc::new);
+        cache.insert(pattern.into(), regex.clone());
+        regex
     })
 }
 
 // A computed pattern is a value of the row, and compiling a pattern costs
-// far more than matching one, so `is_match` keeps what it compiles. Each
+// far more than matching one, so `cached` keeps what it compiles. Each
 // thread keeps its own cache, which no other thread writes, so a lookup
 // takes no lock; the cost is that every thread compiles a pattern once.
 // The cache is a map rather than the direct-mapped slots of `intern`: a
@@ -66,7 +68,7 @@ const CACHE_CAPACITY: usize = if cfg!(test) { 1 << 2 } else { 1 << 8 };
 
 thread_local! {
     /// Each pattern this thread compiled, `None` for one that is invalid.
-    static CACHE: RefCell<FxHashMap<Box<str>, Option<Regex>>> = RefCell::default();
+    static CACHE: RefCell<FxHashMap<Box<str>, Option<Rc<Regex>>>> = RefCell::default();
 }
 
 #[cfg(test)]
@@ -74,6 +76,11 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    /// Tests `pattern` against the whole of `s` as generated code does.
+    fn is_match(pattern: &str, s: &str) -> bool {
+        cached(pattern).is_some_and(|regex| regex.is_match(s))
+    }
 
     /// A pattern matches only a whole string, and its alternatives anchor
     /// together rather than one at each end.
