@@ -44,7 +44,7 @@ pub(crate) fn gen_lib_engine(
     let new_body = gen_new_body(&edbs, &files);
     let method_blocks = edbs.iter().map(|rel| gen_one_rel_methods(rel));
     let load_inputs = gen_load_inputs(&files);
-    // Only a program with files to read has a `load_inputs` to name.
+    // Only a program with files to read can fail to read one.
     let file_errors = (!files.is_empty()).then(|| {
         quote! {
             ///
@@ -183,22 +183,28 @@ fn gen_one_rel_methods(rel: &Relation) -> TokenStream {
     }
 }
 
-/// `load_inputs`, for a program with files to read.
-fn gen_load_inputs(files: &[(&Relation, &str)]) -> Option<TokenStream> {
-    (!files.is_empty()).then(|| {
-        quote! {
-            /// Reads the program's text-file inputs from `fact_dir` when
-            /// `run()` starts the workers, as the compiler binary reads its
-            /// fact directory: each relation whose `.input` reads a text
-            /// file gets the rows of the file the directive names, beside
-            /// any staged with `insert_*`. A relation read from SQLite is
-            /// still staged with `insert_*`. A later call replaces
-            /// `fact_dir`.
-            pub fn load_inputs(&mut self, fact_dir: impl Into<std::path::PathBuf>) {
-                self.fact_dir = Some(fact_dir.into());
-            }
+/// `load_inputs`, which every engine has, as every compiler binary takes a
+/// fact directory: a host need not know whether its program reads a file,
+/// and still builds after an edit leaves it none to read.
+fn gen_load_inputs(files: &[(&Relation, &str)]) -> TokenStream {
+    if files.is_empty() {
+        return quote! {
+            /// Reads nothing: the program has no text-file input. Its
+            /// inputs are staged with `insert_*`.
+            pub fn load_inputs(&mut self, _fact_dir: impl Into<std::path::PathBuf>) {}
+        };
+    }
+    quote! {
+        /// Reads the program's text-file inputs from `fact_dir` when
+        /// `run()` starts the workers, as the compiler binary reads its
+        /// fact directory: each relation whose `.input` reads a text file
+        /// gets the rows of the file the directive names, beside any staged
+        /// with `insert_*`. A relation read from SQLite is still staged
+        /// with `insert_*`. A later call replaces `fact_dir`.
+        pub fn load_inputs(&mut self, fact_dir: impl Into<std::path::PathBuf>) {
+            self.fact_dir = Some(fact_dir.into());
         }
-    })
+    }
 }
 
 // =============================================================================
@@ -389,14 +395,14 @@ mod tests {
 
     use super::*;
 
-    /// A program has `load_inputs` exactly when it reads a text file: a
-    /// SQLite input is still staged, so it gives none.
+    /// Every engine has `load_inputs`, but reads only a text file with it:
+    /// a SQLite input is still staged.
     #[rstest]
     #[case::named_file(".input E(filename=\"e.tsv\")", true)]
     #[case::default_file(".input E", true)]
     #[case::sqlite(".input E(IO=\"sqlite\")", false)]
     #[case::no_input("E(1).", false)]
-    fn only_text_file_inputs_give_load_inputs(#[case] input: &str, #[case] has_method: bool) {
+    fn load_inputs_reads_only_text_files(#[case] input: &str, #[case] reads_file: bool) {
         let source = format!(
             ".decl E(x: int32)\n{input}\n.decl Out(x: int32)\nOut(x) :- E(x).\n.output Out\n"
         );
@@ -410,6 +416,7 @@ mod tests {
             step_and_publish: TokenStream::new(),
         };
         let engine = gen_lib_engine(&program(&source), /* uses_ord */ false, &skeleton).to_string();
-        assert_eq!(engine.contains("fn load_inputs"), has_method, "{engine}");
+        assert!(engine.contains("fn load_inputs"), "{engine}");
+        assert_eq!(engine.contains("load_file"), reads_file, "{engine}");
     }
 }

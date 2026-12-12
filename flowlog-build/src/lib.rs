@@ -37,8 +37,9 @@
 //! ```
 //!
 //! `run` returns `RuntimeError::Run` if a file cannot be opened or holds a
-//! row that cannot be decoded. Only a program with such inputs has the
-//! method; a SQLite input is still staged with `insert_*`.
+//! row that cannot be decoded. Every engine has `load_inputs`, as every
+//! binary takes a fact directory, but reads only text files: a SQLite
+//! input is still staged with `insert_*`.
 //!
 //! # Recursion limit
 //!

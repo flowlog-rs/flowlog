@@ -64,22 +64,6 @@ parse_input_relations() {
         | sort -u
 }
 
-# Succeed when the program reads an input from a text file, an `.input`
-# whose `IO=` is absent or "file", across the .dl and every sibling
-# include file: exactly such a program's batch engine has `load_inputs`.
-has_text_file_inputs() {
-    local dl_file="$1"
-    local f
-    while IFS= read -r f; do
-        [[ -f "$f" ]] || continue
-        awk '{ line = tolower($0) }
-             line ~ /^[ \t]*\.input[ \t]/ &&
-             line !~ /io[ \t]*=[ \t]*"(sqlite|command)"/ { found = 1; exit }
-             END { exit !found }' "$f" && return 0
-    done < <(all_dl_files "$dl_file")
-    return 1
-}
-
 # Extract `.output` relation names (lowercase, one per line) from a .dl file
 # and any sibling included .dl files. `.printsize` is deliberately not one of
 # them: it surfaces as a `<rel>_size` count on the results struct, with no
@@ -579,14 +563,6 @@ write_main_rs() {
     local dl_file="$1"
     local main_rs="${LIB_RUNNER_DIR}/src/main.rs"
 
-    # Inputs: the engine reads each `.input` file from `data/`, with the
-    # filename, delimiter, and header its directive gives, as the binary
-    # reads its fact directory.
-    local load_inputs=""
-    if has_text_file_inputs "$dl_file"; then
-        load_inputs='    engine.load_inputs("data");'
-    fi
-
     # Output writers; one block per `.output` relation. File name
     # is the case-preserved `<RawName>.csv` (via output_filename_for), matching
     # the compiler's Souffle-compat convention that compare_expected_outputs
@@ -625,7 +601,9 @@ fn main() {
         .unwrap_or(1);
 
     let mut engine = BatchEngine::with_recursion_limit(workers, recursion_limit());
-${load_inputs}
+    // Reads each .input file from data/ with the filename, delimiter, and
+    // header its directive gives, as the binary reads its fact directory.
+    engine.load_inputs("data");
     let results = engine.run().unwrap_or_else(exit_on_failure);
     write_warnings(&results.warnings);
 
