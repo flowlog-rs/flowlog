@@ -113,9 +113,8 @@ impl Compiled {
 // 1.2 MiB for one with Unicode classes such as `\w`, most of it in the
 // one-pass DFA that the regex crate builds, within 1 MiB, for a pattern
 // with groups. A full cache thus keeps a few MiB per thread for simple
-// patterns, and about 300 MiB at most. Tests use a handful of entries, so
-// that a few patterns already fill it.
-const CACHE_CAPACITY: usize = if cfg!(test) { 1 << 2 } else { 1 << 8 };
+// patterns, and about 300 MiB at most.
+const CACHE_CAPACITY: usize = 1 << 8;
 
 /// Longest pattern, in bytes, that a thread keeps.
 // A pattern is its own key, kept even when it keeps no regex, as when it
@@ -203,8 +202,8 @@ mod tests {
         assert!(!is_match(&format!("({long}"), &long));
         // Each `\w` compiles to tens of KiB, as it spans all of Unicode.
         let large = r"\w{20}";
-        assert!(is_match(large, &"é".repeat(20)));
-        assert!(!is_match(large, &"é".repeat(19)));
+        assert!(is_match(large, &"\u{e9}".repeat(20)));
+        assert!(!is_match(large, &"\u{e9}".repeat(19)));
         CACHE.with_borrow(|cache| {
             assert_eq!(cache.len(), 1);
             assert!(matches!(cache[large], Compiled::TooLarge));
