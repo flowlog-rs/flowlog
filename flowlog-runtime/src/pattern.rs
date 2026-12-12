@@ -1,9 +1,9 @@
 //! Regular-expression patterns, as `match` tests them.
 //!
 //! `match(pattern, s)` holds when `pattern` matches the whole of `s`, as in
-//! Souffle, and a pattern that is not a valid regular expression matches
-//! nothing. Generated code compiles a literal pattern once, through
-//! [`compile`], and a pattern computed per row through [`cached`].
+//! Souffle, and a pattern that does not compile matches nothing. Generated
+//! code compiles a literal pattern once, through [`compile`], and a pattern
+//! computed per row through [`cached`].
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -12,8 +12,8 @@ use regex::Regex;
 use regex::RegexBuilder;
 use rustc_hash::FxHashMap;
 
-/// Compiles `pattern` to match only a whole string, or returns `None` if
-/// `pattern` is not a valid regular expression.
+/// Compiles `pattern` to match only a whole string, or returns `None` if it
+/// does not compile.
 #[must_use]
 pub fn compile(pattern: &str) -> Option<Regex> {
     Regex::new(&anchored(pattern)).ok()
@@ -57,6 +57,12 @@ fn anchored(pattern: &str) -> String {
     // A regex search matches anywhere in the text, so the anchors make the
     // match whole. The group makes them bind the whole pattern: without it,
     // `a|b` would anchor as `^a|b$`, which accepts "ab".
+    //
+    // Wrapping the text is free but not exact: `a)|(b` is invalid but
+    // compiles once wrapped, and `(?x)a #c` is valid but does not, as its
+    // comment hides the group's close. Anchoring the parsed pattern,
+    // printed back to text, would be exact, but makes a compile up to about
+    // 50% slower.
     format!("^(?:{pattern})$")
 }
 
@@ -65,7 +71,7 @@ fn anchored(pattern: &str) -> String {
 enum Compiled {
     /// The pattern, compiled within [`MAX_KEPT_REGEX_BYTES`].
     Regex(Rc<Regex>),
-    /// The pattern is not a valid regular expression.
+    /// The pattern does not compile, at any size.
     Invalid,
     /// The pattern is too large to keep, so it compiles on every use.
     TooLarge,
