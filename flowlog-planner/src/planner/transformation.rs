@@ -471,9 +471,10 @@ impl Transformation {
         tx
     }
 
-    /// Keeps this operation with rewritten inputs, flow, and output metadata.
-    /// The caller must preserve its input count and make the flow read the new
-    /// input slots. The output receives the resulting content fingerprint.
+    /// This transformation's operation over the inputs `left` and `right`,
+    /// with `flow` and `output`, the output under
+    /// [`Self::content_fingerprint`]. The caller keeps the input count and
+    /// passes a `flow` that reads the new inputs' slots; neither is checked.
     #[must_use]
     pub(super) fn rebuilt(
         &self,

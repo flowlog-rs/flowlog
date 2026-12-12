@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 
+use flowlog_parser::Program;
 use flowlog_parser::test_harness::program;
 use flowlog_parser::test_harness::rule;
 
@@ -53,4 +54,17 @@ pub(crate) fn recursive_rule_planner(source: &str, recursive: &[&str]) -> (RuleP
 pub(crate) fn program_planner(source: &str) -> ProgramPlanner {
     ProgramPlanner::from_program(&program(source), &mut None)
         .unwrap_or_else(|e| panic!("plan of {source:?}: {e:?}"))
+}
+
+/// Returns each of `items` as its `Display` shows it, which is how a plan
+/// dump shows an expression.
+pub(crate) fn shown<T: ToString>(items: &[T]) -> Vec<String> {
+    items.iter().map(ToString::to_string).collect()
+}
+
+/// Parses and plans `source`, and returns the program beside its plan.
+pub(crate) fn planned(source: &str) -> (Program, ProgramPlanner) {
+    let program = program(source);
+    let plan = ProgramPlanner::from_program(&program, &mut None).unwrap();
+    (program, plan)
 }

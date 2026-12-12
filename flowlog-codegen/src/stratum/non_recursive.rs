@@ -57,8 +57,8 @@ impl Codegen {
         let mut flows = Vec::new();
         for binding in bindings {
             self.record_collapse_type(binding)?;
-            // Rebinding must retain earlier inputs and results, at their
-            // original weight until the union lifts them.
+            // The seed and the rule results each keep the weight they
+            // were computed at until the union lifts them.
             let parts: Vec<(Ident, Mutability)> = binding
                 .input_seed()
                 .into_iter()

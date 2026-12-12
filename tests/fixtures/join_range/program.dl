@@ -1,0 +1,57 @@
+// ============================================================================
+// Suite   : join_range
+// Feature : joins on no key whose comparisons bound one side's values:
+//           both ends, one end, a computed bound, the points on the
+//           join's left, a loop's rows against a static relation's
+//           points, copied out of an arrangement and streamed, and ends
+//           at the greatest integer
+// ============================================================================
+
+.decl Block(id: int32, beg: int32, end: int32)
+.input Block(IO="file", filename="Block.csv", delimiter=",")
+
+.decl Addr(a: int32)
+.input Addr(IO="file", filename="Addr.csv", delimiter=",")
+
+// Both ends: closed below, open above.
+.decl Inside(id: int32, a: int32)
+Inside(id, a) :- Block(id, beg, end), Addr(a), beg <= a, a < end.
+.output Inside
+
+// One end, strict, against a computed bound.
+.decl Beyond(id: int32, a: int32)
+Beyond(id, a) :- Block(id, _, end), Addr(a), a > (end + 2).
+.output Beyond
+
+// The points on the join's left, where every other rule has them on its
+// right: each address before a block's start.
+.decl Before(a: int32, id: int32)
+Before(a, id) :- Addr(a), Block(id, beg, _), a < beg.
+.output Before
+
+// Each block that starts inside a reached block is reached: the loop's
+// rows bound the static blocks' starts. The rows drop `id` where they
+// are keyed, so they are arranged, and copied out for the lookup.
+.decl Reached(id: int32, beg: int32, end: int32)
+Reached(id, beg, end) :- Block(id, beg, end), id = 1.
+Reached(id2, beg2, end2) :- Reached(_, beg, end), Block(id2, beg2, end2), beg < beg2, beg2 <= end.
+.output Reached
+
+// The same loop over rows that keep each of their columns where they are
+// keyed, so they are streamed to the lookup and never arranged.
+.decl Chain(beg: int32, end: int32)
+Chain(beg, end) :- Block(id, beg, end), id = 1.
+Chain(beg2, end2) :- Chain(beg, end), Block(_, beg2, end2), beg < beg2, beg2 <= end.
+.output Chain
+
+.decl Limit(lo: int32, hi: int32)
+.input Limit(IO="file", filename="Limit.csv", delimiter=",")
+
+.decl Named(a: int32, name: string)
+.input Named(IO="file", filename="Named.csv", delimiter=",")
+
+// Ends at the greatest integer, which no point is beyond and every point
+// is up to, against points that keep a name beside them.
+.decl Capped(lo: int32, hi: int32, name: string)
+Capped(lo, hi, name) :- Limit(lo, hi), Named(a, name), lo < a, a <= hi.
+.output Capped

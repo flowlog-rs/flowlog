@@ -1,0 +1,16 @@
+begin
+insert span 1,0,10
+insert span 2,13,19
+insert span 3,10,21
+commit
+begin
+delete span 1,0,10
+insert span 4,20,41
+insert span 5,41,50
+commit
+begin
+delete span 2,13,19
+delete span 3,10,21
+insert span 1,7,9
+commit
+quit
