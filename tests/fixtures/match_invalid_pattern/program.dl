@@ -1,0 +1,22 @@
+// ============================================================================
+// Suite   : match_invalid_pattern
+// Feature : a computed `match` pattern that is not a valid regular
+//           expression matches nothing, and `!match` holds for it, without
+//           the string it would test being computed
+// ============================================================================
+
+.decl Pattern(p: symbol)
+.input Pattern(IO="file", filename="Pattern.tsv", delimiter="\t")
+
+.decl Divisor(n: number)
+.input Divisor(IO="file", filename="Divisor.tsv", delimiter="\t")
+
+// Every pattern is invalid and every divisor zero: computing `1 / n`
+// would panic, so the run completes only if neither rule computes it.
+.decl Matched(p: symbol)
+Matched(p) :- Pattern(p), Divisor(n), match(p, to_string(1 / n)).
+.output Matched
+
+.decl Unmatched(p: symbol)
+Unmatched(p) :- Pattern(p), Divisor(n), !match(p, to_string(1 / n)).
+.output Unmatched
