@@ -1,0 +1,20 @@
+// ════════════════════════════════════════════════════════════════════════════
+// Suite   : input_missing_file
+// Feature : file inputs that cannot be opened
+// Covers  : the run fails and names `Edge`'s file but not `Node`'s: as in
+//           the binary's preload, each of two workers stops at the first
+//           file it cannot read, so neither reaches `Node`'s. The filenames
+//           are absolute, so that the binary's fact directory and a library
+//           engine's `load_inputs` directory resolve them alike; by
+//           convention, no system has a `/nonexistent`.
+// ════════════════════════════════════════════════════════════════════════════
+
+.decl Edge(src: int32, dst: int32)
+.input Edge(IO="file", filename="/nonexistent/Edge.csv", delimiter=",")
+
+.decl Node(id: int32)
+.input Node(IO="file", filename="/nonexistent/Node.csv", delimiter=",")
+
+.decl Out(src: int32, dst: int32)
+Out(x, y) :- Edge(x, y), Node(x).
+.output Out

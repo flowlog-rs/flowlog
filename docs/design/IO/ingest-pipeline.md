@@ -131,5 +131,5 @@ cost of retaining a separate vector per staged call. The loader owns
 partitioning and conversion in both execution modes.
 
 A batch engine that `load_inputs` gave a fact directory also has each
-worker call `load_file` for every text-file input after the staged rows,
-as a binary's preload does.
+worker call `load_file` for its text-file inputs after the staged rows, up
+to the first that fails, as a binary's preload does.

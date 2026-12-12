@@ -50,7 +50,8 @@ pub(crate) fn gen_lib_engine(
             ///
             /// It returns `RuntimeError::Run` too if an input file in the
             /// directory `load_inputs` names cannot be opened, or holds a
-            /// row that cannot be decoded, with a message for each.
+            /// row that cannot be decoded. As in the compiler binary, each
+            /// worker stops at the first file it cannot read and names it.
         }
     });
     let run_body = gen_run_body(program, &edbs, &files, skeleton, uses_ord);
@@ -319,28 +320,32 @@ fn gen_typed_ingest(edbs: &[&Relation]) -> Vec<TokenStream> {
         .collect()
 }
 
-/// Reads each worker's share of every text-file input under `fact_dir`.
+/// Reads each worker's share of the text-file inputs under `fact_dir`, up
+/// to the first it cannot read.
 fn gen_file_reads(files: &[(&Relation, &str)]) -> Option<TokenStream> {
-    // Closing the inputs, all static in a batch engine, is what lets the
-    // dataflow drain, so a worker whose read failed still closes them and
-    // drains like the others, as in the compiler binary, and `run` returns
-    // the recorded errors after. Each file records its own, so one run
-    // names every file it could not read.
+    // As in the compiler binary, a worker stops at the first file it cannot
+    // read and records why. Closing the inputs, all static in a batch
+    // engine, is what lets the dataflow drain, so that worker still closes
+    // them and drains like the others, and `run` returns the error after.
     let reads = files.iter().map(|(rel, filename)| {
         let field = input_field_ident(rel.name());
         quote! {
-            if let Err(error) = inputs.#field.load_file(
+            inputs.#field.load_file(
                 &fact_dir.join(#filename),
                 ::flowlog_runtime::diff::Weight::one(),
-            ) {
-                failure.record(error.to_string());
-            }
+            )?;
         }
     });
     (!files.is_empty()).then(|| {
         quote! {
             if let Some(fact_dir) = &fact_dir {
-                #(#reads)*
+                let loaded: Result<(), ::flowlog_runtime::RuntimeError> = (|| {
+                    #(#reads)*
+                    Ok(())
+                })();
+                if let Err(error) = loaded {
+                    failure.record(error.to_string());
+                }
             }
         }
     })

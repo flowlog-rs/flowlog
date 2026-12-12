@@ -82,9 +82,11 @@ let results = engine.run()?;
 ```
 
 `run()` returns a `RuntimeError` if a file cannot be opened or holds a row
-that cannot be decoded. Every engine has `load_inputs`, as every binary
-takes a fact directory, but reads only text files: a SQLite input is still
-staged with `insert_<relation>`.
+that cannot be decoded. As in the binary, each worker stops at the first
+file it cannot read and names it: a missing file is named once, and a file
+with bad rows once for each worker whose share holds one. Every engine has
+`load_inputs`, as every binary takes a fact directory, but reads only text
+files: a SQLite input is still staged with `insert_<relation>`.
 
 ## Advanced Options
 
