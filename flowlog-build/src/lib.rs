@@ -47,6 +47,23 @@
 //! it may be wrong. The results name their warnings `warnings`,
 //! so no output relation can.
 //!
+//! # Compile warnings
+//!
+//! A program can compile and still deserve a look: a negation inside a
+//! recursion may never reach a fixpoint, and a relation no output reads is
+//! pruned. The compile prints each such warning as a `cargo:warning`, which
+//! `cargo build` shows under your crate's name on every build while the
+//! program warns:
+//!
+//! ```text
+//! warning: my-crate@0.1.0: Pruned dead components:
+//! warning: my-crate@0.1.0:   unreachable relations: Unused
+//! ```
+//!
+//! The compile forwards them through its own `tracing` subscriber, set
+//! only while a program compiles. Meanwhile it replaces any subscriber your
+//! build script set, which therefore sees none of the compile's events.
+//!
 //! # Structured errors
 //!
 //! [`Builder::compile`] returns a [`BoxError`] for callers that want to
@@ -71,6 +88,7 @@
 // drives `flowlog_codegen` itself.
 mod assembly;
 mod bindings;
+mod cargo_warnings;
 mod engine;
 mod error;
 mod imports;
@@ -202,7 +220,9 @@ impl Builder {
                 ))
             })?;
 
-        let output = pipeline::Pipeline::build(self, program_path, sm)?;
+        let output = cargo_warnings::as_cargo_warnings(|| {
+            pipeline::Pipeline::build(self, program_path, sm)
+        })?;
         let source = assembly::assemble(&output).map_err(BuildError::from)?;
         fs::write(out_dir.join(format!("{stem}.rs")), source).map_err(BuildError::from)?;
         self.emit_rerun_if_changed(program_path);
