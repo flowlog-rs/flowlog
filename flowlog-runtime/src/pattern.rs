@@ -95,6 +95,10 @@ impl Compiled {
 // holds any set of patterns up to its capacity without two of them
 // evicting each other.
 //
+// The cache shares each regex it keeps through an `Rc`: a borrow cannot
+// leave the thread-local, and a cloned `Regex` starts without the search
+// caches its matches fill, so each row would fill them anew.
+//
 // A full cache evicts whichever entry the map yields first. Rows often
 // cycle through a set of patterns, one row per pattern in turn; when the
 // set outgrows the cache, evicting the oldest entry, or clearing the
@@ -110,10 +114,10 @@ impl Compiled {
 
 /// Number of patterns each thread keeps.
 // An entry keeps about 10 KiB for a simple pattern, and up to about
-// 1.2 MiB for one with Unicode classes such as `\w`, most of it in the
+// 1.25 MiB for one with Unicode classes such as `\w`, most of it in the
 // one-pass DFA that the regex crate builds, within 1 MiB, for a pattern
 // with groups. A full cache thus keeps a few MiB per thread for simple
-// patterns, and about 300 MiB at most.
+// patterns, and about 320 MiB at most.
 const CACHE_CAPACITY: usize = 1 << 8;
 
 /// Longest pattern, in bytes, that a thread keeps.
