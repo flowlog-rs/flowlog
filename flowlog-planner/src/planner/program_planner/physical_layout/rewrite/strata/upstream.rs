@@ -5,8 +5,7 @@ use std::sync::Arc;
 
 use flowlog_parser::Atom;
 
-use super::InputRewrite;
-use super::LayoutPermutation;
+use super::Reordered;
 use crate::planner::ArithmeticArgument;
 use crate::planner::Collection;
 use crate::planner::Constraints;
@@ -16,16 +15,13 @@ use crate::planner::PlanError;
 use crate::planner::Transformation;
 use crate::planner::TransformationArgument;
 use crate::planner::TransformationFlow;
+use crate::planner::program_planner::physical_layout::column_order::ColumnOrder;
+use crate::planner::program_planner::physical_layout::column_order::shown_arity;
 
-/// A producer's replacement and its original slots in their new order.
-#[derive(Debug)]
-pub(super) struct RewrittenOutput {
-    pub(super) collection: Arc<Collection>,
-    pub(super) permutation: LayoutPermutation,
-}
-
-/// Applies the chosen producer's layout while preserving the reader's local
-/// column names. The unit input uses its own layout.
+/// Returns what `reader` reads once its producer `source` is rewritten:
+/// `reader` in the producer's column order and under the producer's
+/// fingerprint, with the reader's own column names. The unit input has no
+/// producer and is returned as it is.
 ///
 /// # Errors
 ///
@@ -33,12 +29,12 @@ pub(super) struct RewrittenOutput {
 /// producer changes arity or computes another query.
 pub(super) fn resolve_upstream_output(
     reader: &Collection,
-    source: Option<&RewrittenOutput>,
-) -> Result<InputRewrite, PlanError> {
+    source: Option<&Reordered>,
+) -> Result<Reordered, PlanError> {
     if reader.fingerprint() == Atom::unit_fingerprint() {
-        return InputRewrite::try_new(
+        return Reordered::try_new(
             Arc::new(reader.clone()),
-            LayoutPermutation::identity(reader.arity()),
+            ColumnOrder::identity(reader.arity()),
         );
     }
     let source = source.ok_or_else(|| {
@@ -46,19 +42,19 @@ pub(super) fn resolve_upstream_output(
             "layout rewrite cannot resolve upstream collection {reader}"
         ))
     })?;
-    if reader.arity() != source.permutation.arity() {
+    if reader.arity() != source.order.arity() {
         return Err(PlanError::internal(format!(
-            "reader {reader} has shape {:?}, but its producer's permutation has shape {:?}",
-            reader.arity(),
-            source.permutation.arity(),
+            "reader {reader} has arity {}, but its producer's column order has arity {}",
+            shown_arity(reader.arity()),
+            shown_arity(source.order.arity()),
         )));
     }
     let local = source
-        .permutation
+        .order
         .apply(reader)?
         .renamed(source.collection.fingerprint());
-    // `local` is derived from the reader's own copy, so the checks of a
-    // transformation rewrite cannot see a producer that emits something
+    // `local` is derived from the reader's own copy, so the checks of
+    // `transformation::rewrite` cannot see a producer that emits something
     // else. A canonical form does not carry the reader's column names.
     if local.canonical() != source.collection.canonical() {
         return Err(PlanError::internal(format!(
@@ -68,30 +64,32 @@ pub(super) fn resolve_upstream_output(
             source.collection.canonical(),
         )));
     }
-    InputRewrite::try_new(Arc::new(local), source.permutation.clone())
+    Reordered::try_new(Arc::new(local), source.order.clone())
 }
 
-/// Resolves a reader's selected layout, materializing a map only when its
-/// physical columns differ from the producer. Keys stay keys and values stay
-/// values; the returned correspondence refers to the original reader slots.
-/// A keyed input remains keyed even when its key block is empty.
+/// Returns the input `reader` reads in the layout `desired`, and the
+/// adapter that produces it: `None` when `upstream` already holds its
+/// columns that way, otherwise a map over `upstream` for the caller to add
+/// to the plan. Keys stay keys and values stay values. `keyed` says the
+/// reader takes an arrangement; its adapter stays keyed even with no key
+/// columns.
 ///
 /// # Errors
 ///
 /// Returns an internal error if `desired` does not fit the reader's shape
-/// or names a slot the producer's permutation does not hold.
+/// or names a slot the producer's column order does not hold.
 pub(super) fn adapt_input(
     reader: &Collection,
-    upstream: InputRewrite,
-    desired: &LayoutPermutation,
+    upstream: Reordered,
+    desired: &ColumnOrder,
     keyed: bool,
-) -> Result<(InputRewrite, Option<Transformation>), PlanError> {
+) -> Result<(Reordered, Option<Transformation>), PlanError> {
     let target = desired.apply(reader)?;
     if upstream.collection().kv_layout() == target.kv_layout()
         && upstream.collection().canonical() == target.canonical()
     {
         return Ok((
-            InputRewrite::try_new(Arc::clone(upstream.collection()), desired.clone())?,
+            Reordered::try_new(Arc::clone(upstream.collection()), desired.clone())?,
             None,
         ));
     }
@@ -102,7 +100,7 @@ pub(super) fn adapt_input(
                 Ok(ArithmeticArgument {
                     init: FactorArgument::Var(TransformationArgument::KV((
                         is_key,
-                        upstream.permutation().remap_slot(is_key, index)?,
+                        upstream.order().remap_slot(is_key, index)?,
                     ))),
                     rest: Vec::new(),
                 })
@@ -126,7 +124,7 @@ pub(super) fn adapt_input(
         },
     )?
     .fingerprinted(&HashMap::new());
-    let input = InputRewrite::try_new(Arc::clone(adapter.output()), desired.clone())?;
+    let input = Reordered::try_new(Arc::clone(adapter.output()), desired.clone())?;
     Ok((input, Some(adapter)))
 }
 
@@ -135,6 +133,7 @@ mod tests {
     use flowlog_parser::test_harness::program;
 
     use super::*;
+    use crate::test_harness::shown;
 
     /// The rows of relation `name`, declared `(a, b, c)`.
     fn rows(name: &str) -> Collection {
@@ -150,32 +149,55 @@ mod tests {
     #[test]
     fn a_reader_takes_its_producers_order_and_fingerprint() {
         let reader = rows("R");
-        let permutation = LayoutPermutation::try_new(vec![], vec![2, 0, 1]).unwrap();
-        let produced = permutation.apply(&reader).unwrap().renamed(7);
-        let source = RewrittenOutput {
-            collection: Arc::new(produced.clone()),
-            permutation: permutation.clone(),
-        };
+        let order = ColumnOrder::try_new(vec![], vec![2, 0, 1]).unwrap();
+        let produced = order.apply(&reader).unwrap().renamed(7);
+        let source = Reordered::try_new(Arc::new(produced.clone()), order.clone()).unwrap();
 
         let input = resolve_upstream_output(&reader, Some(&source)).unwrap();
 
         assert_eq!(input.collection().as_ref(), &produced);
-        assert_eq!(input.permutation(), &permutation);
+        assert_eq!(input.order(), &order);
     }
 
     #[test]
     fn a_reader_rejects_a_producer_computing_another_query() {
         let reader = rows("R");
-        let permutation = LayoutPermutation::identity((0, 3));
-        let source = RewrittenOutput {
-            collection: Arc::new(rows("S")),
-            permutation,
-        };
+        let order = ColumnOrder::identity((0, 3));
+        let source = Reordered::try_new(Arc::new(rows("S")), order).unwrap();
 
         let error = resolve_upstream_output(&reader, Some(&source)).unwrap_err();
 
         assert!(matches!(error, PlanError::Internal(_)));
         assert!(error.to_string().contains("from its producer"));
+    }
+
+    #[test]
+    fn the_unit_input_resolves_without_a_producer() {
+        let unit = rows("R").renamed(Atom::unit_fingerprint());
+
+        let input = resolve_upstream_output(&unit, None).unwrap();
+
+        assert_eq!(input.collection().as_ref(), &unit);
+        assert_eq!(input.order(), &ColumnOrder::identity((0, 3)));
+    }
+
+    #[test]
+    fn a_reader_rejects_a_producer_of_another_arity() {
+        let narrower = program(".decl S(a:int32,b:int32)\n.input S\n.output S\n");
+        let produced = Collection::from_relation(
+            &narrower.relations()[0],
+            narrower.relations()[0].input_mutability(),
+        );
+        let source = Reordered::try_new(Arc::new(produced), ColumnOrder::identity((0, 2))).unwrap();
+
+        let error = resolve_upstream_output(&rows("R"), Some(&source)).unwrap_err();
+
+        assert!(matches!(error, PlanError::Internal(_)));
+        assert!(
+            error
+                .to_string()
+                .contains("has arity (0, 3), but its producer's column order has arity (0, 2)")
+        );
     }
 
     #[test]
@@ -189,9 +211,9 @@ mod tests {
     #[test]
     fn matching_nondefault_input_layouts_reuse_the_producer() {
         let reader = rows("R");
-        let desired = LayoutPermutation::try_new(vec![], vec![2, 0, 1]).unwrap();
+        let desired = ColumnOrder::try_new(vec![], vec![2, 0, 1]).unwrap();
         let source = Arc::new(desired.apply(&reader).unwrap());
-        let upstream = InputRewrite::try_new(Arc::clone(&source), desired.clone()).unwrap();
+        let upstream = Reordered::try_new(Arc::clone(&source), desired.clone()).unwrap();
         let (input, adapter) = adapt_input(&reader, upstream, &desired, /* keyed */ false).unwrap();
         assert!(adapter.is_none());
         assert!(Arc::ptr_eq(input.collection(), &source));
@@ -200,22 +222,14 @@ mod tests {
     #[test]
     fn input_adapters_compose_requested_and_producer_slot_orders() {
         let reader = rows("R");
-        let producer = LayoutPermutation::try_new(vec![], vec![1, 2, 0]).unwrap();
+        let producer = ColumnOrder::try_new(vec![], vec![1, 2, 0]).unwrap();
         let source = Arc::new(producer.apply(&reader).unwrap());
-        let upstream = InputRewrite::try_new(source, producer).unwrap();
-        let desired = LayoutPermutation::try_new(vec![], vec![2, 0, 1]).unwrap();
+        let upstream = Reordered::try_new(source, producer).unwrap();
+        let desired = ColumnOrder::try_new(vec![], vec![2, 0, 1]).unwrap();
         let (input, adapter) = adapt_input(&reader, upstream, &desired, /* keyed */ false).unwrap();
         let adapter = adapter.unwrap();
-        assert_eq!(
-            adapter
-                .flow()
-                .value()
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>(),
-            ["V1", "V2", "V0"]
-        );
-        assert_eq!(input.permutation(), &desired);
+        assert_eq!(shown(adapter.flow().value()), ["V1", "V2", "V0"]);
+        assert_eq!(input.order(), &desired);
         assert_eq!(
             input.collection().fingerprint(),
             adapter.output().fingerprint()
@@ -233,24 +247,13 @@ mod tests {
             &program.relations()[0],
             program.relations()[0].input_mutability(),
         );
-        let upstream = InputRewrite::try_new(
-            Arc::new(reader.clone()),
-            LayoutPermutation::identity((0, 2)),
-        )
-        .unwrap();
-        let desired = LayoutPermutation::try_new(vec![], vec![1, 0]).unwrap();
+        let upstream =
+            Reordered::try_new(Arc::new(reader.clone()), ColumnOrder::identity((0, 2))).unwrap();
+        let desired = ColumnOrder::try_new(vec![], vec![1, 0]).unwrap();
         let (_, adapter) = adapt_input(&reader, upstream, &desired, /* keyed */ true).unwrap();
         let adapter = adapter.unwrap();
         assert_eq!(adapter.operation(), Operation::KvToKv);
         assert!(adapter.flow().key().is_empty());
-        assert_eq!(
-            adapter
-                .flow()
-                .value()
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>(),
-            ["V1", "V0"],
-        );
+        assert_eq!(shown(adapter.flow().value()), ["V1", "V0"],);
     }
 }
