@@ -387,6 +387,7 @@ dependencies = [
  "quote",
  "rstest",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]
