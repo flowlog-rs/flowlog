@@ -192,7 +192,7 @@ fn gen_load_inputs(files: &[(&Relation, &str)]) -> TokenStream {
         return quote! {
             /// Reads nothing: the program has no text-file input. Its
             /// inputs are staged with `insert_*`.
-            pub fn load_inputs(&mut self, _fact_dir: impl Into<std::path::PathBuf>) {}
+            pub fn load_inputs(&mut self, _fact_dir: impl AsRef<std::path::Path>) {}
         };
     }
     quote! {
@@ -202,8 +202,8 @@ fn gen_load_inputs(files: &[(&Relation, &str)]) -> TokenStream {
         /// gets the rows of the file the directive names, beside any staged
         /// with `insert_*`. A relation read from SQLite is still staged
         /// with `insert_*`. A later call replaces `fact_dir`.
-        pub fn load_inputs(&mut self, fact_dir: impl Into<std::path::PathBuf>) {
-            self.fact_dir = Some(fact_dir.into());
+        pub fn load_inputs(&mut self, fact_dir: impl AsRef<std::path::Path>) {
+            self.fact_dir = Some(fact_dir.as_ref().to_path_buf());
         }
     }
 }
