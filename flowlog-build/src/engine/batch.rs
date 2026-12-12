@@ -70,10 +70,17 @@ pub(crate) fn gen_lib_engine(
             ///
             /// # Errors
             ///
-            /// Returns `RuntimeError::Run` if a loop fails at its recursion
-            /// limit, still changing in its last iteration under
-            /// `RecursionLimit::error_at`: it needs more iterations to
-            /// reach its fixpoint, or never reaches one.
+            /// Returns `RuntimeError::CannotStart` if the operating system
+            /// refuses a worker thread, and `RuntimeError::Run` if a loop
+            /// fails at its recursion limit, still changing in its last
+            /// iteration under `RecursionLimit::error_at`: it needs more
+            /// iterations to reach its fixpoint, or never reaches one.
+            ///
+            /// # Panics
+            ///
+            /// Panics if a worker thread panics. With more than one worker,
+            /// `run` may never return instead: timely tells the other
+            /// workers nothing of the panic, so they wait on it forever.
             pub fn run(self) -> Result<BatchResults, ::flowlog_runtime::RuntimeError> {
                 #run_body
             }
@@ -194,7 +201,9 @@ fn gen_run_body(
 
         #emitters
 
-        ::flowlog_runtime::timely::execute(::flowlog_runtime::timely::Config::process(workers), {
+        // Only spawning a thread can fail; the workers already started stay
+        // parked, waiting for peers that never come.
+        let guards = ::flowlog_runtime::timely::execute(::flowlog_runtime::timely::Config::process(workers), {
             #capture_loops
             #emitter_captures
 
@@ -213,7 +222,9 @@ fn gen_run_body(
                 #step_and_publish
             }
         })
-        .expect("timely::execute failed");
+        .map_err(|message| ::flowlog_runtime::RuntimeError::CannotStart { workers, message })?;
+        // Joins the workers in order, panicking at the first that panicked.
+        drop(guards);
 
         failure.check()?;
 
