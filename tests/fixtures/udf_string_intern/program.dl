@@ -4,7 +4,7 @@
 //           when --str-intern is enabled. Each rule covers a distinct edge case.
 // ════════════════════════════════════════════════════════════════════════════
 
-.extern fn upper(s: string) -> string
+.extern fn upper_str(s: string) -> string
 .extern fn reverse(s: string) -> string
 .extern fn join_str(a: string, sep: string, b: string) -> string
 .extern fn byte_len(s: string) -> int32
@@ -17,12 +17,12 @@
 
 // string→string (single string param, string return)
 .decl UpperName(id: int32, uname: string)
-UpperName(id, upper(name)) :- Person(id, name, _, _).
+UpperName(id, upper_str(name)) :- Person(id, name, _, _).
 .output UpperName
 
 // nested string→string→string (Spur→String→String→Spur chain)
 .decl ReverseUpper(id: int32, ru: string)
-ReverseUpper(id, reverse(upper(name))) :- Person(id, name, _, _).
+ReverseUpper(id, reverse(upper_str(name))) :- Person(id, name, _, _).
 .output ReverseUpper
 
 // multi-string-param (3 string args, 2 from variables)
@@ -47,7 +47,7 @@ ShortName(id, take_n(name, 3)) :- Person(id, name, _, _).
 
 // deep nesting 3 levels: string→string→string→string
 .decl DeepNested(id: int32, dn: string)
-DeepNested(id, reverse(upper(take_n(name, 3)))) :- Person(id, name, _, _).
+DeepNested(id, reverse(upper_str(take_n(name, 3)))) :- Person(id, name, _, _).
 .output DeepNested
 
 // UDF predicate with string constant arg (intern constant, pass to UDF)
@@ -57,7 +57,7 @@ StartsWithE(id, name) :- Person(id, name, _, _), starts_with(name, "e") = 1.
 
 // cat concatenation with string-returning UDF (display context, skip intern)
 .decl Greeting(id: int32, msg: string)
-Greeting(id, cat("Hello, ", cat(upper(name), "!"))) :- Person(id, name, _, _).
+Greeting(id, cat("Hello, ", cat(upper_str(name), "!"))) :- Person(id, name, _, _).
 .output Greeting
 
 // 3 string params with string constants (tests resolve on both var and const args)
@@ -67,5 +67,5 @@ DeptFixed(id, replace_str(dept, "engineering", "eng")) :- Person(id, _, dept, _)
 
 // nested UDFs as args to multi-param UDF (complex Spur↔String nesting)
 .decl Fancy(id: int32, f: string)
-Fancy(id, join_str(upper(name), "-", reverse(dept))) :- Person(id, name, dept, _).
+Fancy(id, join_str(upper_str(name), "-", reverse(dept))) :- Person(id, name, dept, _).
 .output Fancy

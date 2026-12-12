@@ -325,9 +325,11 @@ dl_to_rust_type_deep() {
     fi
 }
 
-# Rust expression that parses `cell` (an expr for a trimmed `&str`, like
-# `cols[0].trim()`) as an input column declared `dltype`. A value of an
-# algebraic data type is read as output writes it, `$` and its variant's name.
+# Rust expression that parses `cell` (an expr for an untrimmed `&str`, like
+# `cols[0]`) as an input column declared `dltype`, by the binary's white
+# space rules: a string is the cell as written, and any other value ignores
+# surrounding white space. A value of an algebraic data type is read as
+# output writes it, `$` and its variant's name.
 parse_col_expr() {
     local dl_file="$1"
     local cell="$2"
@@ -337,10 +339,10 @@ parse_col_expr() {
     if [[ "$rust_ty" == "String" ]]; then
         printf '%s.to_string()' "$cell"
     elif [[ "$rust_ty" == prog::adt::* ]]; then
-        printf '<%s as ::flowlog_runtime::adt::Adt>::from_variant(%s.strip_prefix(%s).expect("bad col")).expect("bad col")' \
+        printf '<%s as ::flowlog_runtime::adt::Adt>::from_variant(%s.trim().strip_prefix(%s).expect("bad col")).expect("bad col")' \
             "$rust_ty" "$cell" "'\$'"
     else
-        printf '%s.parse::<%s>().expect("bad col")' "$cell" "$rust_ty"
+        printf '%s.trim().parse::<%s>().expect("bad col")' "$cell" "$rust_ty"
     fi
 }
 
@@ -477,7 +479,7 @@ gen_csv_loader() {
     for pair in $typed_fields; do
         local dltype="${pair#*:}"
         local expr
-        expr=$(parse_col_expr "$dl_file" "cols.next().unwrap().trim()" "$dltype")
+        expr=$(parse_col_expr "$dl_file" "cols.next().unwrap()" "$dltype")
         if (( first )); then
             tuple_exprs="${expr}"
             first=0
@@ -768,7 +770,7 @@ _inc_put_arm_nonnullary() {
     for pair in $typed_fields; do
         local dltype="${pair#*:}"
         local parse_expr
-        parse_expr=$(parse_col_expr "$dl_file" "cols[${i}].trim()" "$dltype")
+        parse_expr=$(parse_col_expr "$dl_file" "cols[${i}]" "$dltype")
         (( arity > 0 )) && parse_lines+=$'\n'
         parse_lines+="                        ${parse_expr},"
         arity=$((arity + 1))
@@ -839,7 +841,7 @@ _inc_file_arm_nonnullary() {
     for pair in $typed_fields; do
         local dltype="${pair#*:}"
         local parse_expr
-        parse_expr=$(parse_col_expr "$dl_file" "cols[${i}].trim()" "$dltype")
+        parse_expr=$(parse_col_expr "$dl_file" "cols[${i}]" "$dltype")
         (( arity > 0 )) && parse_lines+=$'\n'
         parse_lines+="                                ${parse_expr},"
         arity=$((arity + 1))
@@ -1090,7 +1092,7 @@ EOF
         for pair in $typed_fields; do
             local dltype="${pair#*:}"
             local parse_expr
-            parse_expr=$(parse_col_expr "$dl_file" "cols[${i}].trim()" "$dltype")
+            parse_expr=$(parse_col_expr "$dl_file" "cols[${i}]" "$dltype")
             (( i > 0 )) && parse_lines+=$'\n'
             parse_lines+="                    ${parse_expr},"
             i=$((i + 1))

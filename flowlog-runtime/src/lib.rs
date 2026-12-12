@@ -30,6 +30,7 @@
 //! | [`profile`] | Operator metrics, heap accounting, and profiling tables |
 //! | [`operators`] | Named dataflow operators used by generated rules |
 //! | [`arith`] | Arithmetic operators whose semantics FlowLog defines itself |
+//! | [`text`] | String functions whose semantics FlowLog defines itself |
 //! | [`time`] | Engine and loop timestamps |
 //! | [`txn`] | Transactions, and their broadcast to incremental workers |
 //! | `shell` | Interactive shell of incremental executables (`shell` feature) |
@@ -54,6 +55,7 @@ mod recursion;
 pub mod row;
 #[cfg(feature = "shell")]
 pub mod shell;
+pub mod text;
 pub mod time;
 pub mod txn;
 

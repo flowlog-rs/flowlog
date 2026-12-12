@@ -12,10 +12,11 @@ takes a symbol or a tuple of any shape, and needs `--str-intern`.
 - An ordinal is deterministic only for a symbol loaded from input. With
   `ord` in the program, input is interned serially on worker 0, so every
   loaded symbol has the same ordinal at any worker count. A symbol a rule
-  builds (`cat`, `substr`, `to_string`) and every tuple are numbered when a
-  worker first asks for them, so with several workers their ordinals can
-  change from run to run. Tuples cannot be loaded (a tuple-valued `.input`
-  column is refused), so no tuple ordinal is fixed by input.
+  builds with a string function (`cat`, `substr`, `trim`, and so on) and
+  every tuple are numbered when a worker first asks for them, so with
+  several workers their ordinals can change from run to run. Tuples cannot
+  be loaded (a tuple-valued `.input` column is refused), so no tuple
+  ordinal is fixed by input.
 
 ### A literal needs a width
 
