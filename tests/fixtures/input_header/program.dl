@@ -1,0 +1,15 @@
+// ============================================================================
+// Suite   : input_header
+// Feature : `header="true"` on a file input
+// Covers  : the file's first line names its columns and is skipped, by the
+//           binary's preload and by a library engine's `load_inputs` alike,
+//           with each of two workers reading its share of the file.
+// ============================================================================
+
+.decl Edge(src: int32, dst: int32)
+.input Edge(IO="file", filename="Edge.csv", delimiter=",", header="true")
+
+.decl Reach(src: int32, dst: int32)
+Reach(x, y) :- Edge(x, y).
+Reach(x, z) :- Reach(x, y), Edge(y, z).
+.output Reach

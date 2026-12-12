@@ -67,6 +67,27 @@ The generated module exposes one `insert_<relation>` method per input
 relation declared in the `.dl` program, plus a `run()` that returns all
 output relations, or a `RuntimeError` if the run fails.
 
+## Input Files
+
+A batch engine reads the text files its program's `.input` directives name
+from the directory `load_inputs` gives, as the `flowlog-compiler` binary
+reads its fact directory, with each directive's `delimiter` and `header`.
+Rows staged with `insert_<relation>` are loaded beside them:
+
+```rust,ignore
+let mut engine = BatchEngine::new(4);
+engine.load_inputs("facts"); // `.input Edge` reads facts/Edge.facts
+engine.insert_edge(vec![(3, 4)]);
+let results = engine.run()?;
+```
+
+`run()` returns a `RuntimeError` if a file cannot be opened or holds a row
+that cannot be decoded. As in the binary, each worker stops at the first
+file it cannot read and names it: a missing file is named once, and a file
+with bad rows once for each worker whose share holds one. Every engine has
+`load_inputs`, as every binary takes a fact directory, but reads only text
+files: a SQLite input is still staged with `insert_<relation>`.
+
 ## Advanced Options
 
 Use `Builder` when you need multiple programs, include directories, UDFs,

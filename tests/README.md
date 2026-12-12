@@ -49,7 +49,8 @@ SQLite I/O fixtures (`sqlite_*`) follow the same layout, with and without
 file contains the expected JSON rows of that output table, compared without
 row ordering. Empty files assert that the table exists and has no rows.
 The compiler runner sources `fixtures/sqlite_helper.sh` for these steps.
-The library runner skips them because library engines use host I/O.
+The library runner skips them: a library engine reads text files, not
+SQLite databases.
 
 ## How to run
 
