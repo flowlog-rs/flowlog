@@ -122,6 +122,11 @@ pub enum RuntimeError {
     #[error("worker index {index} requires nonzero peers and index < peers, got {peers} peers")]
     InvalidWorker { peers: usize, index: usize },
 
+    /// A run whose `workers` threads did not all start, for the reason
+    /// timely gives in `message`.
+    #[error("cannot start {workers} worker threads: {message}")]
+    CannotStart { workers: usize, message: String },
+
     #[error("worker {worker} is outside the memory profiling range 0..{limit}")]
     MemoryWorkerLimit { worker: usize, limit: usize },
 
