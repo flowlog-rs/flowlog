@@ -1,0 +1,41 @@
+// ============================================================================
+// Suite   : string_builtins
+// Feature : the string built-ins lower, upper, trim, and index_of, with
+//           strings kept as Rust `String`s (no --str-intern).
+// Covers  : case mapping past ASCII, white space at both ends, positions
+//           counted in characters, a part that never occurs, and a position
+//           fed to substr.
+// ============================================================================
+
+.decl Word(id: int32, text: string)
+.input Word(IO="file", filename="Word.csv", delimiter=",")
+
+// 1) lower and upper follow Unicode's case mapping, not just ASCII's: an
+//    accented capital lowers, and a sharp s uppers to two letters, so upper
+//    can lengthen a string.
+.decl Cased(id: int32, low: string, up: string, up_len: int32)
+Cased(id, lower(text), upper(text), strlen(upper(text))) :- Word(id, text).
+.output Cased
+
+// 2) index_of counts characters, as strlen and substr do, so a part after a
+//    two-byte letter sits one position before its byte offset. A part that
+//    never occurs gives -1.
+.decl Found(id: int32, au_at: int32, equals_at: int32)
+Found(id, index_of(text, "au"), index_of(text, "=")) :- Word(id, text).
+.output Found
+
+// 3) A position feeds substr: the text after the first "=", in the words
+//    that have one. A byte offset would start the slice one letter late.
+.decl Value(id: int32, value: string)
+Value(id, substr(text, index_of(text, "=") + 1, strlen(text))) :- Word(id, text), index_of(text, "=") >= 0.
+.output Value
+
+// 4) trim removes white space at both ends, tabs and no-break spaces
+//    included, and keeps the white space inside. The text comes first so
+//    that no line of Padded.csv ends in white space.
+.decl Padded(text: string, id: int32)
+.input Padded(IO="file", filename="Padded.csv", delimiter=",")
+
+.decl Trimmed(id: int32, trimmed: string, removed: int32)
+Trimmed(id, trim(text), strlen(text) - strlen(trim(text))) :- Padded(text, id).
+.output Trimmed

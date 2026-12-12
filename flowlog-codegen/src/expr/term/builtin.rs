@@ -1,4 +1,5 @@
-//! Built-in functions: the engine's Souffle-style intrinsics, lowered inline.
+//! Built-in functions: Souffle's intrinsics and FlowLog's string functions,
+//! each lowered to its own Rust template.
 
 use flowlog_parser::BuiltinOperator;
 use flowlog_planner::planner::ArithmeticArgument;
@@ -14,9 +15,10 @@ use crate::expr::term::as_str;
 
 impl Codegen {
     /// Returns a built-in call's expression, each operator lowered to its own
-    /// inline Rust template rather than a call into `udf::`. A string result
-    /// is interned when `string_intern` is set. A built-in that
-    /// [`lowers_to_cast`] is returned without parentheses.
+    /// Rust template, inline or a call into `::flowlog_runtime`, rather than
+    /// a call into `udf::`. A string result is interned when `string_intern`
+    /// is set. A built-in that [`lowers_to_cast`] is returned without
+    /// parentheses.
     pub(super) fn builtin_to_token<F>(
         &mut self,
         op: BuiltinOperator,
@@ -94,11 +96,34 @@ impl Codegen {
                     string_intern,
                 ))
             }
+            BuiltinOperator::Lower => {
+                let [s] = self.value_operands(op, args, string_intern, resolve_var)?;
+                let s = as_str(&s, string_intern);
+                Ok(emit_string(quote! { #s.to_lowercase() }, string_intern))
+            }
+            BuiltinOperator::Upper => {
+                let [s] = self.value_operands(op, args, string_intern, resolve_var)?;
+                let s = as_str(&s, string_intern);
+                Ok(emit_string(quote! { #s.to_uppercase() }, string_intern))
+            }
+            BuiltinOperator::Trim => Ok(emit_str(
+                self.trimmed(args, string_intern, resolve_var)?,
+                string_intern,
+            )),
+            BuiltinOperator::IndexOf => {
+                let [s, part] = self.value_operands(op, args, string_intern, resolve_var)?;
+                let s = as_str(&s, string_intern);
+                let part = as_str(&part, string_intern);
+                Ok(quote! { ::flowlog_runtime::text::index_of(#s, #part) })
+            }
         }
     }
 
     /// Appends the display text of a `cat` argument to `parts`: a nested
     /// `cat`'s arguments one by one, any other factor as one part.
+    /// `format!` takes any `Display`, so `to_string`'s number and `trim`'s
+    /// slice go in as they are, not copied into a string (or interned) only
+    /// to be read once.
     fn cat_parts<F>(
         &mut self,
         arg: &ArithmeticArgument,
@@ -124,11 +149,37 @@ impl Codegen {
                     self.cat_parts(inner, string_intern, resolve_var, parts)?;
                 }
             }
+            FactorArgument::Builtin {
+                op: BuiltinOperator::ToString,
+                args,
+            } => {
+                let [n] = operands(BuiltinOperator::ToString, args)?;
+                parts.push(self.arithmetic_to_token(n, string_intern, resolve_var)?);
+            }
+            FactorArgument::Builtin {
+                op: BuiltinOperator::Trim,
+                args,
+            } => parts.push(self.trimmed(args, string_intern, resolve_var)?),
             factor => {
                 parts.push(self.factor_to_display_token(factor, string_intern, resolve_var)?)
             }
         }
         Ok(())
+    }
+
+    /// Returns `trim`'s result as the `&str` it borrows from its operand.
+    fn trimmed<F>(
+        &mut self,
+        args: &[ArithmeticArgument],
+        string_intern: bool,
+        resolve_var: &F,
+    ) -> Result<TokenStream, CodegenError>
+    where
+        F: Fn(&TransformationArgument) -> Result<TokenStream, CodegenError>,
+    {
+        let [s] = self.value_operands(BuiltinOperator::Trim, args, string_intern, resolve_var)?;
+        let s = as_str(&s, string_intern);
+        Ok(quote! { #s.trim() })
     }
 
     /// Returns `arg` as a `usize` index: an integer literal keeps its value
@@ -185,7 +236,11 @@ pub(super) fn lowers_to_cast(op: BuiltinOperator) -> bool {
         | BuiltinOperator::Substr
         | BuiltinOperator::ToString
         | BuiltinOperator::ToNumber
-        | BuiltinOperator::Cat => false,
+        | BuiltinOperator::Cat
+        | BuiltinOperator::Lower
+        | BuiltinOperator::Upper
+        | BuiltinOperator::Trim
+        | BuiltinOperator::IndexOf => false,
     }
 }
 
@@ -215,6 +270,16 @@ fn emit_string(owned: TokenStream, string_intern: bool) -> TokenStream {
         quote! { ::flowlog_runtime::intern::intern(&#owned) }
     } else {
         owned
+    }
+}
+
+/// Returns a borrowed `&str` expression as a string value: interned when
+/// `string_intern` is set, otherwise copied into a `String`.
+fn emit_str(borrowed: TokenStream, string_intern: bool) -> TokenStream {
+    if string_intern {
+        quote! { ::flowlog_runtime::intern::intern(#borrowed) }
+    } else {
+        quote! { #borrowed.to_string() }
     }
 }
 
@@ -280,12 +345,51 @@ mod tests {
         false,
         quote! { v.0.clone().as_str().parse::<i32>().unwrap_or(0) }
     )]
+    #[case::lower(
+        BuiltinOperator::Lower,
+        false,
+        quote! { v.0.clone().as_str().to_lowercase() }
+    )]
+    #[case::interned_upper(
+        BuiltinOperator::Upper,
+        true,
+        quote! {
+            ::flowlog_runtime::intern::intern(
+                &::flowlog_runtime::intern::resolve(v.0.clone()).to_uppercase()
+            )
+        }
+    )]
+    #[case::trim(BuiltinOperator::Trim, false, quote! { v.0.clone().as_str().trim().to_string() })]
+    #[case::interned_trim(
+        BuiltinOperator::Trim,
+        true,
+        quote! {
+            ::flowlog_runtime::intern::intern(::flowlog_runtime::intern::resolve(v.0.clone()).trim())
+        }
+    )]
     fn a_unary_built_in_lowers_to_its_template(
         #[case] op: BuiltinOperator,
         #[case] string_intern: bool,
         #[case] expected: TokenStream,
     ) {
         assert_eq!(lower(op, &[value(0)], string_intern), expected.to_string());
+    }
+
+    /// `index_of` reads its text twice, to find the part and to count the
+    /// characters before it, so it calls the runtime on both strings
+    /// rather than lowering inline.
+    #[test]
+    fn index_of_calls_the_runtime_on_both_strings() {
+        assert_eq!(
+            lower(BuiltinOperator::IndexOf, &[value(0), value(1)], true),
+            quote! {
+                ::flowlog_runtime::text::index_of(
+                    ::flowlog_runtime::intern::resolve(v.0.clone()),
+                    ::flowlog_runtime::intern::resolve(v.1.clone())
+                )
+            }
+            .to_string()
+        );
     }
 
     #[test]
@@ -405,6 +509,46 @@ mod tests {
                 ))
             }
             .to_string()
+        );
+    }
+
+    /// Inside `cat`, `to_string`'s number and `trim`'s slice are formatted
+    /// as they are: no `String` copy, and no symbol interned only to be
+    /// resolved.
+    // Cases: string_intern, expression.
+    #[rstest]
+    #[case::plain(
+        false,
+        quote! { format!("{}{}", v.0.clone(), v.1.clone().as_str().trim()) }
+    )]
+    #[case::interned(
+        true,
+        quote! {
+            ::flowlog_runtime::intern::intern(&format!(
+                "{}{}",
+                v.0.clone(),
+                ::flowlog_runtime::intern::resolve(v.1.clone()).trim()
+            ))
+        }
+    )]
+    fn a_cat_formats_to_string_and_trim_without_a_copy(
+        #[case] string_intern: bool,
+        #[case] expected: TokenStream,
+    ) {
+        let call = |op, arg| ArithmeticArgument {
+            init: FactorArgument::Builtin {
+                op,
+                args: vec![arg],
+            },
+            rest: Vec::new(),
+        };
+        let args = [
+            call(BuiltinOperator::ToString, value(0)),
+            call(BuiltinOperator::Trim, value(1)),
+        ];
+        assert_eq!(
+            lower(BuiltinOperator::Cat, &args, string_intern),
+            expected.to_string()
         );
     }
 }
