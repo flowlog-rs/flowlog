@@ -1,5 +1,5 @@
-/// String length (string → int)
-pub fn strlen(s: String) -> i32 {
+/// Byte length (string -> int)
+pub fn byte_len(s: String) -> i32 {
     s.len() as i32
 }
 
