@@ -13,6 +13,9 @@
 //! - no two SQLite outputs of one database are named `X` and `_X`, and
 //!   none is named `_SymbolTable`.
 //!
+//! It also warns on a `count` in whose braces only `_` varies: one is
+//! always 0 or 1, as a `_` never tells two matches apart.
+//!
 //! Covers every rule, loop-block rules included. The variable checks rely
 //! on `assemble`'s substitution pass having already eliminated `x = expr`
 //! assignments but those a negated atom reads: after it, positive body
@@ -21,8 +24,13 @@
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 
+use tracing::warn;
+
 use crate::OutputSink;
 use crate::Relation;
+use crate::ast::AggregateExpr;
+use crate::ast::AggregationOperator;
+use crate::ast::AtomArg;
 use crate::ast::FlowLogRule;
 use crate::ast::Predicate;
 use crate::ast::Variable;
@@ -30,8 +38,8 @@ use crate::error::ParseError;
 use crate::error::UnsafePredicateKind;
 use crate::program::Program;
 
-/// Rejects semantically broken rules and declarations; see the module docs
-/// for the checks.
+/// Rejects semantically broken rules and declarations, and warns on a
+/// `count` that is always 0 or 1; see the module docs for the checks.
 pub(crate) fn validate(program: &Program) -> Result<(), ParseError> {
     for rule in program.rules() {
         // Aggregates first: a head variable bound only inside one is better
@@ -59,7 +67,8 @@ pub(crate) fn validate(program: &Program) -> Result<(), ParseError> {
 /// aggregate shares with the rest of the rule is fixed outside it, so a
 /// body around it must bind it: the rule's or an enclosing aggregate's.
 /// One local to the aggregate must be bound by its own body. The target
-/// must read a local variable, else it has one value per group.
+/// must read a local variable, else it has one value per group. Warns on
+/// a `count` that is always 0 or 1 ([`counts_at_most_one_match`]).
 ///
 /// `outside_body` holds the variables the rule mentions outside `body`, and
 /// `enclosing` those the bodies around the aggregates bind, `body` included.
@@ -79,16 +88,7 @@ fn check_aggregate_vars_bound(
                 rule_span: rule.span(),
             });
         }
-        let mut outside = outside_body.clone();
-        for (j, other) in body.iter().enumerate() {
-            if j == i {
-                continue;
-            }
-            predicate_vars(other, &mut outside);
-            if let Predicate::Aggregate(other) = other {
-                outside.extend(other.var());
-            }
-        }
+        let mut outside = vars_outside(body, i, outside_body);
         // This aggregate's own variables: a nested aggregate's are checked
         // with it.
         let mut inside = HashSet::new();
@@ -134,6 +134,14 @@ fn check_aggregate_vars_bound(
             }
         }
 
+        if counts_at_most_one_match(aggregate, &outside) {
+            warn!(
+                "Count is always 0 or 1 (`{aggregate}`): only `_` varies in its braces, and \
+                 `_` never tells two matches apart. Name the columns to count rows; Souffle \
+                 counts rows for a lone atom.\n  Rule: {rule}"
+            );
+        }
+
         // The target sits outside the nested aggregates' braces, so a
         // variable it reads is one they share.
         if let Some(target) = aggregate.target() {
@@ -146,6 +154,84 @@ fn check_aggregate_vars_bound(
     Ok(())
 }
 
+/// Returns `true` if `aggregate` is a `count` whose braces hold a `_` in an
+/// atom and vary in nothing else: every variable of their atoms is fixed
+/// per group, being in `outside`, the variables mentioned outside the
+/// aggregate, or set in the braces from fixed ones, by an assignment or by
+/// a nested aggregate. As a `_` never tells two matches apart, the count is
+/// then 0 or 1. Braces with no `_` are not reported: they test for one row,
+/// as a count in Souffle does too. Nor is another operator, whose `_`s
+/// beside a variable of the target are the distinct-value idiom:
+/// `sum y : T(x, y, _)` adds each `y` once.
+fn counts_at_most_one_match(aggregate: &AggregateExpr, outside: &HashSet<&Variable>) -> bool {
+    match aggregate.operator() {
+        AggregationOperator::Count => {}
+        AggregationOperator::Min
+        | AggregationOperator::Max
+        | AggregationOperator::Sum
+        | AggregationOperator::Mean => return false,
+    }
+    let body = aggregate.body();
+    // The variable each nested aggregate binds, with the variables it shares
+    // with the rest of the rule: it has one value per binding of them.
+    let mut nested: Vec<(&Variable, HashSet<&Variable>)> = Vec::new();
+    for (i, predicate) in body.iter().enumerate() {
+        let Predicate::Aggregate(inner) = predicate else {
+            continue;
+        };
+        let Some(var) = inner.var() else {
+            continue;
+        };
+        let around = vars_outside(body, i, outside);
+        let shared: HashSet<&Variable> = inner
+            .vars()
+            .into_iter()
+            .filter(|v| around.contains(v))
+            .collect();
+        nested.push((var, shared));
+    }
+    // `assemble` moves an assignment into the braces when one of their
+    // atoms reads its variable: `t = x + 1, count : Edge(t, _)` arrives as
+    // `{ Edge(t, _), t = x + 1 }`, where `t` is as fixed as `x`. Lowering
+    // binds a nested aggregate to a fresh variable: in
+    // `{ @agg_1 = max z : { Edge(x, z) }, m = @agg_1, Edge(m, _) }`,
+    // `@agg_1` and so `m` are as fixed as `x`.
+    let mut fixed = outside.clone();
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for predicate in body {
+            let Predicate::Compare(comparison) = predicate else {
+                continue;
+            };
+            if let Some((var, _)) = comparison.as_assignment(|v| fixed.contains(v)) {
+                grew |= fixed.insert(var);
+            }
+        }
+        for (var, shared) in &nested {
+            if shared.iter().all(|v| fixed.contains(v)) {
+                grew |= fixed.insert(var);
+            }
+        }
+    }
+    let mut placeholder = false;
+    // A nested aggregate answers once per binding of the variables it
+    // shares, so only an atom names a variable of the braces' own.
+    for predicate in aggregate.body() {
+        let Predicate::PositiveAtom(atom) = predicate else {
+            continue;
+        };
+        for arg in atom.arguments() {
+            match arg {
+                AtomArg::Var(var) if !fixed.contains(var) => return false,
+                AtomArg::Var(_) | AtomArg::Const(_) => {}
+                AtomArg::Placeholder => placeholder = true,
+            }
+        }
+    }
+    placeholder
+}
+
 /// Adds every variable `predicate` mentions to `out`; for an aggregate, its
 /// target's and body's, not the variable it binds.
 fn predicate_vars<'a>(predicate: &'a Predicate, out: &mut HashSet<&'a Variable>) {
@@ -154,6 +240,27 @@ fn predicate_vars<'a>(predicate: &'a Predicate, out: &mut HashSet<&'a Variable>)
         Predicate::Compare(cmp) => out.extend(cmp.vars_set()),
         Predicate::Aggregate(aggregate) => out.extend(aggregate.vars()),
     }
+}
+
+/// The variables mentioned outside `body[i]`: in `outside_body`, those the
+/// rule mentions outside `body`, or in another predicate of `body`, the
+/// variable another aggregate binds included.
+fn vars_outside<'a>(
+    body: &'a [Predicate],
+    i: usize,
+    outside_body: &HashSet<&'a Variable>,
+) -> HashSet<&'a Variable> {
+    let mut outside = outside_body.clone();
+    for (j, other) in body.iter().enumerate() {
+        if j == i {
+            continue;
+        }
+        predicate_vars(other, &mut outside);
+        if let Predicate::Aggregate(other) = other {
+            outside.extend(other.var());
+        }
+    }
+    outside
 }
 
 /// Checks every head variable against the rule's grounded set
@@ -275,6 +382,7 @@ fn check_sqlite_outputs_distinct(program: &Program) -> Result<(), ParseError> {
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
+    use tracing_test::traced_test;
 
     use super::*;
     use crate::assert_err;
@@ -385,6 +493,97 @@ mod tests {
             validated(&format!("{AGGREGATE_DECLS}{rule}\n")),
             ParseError::UnboundAggregateVariable { var, .. } if var == expected
         );
+    }
+
+    // --- Counts of at most one match ---
+    //
+    // `traced_test` comes before `rstest`, so it instruments the body the
+    // cases share. It scopes the log by test function, so the cases of one
+    // table share a log: a case that warns looks for its own aggregate, and
+    // one that must not warn can be failed by a sibling that does.
+
+    /// A three-column relation, for the distinct-value idiom `T(x, y, _)`.
+    const TRIPLE_DECL: &str = "\
+        .decl T(x: int32, y: int32, z: int32)\n\
+        .input T(IO=\"file\", filename=\"T.csv\", delimiter=\",\")\n";
+
+    /// A count in whose braces only `_` varies is 0 or 1, so it warns,
+    /// naming the aggregate.
+    // Cases: rule, aggregate.
+    #[traced_test]
+    #[rstest]
+    #[case(
+        "Deg(x, c) :- Node(x), c = count : { Edge(x, _) }.",
+        "@agg_0 = count : { Edge(x, _) }"
+    )]
+    #[case(
+        "Total(c) :- c = count : { Edge(_, _) }.",
+        "@agg_0 = count : { Edge(_, _) }"
+    )]
+    #[case(
+        "Total(c) :- c = count : { Node(x), count : Edge(_, x) > 1 }.",
+        "@agg_1 = count : { Edge(_, x) }"
+    )]
+    #[case(
+        "Deg(t, c) :- Node(x), t = x + 1, c = count : Edge(t, _).",
+        "@agg_0 = count : { Edge(t, _), t = x + 1 }"
+    )]
+    #[case(
+        "Deg(x, c) :- Node(x), c = count : { Edge(t, _), Edge(u, _), u = t + 1, t = x + 1 }.",
+        "@agg_0 = count : { Edge(t, _), Edge(u, _), u = t + 1, t = x + 1 }"
+    )]
+    #[case(
+        "Deg(x, c) :- Node(x), c = count : { m = max z : Edge(x, z), Edge(m, _) }.",
+        "@agg_0 = count : { @agg_1 = max z : { Edge(x, z) }, m = @agg_1, Edge(m, _) }"
+    )]
+    fn a_count_in_whose_braces_only_a_placeholder_varies_warns(
+        #[case] rule: &str,
+        #[case] expected: &str,
+    ) {
+        validated(&format!("{AGGREGATE_DECLS}{rule}\n")).unwrap();
+        assert!(logs_contain(&format!(
+            "Count is always 0 or 1 (`{expected}`)"
+        )));
+    }
+
+    /// A count whose braces name a variable that varies counts its
+    /// distinct values, a `_` beside it included, so it does not warn.
+    // Cases: rule.
+    #[traced_test]
+    #[rstest]
+    #[case("Deg(x, c) :- Node(x), c = count : { Edge(x, y) }.")]
+    #[case("Deg(x, c) :- Node(x), c = count : T(x, y, _).")]
+    #[case("Deg(x, c) :- Node(x), c = count : { Edge(x, z), Edge(z, _) }.")]
+    #[case("Deg(x, c) :- Node(x), c = count : { Edge(t, _), t > x }.")]
+    #[case("Total(c) :- c = count : { Edge(m, _), max z : Edge(m, z) = m }.")]
+    fn a_count_whose_braces_name_a_varying_variable_does_not_warn(#[case] rule: &str) {
+        validated(&format!("{AGGREGATE_DECLS}{TRIPLE_DECL}{rule}\n")).unwrap();
+        assert!(!logs_contain("Count is always 0 or 1"));
+    }
+
+    /// Braces with no `_` test for one row, as a count in Souffle does too,
+    /// so they do not warn.
+    #[test]
+    #[traced_test]
+    fn a_count_whose_braces_hold_no_placeholder_does_not_warn() {
+        let rule = "Deg(x, c) :- Node(x), c = count : { Edge(x, 1) }.";
+        validated(&format!("{AGGREGATE_DECLS}{rule}\n")).unwrap();
+        assert!(!logs_contain("Count is always 0 or 1"));
+    }
+
+    /// Another operator folds a target: a `_` beside the target's variables
+    /// is the distinct-value idiom, and min and max answer alike however
+    /// many matches repeat a value. None warns.
+    // Cases: rule.
+    #[traced_test]
+    #[rstest]
+    #[case("Deg(x, s) :- Node(x), s = sum y : T(x, y, _).")]
+    #[case("Deg(x, m) :- Node(x), m = min y : T(x, y, _).")]
+    #[case("Deg(x, m) :- Node(x), m = max y : T(x, y, _).")]
+    #[case("Deg(x, m) :- Node(x), m = min 1 : Edge(x, _).")]
+    fn an_aggregate_other_than_count_does_not_warn(#[case] rule: &str) {
+        validated(&format!("{AGGREGATE_DECLS}{TRIPLE_DECL}{rule}\n")).unwrap();
+        assert!(!logs_contain("Count is always 0 or 1"));
     }
 
     // --- Head variables ---
