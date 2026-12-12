@@ -1,7 +1,8 @@
 //! Built-in value functions for FlowLog Datalog programs.
 //!
 //! - [`BuiltinOperator`]: the intrinsic operators (`strlen`, `substr`,
-//!   `ord`, `to_string`, `to_number`, `cat`).
+//!   `ord`, `to_string`, `to_number`, `cat`, `lower`, `upper`, `trim`,
+//!   `index_of`).
 //! - [`BuiltinCall`]: an operator applied to argument expressions.
 
 use std::fmt;
@@ -31,10 +32,20 @@ pub enum BuiltinOperator {
     ToNumber,
     /// `cat(a, b) -> string`: binary string concatenation.
     Cat,
+    /// `lower(s) -> string`: lowercase, by Unicode's case mapping.
+    Lower,
+    /// `upper(s) -> string`: uppercase, by Unicode's case mapping.
+    Upper,
+    /// `trim(s) -> string`: white space, as Unicode defines it, removed from
+    /// both ends.
+    Trim,
+    /// `index_of(s, part) -> int32`: character index where `part` first
+    /// occurs in `s`; -1 if it never does.
+    IndexOf,
 }
 
 impl BuiltinOperator {
-    /// Surface keyword used in `.dl` source; matches the grammar token.
+    /// Name a call uses in `.dl` source.
     #[must_use]
     pub fn keyword(self) -> &'static str {
         match self {
@@ -44,6 +55,10 @@ impl BuiltinOperator {
             BuiltinOperator::ToString => "to_string",
             BuiltinOperator::ToNumber => "to_number",
             BuiltinOperator::Cat => "cat",
+            BuiltinOperator::Lower => "lower",
+            BuiltinOperator::Upper => "upper",
+            BuiltinOperator::Trim => "trim",
+            BuiltinOperator::IndexOf => "index_of",
         }
     }
 
@@ -53,13 +68,17 @@ impl BuiltinOperator {
     /// resolves to a UDF, which the typechecker validates against `.extern fn`.
     #[must_use]
     pub(crate) fn from_keyword(name: &str) -> Option<Self> {
-        const VALUE_BUILTINS: [BuiltinOperator; 6] = [
+        const VALUE_BUILTINS: [BuiltinOperator; 10] = [
             BuiltinOperator::Strlen,
             BuiltinOperator::Substr,
             BuiltinOperator::Ord,
             BuiltinOperator::ToString,
             BuiltinOperator::ToNumber,
             BuiltinOperator::Cat,
+            BuiltinOperator::Lower,
+            BuiltinOperator::Upper,
+            BuiltinOperator::Trim,
+            BuiltinOperator::IndexOf,
         ];
         VALUE_BUILTINS.into_iter().find(|op| op.keyword() == name)
     }
@@ -99,6 +118,10 @@ impl BuiltinOperator {
             BuiltinOperator::ToString => &[TO_STRING_INPUTS],
             BuiltinOperator::ToNumber => &[&[DataType::String]],
             BuiltinOperator::Cat => &[&[DataType::String], &[DataType::String]],
+            BuiltinOperator::Lower | BuiltinOperator::Upper | BuiltinOperator::Trim => {
+                &[&[DataType::String]]
+            }
+            BuiltinOperator::IndexOf => &[&[DataType::String], &[DataType::String]],
         }
     }
 
@@ -112,7 +135,11 @@ impl BuiltinOperator {
             | BuiltinOperator::Substr
             | BuiltinOperator::ToString
             | BuiltinOperator::ToNumber
-            | BuiltinOperator::Cat => false,
+            | BuiltinOperator::Cat
+            | BuiltinOperator::Lower
+            | BuiltinOperator::Upper
+            | BuiltinOperator::Trim
+            | BuiltinOperator::IndexOf => false,
         }
     }
 
@@ -120,12 +147,16 @@ impl BuiltinOperator {
     #[must_use]
     pub fn ret_type(self) -> DataType {
         match self {
-            BuiltinOperator::Strlen | BuiltinOperator::Ord | BuiltinOperator::ToNumber => {
-                DataType::Int32
-            }
-            BuiltinOperator::Substr | BuiltinOperator::ToString | BuiltinOperator::Cat => {
-                DataType::String
-            }
+            BuiltinOperator::Strlen
+            | BuiltinOperator::Ord
+            | BuiltinOperator::ToNumber
+            | BuiltinOperator::IndexOf => DataType::Int32,
+            BuiltinOperator::Substr
+            | BuiltinOperator::ToString
+            | BuiltinOperator::Cat
+            | BuiltinOperator::Lower
+            | BuiltinOperator::Upper
+            | BuiltinOperator::Trim => DataType::String,
         }
     }
 }
@@ -232,6 +263,10 @@ mod tests {
     #[case(BuiltinOperator::ToString)]
     #[case(BuiltinOperator::ToNumber)]
     #[case(BuiltinOperator::Cat)]
+    #[case(BuiltinOperator::Lower)]
+    #[case(BuiltinOperator::Upper)]
+    #[case(BuiltinOperator::Trim)]
+    #[case(BuiltinOperator::IndexOf)]
     fn keyword_round_trips_through_from_keyword(#[case] op: BuiltinOperator) {
         assert_eq!(BuiltinOperator::from_keyword(op.keyword()), Some(op));
     }
@@ -254,6 +289,10 @@ mod tests {
     #[case(BuiltinOperator::ToString, "to_string", 1, DataType::String)]
     #[case(BuiltinOperator::ToNumber, "to_number", 1, DataType::Int32)]
     #[case(BuiltinOperator::Cat, "cat", 2, DataType::String)]
+    #[case(BuiltinOperator::Lower, "lower", 1, DataType::String)]
+    #[case(BuiltinOperator::Upper, "upper", 1, DataType::String)]
+    #[case(BuiltinOperator::Trim, "trim", 1, DataType::String)]
+    #[case(BuiltinOperator::IndexOf, "index_of", 2, DataType::Int32)]
     fn operator_signature(
         #[case] op: BuiltinOperator,
         #[case] keyword: &str,
@@ -273,6 +312,10 @@ mod tests {
     #[case(BuiltinOperator::ToString, false)]
     #[case(BuiltinOperator::ToNumber, false)]
     #[case(BuiltinOperator::Cat, false)]
+    #[case(BuiltinOperator::Lower, false)]
+    #[case(BuiltinOperator::Upper, false)]
+    #[case(BuiltinOperator::Trim, false)]
+    #[case(BuiltinOperator::IndexOf, false)]
     fn only_ord_accepts_a_tuple(#[case] op: BuiltinOperator, #[case] accepts: bool) {
         assert_eq!(op.param_accepts_tuple(0), accepts);
     }
