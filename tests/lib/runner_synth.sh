@@ -599,7 +599,8 @@ EOF
 }
 
 # Rust helpers that both synthesized mains share: the recursion limit in
-# `RECURSION_LIMIT`, and the writer of `output/warnings`.
+# `RECURSION_LIMIT`, the writer of `output/warnings`, and the exit of a
+# failed run.
 gen_runtime_fns() {
     cat <<'EOF'
 /// The recursion limit in `RECURSION_LIMIT`: `error:N` or `return:N`, as
@@ -634,6 +635,12 @@ fn write_warnings(warnings: &[std::string::String]) {
     for warning in warnings {
         writeln!(file, "warning: {warning}").expect("write a warning");
     }
+}
+
+/// Prints a failed run's error and exits 1, as the binary does.
+fn exit_on_failure<T>(error: flowlog_runtime::RuntimeError) -> T {
+    eprintln!("{error}");
+    std::process::exit(1);
 }
 EOF
 }
@@ -697,7 +704,7 @@ fn main() {
 
     let mut engine = BatchEngine::with_recursion_limit(workers, recursion_limit());
 ${load_calls}
-    let results = engine.run();
+    let results = engine.run().unwrap_or_else(exit_on_failure);
     write_warnings(&results.warnings);
 
 ${writer_blocks}
@@ -1009,6 +1016,9 @@ EOF
 # inputs, and writes to `output/`; but drives `Transaction`-scoped commits
 # from `commands.txt` and emits per-commit delta files keyed to the
 # commit index, and each commit's warnings, as the binary prints them.
+# A commit from `commands.txt` that fails prints its error, as the binary
+# does, and the transcript reads on: each later commit must fail alike,
+# and the engine must drop before the run exits 1.
 write_main_rs_inc() {
     local dl_file="$1"
     local main_rs="${LIB_RUNNER_DIR}/src/main.rs"
@@ -1123,7 +1133,7 @@ EOF
         engine.begin();
 ${preload_inserts}
         commit_num += 1;
-        let results = engine.commit();
+        let results = engine.commit().unwrap_or_else(exit_on_failure);
         write_warnings(&results.warnings);
 ${delta_blocks}
     }
@@ -1158,6 +1168,7 @@ fn main() {
 ${prev_decls}
 
     let mut commit_num: u32 = 0;
+    let mut failed = false;
 
 ${preload_block}
 
@@ -1173,7 +1184,16 @@ ${preload_block}
             "begin" | "txn" => engine.begin(),
             "commit" | "done" => {
                 commit_num += 1;
-                let results = engine.commit();
+                // A failed run fails every later commit, with its error.
+                let results = match engine.commit() {
+                    Ok(results) => results,
+                    Err(error) => {
+                        eprintln!("{error}");
+                        failed = true;
+                        continue;
+                    }
+                };
+                assert!(!failed, "commit {commit_num} succeeded after a failed run");
                 write_warnings(&results.warnings);
 ${delta_blocks}
             }
@@ -1205,6 +1225,12 @@ ${put_arms}                            _ => eprintln!("unknown rel: {}", rel),
             "quit" | "exit" | "q" => break,
             _ => {}
         }
+    }
+
+    // Dropping a failed engine must return, as for any other.
+    drop(engine);
+    if failed {
+        std::process::exit(1);
     }
 }
 

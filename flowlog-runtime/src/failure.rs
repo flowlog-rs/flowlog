@@ -22,6 +22,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 
+use crate::RuntimeError;
+
 // =============================================================================
 // Failure
 // =============================================================================
@@ -56,6 +58,20 @@ impl Failure {
         self.lock().iter().cloned().collect()
     }
 
+    /// Returns `Ok` if nothing has failed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Run`] with the messages so far if any
+    /// failure has been recorded.
+    pub fn check(&self) -> Result<(), RuntimeError> {
+        let messages = self.messages();
+        if messages.is_empty() {
+            return Ok(());
+        }
+        Err(RuntimeError::Run { messages })
+    }
+
     fn lock(&self) -> MutexGuard<'_, BTreeSet<String>> {
         self.0.lock().expect("failure poisoned")
     }
@@ -74,6 +90,19 @@ mod tests {
         let failure = Failure::new();
         assert!(!failure.any());
         assert!(failure.messages().is_empty());
+        assert!(failure.check().is_ok());
+    }
+
+    /// A library engine's error reads as the executable's stderr: each
+    /// message once, in order, one per line.
+    #[test]
+    fn a_check_fails_with_every_message() {
+        let failure = Failure::new();
+        failure.record("b".to_owned());
+        failure.record("a".to_owned());
+        let error = failure.check().expect_err("a failure was recorded");
+        assert!(matches!(&error, RuntimeError::Run { messages } if messages == &["a", "b"]));
+        assert_eq!(error.to_string(), "a\nb");
     }
 
     #[test]

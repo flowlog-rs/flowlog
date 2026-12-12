@@ -785,9 +785,10 @@ and never in silence.
   or prints each warning on stderr, after the outputs it qualifies. An
   incremental one keeps the outputs of earlier epochs; a failed epoch
   writes none, and every epoch from a warned one on repeats the warning. A
-  library engine panics with the error, in `run` or in `commit`, or returns
-  the warnings in its results' `warnings`. An incremental engine stays
-  failed, so every later commit panics alike.
+  library engine returns the error as `RuntimeError::Run`, from `run` or
+  from `commit`, or the warnings in its results' `warnings`. An
+  incremental engine stays failed, so every later commit returns the error
+  alike.
 
 ## Static prelude
 
@@ -1075,7 +1076,7 @@ Experiments live outside the repository. They link this checkout's
   - **The library engines.** With differential's variable, `BatchEngine::run`
     returns 65,536 rows; an append engine's second commit hangs after a
     worker panics, and a mutable one returns 65,536 rows, then 1. With
-    `operators::Variable`, `run` and every `commit` panic with the error,
+    `operators::Variable`, `run` and every `commit` fail with the error,
     and dropping the engine returns.
   - **Cost.** Transitive closure over 9600 static, append or mutable edges
     on 8000 nodes, and `Nat` up to 60000, at 1 and 8 workers, median of 7:

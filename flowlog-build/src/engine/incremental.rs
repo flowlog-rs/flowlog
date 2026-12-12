@@ -102,27 +102,31 @@ pub(crate) fn gen_lib_incremental_engine(
             }
 
             /// Applies staged updates as one epoch and returns output deltas,
-            /// each loop run to its fixpoint or its recursion limit.
+            /// each loop run to its fixpoint or its recursion limit. The
+            /// transaction ends either way.
+            ///
+            /// # Errors
+            ///
+            /// Returns `RuntimeError::Run` if a loop fails at its recursion
+            /// limit, still changing in its last iteration under
+            /// `RecursionLimit::error_at`: it needs more iterations to
+            /// reach its fixpoint, or never reaches one. The engine stays
+            /// failed, and every later commit returns the error alike.
             ///
             /// # Panics
             ///
             /// Panics if no transaction is active. Call `begin()` or stage
             /// an update before committing.
-            ///
-            /// Panics if a loop fails at its recursion limit, still
-            /// changing in its last iteration under
-            /// `RecursionLimit::error_at`: it needs more iterations to
-            /// reach its fixpoint, or never reaches one. The engine stays
-            /// failed, and every later commit panics alike.
-            pub fn commit(&mut self) -> IncrementalResults {
+            pub fn commit(
+                &mut self,
+            ) -> Result<IncrementalResults, ::flowlog_runtime::RuntimeError> {
                 assert!(
                     self.in_txn,
                     "IncrementalEngine::commit called with no active transaction; \
                      call begin() or stage at least one update first",
                 );
-                let results = { #commit_body };
                 self.in_txn = false;
-                results
+                #commit_body
             }
 
             #staging_methods
@@ -555,15 +559,14 @@ fn gen_commit_body(
 
         // A loop that failed at its recursion limit, in this epoch or an
         // earlier one, ended the session: no result is right.
-        let messages = self.failure.messages();
-        assert!(messages.is_empty(), "{}", messages.join("\n"));
+        self.failure.check()?;
 
         #(#drain_blocks)*
 
-        IncrementalResults {
+        Ok(IncrementalResults {
             #(#result_field_names,)*
             #warnings: self.loops.warnings(),
-        }
+        })
     }
 }
 

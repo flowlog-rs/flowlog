@@ -56,6 +56,7 @@ run_compiler_task() {
     local output_dir="${work_dir}/output"
     local compile_log="${work_dir}/compile.log"
     local run_log="${work_dir}/run.log"
+    local stderr_log="${work_dir}/stderr.log"
     rm -rf "$work_dir"
     mkdir -p "$output_dir"
 
@@ -89,20 +90,23 @@ run_compiler_task() {
     [[ -f "$test_dir/runtime_flags" ]] && mapfile -t runtime_flags < "$test_dir/runtime_flags"
     local stdin=/dev/null
     [[ -f "$test_dir/commands.txt" ]] && stdin="$test_dir/commands.txt"
-    if ! (cd "$work_dir" && ./program "${runtime_flags[@]}" <"$stdin" >"$run_log" 2>&1); then
-        fail_task "execution failed" "$(log_tail "$run_log")"
+    local status=0
+    (cd "$work_dir" && ./program "${runtime_flags[@]}" <"$stdin" >"$run_log" 2>"$stderr_log") \
+        || status=$?
+    if ! accept_run_status "$test_dir" "$status" "$stderr_log" "$output_dir"; then
+        fail_task "execution failed" "$(log_tail "$stderr_log")"
         return
     fi
 
     # The incremental shell leaves its prompt before a size line on stdout.
     # Strip it so batch and incremental sizes use the same expectations. A
-    # warning, from a loop that returned at its recursion limit, is compared
-    # alike.
+    # warning, from a loop that returned at its recursion limit, goes to
+    # stderr, which holds no prompt.
     local sizes warnings
     if sizes=$(sed 's/^\[t=[0-9][0-9]*\] >> //' "$run_log" | grep '^\[size\]'); then
         printf '%s\n' "$sizes" > "${output_dir}/printsize"
     fi
-    if warnings=$(sed 's/^\(\[t=[0-9][0-9]*\] >> \)*//' "$run_log" | grep '^warning: '); then
+    if warnings=$(grep '^warning: ' "$stderr_log"); then
         printf '%s\n' "$warnings" > "${output_dir}/warnings"
     fi
     if (( sqlite )) && ! export_sqlite_outputs "$test_dir" "$work_dir" >>"$run_log" 2>&1; then
