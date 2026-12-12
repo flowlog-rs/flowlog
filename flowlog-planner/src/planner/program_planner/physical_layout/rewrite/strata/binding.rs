@@ -17,6 +17,7 @@ use crate::planner::Transformation;
 use crate::planner::TransformationArgument;
 use crate::planner::TransformationFlow;
 use crate::planner::program_planner::physical_layout::column_order::ColumnOrder;
+use crate::planner::program_planner::physical_layout::column_order::shown_columns;
 
 /// Rewrites the collapse and export while retaining the original input
 /// references.
@@ -28,13 +29,16 @@ use crate::planner::program_planner::physical_layout::column_order::ColumnOrder;
 /// Inputs must be reconnected before the binding is installed in the plan.
 /// When collapse and output are shared, the exported layout changes too and
 /// its readers must be remapped. Lattice and choice bindings track their
-/// merge column and domain columns through the column order. Choice compares
-/// its remaining columns in the rewritten row order.
+/// merge column and domain columns through the column order. A choice
+/// keeps, of the rows of one key, the least by its other columns in the
+/// order the row holds them, so those keep their relative order: exchanging
+/// two of them could keep another row.
 ///
 /// # Errors
 ///
 /// Returns an internal error if the column order disagrees with the collapse
-/// layout or cannot remap an export, merge, or domain column.
+/// layout, cannot remap an export, merge, or domain column, or exchanges
+/// two columns a choice compares.
 pub(super) fn rewrite(
     mut binding: RelationBinding,
     order: &ColumnOrder,
@@ -60,6 +64,15 @@ pub(super) fn rewrite(
             *merge_index = order.remap_slot(/* is_key */ false, *merge_index)?;
         }
         RelationBinding::Choice { domain, .. } => {
+            let compared = order.value().iter().filter(|slot| !domain.contains(slot));
+            if !compared.is_sorted() {
+                return Err(PlanError::internal(format!(
+                    "choice binding {relation:#018x} compares the columns outside its domain \
+                     {} in row order, which the column order {} changes",
+                    shown_columns(domain),
+                    shown_columns(order.value()),
+                )));
+            }
             for slot in domain.iter_mut() {
                 *slot = order.remap_slot(/* is_key */ false, *slot)?;
             }
@@ -451,7 +464,7 @@ mod tests {
             flow: row_export(&[0, 1, 2, 3]),
             output,
         };
-        let order = ColumnOrder::try_new(vec![], vec![2, 0, 3, 1]).unwrap();
+        let order = ColumnOrder::try_new(vec![], vec![2, 0, 1, 3]).unwrap();
         let rewritten = rewrite(original, &order, 0, relation).unwrap();
         let RelationBinding::Choice {
             collapse, domain, ..
@@ -465,10 +478,36 @@ mod tests {
             collapse.relation_layout(4).unwrap(),
             [
                 TransformationArgument::KV((false, 1)),
-                TransformationArgument::KV((false, 3)),
-                TransformationArgument::KV((false, 0)),
                 TransformationArgument::KV((false, 2)),
+                TransformationArgument::KV((false, 0)),
+                TransformationArgument::KV((false, 3)),
             ],
+        );
+    }
+
+    /// With domain `a`, the rows `(7, 1, 100)` and `(7, 2, 0)` keep the
+    /// first as declared and the second once `b` and `c` are exchanged.
+    #[test]
+    fn a_choice_rejects_an_order_that_exchanges_the_columns_it_compares() {
+        let output = declared_row(Mutability::Static);
+        let relation = output.fingerprint();
+        let original = RelationBinding::Choice {
+            input_seed: None,
+            input_contributors: Vec::new(),
+            domain: vec![0],
+            collapse: Arc::clone(&output),
+            flow: row_export(&[0, 1, 2]),
+            output,
+        };
+        let order = ColumnOrder::try_new(vec![], vec![0, 2, 1]).unwrap();
+
+        let error = rewrite(original, &order, 0, relation).unwrap_err();
+
+        assert!(matches!(error, PlanError::Internal(_)));
+        assert!(
+            error
+                .to_string()
+                .contains("outside its domain [0] in row order, which the column order [0, 2, 1]")
         );
     }
 
