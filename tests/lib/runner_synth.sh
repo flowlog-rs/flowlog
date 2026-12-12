@@ -1016,6 +1016,9 @@ EOF
 # inputs, and writes to `output/`; but drives `Transaction`-scoped commits
 # from `commands.txt` and emits per-commit delta files keyed to the
 # commit index, and each commit's warnings, as the binary prints them.
+# A commit from `commands.txt` that fails prints its error, as the binary
+# does, and the transcript reads on: each later commit must fail alike,
+# and the engine must drop before the run exits 1.
 write_main_rs_inc() {
     local dl_file="$1"
     local main_rs="${LIB_RUNNER_DIR}/src/main.rs"
@@ -1165,6 +1168,7 @@ fn main() {
 ${prev_decls}
 
     let mut commit_num: u32 = 0;
+    let mut failed = false;
 
 ${preload_block}
 
@@ -1180,7 +1184,16 @@ ${preload_block}
             "begin" | "txn" => engine.begin(),
             "commit" | "done" => {
                 commit_num += 1;
-                let results = engine.commit().unwrap_or_else(exit_on_failure);
+                // A failed run fails every later commit, with its error.
+                let results = match engine.commit() {
+                    Ok(results) => results,
+                    Err(error) => {
+                        eprintln!("{error}");
+                        failed = true;
+                        continue;
+                    }
+                };
+                assert!(!failed, "commit {commit_num} succeeded after a failed run");
                 write_warnings(&results.warnings);
 ${delta_blocks}
             }
@@ -1212,6 +1225,12 @@ ${put_arms}                            _ => eprintln!("unknown rel: {}", rel),
             "quit" | "exit" | "q" => break,
             _ => {}
         }
+    }
+
+    // Dropping a failed engine must return, as for any other.
+    drop(engine);
+    if failed {
+        std::process::exit(1);
     }
 }
 

@@ -131,6 +131,7 @@ run_lib_task() {
     local synth_log="${LIB_RUNNER_DIR}/synth.log"
     local build_log="${LIB_RUNNER_DIR}/build.log"
     local run_log="${LIB_RUNNER_DIR}/run.log"
+    local stderr_log="${LIB_RUNNER_DIR}/stderr.log"
     local synth=write_main_rs
     (( incremental )) && synth=write_main_rs_inc
     if ! "$synth" "${LIB_RUNNER_DIR}/program.dl" 2>"$synth_log"; then
@@ -146,8 +147,11 @@ run_lib_task() {
     fi
     # The synthesized main reads `data/<csv>` and writes `output/<rel>`
     # relative to the crate root.
-    if ! (cd "${LIB_RUNNER_DIR}" && env -u RECURSION_LIMIT "${run_env[@]}" "$LIB_RUNNER_BIN" >"$run_log" 2>>"$build_log"); then
-        fail_task "lib run failed" "$(log_tail "$build_log" 25)"
+    local status=0
+    (cd "${LIB_RUNNER_DIR}" && env -u RECURSION_LIMIT "${run_env[@]}" "$LIB_RUNNER_BIN" >"$run_log" 2>"$stderr_log") \
+        || status=$?
+    if ! accept_run_status "$test_dir" "$status" "$stderr_log" "${LIB_RUNNER_DIR}/output"; then
+        fail_task "lib run failed" "$(log_tail "$stderr_log" 25)"
         return
     fi
 

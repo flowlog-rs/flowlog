@@ -239,6 +239,19 @@ print_summary() {
 # Output comparison
 ###############################################################################
 
+# Accept a run's exit status: 0, or 1 if the fixture pins `errors`, the
+# lines a failed run prints on stderr, warnings aside. Those go to
+# `<output_dir>/errors`, each line once, to be compared: a library engine
+# returns the same error from every commit after the one that failed.
+# Returns 1 otherwise.
+accept_run_status() {
+    local test_dir="$1" status="$2" stderr_log="$3" output_dir="$4"
+    (( status == 0 )) && return 0
+    (( status == 1 )) && [[ -f "$test_dir/expected/errors" ]] || return 1
+    mkdir -p "$output_dir"
+    awk '!/^warning: / && !seen[$0]++' "$stderr_log" > "${output_dir}/errors"
+}
+
 # Diff every `expected/<name>` against `<output_dir>/<name>`. `use_sort`
 # compares as sorted lines, for outputs whose row order is not pinned.
 # `skip_names` (space-separated) leaves expectations one mode cannot

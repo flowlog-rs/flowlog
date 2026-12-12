@@ -37,7 +37,12 @@ only these. Each warning a run prints, as a loop that returns at its
 recursion limit does, goes to `output/warnings`, which `expected/warnings`
 pins; a fixture without that file fails on any warning
 (`recursion_limit_return`, `append_recursion_limit`, and
-`recursion_limit_delta` pin theirs).
+`recursion_limit_delta` pin theirs). A run that fails, as a loop that errs
+at its recursion limit does, exits 1; its fixture passes only if
+`expected/errors` pins the lines it prints on stderr, warnings aside, each
+once (`recursion_limit_error` and `append_recursion_limit_error` pin
+theirs). Library mode reads on past a commit that fails: each later commit
+must fail with the same error, and the engine must then drop.
 
 SQLite I/O fixtures (`sqlite_*`) follow the same layout, with and without
 `ord`. Their `sqlite_setup.sql` creates the input database. Each `expected/<table>`
