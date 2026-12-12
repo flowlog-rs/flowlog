@@ -2,7 +2,8 @@
 //!
 //! [`Loader`] binds a [`Relation`] to its session and worker partition.
 //! Readers supply decoded rows; the loader applies weights, stops at the
-//! first error, and names the relation and origin on it.
+//! first error, and names the relation and origin on it. [`decode_put`]
+//! decodes a put for a host that stages the row itself.
 
 use std::fs::File;
 use std::path::Path;
@@ -23,6 +24,7 @@ use crate::io::input::reader::file::FileReader;
 use crate::io::input::reader::host::HostReader;
 use crate::io::input::reader::ingest;
 use crate::io::input::reader::put::PutReader;
+use crate::io::input::reader::put::put_row;
 #[cfg(feature = "sqlite")]
 use crate::io::input::reader::sqlite;
 
@@ -290,6 +292,36 @@ fn validate_delimiter(delimiter: u8) -> Result<(), RuntimeError> {
         return Err(RuntimeError::InvalidDelimiter { delimiter });
     }
     Ok(())
+}
+
+// =============================================================================
+// Host-staged puts
+// =============================================================================
+
+/// Decodes `text` into `T` as [`Loader::load_put`] decodes a put of `R`:
+/// cells split at [`Relation::INPUT_DELIMITER`], each parsed as its
+/// column's type.
+///
+/// For a host that stages rows itself before any loader runs. `T` is the
+/// host's row, not necessarily [`Relation::Tuple`]: a `String` column
+/// stays a string rather than an interned symbol.
+///
+/// # Errors
+///
+/// Returns a [`RuntimeError::Load`] naming the relation, from
+/// [`Origin::Put`], if its delimiter is not ASCII or `text` is not a row
+/// of `T`.
+pub fn decode_put<R: Relation, T>(text: &str) -> Result<T, RuntimeError>
+where
+    T: for<'l> Decode<TextRow<'l>>,
+{
+    validate_delimiter(R::INPUT_DELIMITER)
+        .and_then(|()| T::decode(&put_row(text, R::INPUT_DELIMITER)))
+        .map_err(|source| RuntimeError::Load {
+            relation: R::NAME,
+            origin: Origin::Put,
+            source: Box::new(source),
+        })
 }
 
 // =============================================================================
@@ -875,6 +907,46 @@ mod tests {
             );
         });
         assert!(got.is_empty());
+    }
+
+    /// A host's row keeps a string column as a `String`, and its cells
+    /// split at the relation's delimiter, here `,`.
+    #[test]
+    fn decode_put_gives_the_hosts_row() {
+        let row = decode_put::<Mixed, (i32, String, bool, f64)>("7,z,true,2.5").expect("row");
+        assert_eq!(row, (7, "z".to_owned(), true, 2.5));
+    }
+
+    #[test]
+    fn decode_put_names_the_relation_of_a_refused_row() {
+        let error = decode_put::<Mixed, (i32, String, bool, f64)>("x,z,true,2.5")
+            .expect_err("x is not i32");
+        let (relation, origin, source) = load_parts(error);
+        assert_eq!((relation, origin), ("Mixed", Origin::Put));
+        assert!(
+            matches!(
+                source,
+                RuntimeError::Malformed {
+                    at: Position::Put,
+                    column: 0,
+                    ..
+                }
+            ),
+            "got: {source}"
+        );
+    }
+
+    #[test]
+    fn decode_put_refuses_a_non_ascii_delimiter() {
+        let error = decode_put::<Flagged<0xA9>, ()>("").expect_err("invalid delimiter");
+        assert!(matches!(
+            load_parts(error),
+            (
+                "Flagged",
+                Origin::Put,
+                RuntimeError::InvalidDelimiter { delimiter: 0xA9 }
+            )
+        ));
     }
 
     #[test]
