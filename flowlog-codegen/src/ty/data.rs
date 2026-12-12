@@ -10,6 +10,7 @@
 use std::sync::Arc;
 
 use flowlog_parser::DataType;
+use flowlog_parser::VariantPart;
 use flowlog_planner::planner::ArithmeticArgument;
 use flowlog_planner::planner::FactorArgument;
 use flowlog_planner::planner::ProgramPlanner;
@@ -214,6 +215,21 @@ impl Codegen {
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(DataType::FixedTuple(dts))
             }
+            FactorArgument::VariantRead {
+                adt, variant, part, ..
+            } => match part {
+                VariantPart::Is => Ok(DataType::Bool),
+                VariantPart::Field(index) => adt
+                    .variant(variant)
+                    .and_then(|declared| declared.fields().get(*index))
+                    .cloned()
+                    .ok_or_else(|| {
+                        CodegenError::internal(format!(
+                            "`{}` has no field {index} of a variant `{variant}`",
+                            adt.name()
+                        ))
+                    }),
+            },
             FactorArgument::TupleProj { tuple, index } => {
                 match self.infer_expr_type(tuple, left_type, right_type)? {
                     DataType::FixedTuple(fields) => fields.get(*index).cloned().ok_or_else(|| {

@@ -6,6 +6,7 @@
 
 use flowlog_parser::ArithmeticOperator;
 use flowlog_parser::DataType;
+use flowlog_parser::VariantPart;
 use flowlog_planner::planner::ArithmeticArgument;
 use flowlog_planner::planner::FactorArgument;
 use flowlog_planner::planner::TransformationArgument;
@@ -16,6 +17,8 @@ use syn::Index;
 
 use crate::Codegen;
 use crate::CodegenError;
+use crate::adt::adt_field_tokens;
+use crate::adt::adt_is_variant_tokens;
 use crate::adt::adt_variant_tokens;
 use crate::expr::term::builtin::lowers_to_cast;
 use crate::expr::term::constant::const_to_token;
@@ -186,7 +189,8 @@ impl Codegen {
             | FactorArgument::FnCall { .. }
             | FactorArgument::Variant { .. }
             | FactorArgument::Tuple { .. }
-            | FactorArgument::TupleProj { .. } => {
+            | FactorArgument::TupleProj { .. }
+            | FactorArgument::VariantRead { .. } => {
                 self.factor_to_token(factor, string_intern, resolve_var)
             }
         }
@@ -243,7 +247,46 @@ impl Codegen {
                 let rec = self.arithmetic_to_token(tuple, string_intern, resolve_var)?;
                 Ok(tuple_field(tuple, rec, *index))
             }
+            FactorArgument::VariantRead { .. } => {
+                self.variant_read_to_token(factor, string_intern, resolve_var)
+            }
         }
+    }
+
+    /// Returns what a pattern reads of a value: the test that it is the
+    /// variant, or one field of it. `factor` is a
+    /// [`FactorArgument::VariantRead`].
+    fn variant_read_to_token<F>(
+        &mut self,
+        factor: &FactorArgument,
+        string_intern: bool,
+        resolve_var: &F,
+    ) -> Result<TokenStream, CodegenError>
+    where
+        F: Fn(&TransformationArgument) -> Result<TokenStream, CodegenError>,
+    {
+        let FactorArgument::VariantRead {
+            value,
+            adt,
+            variant,
+            part,
+        } = factor
+        else {
+            return Err(CodegenError::internal(format!(
+                "`{factor}` is no read of a variant"
+            )));
+        };
+        let read = self.arithmetic_to_token(value, string_intern, resolve_var)?;
+        // A method call and a macro's argument both take one term.
+        let read = if value.rest().is_empty() {
+            read
+        } else {
+            quote! { (#read) }
+        };
+        Ok(match part {
+            VariantPart::Is => adt_is_variant_tokens(adt, variant, &read),
+            VariantPart::Field(index) => adt_field_tokens(variant, *index, &read),
+        })
     }
 
     /// Returns a factor of a `cat` (string concatenation) argument as text
@@ -311,6 +354,16 @@ impl Codegen {
                     quote! { ::flowlog_runtime::intern::resolve(#proj) }
                 } else {
                     proj
+                })
+            }
+            // A field read in a `cat` is a string; its interned key
+            // resolves to text as the `Var` arm's does.
+            FactorArgument::VariantRead { .. } => {
+                let read = self.variant_read_to_token(factor, string_intern, resolve_var)?;
+                Ok(if string_intern {
+                    quote! { ::flowlog_runtime::intern::resolve(#read) }
+                } else {
+                    read
                 })
             }
             // Neither a whole tuple nor a value of an algebraic data type
@@ -413,6 +466,8 @@ impl Codegen {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use flowlog_parser::BuiltinOperator;
     use flowlog_parser::Constant;
     use flowlog_planner::planner::TransformationArgument::Jn;
@@ -700,6 +755,50 @@ mod tests {
             .kv_arithmetic(&expr(pair, Vec::new()), false, &input_type)
             .expect("variant expression");
         let expected = quote! { adt::Val::Pair(v.0 & v.1, v.2) };
+        assert_eq!(tokens.to_string(), expected.to_string());
+    }
+
+    /// A read takes its value as one term: an expression of several
+    /// steps is parenthesized.
+    // Cases: part, value, tokens.
+    #[rstest]
+    #[case::the_test(
+        VariantPart::Is,
+        expr(value(0), Vec::new()),
+        quote! { ::core::matches!(v.0, adt::Val::Pair(..)) }
+    )]
+    #[case::a_field(
+        VariantPart::Field(1),
+        expr(value(0), Vec::new()),
+        quote! { v.0._Pair_1() }
+    )]
+    #[case::a_field_of_an_expression(
+        VariantPart::Field(0),
+        expr(value(0), vec![(ArithmeticOperator::BitAnd, value(0))]),
+        quote! { (v.0 & v.0)._Pair_0() }
+    )]
+    fn a_variant_read_tests_the_variant_or_calls_its_field_read(
+        #[case] part: VariantPart,
+        #[case] read_value: ArithmeticArgument,
+        #[case] expected: TokenStream,
+    ) {
+        let source = ".type Val = Top {} | Pair { a: int32, b: int32 }\n\
+                      .decl R(v: Val)\nR($Top()).\n.output R\n";
+        let mut codegen = codegen(source);
+        let column = codegen.program.relations()[0].data_type().remove(0);
+        let DataType::Adt(adt) = &column else {
+            panic!("expected `R`'s column to be an algebraic data type");
+        };
+        let read = FactorArgument::VariantRead {
+            value: Box::new(read_value),
+            adt: Arc::clone(adt),
+            variant: "Pair".to_string(),
+            part,
+        };
+        let input_type: KvTypes = (Vec::new(), vec![column.clone()]);
+        let tokens = codegen
+            .kv_arithmetic(&expr(read, Vec::new()), false, &input_type)
+            .expect("variant read");
         assert_eq!(tokens.to_string(), expected.to_string());
     }
 

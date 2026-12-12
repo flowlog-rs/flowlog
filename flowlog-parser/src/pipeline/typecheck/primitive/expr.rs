@@ -12,6 +12,8 @@ use crate::Factor;
 use crate::FnCall;
 use crate::ParseError;
 use crate::VariantExpr;
+use crate::VariantPart;
+use crate::VariantRead;
 use crate::error::grammar_bug;
 use crate::pipeline::typecheck::env::UdfSigs;
 use crate::pipeline::typecheck::primitive::Bindings;
@@ -96,6 +98,7 @@ pub(super) fn infer_factor(
             None => None,
         },
         Factor::Variant(variant) => Some(infer_variant(variant, bindings, udfs)?),
+        Factor::VariantRead(read) => Some(infer_variant_read(read, bindings, udfs)?),
         Factor::Group(expr) => infer_expr(expr, bindings, udfs)?,
         // Tuple construct `(e0, ...)`: the type is the fixed tuple of the
         // fields' concrete types.
@@ -234,6 +237,37 @@ fn infer_fn_call(
     Ok(ret_ty.clone())
 }
 
+/// Type-checks what a pattern reads of a value: the value is of the
+/// pattern's algebraic data type. Whether it is the variant is a boolean,
+/// and a field has the type the variant declares for it.
+fn infer_variant_read(
+    read: &VariantRead,
+    bindings: &Bindings,
+    udfs: &UdfSigs,
+) -> Result<DataType, ParseError> {
+    let adt = DataType::Adt(Arc::clone(read.adt()));
+    // An unbound variable is reported by the range-restriction pass.
+    if let Some(found) = infer_expr(read.value(), bindings, udfs)?
+        && !found.fits(&adt)
+    {
+        return Err(ParseError::VariantPatternType {
+            span: read.span(),
+            variant: read.variant().to_string(),
+            expected: adt,
+            found: found.defaulted(),
+        });
+    }
+    match read.part() {
+        VariantPart::Is => Ok(DataType::Bool),
+        VariantPart::Field(index) => read
+            .adt()
+            .variant(read.variant())
+            .and_then(|variant| variant.fields().get(index))
+            .cloned()
+            .ok_or_else(|| grammar_bug(format!("`{read}` reads a field its variant lacks"))),
+    }
+}
+
 /// Type-checks a variant expression against the fields its variant
 /// declares: as many values, each of its field's type. The expression has
 /// the variant's algebraic data type.
@@ -353,6 +387,11 @@ fn pin_factor(
         Factor::Placeholder => Err(grammar_bug("`_` was not named by rule construction")),
         // Projection's base is a synthesized bound variable: no literals.
         Factor::TupleProj { .. } => Ok(()),
+        // The value read is of the variant's type, whichever part is read.
+        Factor::VariantRead(read) => {
+            let adt = DataType::Adt(Arc::clone(read.adt()));
+            pin_expr(read.value_mut(), &adt, bindings, udfs)
+        }
         Factor::Aggregate(aggregate) => Err(grammar_bug(format!(
             "aggregate `{aggregate}` was not hoisted out of its expression"
         ))),
@@ -432,6 +471,7 @@ fn holds_tuple(factor: &Factor) -> bool {
         | Factor::Variant(_)
         | Factor::Group(_)
         | Factor::TupleProj { .. }
+        | Factor::VariantRead(_)
         | Factor::Placeholder
         | Factor::Aggregate(_) => false,
     }
@@ -455,6 +495,7 @@ fn pin_numbered_tuple(
         | Factor::Variant(_)
         | Factor::Group(_)
         | Factor::TupleProj { .. }
+        | Factor::VariantRead(_)
         | Factor::Placeholder
         | Factor::Aggregate(_) => Ok(()),
     }
@@ -563,6 +604,28 @@ mod tests {
             checked(&val_program(head)),
             ParseError::VariantArity { variant, expected, found, .. }
                 if variant == of && *expected == declared && *found == given
+        );
+    }
+
+    /// A variable a pattern binds has its field's type: `n` is the
+    /// `int64` of `Cst`, which the `int32` field of `Pair` refuses.
+    #[test]
+    fn a_pattern_binds_a_variable_of_its_fields_type() {
+        let rule = |head: &str| val_program(head).replace("In(x, s).", "Out($Cst(n)).");
+        checked(&rule("Out($Cst(n + 1))")).unwrap();
+        assert_err!(
+            checked(&rule("Out($Pair(n, \"a\"))")),
+            ParseError::VariantFieldType { index: 0, found, .. } if found == &DataType::Int64
+        );
+    }
+
+    #[test]
+    fn a_pattern_over_a_value_of_another_type_is_rejected() {
+        let source = val_program("Out($Top())").replace("In(x, s).", "In($Cst(n), _).");
+        assert_err!(
+            checked(&source),
+            ParseError::VariantPatternType { variant, expected, found, .. }
+                if variant == "Cst" && expected.to_string() == "Val" && found == &DataType::Int32
         );
     }
 

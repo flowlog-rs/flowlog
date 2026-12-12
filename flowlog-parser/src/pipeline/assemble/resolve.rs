@@ -277,7 +277,8 @@ fn resolve_predicate_names(
                 for arg in atom.arguments_mut() {
                     match arg {
                         AtomArg::Const(constant) => constant.resolve_variant(registry, span)?,
-                        AtomArg::Var(_) | AtomArg::Placeholder => {}
+                        // Rule construction moved every pattern into a comparison.
+                        AtomArg::Var(_) | AtomArg::Placeholder | AtomArg::Pattern(_) => {}
                     }
                 }
             }
@@ -369,6 +370,7 @@ fn resolve_factor_names(
             .iter_mut()
             .try_for_each(|a| resolve_arith_names(a, registry)),
         Factor::TupleProj { tuple, .. } => resolve_arith_names(tuple, registry),
+        Factor::VariantRead(read) => resolve_arith_names(read.value_mut(), registry),
     }
 }
 

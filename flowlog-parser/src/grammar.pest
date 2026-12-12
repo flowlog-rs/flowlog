@@ -140,8 +140,12 @@ constant = { boolean | float | integer | string }
 // A value of an algebraic data type, named by its variant and built from
 // one value per field of the variant: `$Pos()`, `$Cst(x + 1)`. The
 // parentheses are required, as in Souffle, and hold nothing for a variant
-// without fields, which lowering makes a constant.
-variant = { "$" ~ identifier ~ "(" ~ (arithmetic_expr ~ ("," ~ arithmetic_expr)*)? ~ ")" }
+// without fields, which lowering makes a constant. As a pattern, a field
+// may be `_`: `$Pair(_, x)`.
+variant = { "$" ~ identifier ~ "(" ~ (variant_field ~ ("," ~ variant_field)*)? ~ ")" }
+
+// Try a value before `_` so a variable such as `_x` stays one field.
+variant_field = _{ arithmetic_expr | placeholder }
 
 // Float with optional sign, must contain a decimal point
 // Examples: 1.5, -3.14, +0.0
@@ -471,9 +475,9 @@ call_arg = _{ arithmetic_expr | placeholder }
 // ATOMS (RELATION REFERENCES)
 // =============================================================================
 // Relation arguments are constants, variables, or `_`; they cannot contain
-// nested calls or arithmetic. A variant is parsed with its fields, so that
-// lowering can refuse one that has any by name; its `$` commits the
-// choice, so the expressions inside are never retried as another argument.
+// nested calls or arithmetic. A variant with fields is a pattern, which
+// the column has to match, `R($Cst(x))`; its `$` commits the choice, so
+// the expressions inside are never retried as another argument.
 atom = { relation_ref ~ "(" ~ (atom_arg ~ ("," ~ atom_arg)*)? ~ ")" }
 atom_arg = { constant | variant | variable | placeholder }
 

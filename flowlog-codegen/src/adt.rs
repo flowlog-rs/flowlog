@@ -6,7 +6,8 @@
 //! refuses a name Rust reserves, so every name is an identifier as it
 //! stands. A variant's fields are its enum variant's, by position and in
 //! the type a column of the field's type is stored as: a float is an
-//! `OrderedFloat`, and a string a `Symbol` when strings are interned.
+//! `OrderedFloat`, and a string a `Symbol` when strings are interned. A
+//! hidden method per field reads it out of a value, for a rule's patterns.
 //! [`gen_adt_types`] emits the module's items; [`adt_type_tokens`] and
 //! [`adt_variant_tokens`] name a type and one of its variants from any
 //! module that has `adt` in scope.
@@ -54,6 +55,17 @@ fn gen_adt(adt: &AdtType, string_intern: bool) -> TokenStream {
     let fieldless = variants
         .iter()
         .filter(|variant| variant.fields().is_empty());
+    let field_reads: Vec<TokenStream> = variants
+        .iter()
+        .flat_map(|variant| variant_field_reads(adt, variant, string_intern))
+        .collect();
+    let field_reads = (!field_reads.is_empty()).then(|| {
+        quote! {
+            impl #type_ident {
+                #(#field_reads)*
+            }
+        }
+    });
     let (fieldless_names, fieldless_idents): (Vec<&str>, Vec<Ident>) = fieldless
         .map(|variant| (variant.name(), format_ident!("{}", variant.name())))
         .unzip();
@@ -91,6 +103,8 @@ fn gen_adt(adt: &AdtType, string_intern: bool) -> TokenStream {
                 }
             }
         }
+
+        #field_reads
 
         impl ::core::fmt::Display for #type_ident {
             fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
@@ -143,6 +157,50 @@ fn field_type_tokens(field: &DataType, string_intern: bool) -> TokenStream {
     }
 }
 
+/// Returns one method per field of `variant`, which reads that field out
+/// of a value that is the variant. A rule's pattern calls it on the rows
+/// its test of the variant kept, so any other value is a planning bug.
+/// The methods are the generated dataflow's, hidden from a host's docs.
+fn variant_field_reads(adt: &AdtType, variant: &Variant, string_intern: bool) -> Vec<TokenStream> {
+    let ident = format_ident!("{}", variant.name());
+    let arity = variant.fields().len();
+    // A type's only variant is every value's, and a `_` arm after it is
+    // one no value reaches.
+    let other = (adt.variants().len() > 1).then(|| {
+        let message = format!("a `{}` that is no `{}`", adt.name(), variant.name());
+        quote! { _ => ::core::unreachable!(#message), }
+    });
+    let read = |(index, field): (usize, &DataType)| {
+        let name = adt_field_ident(variant.name(), index);
+        let field_type = field_type_tokens(field, string_intern);
+        let skipped = (0..arity).map(|at| {
+            if at == index {
+                quote! { field }
+            } else {
+                quote! { _ }
+            }
+        });
+        quote! {
+            #[doc(hidden)]
+            #[allow(non_snake_case)]
+            pub fn #name(self) -> #field_type {
+                match self {
+                    Self::#ident(#(#skipped),*) => field,
+                    #other
+                }
+            }
+        }
+    };
+    variant.fields().iter().enumerate().map(read).collect()
+}
+
+/// Returns the name of the method that reads field `index` of the variant
+/// spelled `variant`. No variant has it: a variant's name begins with no
+/// `_`.
+fn adt_field_ident(variant: &str, index: usize) -> Ident {
+    format_ident!("_{variant}_{index}")
+}
+
 /// Returns the `match` arm that prints a value of `variant` as Souffle
 /// writes one to a file: `$Top`, `$Cst(3)`, `$Pair(1, x)`.
 fn variant_display(variant: &Variant, string_intern: bool) -> TokenStream {
@@ -190,6 +248,24 @@ pub(crate) fn adt_variant_tokens(adt: &AdtType, variant: &str) -> TokenStream {
     let name = format_ident!("{}", adt.name());
     let variant = format_ident!("{variant}");
     quote! { adt::#name::#variant }
+}
+
+/// Returns the test that `value`, a value of `adt`, is the variant
+/// spelled `variant`, which has fields.
+pub(crate) fn adt_is_variant_tokens(
+    adt: &AdtType,
+    variant: &str,
+    value: &TokenStream,
+) -> TokenStream {
+    let path = adt_variant_tokens(adt, variant);
+    quote! { ::core::matches!(#value, #path(..)) }
+}
+
+/// Returns field `index` of `value`, a value of an algebraic data type
+/// that is the variant spelled `variant`.
+pub(crate) fn adt_field_tokens(variant: &str, index: usize, value: &TokenStream) -> TokenStream {
+    let read = adt_field_ident(variant, index);
+    quote! { #value.#read() }
 }
 
 // =============================================================================
@@ -264,9 +340,9 @@ mod tests {
         gen_adt(adt, string_intern).to_string()
     }
 
-    /// A field is stored as a column of its type is, and a value prints its
-    /// fields in parentheses. Only a variant without fields is a value its
-    /// name alone spells.
+    /// A field is stored as a column of its type is, a value prints its
+    /// fields in parentheses, and a method reads each field out of it.
+    /// Only a variant without fields is a value its name alone spells.
     #[test]
     fn a_variant_with_fields_holds_them_by_position() {
         let types = ".type Sign = Neg {} | Pos {}\n\
@@ -304,7 +380,17 @@ mod tests {
                 }
             }
         };
-        for part in [declared, read, printed] {
+        let field_read = quote! {
+            #[doc(hidden)]
+            #[allow(non_snake_case)]
+            pub fn _Pair_1(self) -> ::flowlog_runtime::intern::Symbol {
+                match self {
+                    Self::Pair(_, field) => field,
+                    _ => ::core::unreachable!("a `Val` that is no `Pair`"),
+                }
+            }
+        };
+        for part in [declared, read, printed, field_read] {
             let part = part.to_string();
             assert!(generated.contains(&part), "no `{part}` in `{generated}`");
         }
@@ -330,6 +416,25 @@ mod tests {
     ) {
         let derives_copy = last_enum(types, string_intern).contains("Clone , Copy ,");
         assert_eq!(derives_copy, copy);
+    }
+
+    /// Every value of a type with one variant is that variant, so its
+    /// field reads have no arm for another.
+    #[test]
+    fn the_only_variant_reads_its_field_of_every_value() {
+        let expected = quote! {
+            impl Wrap {
+                #[doc(hidden)]
+                #[allow(non_snake_case)]
+                pub fn _W_0(self) -> i32 {
+                    match self {
+                        Self::W(field) => field,
+                    }
+                }
+            }
+        };
+        let generated = last_enum(".type Wrap = W { n: int32 }", false);
+        assert!(generated.contains(&expected.to_string()), "{generated}");
     }
 
     #[test]

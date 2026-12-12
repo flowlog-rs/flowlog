@@ -3,6 +3,8 @@
 //!
 //! - [`VariantExpr`]: `$Cst(x + 1)`, a variant applied to one value per
 //!   field.
+//! - [`VariantRead`]: what a pattern reads of a value, whether it is one
+//!   variant or one of that variant's fields.
 //! - [`lower_variant`]: lowers the grammar's one rule for a variant, which
 //!   makes a variant without fields, `$Top()`, a [`Constant`] instead.
 
@@ -19,6 +21,7 @@ use super::Variable;
 use crate::AdtType;
 use crate::DataType;
 use crate::Node;
+use crate::Rule;
 use crate::error::ParseError;
 use crate::error::grammar_bug;
 
@@ -114,14 +117,113 @@ impl fmt::Display for VariantExpr {
     }
 }
 
-/// Lowers a `variant` node: a variant without fields to the constant that
-/// names it, its type not yet looked up, and a variant with fields to a
-/// [`VariantExpr`].
+/// What a [`VariantRead`] reads of its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum VariantPart {
+    /// Whether the value is the variant: a boolean.
+    Is,
+    /// The variant's field at this position. Only a value that is the
+    /// variant has one, so a rule reads it beside the [`Self::Is`] test.
+    Field(usize),
+}
+
+/// One part of a value of an algebraic data type, seen as one of its
+/// variants: the inverse of [`VariantExpr`]. It has no surface syntax:
+/// assignment substitution makes them when it lowers a pattern,
+/// `v = $Cst(x)` testing that `v` is a `Cst` and giving `x` the value of
+/// its field.
+#[derive(Debug, Clone, Educe)]
+#[educe(PartialEq, Eq, Hash)]
+pub struct VariantRead {
+    value: Box<Arithmetic>,
+    adt: Arc<AdtType>,
+    variant: String,
+    part: VariantPart,
+    /// The pattern's.
+    #[educe(PartialEq(ignore), Hash(ignore))]
+    span: Span,
+}
+
+impl VariantRead {
+    pub(crate) fn new(
+        value: Arithmetic,
+        adt: Arc<AdtType>,
+        variant: String,
+        part: VariantPart,
+        span: Span,
+    ) -> Self {
+        Self {
+            value: Box::new(value),
+            adt,
+            variant,
+            part,
+            span,
+        }
+    }
+
+    /// The value read.
+    #[must_use]
+    #[inline]
+    pub fn value(&self) -> &Arithmetic {
+        &self.value
+    }
+
+    #[inline]
+    pub(crate) fn value_mut(&mut self) -> &mut Arithmetic {
+        &mut self.value
+    }
+
+    /// The algebraic data type that declares the variant.
+    #[must_use]
+    #[inline]
+    pub fn adt(&self) -> &Arc<AdtType> {
+        &self.adt
+    }
+
+    /// The variant's name as declared.
+    #[must_use]
+    #[inline]
+    pub fn variant(&self) -> &str {
+        &self.variant
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn part(&self) -> VariantPart {
+        self.part
+    }
+
+    /// Source location of the pattern this read was lowered from.
+    #[must_use]
+    #[inline]
+    pub fn span(&self) -> Span {
+        self.span
+    }
+}
+
+impl fmt::Display for VariantRead {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { value, variant, .. } = self;
+        match self.part {
+            VariantPart::Is => write!(f, "({value}) is ${variant}"),
+            VariantPart::Field(index) => write!(f, "({value}).${variant}.{index}"),
+        }
+    }
+}
+
+/// Lowers a `variant` node: a variant without fields, `$Top()`, to the
+/// constant that names it, its type not yet looked up, and a variant with
+/// fields to a [`VariantExpr`]. A field is an expression or a `_`.
 pub(super) fn lower_variant(node: Node) -> Result<Factor, ParseError> {
     let span = node.span();
     let mut children = node.children();
     let variant = children.next_any("variant name")?.text().to_string();
-    let fields: Vec<Arithmetic> = children.map(Node::lower).collect::<Result<_, _>>()?;
+    let fields: Vec<Arithmetic> = children
+        .map(|field| match field.rule() {
+            Rule::placeholder => Ok(Arithmetic::new(Factor::Placeholder, vec![])),
+            _ => field.lower(),
+        })
+        .collect::<Result<_, _>>()?;
     Ok(if fields.is_empty() {
         Factor::Const(Constant::new(DataType::VariantLit, variant))
     } else {
@@ -140,7 +242,6 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::Rule;
     use crate::test_harness::parse_pair;
 
     fn variant(src: &str) -> Factor {
@@ -151,6 +252,7 @@ mod tests {
     #[case("$Cst(1)", "Cst", 1)]
     #[case("$Pair(x + 1, \"a\")", "Pair", 2)]
     #[case("$W($Cst(n))", "W", 1)]
+    #[case("$Pair(_, x)", "Pair", 2)]
     fn a_variant_with_fields_lowers_to_an_unresolved_expr(
         #[case] src: &str,
         #[case] name: &str,

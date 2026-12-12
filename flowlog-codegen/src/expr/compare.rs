@@ -3,8 +3,10 @@
 //! shape; all three share [`Codegen::comparison`], which lowers one
 //! comparison, and the string constraints `match` and `contains` below it.
 
+use flowlog_parser::AdtType;
 use flowlog_parser::ComparisonOperator;
 use flowlog_parser::DataType;
+use flowlog_parser::VariantPart;
 use flowlog_planner::planner::ArithmeticArgument;
 use flowlog_planner::planner::ComparisonExprArgument;
 use flowlog_planner::planner::FactorArgument;
@@ -14,6 +16,7 @@ use quote::quote;
 
 use crate::Codegen;
 use crate::CodegenError;
+use crate::adt::adt_is_variant_tokens;
 use crate::expr::term::as_str;
 use crate::expr::term::constant::bool_value;
 use crate::ty::data::KvTypes;
@@ -74,19 +77,39 @@ impl Codegen {
         types: (&KvTypes, Option<&KvTypes>),
         operand: impl Fn(&mut Self, &ArithmeticArgument) -> Result<TokenStream, CodegenError>,
     ) -> Result<Option<TokenStream>, CodegenError> {
-        let parts = comps
-            .iter()
-            .map(|c| {
-                self.comparison(
-                    c.operator(),
-                    c.left(),
-                    c.right(),
-                    string_intern,
-                    types,
-                    &operand,
-                )
-            })
-            .collect::<Result<Vec<_>, CodegenError>>()?;
+        let mut parts = Vec::with_capacity(comps.len());
+        for c in comps {
+            // A comparison that reads a variant's field holds of no value
+            // that is another variant, so it tests the variant first,
+            // wherever the planner put the pattern's own test.
+            let mut fields = Vec::new();
+            field_reads(c.left(), &mut fields);
+            field_reads(c.right(), &mut fields);
+            for (value, adt, variant) in fields {
+                let lowered = operand(self, value)?;
+                // A macro's argument is one term.
+                let value = if value.rest().is_empty() {
+                    lowered
+                } else {
+                    quote! { (#lowered) }
+                };
+                let guard = adt_is_variant_tokens(adt, variant, &value);
+                if !parts
+                    .iter()
+                    .any(|part: &TokenStream| part.to_string() == guard.to_string())
+                {
+                    parts.push(guard);
+                }
+            }
+            parts.push(self.comparison(
+                c.operator(),
+                c.left(),
+                c.right(),
+                string_intern,
+                types,
+                &operand,
+            )?);
+        }
         Ok((!parts.is_empty()).then(|| quote! { #( #parts )&&* }))
     }
 
@@ -244,11 +267,51 @@ fn negation(negated: bool) -> TokenStream {
     }
 }
 
+/// Appends each read of a variant's field in `expr`: the value read, its
+/// type, and the variant. A read of a field of a field comes after the
+/// read it is made of, whose test has to hold first.
+fn field_reads<'a>(
+    expr: &'a ArithmeticArgument,
+    reads: &mut Vec<(&'a ArithmeticArgument, &'a AdtType, &'a str)>,
+) {
+    let rest = expr.rest().iter().map(|(_, factor)| factor);
+    for factor in std::iter::once(expr.init()).chain(rest) {
+        match factor {
+            FactorArgument::Var(_) | FactorArgument::Const(_) => {}
+            FactorArgument::FnCall { args: inner, .. }
+            | FactorArgument::Builtin { args: inner, .. }
+            | FactorArgument::Variant { fields: inner, .. }
+            | FactorArgument::Tuple { fields: inner } => {
+                for expr in inner {
+                    field_reads(expr, reads);
+                }
+            }
+            FactorArgument::Group(inner) | FactorArgument::TupleProj { tuple: inner, .. } => {
+                field_reads(inner, reads);
+            }
+            FactorArgument::VariantRead {
+                value,
+                adt,
+                variant,
+                part,
+            } => {
+                field_reads(value, reads);
+                match part {
+                    VariantPart::Is => {}
+                    VariantPart::Field(_) => reads.push((value, adt, variant)),
+                }
+            }
+        }
+    }
+}
+
 // Tests drive the private `Codegen::comparison`: a `ComparisonExprArgument`
 // is built only inside flowlog-planner, so the public functions can be
 // reached only with no comparison at all.
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use flowlog_parser::Constant;
     use flowlog_planner::planner::TransformationArgument::KV;
     use rstest::rstest;
@@ -283,6 +346,43 @@ mod tests {
             )
             .expect("kv comparison")
             .to_string()
+    }
+
+    /// A comparison tests the variant of each value it reads a field of,
+    /// the value of an inner field's read after the read it is made of.
+    #[test]
+    fn a_comparison_finds_the_values_it_reads_fields_of() {
+        let source = ".type Val = Top {} | Cst { n: int32 }\n\
+                      .type Wrap = W { inner: Val }\n\
+                      .decl R(x: int32)\nR(1).\n.output R\n";
+        let program = codegen(source).program;
+        let [val, wrap] = program.adts()[..] else {
+            panic!("expected the two types");
+        };
+        let read = |value, adt: &AdtType, variant: &str, part| {
+            arg(FactorArgument::VariantRead {
+                value: Box::new(value),
+                adt: Arc::new(adt.clone()),
+                variant: variant.to_string(),
+                part,
+            })
+        };
+        let column = || arg(FactorArgument::Var(KV((false, 0))));
+        let inner = read(column(), wrap, "W", VariantPart::Field(0));
+        let number = read(inner.clone(), val, "Cst", VariantPart::Field(0));
+        let test = read(column(), wrap, "W", VariantPart::Is);
+
+        let mut reads = Vec::new();
+        field_reads(&number, &mut reads);
+        field_reads(&test, &mut reads);
+        let found: Vec<(String, &str)> = reads
+            .iter()
+            .map(|(value, _, variant)| (value.to_string(), *variant))
+            .collect();
+        assert_eq!(
+            found,
+            [(column().to_string(), "W"), (inner.to_string(), "Cst")]
+        );
     }
 
     /// A `bool` literal adds nothing to a comparison: the other side is

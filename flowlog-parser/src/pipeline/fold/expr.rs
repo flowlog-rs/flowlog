@@ -55,6 +55,7 @@ fn fold_factor(f: &mut Factor) {
             }
         }
         Factor::TupleProj { tuple, .. } => fold_arith(tuple),
+        Factor::VariantRead(read) => fold_arith(read.value_mut()),
         // Casts are stripped by the subtype pass before folding runs, and
         // rule construction hoisted every aggregate into a binding and
         // named every placeholder.

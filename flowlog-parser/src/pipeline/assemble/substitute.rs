@@ -24,10 +24,21 @@
 //! P(x) :- x = 1 + 2.                      =>  body empties; fold makes P(3)
 //! ```
 //!
+//! A tuple or a variant with fields equated with a bound variable is a
+//! pattern, taken apart the same way: each variable it binds becomes the
+//! field it faces, read out of the bound value, and a variant also leaves
+//! the test that the value is that variant.
+//!
+//! ```text
+//! R(a) :- A(p), p = (a, _).     =>  R((p).0) :- A(p).
+//! R(n) :- A(v), v = $Cst(n).    =>  R((v).$Cst.0) :- A(v), (v) is $Cst = True.
+//! ```
+//!
 //! [`substitute_assignments`] drives [`substitute_rule`] per rule; a rule left
 //! with an empty body becomes a fact in the fold stage.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use flowlog_common::Span;
 
@@ -36,11 +47,16 @@ use crate::Atom;
 use crate::AtomArg;
 use crate::ComparisonExpr;
 use crate::ComparisonOperator;
+use crate::Constant;
+use crate::DataType;
 use crate::Factor;
 use crate::FlowLogRule;
 use crate::HeadArg;
 use crate::Predicate;
 use crate::Variable;
+use crate::VariantExpr;
+use crate::VariantPart;
+use crate::VariantRead;
 use crate::error::ParseError;
 use crate::error::grammar_bug;
 
@@ -108,6 +124,17 @@ fn substitute_body(
                 bound.insert(var.clone());
                 assignment_idx.insert(i);
                 order.push((var, value, expr.span()));
+                progressed = true;
+            } else if let Some((var, pattern)) = as_pattern(expr.left(), expr.right(), &bound) {
+                expand_pattern(
+                    Arithmetic::var(var),
+                    &pattern,
+                    expr.span(),
+                    &mut bound,
+                    &mut order,
+                    &mut destructure_filters,
+                )?;
+                assignment_idx.insert(i);
                 progressed = true;
             } else if let Some((rec_var, lit)) = as_destructure(expr.left(), expr.right(), &bound) {
                 expand_destructure(
@@ -237,6 +264,107 @@ fn as_destructure(
         Some((var, lit_side.as_tuple()?.to_vec()))
     };
     try_side(lhs, rhs).or_else(|| try_side(rhs, lhs))
+}
+
+/// Recognizes a variant **pattern**: `v = $Cst(x)` (or `$Cst(x) = v`)
+/// where `v` is a single **bound** variable and the other side is a bare
+/// variant with fields, one of which holds a variable nothing binds yet.
+/// With every variable bound the comparison is an equality of two values,
+/// left as it stands. Returns the variable and the pattern.
+fn as_pattern(
+    lhs: &Arithmetic,
+    rhs: &Arithmetic,
+    bound: &HashSet<Variable>,
+) -> Option<(Variable, VariantExpr)> {
+    let try_side = |var_side: &Arithmetic, pattern_side: &Arithmetic| {
+        if !var_side.is_var() {
+            return None;
+        }
+        let var = var_side.vars().into_iter().next()?.clone();
+        if !bound.contains(&var) {
+            return None;
+        }
+        let pattern = pattern_side.as_variant()?;
+        has_unbound_var(pattern, bound).then(|| (var, pattern.clone()))
+    };
+    try_side(lhs, rhs).or_else(|| try_side(rhs, lhs))
+}
+
+/// Returns `true` if `pattern` holds a variable that `bound` lacks: one
+/// the pattern is to bind, which makes it a pattern and not a value.
+fn has_unbound_var(pattern: &VariantExpr, bound: &HashSet<Variable>) -> bool {
+    pattern.vars().into_iter().any(|var| !bound.contains(var))
+}
+
+/// Expands the match of `value` against `pattern`: a filter keeps the
+/// rows where `value` is the pattern's variant, and each field of that
+/// variant is read out of it. A fresh variable is assigned its field; a
+/// `_` reads nothing; a variant that binds a variable of its own is
+/// matched against the field in turn; an already-bound variable, a
+/// constant, or an expression becomes a filter `field = value's field`.
+fn expand_pattern(
+    value: Arithmetic,
+    pattern: &VariantExpr,
+    span: Span,
+    bound: &mut HashSet<Variable>,
+    order: &mut Vec<(Variable, Arithmetic, Span)>,
+    filters: &mut Vec<Predicate>,
+) -> Result<(), ParseError> {
+    let adt = pattern.adt()?;
+    let declared = pattern.field_types()?.len();
+    if pattern.fields().len() != declared {
+        return Err(ParseError::VariantArity {
+            span: pattern.span(),
+            variant: pattern.variant().to_string(),
+            expected: declared,
+            found: pattern.fields().len(),
+        });
+    }
+    let read = |part| {
+        let read = VariantRead::new(
+            value.clone(),
+            Arc::clone(adt),
+            pattern.variant().to_string(),
+            part,
+            pattern.span(),
+        );
+        Arithmetic::new(Factor::VariantRead(read), vec![])
+    };
+    let equal = |lhs, rhs| {
+        Predicate::Compare(ComparisonExpr::new(
+            lhs,
+            ComparisonOperator::Equal,
+            rhs,
+            span,
+        ))
+    };
+    let is_variant = Factor::Const(Constant::new(DataType::Bool, "True"));
+    filters.push(equal(
+        read(VariantPart::Is),
+        Arithmetic::new(is_variant, vec![]),
+    ));
+    for (index, field) in pattern.fields().iter().enumerate() {
+        let field_value = read(VariantPart::Field(index));
+        if let Some(inner) = field.as_variant()
+            && has_unbound_var(inner, bound)
+        {
+            expand_pattern(field_value, inner, span, bound, order, filters)?;
+            continue;
+        }
+        let fresh: Option<&Variable> = field
+            .is_var()
+            .then(|| field.vars()[0])
+            .filter(|var| !bound.contains(*var));
+        match fresh {
+            Some(Variable::Anonymous(_)) => {}
+            Some(var) => {
+                bound.insert(var.clone());
+                order.push((var.clone(), field_value, span));
+            }
+            None => filters.push(equal(field_value, field.clone())),
+        }
+    }
+    Ok(())
 }
 
 /// Expands a destructure of bound tuple `rec_var` against `fields`. Each
@@ -412,6 +540,7 @@ fn atom_arg_from_value(value: &Arithmetic) -> Option<AtomArg> {
         | Factor::Tuple(_)
         | Factor::Placeholder
         | Factor::TupleProj { .. }
+        | Factor::VariantRead(_)
         | Factor::Aggregate(_) => None,
     }
 }
@@ -452,6 +581,7 @@ fn written_factor_field(factor: &Factor, index: usize) -> Option<(Factor, usize)
         | Factor::Variant(_)
         | Factor::Group(_)
         | Factor::TupleProj { .. }
+        | Factor::VariantRead(_)
         | Factor::Placeholder
         | Factor::Aggregate(_) => None,
     }
@@ -483,6 +613,7 @@ fn subst_factor(factor: &mut Factor, var: &Variable, value: &Arithmetic) {
                 subst_arith(a, var, value);
             }
         }
+        Factor::VariantRead(read) => subst_arith(read.value_mut(), var, value),
         Factor::TupleProj { tuple, index } => {
             subst_arith(tuple, var, value);
             // A field of a tuple the rule itself wrote is that field as
@@ -538,6 +669,71 @@ mod tests {
         let mut rule = parse_rule(rule);
         substitute_rule(&mut rule).expect("substitutes");
         assert_eq!(rule.to_string(), expected);
+    }
+
+    /// The last rule of the program over `Val` and `Wrap` that ends in
+    /// `rule`, assembled.
+    fn pattern_rule(rule: &str) -> Result<String, ParseError> {
+        let source = format!(
+            ".type Val = Top {{}} | Cst {{ v: int32 }} | Pair {{ a: int32, s: string }}\n\
+             .type Wrap = W {{ inner: Val }}\n\
+             .decl N(x: int32)\n\
+             .decl A(x: int32, v: Val)\n\
+             .decl B(w: Wrap)\n\
+             .decl R(x: int32)\n\
+             .input N(IO=\"file\", filename=\"N.csv\", delimiter=\",\")\n\
+             .output R\n\
+             A(x, $Cst(x)) :- N(x).\n\
+             B($W(v)) :- A(_, v).\n\
+             {rule}\n"
+        );
+        let program = assembled(&source)?;
+        let rule = program.rules().last().expect("a rule");
+        Ok(rule.to_string())
+    }
+
+    /// A pattern tests that its value is the variant, and each field
+    /// reads out of the value: a fresh variable takes the field, a `_`
+    /// reads nothing, a pattern in a field is matched against it, and
+    /// anything else is equated with it. With every variable bound it is
+    /// a value like any other, compared whole or looked up.
+    // Cases: rule, substituted.
+    #[rstest]
+    #[case::a_fresh_variable(
+        "R(n) :- A(_, $Cst(n)).",
+        "r((@pat_0).$Cst.0) :- A(_, @pat_0), (@pat_0) is $Cst = True."
+    )]
+    #[case::through_an_equality(
+        "R(n) :- A(_, v), $Cst(n) = v.",
+        "r((v).$Cst.0) :- A(_, v), (v) is $Cst = True."
+    )]
+    #[case::a_bound_variable_and_a_placeholder(
+        "R(x) :- A(x, v), v = $Pair(x, _).",
+        "r(x) :- A(x, v), (v) is $Pair = True, (v).$Pair.0 = x."
+    )]
+    #[case::a_pattern_in_a_field(
+        "R(n) :- B($W($Cst(n))).",
+        "r(((@pat_0).$W.0).$Cst.0) :- B(@pat_0), (@pat_0) is $W = True, \
+         ((@pat_0).$W.0) is $Cst = True."
+    )]
+    #[case::every_variable_bound("R(x) :- A(x, v), v = $Cst(x).", "r(x) :- A(x, v), v = $Cst(x).")]
+    #[case::under_a_negation(
+        "R(x) :- N(x), !A(x, $Cst(x)).",
+        "r(x) :- N(x), !A(x, @pat_0), @pat_0 = $Cst(x)."
+    )]
+    fn a_pattern_tests_the_variant_and_reads_its_fields(
+        #[case] rule: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(pattern_rule(rule).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_pattern_of_another_number_of_fields_is_rejected() {
+        assert!(matches!(
+            pattern_rule("R(n) :- A(_, $Cst(n, m))."),
+            Err(ParseError::VariantArity { variant, expected: 1, found: 2, .. }) if variant == "Cst"
+        ));
     }
 
     /// Taking apart a tuple the rule itself wrote leaves each field as

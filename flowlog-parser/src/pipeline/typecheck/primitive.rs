@@ -79,6 +79,7 @@ fn check_ord(program: &Program, config: &mut Config) -> Result<(), ParseError> {
             Factor::Group(expr) => ord_in_expr(expr),
             Factor::Tuple(fields) => fields.iter().find_map(ord_in_expr),
             Factor::TupleProj { tuple, .. } => ord_in_expr(tuple),
+            Factor::VariantRead(read) => ord_in_expr(read.value()),
             // Rule construction hoisted every aggregate into a binding and
             // named every placeholder.
             Factor::Placeholder | Factor::Aggregate(_) => None,

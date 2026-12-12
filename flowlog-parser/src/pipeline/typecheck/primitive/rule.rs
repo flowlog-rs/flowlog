@@ -413,6 +413,7 @@ fn factor_operand_use(
         Factor::Group(expr) | Factor::TupleProj { tuple: expr, .. } => {
             (std::slice::from_ref(expr.as_ref()), Vec::new())
         }
+        Factor::VariantRead(read) => (std::slice::from_ref(read.value()), Vec::new()),
         Factor::FnCall(call) => {
             // An undeclared function is reported where the call is checked.
             let params = udfs
@@ -482,6 +483,7 @@ fn takes_type_of(factor: &Factor, var: &Variable) -> bool {
         | Factor::Variant(_)
         | Factor::Tuple(_)
         | Factor::TupleProj { .. }
+        | Factor::VariantRead(_)
         | Factor::Placeholder
         | Factor::Aggregate(_) => false,
     }
