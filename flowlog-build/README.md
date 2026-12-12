@@ -163,6 +163,10 @@ warning: my-crate@0.1.0: Pruned dead components:
 warning: my-crate@0.1.0:   unreachable relations: Unused
 ```
 
+The compile forwards them through its own `tracing` subscriber, set only
+while a program compiles. Meanwhile it replaces any subscriber your build
+script set, which therefore sees none of the compile's events.
+
 ## Error Rendering
 
 The free `compile()` function renders any pipeline diagnostic against the

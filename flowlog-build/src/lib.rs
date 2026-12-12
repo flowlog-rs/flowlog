@@ -60,6 +60,10 @@
 //! warning: my-crate@0.1.0:   unreachable relations: Unused
 //! ```
 //!
+//! The compile forwards them through its own `tracing` subscriber, set
+//! only while a program compiles. Meanwhile it replaces any subscriber your
+//! build script set, which therefore sees none of the compile's events.
+//!
 //! # Structured errors
 //!
 //! [`Builder::compile`] returns a [`BoxError`] for callers that want to
