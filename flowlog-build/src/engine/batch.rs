@@ -2,12 +2,13 @@
 //!
 //! The generated engine is a host-side buffer with a terminal `run()`
 //! method. Users stage typed tuples via `insert_<rel>(Vec<rel::Foo>)` (or
-//! `set_<rel>()` for nullary presence facts), or name the directory
-//! `load_inputs` reads the program's text-file inputs from; `run()` spins
-//! up timely workers, builds the dataflow, steps to fixpoint, and drains
-//! the shared output buffers into `BatchResults`, beside the warnings of
-//! any loop that returned at the recursion limit. It returns the error of
-//! a loop that failed at it, or of a file that could not be read.
+//! `set_<rel>()` for nullary presence facts), stage text rows by relation
+//! name via `insert_text`, or name the directory `load_inputs` reads the
+//! program's text-file inputs from; `run()` spins up timely workers,
+//! builds the dataflow, steps to fixpoint, and drains the shared output
+//! buffers into `BatchResults`, beside the warnings of any loop that
+//! returned at the recursion limit. It returns the error of a loop that
+//! failed at it, or of a file that could not be read.
 //!
 //! Runtime loaders partition and convert the staged rows on each worker,
 //! and read each worker's share of an input file as the compiler binary's
@@ -18,6 +19,7 @@ use flowlog_codegen::Skeleton;
 use flowlog_codegen::input_field_ident;
 use flowlog_codegen::input_handle_ident;
 use flowlog_codegen::output_emitter_ident;
+use flowlog_codegen::relation_marker_ident;
 use flowlog_codegen::user_tuple_tokens;
 use flowlog_parser::InputSource;
 use flowlog_parser::Program;
@@ -43,6 +45,7 @@ pub(crate) fn gen_lib_engine(
     let struct_def = gen_engine_struct(&edbs, &files);
     let new_body = gen_new_body(&edbs, &files);
     let method_blocks = edbs.iter().map(|rel| gen_one_rel_methods(rel));
+    let insert_text = gen_insert_text(&edbs);
     let load_inputs = gen_load_inputs(&files);
     // Only a program with files to read can fail to read one.
     let file_errors = (!files.is_empty()).then(|| {
@@ -79,6 +82,8 @@ pub(crate) fn gen_lib_engine(
             }
 
             #(#method_blocks)*
+
+            #insert_text
 
             #load_inputs
 
@@ -180,6 +185,71 @@ fn gen_one_rel_methods(rel: &Relation) -> TokenStream {
         /// Rows are loaded when `run()` starts the workers.
         pub fn #insert(&mut self, items: Vec<rel::#struct_ident>) {
             self.#data.extend(items);
+        }
+    }
+}
+
+/// `insert_text`, which every engine has, as it has `load_inputs`: a host
+/// that stages rows by name need not know which relations its program
+/// reads.
+fn gen_insert_text(edbs: &[&Relation]) -> TokenStream {
+    // Keyed by the names `INPUTS` gives, in any ASCII case, as the
+    // compiler binary matches the relation a command names.
+    let arms: Vec<TokenStream> = edbs
+        .iter()
+        .filter(|rel| rel.input().is_some())
+        .map(|rel| {
+            let key = rel.raw_name().to_ascii_lowercase();
+            let data = data_field_ident(rel);
+            let marker = relation_marker_ident(rel.name());
+            quote! {
+                #key => self.#data.push(::flowlog_runtime::io::input::decode_put::<#marker, _>(text)?),
+            }
+        })
+        .collect();
+    if arms.is_empty() {
+        return quote! {
+            /// Stages nothing: the program reads no input, so `INPUTS` is
+            /// empty.
+            ///
+            /// # Errors
+            ///
+            /// Returns `RuntimeError::NotAnInput` for every `relation`.
+            pub fn insert_text(
+                &mut self,
+                relation: &str,
+                _text: &str,
+            ) -> Result<(), ::flowlog_runtime::RuntimeError> {
+                Err(::flowlog_runtime::RuntimeError::NotAnInput { relation: relation.to_owned() })
+            }
+        };
+    }
+    quote! {
+        /// Stages one row of the input `relation`, given as text as a line
+        /// of an input file holds it: cells separated by a tab, or by the
+        /// delimiter a file or command `.input` names. `relation` is a
+        /// name `INPUTS` gives, in any ASCII case. Rows are loaded when
+        /// `run()` starts the workers, beside any staged with `insert_*`.
+        ///
+        /// # Errors
+        ///
+        /// Returns `RuntimeError::NotAnInput` if `INPUTS` does not list
+        /// `relation`, or `RuntimeError::Load` if `text` is not a row of
+        /// it. Either way, nothing is staged.
+        pub fn insert_text(
+            &mut self,
+            relation: &str,
+            text: &str,
+        ) -> Result<(), ::flowlog_runtime::RuntimeError> {
+            match relation.to_ascii_lowercase().as_str() {
+                #(#arms)*
+                _ => {
+                    return Err(::flowlog_runtime::RuntimeError::NotAnInput {
+                        relation: relation.to_owned(),
+                    });
+                }
+            }
+            Ok(())
         }
     }
 }
@@ -400,16 +470,11 @@ mod tests {
 
     use super::*;
 
-    /// Every engine has `load_inputs`, but reads only a text file with it:
-    /// a SQLite input is still staged.
-    #[rstest]
-    #[case::named_file(".input E(filename=\"e.tsv\")", true)]
-    #[case::default_file(".input E", true)]
-    #[case::sqlite(".input E(IO=\"sqlite\")", false)]
-    #[case::no_input("E(1).", false)]
-    fn load_inputs_reads_only_text_files(#[case] input: &str, #[case] reads_file: bool) {
+    /// Renders the engine of the program that reads `Edge`, as `input`
+    /// declares it, into `Out`, around an empty dataflow.
+    fn engine(input: &str) -> String {
         let source = format!(
-            ".decl E(x: int32)\n{input}\n.decl Out(x: int32)\nOut(x) :- E(x).\n.output Out\n"
+            ".decl Edge(x: int32)\n{input}\n.decl Out(x: int32)\nOut(x) :- Edge(x).\n.output Out\n"
         );
         let skeleton = Skeleton {
             declarations: TokenStream::new(),
@@ -420,8 +485,33 @@ mod tests {
             has_loops: false,
             step_and_publish: TokenStream::new(),
         };
-        let engine = gen_lib_engine(&program(&source), /* uses_ord */ false, &skeleton).to_string();
+        gen_lib_engine(&program(&source), /* uses_ord */ false, &skeleton).to_string()
+    }
+
+    /// Every engine has `load_inputs`, but reads only a text file with it:
+    /// a SQLite input is still staged.
+    #[rstest]
+    #[case::named_file(".input Edge(filename=\"e.tsv\")", true)]
+    #[case::default_file(".input Edge", true)]
+    #[case::sqlite(".input Edge(IO=\"sqlite\")", false)]
+    #[case::no_input("Edge(1).", false)]
+    fn load_inputs_reads_only_text_files(#[case] input: &str, #[case] reads_file: bool) {
+        let engine = engine(input);
         assert!(engine.contains("fn load_inputs"), "{engine}");
         assert_eq!(engine.contains("load_file"), reads_file, "{engine}");
+    }
+
+    /// Every engine has `insert_text`, which takes rows of a relation an
+    /// `.input` reads, wherever it reads them from, by its name in
+    /// lowercase; a relation only the program's facts give is not an input.
+    #[rstest]
+    #[case::named_file(".input Edge(filename=\"e.tsv\")", true)]
+    #[case::command(".input Edge(IO=\"command\")", true)]
+    #[case::sqlite(".input Edge(IO=\"sqlite\")", true)]
+    #[case::no_input("Edge(1).", false)]
+    fn insert_text_takes_rows_of_every_input(#[case] input: &str, #[case] takes: bool) {
+        let engine = engine(input);
+        assert!(engine.contains("fn insert_text"), "{engine}");
+        assert_eq!(engine.contains("\"edge\" =>"), takes, "{engine}");
     }
 }

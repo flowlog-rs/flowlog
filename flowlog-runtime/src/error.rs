@@ -142,6 +142,12 @@ pub enum RuntimeError {
     #[error("relation `{relation}` is append and accepts no deletion")]
     AppendRelation { relation: &'static str },
 
+    /// A relation a host named as an input that the compiled program does
+    /// not read: no `.input` declares it, or no output needs it and
+    /// compilation pruned it.
+    #[error("relation `{relation}` is not an input of the program")]
+    NotAnInput { relation: String },
+
     /// A run that failed, with the messages [`crate::Failure`] recorded:
     /// each once, sorted, one per line.
     #[error("{}", messages.join("\n"))]
