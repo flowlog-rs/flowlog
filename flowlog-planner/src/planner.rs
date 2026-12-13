@@ -1,6 +1,5 @@
 mod argument;
 mod arithmetic;
-mod arity_order;
 mod canonical;
 mod collection;
 mod compare;
@@ -23,7 +22,10 @@ pub use constraint::Constraints;
 // Intra-crate shortcuts.
 pub(crate) use error::PlanError;
 pub use program_planner::ProgramPlanner;
+pub use rule_planner::End;
+pub use rule_planner::Range;
 pub(crate) use rule_planner::RulePlanner;
+pub use rule_planner::Side;
 pub use stratum_planner::RelationBinding;
 pub use stratum_planner::StratumPlanner;
 pub(crate) use transformation::KeyValueLayout;
