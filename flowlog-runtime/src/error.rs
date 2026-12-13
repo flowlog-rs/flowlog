@@ -237,4 +237,21 @@ mod tests {
             "relation `Edge` from file `Edge.csv`: line 7 column 0: \"x\" is not i32"
         );
     }
+
+    /// A run that cannot start reads as one line: the number of workers
+    /// it asked for, then timely's reason, here a refused thread spawn.
+    #[test]
+    fn a_start_error_renders_its_worker_count_and_cause() {
+        let error = RuntimeError::CannotStart {
+            workers: 4,
+            message: "Os { code: 11, kind: WouldBlock, \
+                      message: \"Resource temporarily unavailable\" }"
+                .to_owned(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "cannot start 4 worker threads: Os { code: 11, kind: WouldBlock, \
+             message: \"Resource temporarily unavailable\" }"
+        );
+    }
 }
