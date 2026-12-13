@@ -22,6 +22,7 @@ use crate::planner::program_planner::physical_layout::assignment::StepLocation;
 use crate::planner::program_planner::physical_layout::assignment::StepScope;
 use crate::planner::program_planner::physical_layout::column_order::ColumnOrder;
 use crate::planner::program_planner::physical_layout::column_order::shown_arity;
+use crate::planner::program_planner::physical_layout::column_order::shown_columns;
 
 mod binding;
 mod expression;
@@ -277,7 +278,9 @@ impl<'plan> StratumRewrite<'plan> {
     ///
     /// # Errors
     ///
-    /// As [`Self::read_as`].
+    /// As [`Self::read_as`]. Returns an internal error as well when a
+    /// layout is selected for the input of a map, which has none to
+    /// select.
     fn rewrite_inputs(
         &mut self,
         original: &Transformation,
@@ -287,16 +290,22 @@ impl<'plan> StratumRewrite<'plan> {
         let readers = std::iter::once(left).chain(right).enumerate();
         let mut inputs = Vec::with_capacity(2);
         for (input, reader) in readers {
+            let selected = LayoutLocation::TransformationInput {
+                step: location,
+                input,
+            };
             let rewritten = if original.is_map() {
+                if let Some(order) = self.assignment.layouts.get(&selected) {
+                    return Err(PlanError::internal(format!(
+                        "the map {original} reads its producer as it is, but the key order {} \
+                         and the value order {} are selected for its input",
+                        shown_columns(order.key()),
+                        shown_columns(order.value()),
+                    )));
+                }
                 resolve_upstream_output(reader, self.producer(reader.fingerprint()))?
             } else {
-                let desired = self.assignment.layout(
-                    LayoutLocation::TransformationInput {
-                        step: location,
-                        input,
-                    },
-                    reader.arity(),
-                );
+                let desired = self.assignment.layout(selected, reader.arity());
                 self.read_as(reader, &desired, /* keyed */ true)?
             };
             inputs.push(rewritten);
@@ -320,8 +329,12 @@ impl<'plan> StratumRewrite<'plan> {
         keyed: bool,
     ) -> Result<Reordered, PlanError> {
         let fingerprint = reader.fingerprint();
-        let upstream = resolve_upstream_output(reader, self.producer(fingerprint))?;
-        let (input, adapter) = adapt_input(reader, upstream, desired, keyed)?;
+        let source = self.producer(fingerprint);
+        let upstream = resolve_upstream_output(reader, source)?;
+        // The unit input has no producer and is its own copy.
+        let owned = source.map_or_else(|| upstream.collection(), Reordered::collection);
+        let owned = Arc::clone(owned);
+        let (input, adapter) = adapt_input(reader, upstream, &owned, desired, keyed)?;
         if let Some(adapter) = adapter {
             self.push_adapter(adapter, self.in_loop.contains_key(&fingerprint));
         }
@@ -1428,6 +1441,40 @@ mod tests {
                 step.operation().is_join() && step.input_fingerprints().contains(&adapted)
             }));
         }
+    }
+
+    #[test]
+    fn a_layout_selected_for_the_input_of_a_map_is_rejected() {
+        let source = keying_of_e("");
+        let program = flowlog_parser::test_harness::program(&source);
+        let mut plan = program_planner(&source).into_strata();
+        let (index, _) = plan[0]
+            .non_recursive_static_transformations()
+            .iter()
+            .enumerate()
+            .find(|(_, step)| keys_e(step))
+            .expect("the stratum keys E");
+        let mut assignment = LayoutAssignment::default();
+        assignment.layouts.insert(
+            LayoutLocation::TransformationInput {
+                step: StepLocation {
+                    stratum: 0,
+                    scope: StepScope::Static,
+                    index,
+                },
+                input: 0,
+            },
+            ColumnOrder::try_new(vec![], vec![1, 0, 2, 3]).unwrap(),
+        );
+
+        let error =
+            rewrite_strata(&mut plan, &program, &mut BTreeMap::new(), &assignment).unwrap_err();
+
+        assert!(matches!(error, PlanError::Internal(_)));
+        assert!(error.to_string().contains(
+            "reads its producer as it is, but the key order [] and the value order [1, 0, 2, 3] \
+             are selected for its input"
+        ));
     }
 
     #[test]
