@@ -251,6 +251,42 @@ mod tests {
     use crate::planner::program_planner::physical_layout::selection::cost::prepare_costs;
     use crate::test_harness::planned;
 
+    /// `p` and `q` are value columns of `R` that copy its keys `b` and `a`.
+    /// The output arrives in the order of the keys, so those are the slots
+    /// to ask for; reordering the copies would move no row.
+    #[test]
+    fn a_copy_of_a_key_column_requests_the_key_slot() {
+        let (program, plan) = planned(
+            ".decl R(p:int32,q:int32,a:int32,b:int32)\n.input R\n\
+             .decl S(a:int32,b:int32,z:int32)\n.input S\n\
+             .decl Out(p:int32,q:int32,z:int32)\n.output Out\n\
+             Out(p,q,z) :- R(p,q,a,b), S(a,b,z), p = b, q = a.",
+        );
+        let costs = prepare_costs(plan.strata(), &program).unwrap();
+        let join = costs
+            .iter()
+            .find(|cost| {
+                matches!(
+                    cost.output,
+                    Source::Produced(Producer::Transformation { step, .. })
+                        if step.operation() == Operation::JoinToRow
+                )
+            })
+            .unwrap();
+        let left = join.inputs[0].layout().unwrap();
+
+        let order = join.analyze(&LayoutAssignment::default()).unwrap();
+
+        let requested: Vec<_> = order
+            .source_slots()
+            .into_iter()
+            .filter(|slot| slot.location == left)
+            .map(|slot| slot.slot)
+            .collect();
+        assert_eq!(order.permutation().unwrap(), [1, 0, 2]);
+        assert_eq!(requested, [1, 0]);
+    }
+
     /// `x = y` makes the two columns of `R` copies of one value, so the
     /// join, which arrives sorted by `y`, is already sorted by `x`.
     #[test]
