@@ -54,3 +54,9 @@ pub(crate) fn program_planner(source: &str) -> ProgramPlanner {
     ProgramPlanner::from_program(&program(source), &mut None)
         .unwrap_or_else(|e| panic!("plan of {source:?}: {e:?}"))
 }
+
+/// Returns each of `items` as its `Display` shows it, which is how a plan
+/// dump shows an expression.
+pub(crate) fn shown<T: ToString>(items: &[T]) -> Vec<String> {
+    items.iter().map(ToString::to_string).collect()
+}

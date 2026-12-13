@@ -1,11 +1,17 @@
 //! Physical field-layout choices and their application to native plan steps.
 //!
-//! `rewrite` keeps expressions and collection metadata consistent when an
-//! operator's inputs, output columns, or join direction change.
+//! `column_order` is one new column order. `assignment` holds which order
+//! is selected where. `rewrite` applies an assignment, keeping expressions
+//! and collection metadata consistent when an operator's inputs, output
+//! columns, or join direction change.
 
-#[expect(
-    dead_code,
-    unused_imports,
-    reason = "Later stack layers connect the binding rewriter and layout optimizer."
+mod assignment;
+mod column_order;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "A later stack layer calls the rewrite from the layout optimizer."
+    )
 )]
 mod rewrite;

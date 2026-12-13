@@ -42,9 +42,10 @@ impl Codegen {
             .collect();
     }
 
-    /// Records every input under the types of the row `program_planner`
-    /// loads it as, over the declared ones [`Self::seed_global_types`]
-    /// gave it.
+    /// Records every input, under the fingerprint it is loaded as, with
+    /// the types of the row `program_planner` loads it as: over the
+    /// declared ones [`Self::seed_global_types`] gave it when it is loaded
+    /// as all of its relation. Requires the incomplete bindings seeded.
     ///
     /// # Errors
     ///
@@ -57,8 +58,8 @@ impl Codegen {
         for relation in self.program.edbs() {
             let layout = program_planner.input_layout(relation.fingerprint());
             let types = loaded_types(relation, layout)?;
-            self.global_fp_to_type
-                .insert(relation.fingerprint(), (Vec::new(), types));
+            let loaded = self.loaded_fingerprint(relation.fingerprint());
+            self.global_fp_to_type.insert(loaded, (Vec::new(), types));
         }
         Ok(())
     }
@@ -74,7 +75,7 @@ impl Codegen {
         &mut self,
         binding: &RelationBinding,
     ) -> Result<(), CodegenError> {
-        let relation = binding.output().fingerprint();
+        let relation = self.bound_relation(binding.output().fingerprint());
         let collapse = binding.collapse();
         let declaration = self
             .program
@@ -553,6 +554,49 @@ mod tests {
             format!(
                 "internal compiler error at stage `codegen`: collapse 0x{fingerprint:016x} does not \
                  hold each column of relation `Out` exactly once as a row"
+            ),
+        );
+    }
+
+    /// `R`'s base rule and its loop are two strata, so the first binds `R`
+    /// in part, under a fingerprint that names no declaration.
+    const BOUND_IN_PART: &str = ".decl E(x: int32, y: symbol)\n.input E\n\
+                                 .decl R(x: int32, y: symbol)\n.output R\n\
+                                 R(x, y) :- E(x, y).\n\
+                                 R(x, y) :- R(x, y), E(x, y).\n";
+
+    #[test]
+    fn the_collapse_of_an_incomplete_binding_takes_its_relations_declared_types() {
+        let mut cg = codegen(BOUND_IN_PART);
+        let plan = ProgramPlanner::from_program(&cg.program, &mut None).unwrap();
+        let binding = &plan.strata()[0].relation_bindings()[&compute_fp("r")];
+
+        cg.record_collapse_type(binding).unwrap();
+
+        assert_eq!(
+            cg.find_global_type(binding.collapse().fingerprint())
+                .unwrap(),
+            &(Vec::new(), vec![DataType::Int32, DataType::String]),
+        );
+    }
+
+    /// Without the plan's incomplete bindings recorded, nothing leads from
+    /// the binding to `R`'s declaration.
+    #[test]
+    fn a_binding_that_leads_to_no_declaration_is_an_internal_error() {
+        let mut cg = codegen(BOUND_IN_PART);
+        let plan = ProgramPlanner::from_program(&cg.program, &mut None).unwrap();
+        let binding = &plan.strata()[0].relation_bindings()[&compute_fp("r")];
+        cg.incomplete_fp_to_relation.clear();
+
+        let CodegenError::Internal(error) = cg.record_collapse_type(binding).unwrap_err();
+
+        let fingerprint = binding.output().fingerprint();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "internal compiler error at stage `codegen`: collapse 0x{fingerprint:016x} has no \
+                 declaration for relation 0x{fingerprint:016x}"
             ),
         );
     }
