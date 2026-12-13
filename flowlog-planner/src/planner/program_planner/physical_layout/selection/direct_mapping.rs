@@ -9,7 +9,8 @@
 //! aggregate are matched on their keys, so their key orders are coupled
 //! ([`coupled_targets`]) and change together. Readers of one producer
 //! select their layouts at locations of their own, so aligning one leaves
-//! the others as they are.
+//! the others as they are. A step that step inputs read has no order of
+//! its own: it emits the order of the first of them.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -19,6 +20,7 @@ use super::Producer;
 use super::Source;
 use super::conversion::LayoutSlot;
 use super::cost::CostTerm;
+use super::cost::SortSite;
 use crate::planner::PlanError;
 use crate::planner::program_planner::physical_layout::assignment::LayoutAssignment;
 use crate::planner::program_planner::physical_layout::assignment::LayoutLocation;
@@ -271,11 +273,23 @@ fn source_arity(
 // Coupling
 // =============================================================================
 
-/// Returns, for each key order that has to follow another, the one it
-/// follows: the key of the right input of a join, an antijoin or a grouped
+/// Returns, for each order that has to follow another, the one it follows.
+///
+/// The key of the right input of a join, an antijoin or a grouped
 /// aggregate follows the key of its left input, since the two are matched
-/// column by column. Each such step reads its inputs at locations of its
-/// own, so no order both follows and is followed.
+/// column by column.
+///
+/// Both orders of a step's output follow the first step input that reads
+/// it. A step input reads through a view with an order of its own, and
+/// takes an arrangement when it is keyed. An output in an order none of
+/// those inputs selects would reach each of them through an adapter, and
+/// the arrangement of the output itself would have no step to take it. So
+/// the output has no order of its own: one of its readers reads it as it
+/// is, and the others, which can ask for different orders, adapt. Maps and
+/// bindings read the output's rows in whatever order it has.
+///
+/// An order followed by another follows none itself: an output follows
+/// what its reader's input follows.
 ///
 /// A binding needs no coupling: its contributors are read at the location
 /// of its collapse, and its seed keeps a layout of its own.
@@ -286,20 +300,25 @@ fn source_arity(
 /// follows one that itself follows another.
 #[must_use]
 pub(super) fn coupled_targets(costs: &[CostTerm<'_>]) -> BTreeMap<LayoutTarget, LayoutTarget> {
-    let mut coupled = BTreeMap::new();
-    let mut couple = |dependent, owner| {
+    fn couple(
+        coupled: &mut BTreeMap<LayoutTarget, LayoutTarget>,
+        dependent: LayoutTarget,
+        owner: LayoutTarget,
+    ) {
         let previous = coupled.insert(dependent, owner);
         debug_assert!(
             previous.is_none(),
             "layout target {dependent:?} already has owner {previous:?} while registering {owner:?}"
         );
-    };
+    }
+    let mut coupled = BTreeMap::new();
     for cost in costs {
         if let Source::Produced(Producer::Transformation { .. }) = cost.output
             && let [left, right] = cost.inputs.as_slice()
             && let (Some(left), Some(right)) = (left.layout(), right.layout())
         {
             couple(
+                &mut coupled,
                 LayoutTarget {
                     location: right,
                     part: LayoutPart::Key,
@@ -309,6 +328,26 @@ pub(super) fn coupled_targets(costs: &[CostTerm<'_>]) -> BTreeMap<LayoutTarget, 
                     part: LayoutPart::Key,
                 },
             );
+        }
+    }
+
+    // The first step input that reads each step's output through a view.
+    let mut first_views = BTreeMap::<StepLocation, LayoutLocation>::new();
+    for cost in costs {
+        if let SortSite::InputAdapter(view) = cost.site
+            && let [Source::Produced(Producer::Transformation { location, .. })] =
+                cost.inputs.as_slice()
+        {
+            first_views.entry(*location).or_insert(view);
+        }
+    }
+    for (location, view) in first_views {
+        let emitted = LayoutTarget::at(LayoutLocation::Transformation(location));
+        let parts = emitted.into_iter().zip(LayoutTarget::at(view));
+        for (emitted, read) in parts {
+            // A right input's key follows the left one's already.
+            let owner = coupled.get(&read).copied().unwrap_or(read);
+            couple(&mut coupled, emitted, owner);
         }
     }
     #[cfg(debug_assertions)]
@@ -384,12 +423,12 @@ pub(super) fn flip_join(choice: &mut LayoutAssignment, location: StepLocation) {
 mod tests {
     use std::collections::BTreeMap;
 
+    use flowlog_common::compute_fp;
     use rstest::rstest;
 
     use super::*;
     use crate::planner::Operation;
     use crate::planner::program_planner::physical_layout::assignment::StepScope;
-    use crate::planner::program_planner::physical_layout::selection::cost::SortSite;
     use crate::planner::program_planner::physical_layout::selection::cost::prepare_costs;
     use crate::test_harness::planned;
 
@@ -774,34 +813,39 @@ mod tests {
         assert_eq!(coupled_targets(&costs), BTreeMap::new());
     }
 
-    // Cases: source, operation family, left value order, right value order.
+    /// Each input is read from a step that nothing else reads, so that
+    /// step's key follows too and its values stay as planned.
+    // Cases: source, operation family, left value order, right value order,
+    // (step, its value columns) for each step whose output follows.
     #[rstest]
     #[case::join(
         ".decl L(k:int32,l:int32,a:int32,b:int32)\n.input L\n\
          .decl R(k:int32,l:int32,c:int32,d:int32)\n.input R\n\
          .decl Out(a:int32,b:int32,c:int32,d:int32)\n.printsize Out\n\
          Out(a,b,c,d) :- L(k,l,a,b), R(k,l,c,d).",
-        JOINS, &[1, 0], &[1, 0]
+        JOINS, &[1, 0], &[1, 0], &[(0, 2), (1, 2)]
     )]
     #[case::aggregation(
         ".decl L(k:int32,l:int32,v:int32)\n.input L\n\
          .decl R(k:int32,l:int32)\n.input R\n\
          .decl Out(k:int32,l:int32,n:int32)\n.printsize Out\n\
          Out(k,l,n) :- R(k,l), n = count : { L(k,l,v) }.",
-        &[Operation::AggregateToRow, Operation::AggregateToKv], &[0], &[]
+        &[Operation::AggregateToRow, Operation::AggregateToKv], &[0], &[], &[(2, 1)]
     )]
     #[case::antijoin(
         ".decl L(k:int32,l:int32,a:int32,b:int32)\n.input L\n\
          .decl R(k:int32,l:int32)\n.input R\n\
          .decl Out(a:int32,b:int32,k:int32,l:int32)\n.printsize Out\n\
          Out(a,b,k,l) :- L(k,l,a,b), !R(k,l).",
-        &[Operation::AntiJoinToRow, Operation::AntiJoinToKv], &[], &[1, 0]
+        &[Operation::AntiJoinToRow, Operation::AntiJoinToKv], &[], &[1, 0],
+        &[(0, 0), (1, 2)]
     )]
-    fn aligning_the_right_key_of_a_binary_step_changes_both_keys_and_nothing_else(
+    fn aligning_the_right_key_of_a_binary_step_changes_every_key_that_follows_and_no_value(
         #[case] source: &str,
         #[case] operations: &[Operation],
         #[case] left_values: &[usize],
         #[case] right_values: &[usize],
+        #[case] followers: &[(usize, usize)],
     ) {
         let (program, plan) = planned(source);
         let costs = prepare_costs(plan.strata(), &program).unwrap();
@@ -841,7 +885,84 @@ mod tests {
                 ColumnOrder::try_new(vec![1, 0], values.to_vec()).unwrap(),
             );
         }
+        for &(index, values) in followers {
+            let step = StepLocation {
+                stratum: 0,
+                scope: StepScope::Static,
+                index,
+            };
+            expected.layouts.insert(
+                LayoutLocation::Transformation(step),
+                ColumnOrder::try_new(vec![1, 0], (0..values).collect()).unwrap(),
+            );
+        }
         assert_eq!(choice, expected);
+    }
+
+    /// `A` is keyed for the join of `V`, as its left input. `B` is keyed
+    /// once for two joins: the right input of `V`'s, then the left input of
+    /// `W`'s.
+    #[test]
+    fn the_output_of_a_step_follows_the_first_step_input_that_reads_it() {
+        let (program, plan) = planned(
+            ".decl A(k:int32,l:int32,a:int32)\n.input A\n\
+             .decl B(k:int32,l:int32,b:int32)\n.input B\n\
+             .decl C(k:int32,l:int32,c:int32)\n.input C\n\
+             .decl V(a:int32,b:int32)\n.printsize V\n\
+             .decl W(b:int32,c:int32)\n.printsize W\n\
+             V(a,b) :- A(k,l,a), B(k,l,b).\nW(b,c) :- B(k,l,b), C(k,l,c).",
+        );
+        let costs = prepare_costs(plan.strata(), &program).unwrap();
+        let keying_of = |name: &str| {
+            let loaded = compute_fp(name);
+            costs
+                .iter()
+                .find(|cost| {
+                    matches!(
+                        cost.inputs.as_slice(),
+                        [Source::Produced(Producer::Input { relation, .. })] if *relation == loaded
+                    )
+                })
+                .and_then(|cost| cost.output.layout())
+                .unwrap()
+        };
+        // The step inputs that read the keying of a relation, in plan order.
+        let readers_of = |name: &str| -> Vec<LayoutLocation> {
+            let keying = keying_of(name);
+            costs
+                .iter()
+                .filter(|cost| cost.inputs[0].layout() == Some(keying))
+                .filter_map(|cost| match cost.site {
+                    SortSite::InputAdapter(view) => Some(view),
+                    SortSite::Transformation(_)
+                    | SortSite::ContributorAdapter { .. }
+                    | SortSite::SeedAdapter { .. }
+                    | SortSite::BindingInput { .. }
+                    | SortSite::BindingReduction { .. }
+                    | SortSite::BindingExport { .. } => None,
+                })
+                .collect()
+        };
+        let [left_of_v] = readers_of("a")[..] else {
+            panic!("one join reads the keying of A");
+        };
+        let [right_of_v, left_of_w] = readers_of("b")[..] else {
+            panic!("two joins read the keying of B");
+        };
+
+        let coupled = coupled_targets(&costs);
+
+        let followed = |location| {
+            LayoutTarget::at(location)
+                .map(|target| coupled.get(&target).map(|owner| owner.location))
+        };
+        assert_eq!(followed(keying_of("a")), [Some(left_of_v); 2]);
+        // The key of the right input of `V`'s join follows its left one.
+        assert_eq!(
+            followed(keying_of("b")),
+            [Some(left_of_v), Some(right_of_v)]
+        );
+        assert_eq!(followed(left_of_w), [None, None]);
     }
 
     /// `V` and `W` are computed by one join, which both bindings read.
