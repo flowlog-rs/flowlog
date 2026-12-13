@@ -120,10 +120,20 @@ pub(super) fn contributor_form<'plan>(source: Source<'plan>) -> Option<&'plan Ca
     // Only a contributor is read at the location of its collapse.
     let Source::Read(InputView {
         location: LayoutLocation::BindingCollapse { .. },
-        reader,
         ..
     }) = source
     else {
+        return None;
+    };
+    reader_form(source)
+}
+
+/// Returns what each column of the reader `source` computes; `None` when
+/// `source` is no reader, or its columns are not each computed by one
+/// expression.
+#[must_use]
+pub(super) fn reader_form<'plan>(source: Source<'plan>) -> Option<&'plan CanonicalForm> {
+    let Source::Read(InputView { reader, .. }) = source else {
         return None;
     };
     let form = reader.canonical();
