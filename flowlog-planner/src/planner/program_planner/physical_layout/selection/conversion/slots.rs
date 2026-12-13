@@ -137,9 +137,9 @@ pub(super) fn sorting_slots(
 }
 
 /// Returns the rows of `source` as they arrive from it: every slot holds a
-/// coordinate of its own, taken from `next`, and the rows are sorted by the
-/// grouping slots, then by the others. An end that selects no layout is
-/// sorted in slot order and names no origin.
+/// coordinate of its own, taken from `next`, and has itself as its origin,
+/// and the rows are sorted by the grouping slots, then by the others. An
+/// end that selects no layout is sorted in slot order and names no origin.
 #[must_use]
 pub(super) fn sorted_rows(
     choice: &LayoutAssignment,

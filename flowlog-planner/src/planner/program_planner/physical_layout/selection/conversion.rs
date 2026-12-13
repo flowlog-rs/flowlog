@@ -378,6 +378,76 @@ mod tests {
         assert_eq!(scan.permutation().unwrap(), expected);
     }
 
+    /// Slot 0 holds a constant, slots 1 and 3 hold values that arrive
+    /// second and first, and slot 2 holds a computed value sorted last.
+    fn four_slots(slots: &[usize], output: Option<LayoutLocation>) -> ScanOrder {
+        let input = |slot| {
+            Some(LayoutSlot {
+                location: LayoutLocation::Input(5),
+                slot,
+            })
+        };
+        ScanOrder {
+            rows: SortedRows {
+                coordinates: vec![None, Some(1), Some(2), Some(0)],
+                sorted_by: vec![0, 1, 2],
+                origins: vec![None, input(1), None, input(0)],
+            },
+            distinct: None,
+            slots: slots.to_vec(),
+            output,
+        }
+    }
+
+    // Cases: slots the output is sorted by, those slots in arrival order.
+    #[rstest]
+    #[case::already_in_arrival_order(&[3, 1, 2], &[3, 1, 2])]
+    #[case::reordered(&[2, 1, 3], &[3, 1, 2])]
+    #[case::constant_last(&[0, 1, 3], &[3, 1, 0])]
+    #[case::sorts_nothing(&[], &[])]
+    fn target_slots_follow_the_order_the_values_arrive_in(
+        #[case] slots: &[usize],
+        #[case] expected: &[usize],
+    ) {
+        let location = LayoutLocation::Input(9);
+        let order = four_slots(slots, Some(location));
+
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|&slot| LayoutSlot { location, slot })
+            .collect();
+        assert_eq!(order.target_slots(), expected);
+    }
+
+    #[test]
+    fn an_output_that_selects_no_layout_has_no_target_slots() {
+        let order = four_slots(&[3, 1, 2], None);
+
+        assert_eq!(order.target_slots(), []);
+    }
+
+    // Cases: slots the output is sorted by, input slots they copy.
+    #[rstest]
+    #[case::copies(&[3, 1], &[0, 1])]
+    #[case::output_order(&[1, 3], &[1, 0])]
+    #[case::computed_and_constant_left_out(&[2, 1, 0, 3], &[1, 0])]
+    #[case::sorts_nothing(&[], &[])]
+    fn source_slots_name_the_copied_input_slots_in_output_order(
+        #[case] slots: &[usize],
+        #[case] expected: &[usize],
+    ) {
+        let order = four_slots(slots, Some(LayoutLocation::Input(9)));
+
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|&slot| LayoutSlot {
+                location: LayoutLocation::Input(5),
+                slot,
+            })
+            .collect();
+        assert_eq!(order.source_slots(), expected);
+    }
+
     // Cases: head, input columns, candidate order, completed permutation,
     // score.
     #[rstest]

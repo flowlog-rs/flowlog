@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::fmt;
 
 use super::column_order::ColumnOrder;
 
@@ -23,6 +24,16 @@ pub(super) enum StepScope {
     Recursive,
 }
 
+impl fmt::Display for StepScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Static => "static",
+            Self::NonStatic => "non-static",
+            Self::Recursive => "recursive",
+        })
+    }
+}
+
 /// A step: the one at `index` among those that run in `scope`, in the
 /// stratum at position `stratum`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -30,6 +41,17 @@ pub(super) struct StepLocation {
     pub(super) stratum: usize,
     pub(super) scope: StepScope,
     pub(super) index: usize,
+}
+
+impl fmt::Display for StepLocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            stratum,
+            scope,
+            index,
+        } = self;
+        write!(f, "{scope} step {index} of stratum {stratum}")
+    }
 }
 
 /// A place in the plan where a layout is selected.
@@ -45,6 +67,20 @@ pub(super) enum LayoutLocation {
     /// What the binding of `relation` collapses its inputs to, and so
     /// reads each of them as.
     BindingCollapse { stratum: usize, relation: u64 },
+}
+
+impl fmt::Display for LayoutLocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Input(relation) => write!(f, "input relation 0x{relation:016x}"),
+            Self::Transformation(step) => write!(f, "the output of {step}"),
+            Self::TransformationInput { step, input } => write!(f, "input {input} of {step}"),
+            Self::BindingCollapse { stratum, relation } => write!(
+                f,
+                "the collapse of relation 0x{relation:016x} in stratum {stratum}"
+            ),
+        }
+    }
 }
 
 /// The layouts selected for a plan and the joins that exchange their
@@ -76,6 +112,8 @@ impl LayoutAssignment {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
 
     const STEP: StepLocation = StepLocation {
@@ -83,6 +121,35 @@ mod tests {
         scope: StepScope::Static,
         index: 2,
     };
+
+    // Cases: location, how an error message names it.
+    #[rstest]
+    #[case::input(LayoutLocation::Input(0x2a), "input relation 0x000000000000002a")]
+    #[case::step(
+        LayoutLocation::Transformation(STEP),
+        "the output of static step 2 of stratum 0"
+    )]
+    #[case::step_input(
+        LayoutLocation::TransformationInput {
+            step: StepLocation { stratum: 1, scope: StepScope::Recursive, index: 0 },
+            input: 1,
+        },
+        "input 1 of recursive step 0 of stratum 1",
+    )]
+    #[case::non_static_step(
+        LayoutLocation::Transformation(StepLocation { scope: StepScope::NonStatic, ..STEP }),
+        "the output of non-static step 2 of stratum 0",
+    )]
+    #[case::collapse(
+        LayoutLocation::BindingCollapse { stratum: 3, relation: 0x2a },
+        "the collapse of relation 0x000000000000002a in stratum 3",
+    )]
+    fn a_location_is_shown_by_its_place_in_the_plan(
+        #[case] location: LayoutLocation,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(location.to_string(), expected);
+    }
 
     #[test]
     fn layout_returns_the_order_selected_at_a_location() {

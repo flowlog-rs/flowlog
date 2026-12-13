@@ -176,8 +176,9 @@ fn share_key_coordinates(
 /// `sorted_by`. `rows` and `arities` hold one entry for each input side, left
 /// first; `keeps_right` says the one-sided arguments of `flow` read the
 /// right side, as an antijoin's do. A column `flow` copies keeps its
-/// coordinate, a constant holds none, and any other expression takes a new
-/// coordinate from `next`, sorted after all of `sorted_by`.
+/// coordinate and its origin, a constant holds neither, and any other
+/// expression takes a new coordinate from `next`, sorted after all of
+/// `sorted_by`, and has no origin.
 ///
 /// Returns `None` when `flow` reads a side or a slot `rows` does not hold.
 #[must_use]
