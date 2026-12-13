@@ -471,6 +471,56 @@ mod tests {
         );
     }
 
+    /// The antijoin emits the rows of its right input, `L`, that no row of
+    /// its left input, the negated `R`, matches, so it asks only `L` for
+    /// columns.
+    #[test]
+    fn an_antijoin_requests_slots_of_the_input_it_keeps() {
+        let (program, plan) = planned(
+            ".decl L(k:int32,l:int32,a:int32,b:int32)\n.input L\n\
+             .decl R(k:int32,l:int32)\n.input R\n\
+             .decl Out(a:int32,b:int32,k:int32,l:int32)\n.printsize Out\n\
+             Out(a,b,k,l) :- L(k,l,a,b), !R(k,l).",
+        );
+        let costs = prepare_costs(plan.strata(), &program).unwrap();
+        let antijoin = costs
+            .iter()
+            .find(|cost| emits(cost, &[Operation::AntiJoinToRow, Operation::AntiJoinToKv]))
+            .unwrap();
+        let negated = antijoin.inputs[0].layout().unwrap();
+        let kept = antijoin.inputs[1].layout().unwrap();
+        let output = antijoin.output.layout().unwrap();
+        let mut choice = LayoutAssignment::default();
+        choice.layouts.insert(
+            negated,
+            ColumnOrder::try_new(vec![1, 0], Vec::new()).unwrap(),
+        );
+        choice
+            .layouts
+            .insert(kept, ColumnOrder::try_new(vec![1, 0], vec![1, 0]).unwrap());
+
+        // The output is `(a, b, k, l)`; its rows arrive sorted by `l`, `k`,
+        // `b`, `a`.
+        assert_eq!(
+            Neighbor::Downstream
+                .requested_slots(antijoin, &choice)
+                .unwrap(),
+            [2, 3, 0, 1].map(|slot| LayoutSlot {
+                location: kept,
+                slot
+            })
+        );
+        assert_eq!(
+            Neighbor::Upstream
+                .requested_slots(antijoin, &choice)
+                .unwrap(),
+            [3, 2, 1, 0].map(|slot| LayoutSlot {
+                location: output,
+                slot
+            })
+        );
+    }
+
     /// The aggregate reads matches `L(k, l, v)` keyed by `(k, l)` and emits
     /// `(k, l, n)`: it copies the two key columns and computes `n`.
     #[test]
@@ -739,6 +789,13 @@ mod tests {
          .decl Out(k:int32,l:int32,n:int32)\n.printsize Out\n\
          Out(k,l,n) :- R(k,l), n = count : { L(k,l,v) }.",
         &[Operation::AggregateToRow, Operation::AggregateToKv], &[0], &[]
+    )]
+    #[case::antijoin(
+        ".decl L(k:int32,l:int32,a:int32,b:int32)\n.input L\n\
+         .decl R(k:int32,l:int32)\n.input R\n\
+         .decl Out(a:int32,b:int32,k:int32,l:int32)\n.printsize Out\n\
+         Out(a,b,k,l) :- L(k,l,a,b), !R(k,l).",
+        &[Operation::AntiJoinToRow, Operation::AntiJoinToKv], &[], &[1, 0]
     )]
     fn aligning_the_right_key_of_a_binary_step_changes_both_keys_and_nothing_else(
         #[case] source: &str,
