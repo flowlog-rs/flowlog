@@ -116,6 +116,10 @@ run_lib_task() {
     if [[ -f "$test_dir/compile_flags" ]] && grep -qw -- '--str-intern' "$test_dir/compile_flags"; then
         LIB_RUNNER_STR_INTERN=1
     fi
+    LIB_RUNNER_OPTIMIZE_LAYOUTS=$PARSED_OPTIMIZE_LAYOUTS
+    if [[ -f "$test_dir/compile_flags" ]] && grep -qw -- '--optimize-layouts' "$test_dir/compile_flags"; then
+        LIB_RUNNER_OPTIMIZE_LAYOUTS=1
+    fi
     local env_lines
     if ! env_lines=$(lib_env_for "$test_dir"); then
         fail_task "unsupported runtime_flags (library mode takes -w N and a recursion limit)" \

@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 
+use flowlog_parser::Program;
 use flowlog_parser::test_harness::program;
 use flowlog_parser::test_harness::rule;
 
@@ -43,13 +44,27 @@ pub(crate) fn recursive_rule_planner(source: &str, recursive: &[&str]) -> (RuleP
     (RulePlanner::new(rule, &recursive_fps), catalog)
 }
 
-/// Plans `source` through sharing, retaining the original physical field
-/// orders and join directions.
+/// Plans `source` end to end. Parsing is the smallest entry that yields
+/// planned strata, so tests of the stratum-level passes drive them from
+/// source too.
 ///
 /// # Panics
 ///
 /// Panics when the program is rejected or fails to plan.
 pub(crate) fn program_planner(source: &str) -> ProgramPlanner {
-    ProgramPlanner::from_program_with_original_layouts(&program(source), &mut None)
+    ProgramPlanner::from_program(&program(source), &mut None)
         .unwrap_or_else(|e| panic!("plan of {source:?}: {e:?}"))
+}
+
+/// Returns each of `items` as its `Display` shows it, which is how a plan
+/// dump shows an expression.
+pub(crate) fn shown<T: ToString>(items: &[T]) -> Vec<String> {
+    items.iter().map(ToString::to_string).collect()
+}
+
+/// Parses and plans `source`, and returns the program beside its plan.
+pub(crate) fn planned(source: &str) -> (Program, ProgramPlanner) {
+    let program = program(source);
+    let plan = ProgramPlanner::from_program(&program, &mut None).unwrap();
+    (program, plan)
 }

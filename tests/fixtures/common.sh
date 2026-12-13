@@ -62,14 +62,15 @@ check_fixture_layout() {
 # Command line
 ###############################################################################
 
-# Parse `[-m MODE] [-j N] [--shard I/N] [--profile] [-h] [--] [name…]` into
-# `PARSED_MODE`, `PARSED_JOBS`, `PARSED_SHARD` ("I/N" or empty),
-# `PARSED_PROFILE` (0 or 1), and `PARSED_POSITIONAL`. `-h` prints `usage`
-# and exits 0.
+# Parse `[-m MODE] [-j N] [--shard I/N] [--profile] [--optimize-layouts] [-h]
+# [--] [name…]` into `PARSED_MODE`, `PARSED_JOBS`, `PARSED_SHARD` ("I/N" or
+# empty), `PARSED_PROFILE` and `PARSED_OPTIMIZE_LAYOUTS` (0 or 1), and
+# `PARSED_POSITIONAL`. `-h` prints `usage` and exits 0.
 PARSED_MODE=both
 PARSED_JOBS=1
 PARSED_SHARD=""
 PARSED_PROFILE=0
+PARSED_OPTIMIZE_LAYOUTS=0
 PARSED_POSITIONAL=()
 parse_args() {
     while [[ $# -gt 0 ]]; do
@@ -83,6 +84,7 @@ parse_args() {
             --shard) PARSED_SHARD="${2:?}"; shift 2 ;;
             --shard=*) PARSED_SHARD="${1#--shard=}"; shift ;;
             --profile) PARSED_PROFILE=1; shift ;;
+            --optimize-layouts) PARSED_OPTIMIZE_LAYOUTS=1; shift ;;
             --) shift; PARSED_POSITIONAL+=("$@"); break ;;
             -*) die "Unknown option: $1 (see -h)" ;;
             *) PARSED_POSITIONAL+=("$1"); shift ;;
@@ -250,22 +252,21 @@ print_summary() {
 compare_expected_outputs() {
     local test_dir="$1" output_dir="$2" use_sort="${3:-0}" skip_names="${4:-}"
 
-    # Only explicitly ordered outputs pin row order. Other relations in the
-    # same fixture may change arrival order when physical layouts change.
-    local ordered_outputs
-    ordered_outputs=$(find "$test_dir" -name '*.dl' -exec sed -nE \
-        's/^[[:space:]]*\.output[[:space:]]+([A-Za-z_][A-Za-z0-9_.]*)[[:space:]]*\([^)]*order_by[[:space:]]*=.*/\1.csv/p' {} +)
+    # Optimized layouts change the order rows arrive in, so under
+    # `--optimize-layouts` only an output that declares `order_by` pins its
+    # row order. A transcript's `<rel>_t<N>.csv` snapshots follow `<rel>`.
+    local ordered_outputs=""
+    if (( PARSED_OPTIMIZE_LAYOUTS )); then
+        ordered_outputs=$(find "$test_dir" -name '*.dl' -exec sed -nE \
+            's/^[[:space:]]*\.output[[:space:]]+([A-Za-z_][A-Za-z0-9_.]*)[[:space:]]*\([^)]*order_by[[:space:]]*=.*/\1.csv/p' {} +)
+    fi
 
     local all_match=1 diff_detail=""
-    local expected_file rel_name actual_file diff_out declared_file
+    local expected_file rel_name actual_file diff_out sorted declared_file
     for expected_file in "$test_dir"/expected/*; do
         rel_name="$(basename "$expected_file")"
         [[ " $skip_names " == *" $rel_name "* ]] && continue
         actual_file="${output_dir}/${rel_name}"
-        declared_file="$rel_name"
-        if [[ -f "$test_dir/commands.txt" && "$rel_name" =~ ^(.*)_t[0-9]+\.csv$ ]]; then
-            declared_file="${BASH_REMATCH[1]}.csv"
-        fi
 
         if [[ ! -f "$actual_file" ]]; then
             all_match=0
@@ -273,9 +274,16 @@ compare_expected_outputs() {
             continue
         fi
 
-        if [[ "$rel_name" != printsize && "$rel_name" != warnings ]] && {
-            (( use_sort )) || ! grep -Fxq -- "$declared_file" <<< "$ordered_outputs"
-        }; then
+        sorted=$use_sort
+        if (( PARSED_OPTIMIZE_LAYOUTS )) && [[ "$rel_name" != printsize && "$rel_name" != warnings ]]; then
+            declared_file="$rel_name"
+            if [[ -f "$test_dir/commands.txt" && "$rel_name" =~ ^(.*)_t[0-9]+\.csv$ ]]; then
+                declared_file="${BASH_REMATCH[1]}.csv"
+            fi
+            grep -Fxq -- "$declared_file" <<< "$ordered_outputs" || sorted=1
+        fi
+
+        if (( sorted )); then
             diff_out=$(diff \
                 --label "expected/${rel_name}" <(sort "$expected_file") \
                 --label "actual/${rel_name}"   <(sort "$actual_file") 2>&1) || true

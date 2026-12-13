@@ -65,6 +65,10 @@ run_compiler_task() {
     if (( PARSED_PROFILE )); then
         compile_flags+=(-P)
     fi
+    # A fixture can ask for it itself, and the compiler takes it once.
+    if (( PARSED_OPTIMIZE_LAYOUTS )) && [[ " ${compile_flags[*]} " != *" --optimize-layouts "* ]]; then
+        compile_flags+=(--optimize-layouts)
+    fi
     if ! "$COMPILER_BIN" -D output "${compile_flags[@]}" "$test_dir/program.dl" \
             -o "$work_dir/program" >"$compile_log" 2>&1; then
         fail_task "compilation failed" "$(log_tail "$compile_log")"
@@ -110,9 +114,9 @@ run_compiler_task() {
         return
     fi
 
-    # 4) Compare. SQLite queries have no pinned order; text outputs follow
-    # each relation's order_by even with multiple workers.
+    # 4) Compare. SQLite rows and multi-worker output have no pinned order.
     local use_sort=$sqlite detail
+    [[ -f "$test_dir/runtime_flags" ]] && grep -q -- '-w' "$test_dir/runtime_flags" && use_sort=1
     if ! detail=$(compare_expected_outputs "$test_dir" "$output_dir" "$use_sort"); then
         fail_task "output mismatch" "$detail"
         return

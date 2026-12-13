@@ -17,8 +17,10 @@ use crate::stratifier::aggregate_mutability;
 
 /// A relation's binding within one stratum: its seed and rule results
 /// concatenated and collapsed into `collapse`, then mapped by `flow` into
-/// `output`, the relation's rows under its own fingerprint. The variant
-/// names how rows collapse.
+/// `output`, the relation's rows as the stratum leaves them: all of them,
+/// under the relation's own fingerprint, or, where a later stratum has
+/// more rules for the relation, an incomplete binding under a fingerprint of
+/// its own. The variant names how rows collapse.
 ///
 /// `collapse` holds the relation within the stratum: every input is in
 /// its layout, which a lattice's `merge_index` and a choice's `domain`
@@ -66,17 +68,48 @@ pub enum RelationBinding {
 }
 
 impl RelationBinding {
-    /// Binds `relation` from `input_seed` and `input_contributors`,
-    /// merging when it declares a lattice column, choosing when it declares
-    /// a choice domain, and deduping otherwise, held as its output in the
-    /// declared row, with the identity `flow`. The output takes the most
-    /// mutable input's mutability; a lattice merge or a choice makes append
-    /// rows mutable.
+    /// Binds all of `relation`'s rows from `input_seed` and
+    /// `input_contributors`, merging when it declares a lattice column,
+    /// choosing when it declares a choice domain, and deduping otherwise,
+    /// held as its output in the declared row, with the identity `flow`.
+    /// The output takes the most mutable input's mutability; a lattice
+    /// merge or a choice makes append rows mutable.
     #[must_use]
     pub(super) fn new(
         relation: &Relation,
         input_seed: Option<Arc<Collection>>,
         input_contributors: Vec<Arc<Collection>>,
+    ) -> Self {
+        Self::collapsing(relation, input_seed, input_contributors, |mutability| {
+            Collection::from_relation(relation, mutability)
+        })
+    }
+
+    /// Binds `relation` as [`Self::new`] does, in the stratum at position
+    /// `stratum`, where a later stratum has more rules for it: the output
+    /// is the incomplete binding that stratum leaves, which seeds the
+    /// relation's next binding.
+    #[must_use]
+    pub(super) fn incomplete(
+        relation: &Relation,
+        stratum: usize,
+        input_seed: Option<Arc<Collection>>,
+        input_contributors: Vec<Arc<Collection>>,
+    ) -> Self {
+        Self::collapsing(relation, input_seed, input_contributors, |mutability| {
+            Collection::incomplete_from_stratum(relation, stratum, mutability)
+        })
+    }
+
+    /// Binds `relation` from `input_seed` and `input_contributors` into
+    /// the collection `output` returns for the binding's mutability, which
+    /// must hold the relation's declared row.
+    #[must_use]
+    fn collapsing(
+        relation: &Relation,
+        input_seed: Option<Arc<Collection>>,
+        input_contributors: Vec<Arc<Collection>>,
+        output: impl FnOnce(Mutability) -> Collection,
     ) -> Self {
         let union = input_seed
             .iter()
@@ -85,10 +118,7 @@ impl RelationBinding {
             .fold(Mutability::Static, Mutability::max);
         let flow = identity_row_flow(relation.arity());
         if let Some((merge_index, lattice)) = relation.lattice() {
-            let output = Arc::new(Collection::from_relation(
-                relation,
-                aggregate_mutability(union),
-            ));
+            let output = Arc::new(output(aggregate_mutability(union)));
             Self::Lattice {
                 input_seed,
                 input_contributors,
@@ -99,10 +129,7 @@ impl RelationBinding {
                 output,
             }
         } else if let Some(domain) = relation.choice_domain() {
-            let output = Arc::new(Collection::from_relation(
-                relation,
-                aggregate_mutability(union),
-            ));
+            let output = Arc::new(output(aggregate_mutability(union)));
             Self::Choice {
                 input_seed,
                 input_contributors,
@@ -112,7 +139,7 @@ impl RelationBinding {
                 output,
             }
         } else {
-            let output = Arc::new(Collection::from_relation(relation, union));
+            let output = Arc::new(output(union));
             Self::Dedup {
                 input_seed,
                 input_contributors,
@@ -123,9 +150,10 @@ impl RelationBinding {
         }
     }
 
-    /// The relation's earlier binding, from an input declaration or an
-    /// earlier stratum, unioned before the rule results. Inside recursion
-    /// this is the entered outer binding, not the feedback variable.
+    /// The relation's earlier binding, the incomplete one its input or an
+    /// earlier stratum left, unioned before the rule results. Inside
+    /// recursion this is the entered outer binding, not the feedback
+    /// variable.
     #[must_use]
     pub fn input_seed(&self) -> Option<&Collection> {
         match self {
@@ -407,12 +435,61 @@ mod tests {
         assert_eq!(binding.output().fingerprint(), compute_fp("r"));
     }
 
+    /// A later stratum adds to an incomplete binding, so its output is not all
+    /// of the relation, and each stratum's is its own.
+    #[test]
+    fn an_incomplete_binding_outputs_under_a_fingerprint_of_its_stratum() {
+        let program = program(".decl R(a: int32)\n.input R\n.output R\n");
+        let relation = &program.relations()[0];
+        let outputs: Vec<u64> = [0, 1]
+            .into_iter()
+            .map(|stratum| RelationBinding::incomplete(relation, stratum, None, Vec::new()))
+            .map(|binding| binding.output().fingerprint())
+            .collect();
+        assert_ne!(outputs[0], compute_fp("r"));
+        assert_ne!(outputs[1], compute_fp("r"));
+        assert_ne!(outputs[0], outputs[1]);
+    }
+
+    /// An incomplete binding collapses as a whole one does.
+    // Cases: declaration after its name, the binding's variant, output
+    // mutability over an append contributor.
+    #[rstest]
+    #[case::dedup("(a: int32, b: symbol)", "dedup", Mutability::Append)]
+    #[case::lattice("(a: int32, b: min<int32>)", "lattice", Mutability::Mutable)]
+    #[case::choice("(a: int32, b: symbol) choice-domain a", "choice", Mutability::Mutable)]
+    fn an_incomplete_binding_takes_its_variant_and_output_weight_from_the_declaration(
+        #[case] declaration: &str,
+        #[case] variant: &str,
+        #[case] output: Mutability,
+    ) {
+        let program = program(&format!(".decl R{declaration}\n.input R\n.output R\n"));
+        let relation = &program.relations()[0];
+        let contributor = Arc::new(Collection::from_relation(relation, Mutability::Append));
+        let binding = RelationBinding::incomplete(relation, 0, None, vec![contributor]);
+        let found = match &binding {
+            RelationBinding::Dedup { .. } => "dedup",
+            RelationBinding::Lattice { .. } => "lattice",
+            RelationBinding::Choice { .. } => "choice",
+        };
+        assert_eq!((found, binding.output().mutability()), (variant, output));
+    }
+
     /// With the identity flow nothing maps the collapsed rows, so the
     /// relation is held within its stratum as its output.
     #[test]
     fn a_new_binding_holds_its_relation_as_its_output() {
         let program = program(".decl R(a: int32)\n.input R\n.output R\n");
         let binding = RelationBinding::new(&program.relations()[0], None, Vec::new());
+        assert!(Arc::ptr_eq(binding.collapse(), binding.output()));
+    }
+
+    /// As in a whole binding, nothing maps the collapsed rows of a new
+    /// incomplete one, so what the stratum leaves is what it collapsed.
+    #[test]
+    fn a_new_incomplete_binding_holds_what_it_leaves_as_its_output() {
+        let program = program(".decl R(a: int32)\n.input R\n.output R\n");
+        let binding = RelationBinding::incomplete(&program.relations()[0], 0, None, Vec::new());
         assert!(Arc::ptr_eq(binding.collapse(), binding.output()));
     }
 }

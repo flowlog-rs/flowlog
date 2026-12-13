@@ -165,6 +165,28 @@ impl PlanGraph {
         );
     }
 
+    /// Registers a join on no key run as a range lookup that produces the
+    /// collection `fingerprint`, its rows `copied` out of their
+    /// arrangement or read as they are streamed; then the arrangement of a
+    /// keyed output, `arrange` saying whether it is key-only.
+    pub fn range_lookup_operator(
+        &mut self,
+        name: String,
+        input_variable_names: Vec<String>,
+        output_variable_name: String,
+        fingerprint: u64,
+        copied: bool,
+        arrange: Option<bool>,
+    ) {
+        self.push_node(
+            name,
+            input_variable_names,
+            Some(output_variable_name),
+            steps::range_lookup(copied) + arrange.map_or(0, steps::arrange),
+            Some(fingerprint),
+        );
+    }
+
     /// Arrangement of an identity-projected input: the `flat_map` was aliased
     /// away, so only the arrangement itself remains (one fewer op than
     /// [`Self::map_join_arrange_operator`]).

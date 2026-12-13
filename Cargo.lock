@@ -464,7 +464,6 @@ dependencies = [
  "flowlog-parser",
  "flowlog-profiler",
  "itertools 0.15.0",
- "rand",
  "rstest",
  "rustc-hash",
  "thiserror",
