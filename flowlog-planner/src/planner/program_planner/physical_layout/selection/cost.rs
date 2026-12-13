@@ -541,13 +541,19 @@ mod tests {
     use std::collections::BTreeSet;
 
     use flowlog_common::compute_fp;
+    use flowlog_parser::Mutability;
     use flowlog_parser::test_harness::program;
     use rstest::rstest;
 
     use super::*;
+    use crate::planner::ArithmeticArgument;
+    use crate::planner::Collection;
+    use crate::planner::Constraints;
+    use crate::planner::FactorArgument;
     use crate::planner::Operation;
     use crate::planner::ProgramPlanner;
     use crate::planner::TransformationArgument;
+    use crate::planner::TransformationFlow;
     use crate::planner::program_planner::physical_layout::column_order::ColumnOrder;
     use crate::planner::program_planner::physical_layout::rewrite::rewrite_program;
     use crate::test_harness::planned;
@@ -1306,5 +1312,72 @@ mod tests {
     fn binary_cost_scores_at_most_64_columns(#[case] width: usize, #[case] expected: Option<u128>) {
         let permutation: Vec<usize> = (0..width).collect();
         assert_eq!(binary_inversions(&permutation), expected);
+    }
+
+    /// The collapse holds `(c, a, b)` and the output, a collection of its
+    /// own, maps it back to `(a, b, c)`.
+    // Cases: collapse order, the export's reordering, score.
+    #[rstest]
+    #[case::as_planned(&[0, 1, 2], &[1, 2, 0], 6)]
+    #[case::output_order(&[1, 2, 0], &[0, 1, 2], 0)]
+    #[case::reversed(&[2, 1, 0], &[1, 0, 2], 4)]
+    fn an_export_into_its_own_collection_is_scored_from_the_selected_collapse(
+        #[case] collapse_order: &[usize],
+        #[case] permutation: &[usize],
+        #[case] expected: u128,
+    ) {
+        let program = program(".decl R(a: int32, b: int32, c: int32)\n.input R\n.output R\n");
+        let output = Arc::new(Collection::from_relation(
+            &program.relations()[0],
+            Mutability::Static,
+        ));
+        let relation = output.fingerprint();
+        let collapse = ColumnOrder::try_new(Vec::new(), vec![2, 0, 1])
+            .unwrap()
+            .apply(&output)
+            .unwrap()
+            .renamed(compute_fp("R collapse"));
+        let read = |slot| ArithmeticArgument {
+            init: FactorArgument::Var(TransformationArgument::KV((false, slot))),
+            rest: Vec::new(),
+        };
+        let binding = RelationBinding::Dedup {
+            input_seed: None,
+            input_contributors: Vec::new(),
+            collapse: Arc::new(collapse),
+            flow: TransformationFlow::KVToKV {
+                key: Arc::new(Vec::new()),
+                value: Arc::new(vec![read(1), read(2), read(0)]),
+                constraints: Constraints::new(Vec::new(), Vec::new()),
+                compares: Vec::new(),
+            },
+            output,
+        };
+        let stratum = 0;
+        let cost = CostTerm::new(
+            SortSite::BindingExport { stratum, relation },
+            vec![Source::Produced(Producer::BindingCollapse {
+                stratum,
+                relation,
+                binding: &binding,
+                feedback: false,
+            })],
+            Source::Produced(Producer::BindingOutput { binding: &binding }),
+            SortColumns::All,
+        );
+        let mut choice = LayoutAssignment::default();
+        choice.layouts.insert(
+            LayoutLocation::BindingCollapse { stratum, relation },
+            ColumnOrder::try_new(Vec::new(), collapse_order.to_vec()).unwrap(),
+        );
+
+        let order = cost.analyze(&choice).unwrap();
+
+        assert_eq!(order.permutation().unwrap(), permutation);
+        let mut evaluator = CostEvaluator::new(usize::MAX);
+        assert_eq!(
+            evaluator.score(std::slice::from_ref(&cost), &choice),
+            Some(expected)
+        );
     }
 }
