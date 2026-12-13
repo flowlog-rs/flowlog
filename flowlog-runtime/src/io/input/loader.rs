@@ -295,12 +295,13 @@ fn validate_delimiter(delimiter: u8) -> Result<(), RuntimeError> {
     Ok(())
 }
 
-/// Rejects a put's `text` that no line of a file holds once the file's
-/// reader strips its terminator: one with a `\n`, or ending in a `\r`.
+/// Rejects a put's `text` that holds a `\n`, where a file's reader ends a
+/// line: no line it gives holds one.
 fn validate_line(text: &str) -> Result<(), RuntimeError> {
-    // Decoded, a terminator would end the last cell: a string column
-    // would keep it, where the same line read from a file would not.
-    if text.contains('\n') || text.ends_with('\r') {
+    // Decoded, the `\n` would stay in a string cell. A `\r` is data, even
+    // at the end: the reader strips one before the `\n`, so a line of a
+    // file can end in another.
+    if text.contains('\n') {
         return Err(RuntimeError::LineTerminator {
             at: Position::Put,
             text: text.to_owned(),
@@ -320,13 +321,14 @@ fn validate_line(text: &str) -> Result<(), RuntimeError> {
 /// For a host that stages rows itself before any loader runs. `T` is the
 /// host's row, not necessarily [`Relation::Tuple`]: a `String` column
 /// stays a string rather than an interned symbol. `text` is one line
-/// without its terminator, as a file's reader gives it.
+/// without its terminator, as a file's reader gives it: a `\r` in it,
+/// even at its end, is a cell's data.
 ///
 /// # Errors
 ///
 /// Returns a [`RuntimeError::Load`] naming the relation, from
-/// [`Origin::Put`], if its delimiter is not ASCII, `text` holds a `\n` or
-/// ends in a `\r`, or `text` is not a row of `T`.
+/// [`Origin::Put`], if its delimiter is not ASCII, `text` holds a `\n`,
+/// or `text` is not a row of `T`.
 pub fn decode_put<R: Relation, T>(text: &str) -> Result<T, RuntimeError>
 where
     T: for<'l> Decode<TextRow<'l>>,
@@ -966,13 +968,12 @@ mod tests {
     }
 
     /// A put's text is one line without its terminator, as a file's reader
-    /// gives it. Text holding a terminator is refused, rather than decoded
-    /// with the terminator in its last cell.
+    /// gives it. Text holding a `\n` is refused, rather than decoded with
+    /// the `\n` in its last cell.
     // Cases: text.
     #[rstest]
     #[case::newline("1\ta\n")]
     #[case::crlf("1\ta\r\n")]
-    #[case::crlf_with_its_newline_stripped("1\ta\r")]
     #[case::two_lines("1\ta\nb")]
     fn decode_put_refuses_text_holding_a_line_terminator(#[case] text: &str) {
         let error = decode_put::<WithFacts, (i32, String)>(text).expect_err("a line terminator");
@@ -987,12 +988,28 @@ mod tests {
         );
     }
 
-    /// A `\r` before the end of the text is a cell's data, as it is in a
-    /// line of a file.
-    #[test]
-    fn decode_put_keeps_a_carriage_return_inside_the_text() {
-        let row = decode_put::<WithFacts, (i32, String)>("1\ta\rb").expect("row");
-        assert_eq!(row, (1, "a\rb".to_owned()));
+    /// A `\r` is a cell's data in a put, even at its end, as it is in the
+    /// line a file's reader gives: the reader strips one `\r` before the
+    /// `\n`, so a file holding `1\ta\r\r\n` gives the line `1\ta\r`.
+    // Cases: the file's bytes, the line its reader gives, that line's cell.
+    #[rstest]
+    #[case::inside(b"1\ta\rb\n", "1\ta\rb", "a\rb")]
+    #[case::at_the_end(b"1\ta\r\r\n", "1\ta\r", "a\r")]
+    fn decode_put_keeps_a_carriage_return_as_a_file_does(
+        #[case] content: &[u8],
+        #[case] line: &str,
+        #[case] cell: &str,
+    ) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("rows.tsv");
+        fs::write(&path, content).expect("write");
+        let file = deliveries::<WithFacts>(1, 0, false, move |loader| {
+            loader.load_file(&path, 1).expect("file");
+        });
+        assert_eq!(file, vec![((1, intern(cell)), 1)]);
+
+        let row = decode_put::<WithFacts, (i32, String)>(line).expect("row");
+        assert_eq!(row, (1, cell.to_owned()));
     }
 
     #[test]

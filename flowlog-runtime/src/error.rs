@@ -173,9 +173,8 @@ pub enum RuntimeError {
     #[error("{at} is not UTF-8")]
     NotUtf8 { at: Position },
 
-    /// Text given as one line that holds a line terminator: a `\n`
-    /// anywhere, or a `\r` at its end, which no line of a file holds once
-    /// its terminator is stripped.
+    /// Text given as one line that holds a `\n`, where a file's reader
+    /// would have ended the line.
     #[error("{at} {text:?} holds a line terminator")]
     LineTerminator { at: Position, text: String },
 
