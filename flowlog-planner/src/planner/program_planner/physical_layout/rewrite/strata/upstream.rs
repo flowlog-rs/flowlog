@@ -69,10 +69,13 @@ pub(super) fn resolve_upstream_output(
 
 /// Returns the input `reader` reads in the layout `desired`, and the
 /// adapter that produces it: `None` when `upstream` already holds its
-/// columns that way, otherwise a map over `upstream` for the caller to add
-/// to the plan. Keys stay keys and values stay values. `keyed` says the
-/// reader takes an arrangement; its adapter stays keyed even with no key
-/// columns.
+/// columns that way, otherwise a map for the caller to add to the plan.
+/// `owned` is the producer's own copy of what `upstream` holds. The adapter
+/// reads and emits it under the producer's column names, so every reader
+/// of one producer in one layout gets the same adapter, whatever the reader
+/// calls the columns; the input returned carries the reader's names. Keys
+/// stay keys and values stay values. `keyed` says the reader takes an
+/// arrangement; its adapter stays keyed even with no key columns.
 ///
 /// # Errors
 ///
@@ -81,6 +84,7 @@ pub(super) fn resolve_upstream_output(
 pub(super) fn adapt_input(
     reader: &Collection,
     upstream: Reordered,
+    owned: &Arc<Collection>,
     desired: &ColumnOrder,
     keyed: bool,
 ) -> Result<(Reordered, Option<Transformation>), PlanError> {
@@ -93,19 +97,25 @@ pub(super) fn adapt_input(
             None,
         ));
     }
-    let expressions = |is_key, order: &[usize]| {
+    // Where the producer holds each column `desired` asks for.
+    let slots = |is_key, order: &[usize]| {
         order
             .iter()
-            .map(|&index| {
-                Ok(ArithmeticArgument {
-                    init: FactorArgument::Var(TransformationArgument::KV((
-                        is_key,
-                        upstream.order().remap_slot(is_key, index)?,
-                    ))),
-                    rest: Vec::new(),
-                })
+            .map(|&index| upstream.order().remap_slot(is_key, index))
+            .collect::<Result<Vec<usize>, PlanError>>()
+    };
+    let from_producer = ColumnOrder::try_new(
+        slots(/* is_key */ true, desired.key())?,
+        slots(/* is_key */ false, desired.value())?,
+    )?;
+    let expressions = |is_key, slots: &[usize]| {
+        slots
+            .iter()
+            .map(|&slot| ArithmeticArgument {
+                init: FactorArgument::Var(TransformationArgument::KV((is_key, slot))),
+                rest: Vec::new(),
             })
-            .collect::<Result<Vec<_>, PlanError>>()
+            .collect::<Vec<_>>()
     };
     let operation = if keyed {
         Operation::KvToKv
@@ -114,17 +124,18 @@ pub(super) fn adapt_input(
     };
     let adapter = Transformation::map(
         operation,
-        Arc::clone(upstream.collection()),
-        Arc::new(target),
+        Arc::clone(owned),
+        Arc::new(from_producer.apply(owned)?),
         TransformationFlow::KVToKV {
-            key: Arc::new(expressions(/* is_key */ true, desired.key())?),
-            value: Arc::new(expressions(/* is_key */ false, desired.value())?),
+            key: Arc::new(expressions(/* is_key */ true, from_producer.key())),
+            value: Arc::new(expressions(/* is_key */ false, from_producer.value())),
             constraints: Constraints::new(Vec::new(), Vec::new()),
             compares: Vec::new(),
         },
     )?
     .fingerprinted(&HashMap::new());
-    let input = Reordered::try_new(Arc::clone(adapter.output()), desired.clone())?;
+    let local = target.renamed(adapter.output().fingerprint());
+    let input = Reordered::try_new(Arc::new(local), desired.clone())?;
     Ok((input, Some(adapter)))
 }
 
@@ -133,6 +144,10 @@ mod tests {
     use flowlog_parser::test_harness::program;
 
     use super::*;
+    use crate::catalog::ArithmeticPos;
+    use crate::catalog::AtomArgumentSignature;
+    use crate::catalog::AtomSignature;
+    use crate::planner::transformation::KeyValueLayout;
     use crate::test_harness::shown;
 
     /// The rows of relation `name`, declared `(a, b, c)`.
@@ -214,7 +229,9 @@ mod tests {
         let desired = ColumnOrder::try_new(vec![], vec![2, 0, 1]).unwrap();
         let source = Arc::new(desired.apply(&reader).unwrap());
         let upstream = Reordered::try_new(Arc::clone(&source), desired.clone()).unwrap();
-        let (input, adapter) = adapt_input(&reader, upstream, &desired, /* keyed */ false).unwrap();
+        let owned = Arc::clone(upstream.collection());
+        let (input, adapter) =
+            adapt_input(&reader, upstream, &owned, &desired, /* keyed */ false).unwrap();
         assert!(adapter.is_none());
         assert!(Arc::ptr_eq(input.collection(), &source));
     }
@@ -226,7 +243,9 @@ mod tests {
         let source = Arc::new(producer.apply(&reader).unwrap());
         let upstream = Reordered::try_new(source, producer).unwrap();
         let desired = ColumnOrder::try_new(vec![], vec![2, 0, 1]).unwrap();
-        let (input, adapter) = adapt_input(&reader, upstream, &desired, /* keyed */ false).unwrap();
+        let owned = Arc::clone(upstream.collection());
+        let (input, adapter) =
+            adapt_input(&reader, upstream, &owned, &desired, /* keyed */ false).unwrap();
         let adapter = adapter.unwrap();
         assert_eq!(shown(adapter.flow().value()), ["V1", "V2", "V0"]);
         assert_eq!(input.order(), &desired);
@@ -240,6 +259,61 @@ mod tests {
         );
     }
 
+    /// A rule names the columns it reads by the atom that reads them, so
+    /// two readers of one producer can differ in every name.
+    #[test]
+    fn readers_that_name_the_columns_differently_get_the_same_adapter() {
+        let produced = Arc::new(rows("R"));
+        let named_by_atom = |atom| {
+            let columns = (0..3).map(|column| {
+                ArithmeticPos::from_var_signature(AtomArgumentSignature::new(
+                    AtomSignature::new(/* is_positive */ true, atom),
+                    column,
+                ))
+            });
+            Collection::new(
+                produced.fingerprint(),
+                "R".to_string(),
+                KeyValueLayout::new(Vec::new(), columns.collect()),
+                produced.canonical().clone(),
+                produced.mutability(),
+            )
+        };
+        let source =
+            Reordered::try_new(Arc::clone(&produced), ColumnOrder::identity((0, 3))).unwrap();
+        let desired = ColumnOrder::try_new(vec![], vec![2, 0, 1]).unwrap();
+
+        let adapted = [1, 2].map(|atom| {
+            let reader = named_by_atom(atom);
+            let upstream = resolve_upstream_output(&reader, Some(&source)).unwrap();
+            let (input, adapter) = adapt_input(
+                &reader, upstream, &produced, &desired, /* keyed */ false,
+            )
+            .unwrap();
+            (reader, input, adapter.unwrap())
+        });
+
+        let [
+            (first_reader, first_input, first),
+            (second_reader, second_input, second),
+        ] = adapted;
+        assert_ne!(first_reader.kv_layout(), second_reader.kv_layout());
+        assert_eq!(first, second);
+        assert_eq!(shown(first.flow().value()), ["V2", "V0", "V1"]);
+        // Each reader still reads the adapter under its own names.
+        let inputs = [(first_reader, first_input), (second_reader, second_input)];
+        for (reader, input) in inputs {
+            assert_eq!(
+                input.collection().fingerprint(),
+                first.output().fingerprint()
+            );
+            assert_eq!(
+                input.collection().kv_layout(),
+                desired.apply(&reader).unwrap().kv_layout(),
+            );
+        }
+    }
+
     #[test]
     fn empty_key_arrangement_adapters_keep_the_keyed_representation() {
         let program = program(".decl R(a:int32,b:int32)\n.input R\n.output R\n");
@@ -250,7 +324,9 @@ mod tests {
         let upstream =
             Reordered::try_new(Arc::new(reader.clone()), ColumnOrder::identity((0, 2))).unwrap();
         let desired = ColumnOrder::try_new(vec![], vec![1, 0]).unwrap();
-        let (_, adapter) = adapt_input(&reader, upstream, &desired, /* keyed */ true).unwrap();
+        let owned = Arc::clone(upstream.collection());
+        let (_, adapter) =
+            adapt_input(&reader, upstream, &owned, &desired, /* keyed */ true).unwrap();
         let adapter = adapter.unwrap();
         assert_eq!(adapter.operation(), Operation::KvToKv);
         assert!(adapter.flow().key().is_empty());
