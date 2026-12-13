@@ -21,7 +21,6 @@ use std::collections::BTreeSet;
 
 use tracing::debug;
 
-use super::InputView;
 use super::Producer;
 use super::Source;
 use super::cost::CostEvaluator;
@@ -192,9 +191,6 @@ struct PhaseTerms<'plan> {
     readers: BTreeMap<Target, Vec<usize>>,
     /// For each target, the terms whose output is sorted as it says.
     emitters: BTreeMap<Target, Vec<usize>>,
-    /// Targets a term outside this phase reads, which this phase must
-    /// leave frozen behind it all the same.
-    hoisted: BTreeSet<Target>,
 }
 
 /// Returns the phase `term` belongs to: its stratum, and whether it runs
@@ -384,7 +380,10 @@ fn is_choice_collapse(source: Source<'_>) -> bool {
 /// `costs` are the plan's terms and `mappings` what each depends on;
 /// `sources` holds what is at each location, `coupled` the orders that
 /// follow another, and `order` is the [`traversal_order`].
-#[must_use]
+///
+/// # Errors
+///
+/// Returns an internal error when a term of `costs` belongs to no phase.
 fn prepare_phases<'plan>(
     plan: &[StratumPlanner],
     sources: &BTreeMap<LayoutLocation, Source<'_>>,
@@ -392,7 +391,7 @@ fn prepare_phases<'plan>(
     costs: &[CostTerm<'plan>],
     mappings: &[Mapping],
     order: &[VisitTarget],
-) -> (Vec<Phase<'plan>>, BTreeMap<Target, usize>) {
+) -> Result<(Vec<Phase<'plan>>, BTreeMap<Target, usize>), PlanError> {
     let mut frozen_from = BTreeMap::new();
     for (&location, &source) in sources {
         let (key_width, value_width) = source.arity();
@@ -409,35 +408,15 @@ fn prepare_phases<'plan>(
     let mut terms_of = BTreeMap::<PhaseScope, PhaseTerms<'_>>::new();
     let terms = costs.iter().zip(mappings).enumerate();
     for (position, (term, mapping)) in terms {
-        let Some(scope) = term_scope(plan, term) else {
-            continue;
-        };
-        if let SortSite::InputAdapter(LayoutLocation::TransformationInput { step, .. }) = term.site
-            && step.scope == StepScope::Recursive
-            && !scope.in_loop
-            && let Source::Read(InputView {
-                producer:
-                    Producer::BindingCollapse {
-                        binding: RelationBinding::Lattice { .. } | RelationBinding::Choice { .. },
-                        ..
-                    },
-                ..
-            }) = term.output
-        {
-            // The adapter runs outside the loop, but when the rewrite
-            // leaves it out the step in the loop reads the collapse as it
-            // is grouped. The loop's phase therefore fixes what this term
-            // reads, and it must stay fixed for the phases after it.
-            let in_loop = PhaseScope {
-                stratum: step.stratum,
-                in_loop: true,
-            };
-            terms_of
-                .entry(in_loop)
-                .or_default()
-                .hoisted
-                .extend(&mapping.inputs);
-        }
+        // Leaving the term out would search and compare scores that miss
+        // a part of what the plan sorts.
+        let scope = term_scope(plan, term).ok_or_else(|| {
+            PlanError::internal(format!(
+                "the cost term at {:?}, with {} inputs, belongs to no phase of the layout search",
+                term.site,
+                term.inputs.len()
+            ))
+        })?;
         let phase = terms_of.entry(scope).or_default();
         phase.costs.push(term.clone());
         for &target in &mapping.inputs {
@@ -500,17 +479,13 @@ fn prepare_phases<'plan>(
             costs: terms.costs,
             sweeps,
         });
-        let interface = terms
-            .readers
-            .into_keys()
-            .chain(terms.emitters.into_keys())
-            .chain(terms.hoisted);
+        let interface = terms.readers.into_keys().chain(terms.emitters.into_keys());
         for target in interface {
             // The phase itself may still change what it reads and emits.
             frozen_from.entry(target).or_insert(index + 1);
         }
     }
-    (phases, frozen_from)
+    Ok((phases, frozen_from))
 }
 
 /// Returns the orders a random start shuffles: each order that follows no
@@ -707,8 +682,9 @@ impl PhaseSearch<'_, '_> {
 ///
 /// # Errors
 ///
-/// Returns an internal error when an alignment names a location no term
-/// of `costs` reads or emits, or a visit does not fit its terms.
+/// Returns an internal error when a term of `costs` belongs to no phase,
+/// an alignment names a location no term of `costs` reads or emits, or a
+/// visit does not fit its terms.
 pub(super) fn optimize(
     plan: &[StratumPlanner],
     costs: &[CostTerm<'_>],
@@ -720,7 +696,7 @@ pub(super) fn optimize(
         .map(|cost| Mapping::new(cost, &coupled))
         .collect();
     let order = traversal_order(plan, &sources);
-    let (phases, frozen_from) = prepare_phases(plan, &sources, &coupled, costs, &mappings, &order);
+    let (phases, frozen_from) = prepare_phases(plan, &sources, &coupled, costs, &mappings, &order)?;
     let targets = random_targets(&sources, &coupled);
 
     let mut evaluator = CostEvaluator::default();
@@ -1029,7 +1005,7 @@ mod tests {
         let order = traversal_order(plan.strata(), &sources);
 
         let (_, frozen_from) =
-            prepare_phases(plan.strata(), &sources, &coupled, &costs, &mappings, &order);
+            prepare_phases(plan.strata(), &sources, &coupled, &costs, &mappings, &order).unwrap();
 
         let first_phase = |location, part| {
             frozen_from
@@ -1039,6 +1015,38 @@ mod tests {
         assert_eq!(first_phase(collapse, LayoutPart::Key), Some(0));
         assert_eq!(first_phase(collapse, LayoutPart::Value), Some(0));
         assert_eq!(first_phase(producer, LayoutPart::Value), Some(1));
+    }
+
+    #[test]
+    fn a_term_that_belongs_to_no_phase_is_an_internal_error() {
+        let (program, plan) = planned(
+            ".decl L(k:int32,a:int32)\n.input L\n\
+             .decl R(k:int32,b:int32)\n.input R\n\
+             .decl Out(a:int32,b:int32)\n.printsize Out\n\
+             Out(a,b) :- L(k,a), R(k,b).",
+        );
+        let mut costs = prepare_costs(plan.strata(), &program).unwrap();
+        // No plan adapts the input of a step anywhere but at that input.
+        costs[0].site = SortSite::InputAdapter(LayoutLocation::Input(7));
+        let sources = layout_sources(&costs);
+        let coupled = coupled_targets(&costs);
+        let mappings: Vec<_> = costs
+            .iter()
+            .map(|cost| Mapping::new(cost, &coupled))
+            .collect();
+        let order = traversal_order(plan.strata(), &sources);
+
+        let error = prepare_phases(plan.strata(), &sources, &coupled, &costs, &mappings, &order)
+            .unwrap_err();
+
+        assert!(matches!(error, PlanError::Internal(_)));
+        assert!(
+            error.to_string().contains(
+                "the cost term at InputAdapter(Input(7)), with 1 inputs, belongs to no phase \
+                 of the layout search"
+            ),
+            "{error}"
+        );
     }
 
     // --- PhaseSearch ---

@@ -1,9 +1,9 @@
 //! The cost terms of a plan and their score under an assignment.
 //!
 //! [`prepare_costs`] walks a plan once and lists its [`CostTerm`]s.
-//! [`CostEvaluator`] then scores them for one assignment after another,
-//! within a work budget: each term's reordering (see `conversion`) is
-//! scored by [`binary_inversions`].
+//! [`CostEvaluator`] then scores them for one assignment after another:
+//! each term's reordering (see `conversion`) is scored by
+//! [`binary_inversions`].
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
