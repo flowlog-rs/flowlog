@@ -1,0 +1,670 @@
+//! Moves that change a layout assignment in one place: aligning a layout
+//! with what a neighbouring cost term asks for, and exchanging the sides of
+//! a join.
+//!
+//! A cost term asks its neighbours for the orders that would leave it
+//! nothing to sort ([`Neighbor`]). A [`LayoutTarget`] is the key or the
+//! value order at one location; [`LayoutTarget::align`] moves the requested
+//! columns to its front. The two inputs of a join, an antijoin or a grouped
+//! aggregate are matched on their keys, so their key orders are coupled
+//! ([`coupled_targets`]) and change together. Readers of one producer
+//! select their layouts at locations of their own, so aligning one leaves
+//! the others as they are.
+
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+
+use super::Producer;
+use super::Source;
+use super::conversion::LayoutSlot;
+use super::cost::CostTerm;
+use crate::planner::Operation;
+use crate::planner::PlanError;
+use crate::planner::program_planner::physical_layout::assignment::LayoutAssignment;
+use crate::planner::program_planner::physical_layout::assignment::LayoutLocation;
+use crate::planner::program_planner::physical_layout::assignment::StepLocation;
+use crate::planner::program_planner::physical_layout::column_order::ColumnOrder;
+
+/// The side of a layout a cost term sits on, when it asks for that layout
+/// to change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Neighbor {
+    /// The term reads the layout: it asks its inputs to arrive in the order
+    /// its output is sorted by.
+    Downstream,
+    /// The term emits the layout: it asks its output to be sorted in the
+    /// order its rows arrive in.
+    Upstream,
+}
+
+impl Neighbor {
+    /// Returns the slots `term` asks for, first to last, with the layouts
+    /// `choice` selects: slots of its inputs for [`Self::Downstream`], which
+    /// leaves out the columns it computes, and slots of its output for
+    /// [`Self::Upstream`]. The term only says which column is which here;
+    /// its score is evaluated apart.
+    ///
+    /// Returns `None` when `term` cannot be analyzed under `choice`.
+    #[must_use]
+    pub(super) fn requested_slots(
+        self,
+        term: &CostTerm<'_>,
+        choice: &LayoutAssignment,
+    ) -> Option<Vec<LayoutSlot>> {
+        let order = term.analyze(choice)?;
+        Some(match self {
+            Self::Downstream => order.source_slots(),
+            Self::Upstream => order.target_slots(),
+        })
+    }
+}
+
+// =============================================================================
+// LayoutTarget
+// =============================================================================
+
+/// The key columns or the value columns of a layout. A column order never
+/// moves a column between the two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum LayoutPart {
+    Key,
+    Value,
+}
+
+/// One order the search can change: that of the key columns, or of the
+/// value columns, of the layout selected at `location`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct LayoutTarget {
+    pub(super) location: LayoutLocation,
+    pub(super) part: LayoutPart,
+}
+
+impl LayoutTarget {
+    /// Returns the two targets at `location`: its key, then its value.
+    #[must_use]
+    pub(super) fn at(location: LayoutLocation) -> [Self; 2] {
+        [LayoutPart::Key, LayoutPart::Value].map(|part| Self { location, part })
+    }
+
+    /// Returns the target whose order this one follows, as `coupled` says:
+    /// itself when it follows none.
+    #[must_use]
+    pub(super) fn owner(self, coupled: &BTreeMap<Self, Self>) -> Self {
+        coupled.get(&self).copied().unwrap_or(self)
+    }
+
+    /// Returns the order `choice` selects for this target, by the slots of
+    /// its part as planned. `sources` holds what is at each location.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error when `sources` holds nothing at the
+    /// target's location.
+    pub(super) fn order(
+        self,
+        choice: &LayoutAssignment,
+        sources: &BTreeMap<LayoutLocation, Source<'_>>,
+    ) -> Result<Vec<usize>, PlanError> {
+        let layout = choice.layout(self.location, source_arity(sources, self.location)?);
+        Ok(match self.part {
+            LayoutPart::Key => layout.key().to_vec(),
+            LayoutPart::Value => layout.value().to_vec(),
+        })
+    }
+
+    /// Selects `order` in `choice` for the owner of this target and for
+    /// every target `coupled` makes follow it. The other part of each
+    /// layout stays as it is, and a layout that ends up as planned is
+    /// dropped from `choice`. Nothing changes on an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error when `sources` holds nothing at one of
+    /// the locations, or `order` is no permutation of the part's slots at
+    /// one of them.
+    pub(super) fn set_order(
+        self,
+        choice: &mut LayoutAssignment,
+        sources: &BTreeMap<LayoutLocation, Source<'_>>,
+        coupled: &BTreeMap<Self, Self>,
+        order: &[usize],
+    ) -> Result<(), PlanError> {
+        let owner = self.owner(coupled);
+        let dependents = coupled
+            .iter()
+            .filter_map(|(&dependent, &source)| (source == owner).then_some(dependent))
+            .chain(std::iter::once(owner));
+        let mut updates = Vec::new();
+        for target in dependents {
+            let arity = source_arity(sources, target.location)?;
+            let current = choice.layout(target.location, arity);
+            let layout = match target.part {
+                LayoutPart::Key => ColumnOrder::try_new(order.to_vec(), current.value().to_vec())?,
+                LayoutPart::Value => ColumnOrder::try_new(current.key().to_vec(), order.to_vec())?,
+            };
+            if layout.arity() != arity {
+                return Err(PlanError::internal(format!(
+                    "layout target {target:?} requires arity {arity:?}, but order {order:?} \
+                     produces {:?}",
+                    layout.arity(),
+                )));
+            }
+            updates.push((target.location, layout, arity));
+        }
+        for (location, layout, arity) in updates {
+            if layout == ColumnOrder::identity(arity) {
+                choice.layouts.remove(&location);
+            } else {
+                choice.layouts.insert(location, layout);
+            }
+        }
+        Ok(())
+    }
+
+    /// Moves the slots `requested` names, in that order, to the front of
+    /// the order of this target's owner, and selects the result as
+    /// [`Self::set_order`] does. A requested slot counts when its own
+    /// target has the same owner; the slots no request names follow in the
+    /// order they had.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error when `sources` holds nothing at a
+    /// location `requested` or `coupled` names.
+    pub(super) fn align(
+        self,
+        choice: &mut LayoutAssignment,
+        sources: &BTreeMap<LayoutLocation, Source<'_>>,
+        coupled: &BTreeMap<Self, Self>,
+        requested: &[LayoutSlot],
+    ) -> Result<(), PlanError> {
+        let owner = self.owner(coupled);
+        let mut ranks = BTreeMap::new();
+        let requests = requested.iter().enumerate();
+        for (rank, request) in requests {
+            let (key_width, _) = source_arity(sources, request.location)?;
+            let (part, slot) = if request.slot < key_width {
+                (LayoutPart::Key, request.slot)
+            } else {
+                (LayoutPart::Value, request.slot - key_width)
+            };
+            let target = Self {
+                location: request.location,
+                part,
+            };
+            if target.owner(coupled) == owner {
+                ranks.entry(slot).or_insert(rank);
+            }
+        }
+        let mut order = owner.order(choice, sources)?;
+        order.sort_by_key(|slot| ranks.get(slot).copied().unwrap_or(usize::MAX));
+        owner.set_order(choice, sources, coupled, &order)
+    }
+}
+
+/// Returns how many key and value columns the collection at `location`
+/// holds, as `sources` says.
+///
+/// # Errors
+///
+/// Returns an internal error when `sources` holds nothing at `location`.
+fn source_arity(
+    sources: &BTreeMap<LayoutLocation, Source<'_>>,
+    location: LayoutLocation,
+) -> Result<(usize, usize), PlanError> {
+    sources
+        .get(&location)
+        .map(|source| source.arity())
+        .ok_or_else(|| PlanError::internal(format!("no source is known at layout {location:?}")))
+}
+
+// =============================================================================
+// Coupling
+// =============================================================================
+
+/// Returns, for each key order that has to follow another, the one it
+/// follows: the key of the right input of a join, an antijoin or a grouped
+/// aggregate follows the key of its left input, since the two are matched
+/// column by column. Each such step reads its inputs at locations of its
+/// own, so no order both follows and is followed.
+///
+/// A binding needs no coupling: its contributors are read at the location
+/// of its collapse, and its seed keeps a layout of its own.
+///
+/// # Panics
+///
+/// Panics in debug builds if an order is given two orders to follow, or
+/// follows one that itself follows another.
+#[must_use]
+pub(super) fn coupled_targets(costs: &[CostTerm<'_>]) -> BTreeMap<LayoutTarget, LayoutTarget> {
+    let mut coupled = BTreeMap::new();
+    let mut couple = |dependent, owner| {
+        let previous = coupled.insert(dependent, owner);
+        debug_assert!(
+            previous.is_none(),
+            "layout target {dependent:?} already has owner {previous:?} while registering {owner:?}"
+        );
+    };
+    for cost in costs {
+        if let Source::Produced(Producer::Transformation { step, .. }) = cost.output
+            && !step.is_unary()
+            && let [Some(left), Some(right)] = [cost.inputs[0].layout(), cost.inputs[1].layout()]
+        {
+            couple(
+                LayoutTarget {
+                    location: right,
+                    part: LayoutPart::Key,
+                },
+                LayoutTarget {
+                    location: left,
+                    part: LayoutPart::Key,
+                },
+            );
+        }
+    }
+    #[cfg(debug_assertions)]
+    for (dependent, owner) in &coupled {
+        debug_assert!(
+            !coupled.contains_key(owner),
+            "layout target {dependent:?} follows {owner:?}, which follows {:?}",
+            coupled[owner]
+        );
+    }
+    coupled
+}
+
+// =============================================================================
+// Mapping
+// =============================================================================
+
+/// One thing the search can change: an order, or which side a join walks
+/// first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Target {
+    Layout(LayoutTarget),
+    Join(StepLocation),
+}
+
+/// What the score of one cost term depends on.
+#[derive(Debug, Default)]
+pub(super) struct Mapping {
+    /// What changes the order the term's rows arrive in: the orders of its
+    /// inputs and, for a join, the side it walks first.
+    pub(super) inputs: BTreeSet<Target>,
+    /// What changes the order the term's output is sorted by.
+    pub(super) outputs: BTreeSet<Target>,
+    /// The term's step, when it is a join.
+    pub(super) join: Option<StepLocation>,
+}
+
+impl Mapping {
+    /// Returns what the score of `cost` depends on, each order named by
+    /// the one it follows in `coupled`.
+    #[must_use]
+    pub(super) fn new(cost: &CostTerm<'_>, coupled: &BTreeMap<LayoutTarget, LayoutTarget>) -> Self {
+        let targets = |source: Source<'_>| {
+            source
+                .layout()
+                .into_iter()
+                .flat_map(LayoutTarget::at)
+                .map(|target| Target::Layout(target.owner(coupled)))
+        };
+        let mut mapping = Self {
+            inputs: cost.inputs.iter().copied().flat_map(targets).collect(),
+            outputs: targets(cost.output).collect(),
+            join: None,
+        };
+        if let Source::Produced(Producer::Transformation { location, step }) = cost.output
+            && matches!(step.operation(), Operation::JoinToRow | Operation::JoinToKv)
+        {
+            mapping.join = Some(location);
+            mapping.inputs.insert(Target::Join(location));
+        }
+        mapping
+    }
+}
+
+/// Exchanges, in `choice`, the side the join at `location` walks first.
+pub(super) fn flip_join(choice: &mut LayoutAssignment, location: StepLocation) {
+    if !choice.swapped_joins.remove(&location) {
+        choice.swapped_joins.insert(location);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use flowlog_common::compute_fp;
+    use rstest::rstest;
+
+    use super::*;
+    use crate::planner::program_planner::physical_layout::assignment::StepScope;
+    use crate::planner::program_planner::physical_layout::selection::cost::SortSite;
+    use crate::planner::program_planner::physical_layout::selection::cost::prepare_costs;
+    use crate::test_harness::planned;
+
+    /// What is at each location an end of `costs` selects its layout at.
+    fn sources_of<'plan>(costs: &[CostTerm<'plan>]) -> BTreeMap<LayoutLocation, Source<'plan>> {
+        costs
+            .iter()
+            .flat_map(|cost| cost.inputs.iter().copied().chain([cost.output]))
+            .filter_map(|source| source.layout().map(|location| (location, source)))
+            .collect()
+    }
+
+    /// Returns `true` if `cost` is the term of a step with one of
+    /// `operations`.
+    fn emits(cost: &CostTerm<'_>, operations: &[Operation]) -> bool {
+        matches!(
+            cost.output,
+            Source::Produced(Producer::Transformation { step, .. })
+                if operations.contains(&step.operation())
+        )
+    }
+
+    const JOINS: &[Operation] = &[Operation::JoinToRow, Operation::JoinToKv];
+
+    // Cases: initial order, requested relation, requested slots, aligned
+    // order.
+    #[rstest]
+    #[case::projection(&[0, 1, 2], 1, &[2, 0], &[2, 0, 1])]
+    #[case::unrelated_owner(&[2, 0, 1], 2, &[1, 0], &[2, 0, 1])]
+    #[case::nonidentity_remainder(&[2, 1, 0], 1, &[2], &[2, 1, 0])]
+    #[case::empty_request(&[1, 2, 0], 1, &[], &[1, 2, 0])]
+    fn alignment_preserves_columns_missing_from_the_request(
+        #[case] initial: &[usize],
+        #[case] requested_relation: u64,
+        #[case] requested_slots: &[usize],
+        #[case] expected: &[usize],
+    ) {
+        let location = LayoutLocation::Input(1);
+        let target = LayoutTarget {
+            location,
+            part: LayoutPart::Value,
+        };
+        let sources: BTreeMap<_, _> = [1, 2]
+            .map(|relation| {
+                (
+                    LayoutLocation::Input(relation),
+                    Source::Produced(Producer::Input { relation, width: 3 }),
+                )
+            })
+            .into_iter()
+            .collect();
+        let requests: Vec<_> = requested_slots
+            .iter()
+            .map(|&slot| LayoutSlot {
+                location: LayoutLocation::Input(requested_relation),
+                slot,
+            })
+            .collect();
+        let mut choice = LayoutAssignment::default();
+        choice.layouts.insert(
+            location,
+            ColumnOrder::try_new(Vec::new(), initial.to_vec()).unwrap(),
+        );
+
+        target
+            .align(&mut choice, &sources, &BTreeMap::new(), &requests)
+            .unwrap();
+
+        assert_eq!(choice.layout(location, (0, 3)).value(), expected);
+    }
+
+    #[test]
+    fn join_neighbors_request_columns_in_scan_and_target_order() {
+        let (program, plan) = planned(
+            ".decl L(k:int32,x:int32,y:int32)\n.input L\n\
+             .decl R(k:int32,z:int32)\n.input R\n\
+             .decl Out(x:int32,y:int32,z:int32,total:int32)\n.printsize Out\n\
+             Out(x,y,z,x+z) :- L(k,x,y), R(k,z).",
+        );
+        let costs = prepare_costs(plan.strata(), &program).unwrap();
+        let join = costs.iter().find(|cost| emits(cost, JOINS)).unwrap();
+        let left = join.inputs[0].layout().unwrap();
+        let right = join.inputs[1].layout().unwrap();
+        let output = join.output.layout().unwrap();
+        let mut choice = LayoutAssignment::default();
+        choice
+            .layouts
+            .insert(left, ColumnOrder::try_new(vec![0], vec![1, 0]).unwrap());
+        choice.layouts.insert(
+            output,
+            ColumnOrder::try_new(Vec::new(), vec![2, 3, 0, 1]).unwrap(),
+        );
+
+        let upstream_slots = [(right, 1), (left, 1), (left, 2)]
+            .map(|(location, slot)| LayoutSlot { location, slot });
+        assert_eq!(
+            Neighbor::Downstream.requested_slots(join, &choice).unwrap(),
+            upstream_slots
+        );
+        let downstream_slots = [1, 0, 2, 3].map(|slot| LayoutSlot {
+            location: output,
+            slot,
+        });
+        assert_eq!(
+            Neighbor::Upstream.requested_slots(join, &choice).unwrap(),
+            downstream_slots
+        );
+    }
+
+    #[test]
+    fn a_join_direction_is_only_a_dependency_of_its_own_conversion() {
+        let (program, plan) = planned(
+            ".decl A(k:int32,a:int32)\n.input A\n\
+             .decl B(k:int32,b:int32)\n.input B\n\
+             .decl Out(a:int32,b:int32)\n.printsize Out\n\
+             Out(a,b) :- A(k,a), B(k,b).",
+        );
+        let costs = prepare_costs(plan.strata(), &program).unwrap();
+        let coupled = coupled_targets(&costs);
+        let cost = costs.iter().find(|cost| emits(cost, JOINS)).unwrap();
+        let SortSite::Transformation(join) = cost.site else {
+            unreachable!()
+        };
+        let mapping = Mapping::new(cost, &coupled);
+        assert_eq!(mapping.join, Some(join));
+        assert!(mapping.inputs.contains(&Target::Join(join)));
+        let output_targets =
+            LayoutTarget::at(LayoutLocation::Transformation(join)).map(Target::Layout);
+        for output in output_targets {
+            assert!(!mapping.inputs.contains(&output));
+        }
+        assert_eq!(mapping.outputs, BTreeSet::from(output_targets));
+
+        let downstream = costs
+            .iter()
+            .find(|cost| {
+                cost.site != SortSite::Transformation(join)
+                    && cost.inputs.iter().any(|source| {
+                        matches!(source,
+                        Source::Produced(Producer::Transformation { location, .. })
+                            if *location == join)
+                    })
+            })
+            .unwrap();
+        let mapping = Mapping::new(downstream, &coupled);
+        assert_eq!(mapping.join, None);
+        assert!(!mapping.inputs.contains(&Target::Join(join)));
+        for output in output_targets {
+            assert!(mapping.inputs.contains(&output));
+        }
+    }
+
+    // Cases: joins swapped before, joins swapped after.
+    #[rstest]
+    #[case::walks_the_other_side(&[], &[7])]
+    #[case::walks_the_planned_side_again(&[7], &[])]
+    #[case::leaves_other_joins(&[3], &[3, 7])]
+    fn flipping_a_join_exchanges_the_side_it_walks_first(
+        #[case] before: &[usize],
+        #[case] after: &[usize],
+    ) {
+        let join = |index| StepLocation {
+            stratum: 0,
+            scope: StepScope::Static,
+            index,
+        };
+        let mut choice = LayoutAssignment {
+            swapped_joins: before.iter().copied().map(join).collect(),
+            ..LayoutAssignment::default()
+        };
+
+        flip_join(&mut choice, join(7));
+
+        assert_eq!(
+            choice.swapped_joins,
+            after.iter().copied().map(join).collect()
+        );
+    }
+
+    /// `V` and `W` are computed by one join, which both bindings read.
+    #[test]
+    fn shared_heads_keep_their_binding_row_permutations_independent() {
+        let (program, plan) = planned(
+            ".decl A(x:int32,z:int32)\n.decl B(z:int32,y:int32)\n\
+             .decl V(x:int32,y:int32)\n.decl W(x:int32,y:int32)\n\
+             .input A\n.input B\n.printsize V\n.printsize W\n\
+             V(x,y) :- A(x,z), B(z,y).\n\
+             W(x,y) :- B(z,y), A(x,z).",
+        );
+        let costs = prepare_costs(plan.strata(), &program).unwrap();
+        let sources = sources_of(&costs);
+        let coupled = coupled_targets(&costs);
+        let adapters: Vec<_> = costs
+            .iter()
+            .filter(|cost| matches!(cost.site, SortSite::ContributorAdapter { .. }))
+            .collect();
+        assert_eq!(adapters.len(), 2);
+        let collapses = [0, 1].map(|binding| adapters[binding].output.layout().unwrap());
+        assert_ne!(collapses[0], collapses[1]);
+        let producer = adapters[0].inputs[0].layout().unwrap();
+        assert_eq!(adapters[1].inputs[0].layout(), Some(producer));
+        let target = LayoutTarget {
+            location: collapses[0],
+            part: LayoutPart::Value,
+        };
+        let mut choice = LayoutAssignment::default();
+
+        target
+            .set_order(&mut choice, &sources, &coupled, &[1, 0])
+            .unwrap();
+
+        let expectations = [
+            (collapses[0], [1, 0]),
+            (collapses[1], [0, 1]),
+            (producer, [0, 1]),
+        ];
+        for (location, expected) in expectations {
+            assert_eq!(
+                choice.layout(location, sources[&location].arity()).value(),
+                expected,
+            );
+        }
+    }
+
+    /// The seed of `R` is the loaded `R`, which keeps a layout of its own;
+    /// the contributor is read at the collapse, so it has no order apart.
+    #[test]
+    fn a_binding_couples_neither_its_seed_nor_its_contributor() {
+        let (program, plan) = planned(
+            ".decl E(a:int32,b:int32)\n.input E\n\
+             .decl R(a:int32,b:int32)\n.input R\n.printsize R\n\
+             R(a,b) :- E(a,b).",
+        );
+        let relation = compute_fp("r");
+        let costs = prepare_costs(plan.strata(), &program).unwrap();
+        let seed = costs
+            .iter()
+            .find(|cost| {
+                matches!(cost.site, SortSite::BindingInput { relation: output, input: 0, .. }
+                    if output == relation)
+            })
+            .unwrap();
+        let contributor = costs
+            .iter()
+            .find(|cost| {
+                matches!(cost.site, SortSite::ContributorAdapter { relation: output, .. }
+                    if output == relation)
+            })
+            .unwrap();
+        let collapse = seed.output.layout().unwrap();
+
+        let coupled = coupled_targets(&costs);
+
+        assert_eq!(
+            seed.inputs[0].layout(),
+            Some(LayoutLocation::Input(relation))
+        );
+        assert_eq!(contributor.output.layout(), Some(collapse));
+        assert_eq!(coupled, BTreeMap::new());
+    }
+
+    // Cases: source, operation family, left value order, right value order.
+    #[rstest]
+    #[case::join(
+        ".decl L(k:int32,l:int32,a:int32,b:int32)\n.input L\n\
+         .decl R(k:int32,l:int32,c:int32,d:int32)\n.input R\n\
+         .decl Out(a:int32,b:int32,c:int32,d:int32)\n.printsize Out\n\
+         Out(a,b,c,d) :- L(k,l,a,b), R(k,l,c,d).",
+        JOINS, &[1, 0], &[1, 0]
+    )]
+    #[case::aggregation(
+        ".decl L(k:int32,l:int32,v:int32)\n.input L\n\
+         .decl R(k:int32,l:int32)\n.input R\n\
+         .decl Out(k:int32,l:int32,n:int32)\n.printsize Out\n\
+         Out(k,l,n) :- R(k,l), n = count : { L(k,l,v) }.",
+        &[Operation::AggregateToRow, Operation::AggregateToKv], &[0], &[]
+    )]
+    fn aligning_either_consumer_key_preserves_values_and_shared_producers(
+        #[case] source: &str,
+        #[case] operations: &[Operation],
+        #[case] left_values: &[usize],
+        #[case] right_values: &[usize],
+    ) {
+        let (program, plan) = planned(source);
+        let costs = prepare_costs(plan.strata(), &program).unwrap();
+        let sources = sources_of(&costs);
+        let coupled = coupled_targets(&costs);
+        let binary = costs
+            .iter()
+            .find(|cost| cost.inputs.len() == 2 && emits(cost, operations))
+            .unwrap();
+        let left = binary.inputs[0].layout().unwrap();
+        let right = binary.inputs[1].layout().unwrap();
+        let target = LayoutTarget {
+            location: right,
+            part: LayoutPart::Key,
+        };
+        let requests = [1, 0].map(|slot| LayoutSlot {
+            location: right,
+            slot,
+        });
+        let mut choice = LayoutAssignment::default();
+        for (input, values) in [(left, left_values), (right, right_values)] {
+            choice.layouts.insert(
+                input,
+                ColumnOrder::try_new(vec![0, 1], values.to_vec()).unwrap(),
+            );
+        }
+
+        target
+            .align(&mut choice, &sources, &coupled, &requests)
+            .unwrap();
+
+        assert_eq!(choice.layout(left, sources[&left].arity()).key(), [1, 0]);
+        assert_eq!(choice.layout(right, sources[&right].arity()).key(), [1, 0]);
+        assert_eq!(
+            choice.layout(left, sources[&left].arity()).value(),
+            left_values
+        );
+        assert_eq!(
+            choice.layout(right, sources[&right].arity()).value(),
+            right_values
+        );
+        let changed: BTreeSet<_> = choice.layouts.keys().copied().collect();
+        assert_eq!(changed, BTreeSet::from([left, right]));
+    }
+}

@@ -52,6 +52,10 @@ mod post; // align final output to the rule head (vars and arithmetic)
 mod prepare; // local filters, semi-join and comparison before the first step
 mod pushdown; // copy folded original filters down the finished plan
 
+pub use join::End;
+pub use join::Range;
+pub use join::Side;
+
 /// Planner state for a single rule.
 #[derive(Debug)]
 pub struct RulePlanner {

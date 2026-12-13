@@ -1,0 +1,16 @@
+// ============================================================================
+// Suite   : join_range_delta
+// Feature : a join on no key looked up by range as its rows change: spans
+//           inserted and deleted across transactions bound a static
+//           relation's addresses, some holding addresses and some none
+// ============================================================================
+
+.decl Span(id: int32, beg: int32, end: int32) mutable
+.input Span(IO="command", delimiter=",")
+
+.decl Addr(a: int32)
+.input Addr(IO="file", filename="Addr.csv", delimiter=",")
+
+.decl Inside(id: int32, a: int32)
+Inside(id, a) :- Span(id, beg, end), Addr(a), beg <= a, a < end.
+.output Inside
