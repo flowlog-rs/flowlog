@@ -457,6 +457,48 @@ mod tests {
         );
     }
 
+    /// The aggregate reads matches `L(k, l, v)` keyed by `(k, l)` and emits
+    /// `(k, l, n)`: it copies the two key columns and computes `n`.
+    #[test]
+    fn a_grouped_aggregate_requests_its_key_from_its_matches_and_its_result_last() {
+        let (program, plan) = planned(
+            ".decl L(k:int32,l:int32,v:int32)\n.input L\n\
+             .decl R(k:int32,l:int32)\n.input R\n\
+             .decl Out(k:int32,l:int32,n:int32)\n.printsize Out\n\
+             Out(k,l,n) :- R(k,l), n = count : { L(k,l,v) }.",
+        );
+        let costs = prepare_costs(plan.strata(), &program).unwrap();
+        let aggregate = costs
+            .iter()
+            .find(|cost| emits(cost, &[Operation::AggregateToRow, Operation::AggregateToKv]))
+            .unwrap();
+        let matches = aggregate.inputs[0].layout().unwrap();
+        let output = aggregate.output.layout().unwrap();
+        let mut choice = LayoutAssignment::default();
+        choice
+            .layouts
+            .insert(matches, ColumnOrder::try_new(vec![1, 0], vec![0]).unwrap());
+
+        assert_eq!(
+            Neighbor::Downstream
+                .requested_slots(aggregate, &choice)
+                .unwrap(),
+            [0, 1].map(|slot| LayoutSlot {
+                location: matches,
+                slot
+            })
+        );
+        assert_eq!(
+            Neighbor::Upstream
+                .requested_slots(aggregate, &choice)
+                .unwrap(),
+            [1, 0, 2].map(|slot| LayoutSlot {
+                location: output,
+                slot
+            })
+        );
+    }
+
     // Cases: side asked.
     #[rstest]
     #[case::downstream(Neighbor::Downstream)]
@@ -526,6 +568,39 @@ mod tests {
             .unwrap();
 
         assert_eq!(choice.layout(target.location, (0, 3)).value(), expected);
+    }
+
+    /// A request names slots of the whole row, keys before values; a value
+    /// order numbers the value columns alone. The left input of the join
+    /// holds the key `k`, slot 0, and the values `x` and `y`, slots 1 and 2.
+    #[test]
+    fn aligning_a_value_order_counts_its_slots_after_the_key_and_ignores_key_slots() {
+        let (program, plan) = planned(
+            ".decl L(k:int32,x:int32,y:int32)\n.input L\n\
+             .decl R(k:int32,z:int32)\n.input R\n\
+             .decl Out(x:int32,y:int32,z:int32)\n.printsize Out\n\
+             Out(x,y,z) :- L(k,x,y), R(k,z).",
+        );
+        let costs = prepare_costs(plan.strata(), &program).unwrap();
+        let sources = sources_of(&costs);
+        let join = costs.iter().find(|cost| emits(cost, JOINS)).unwrap();
+        let location = join.inputs[0].layout().unwrap();
+        let target = LayoutTarget {
+            location,
+            part: LayoutPart::Value,
+        };
+        let requests = [2, 0, 1].map(|slot| LayoutSlot { location, slot });
+        let mut choice = LayoutAssignment::default();
+
+        target
+            .align(&mut choice, &sources, &BTreeMap::new(), &requests)
+            .unwrap();
+
+        let mut expected = LayoutAssignment::default();
+        expected
+            .layouts
+            .insert(location, ColumnOrder::try_new(vec![0], vec![1, 0]).unwrap());
+        assert_eq!(choice, expected);
     }
 
     #[test]

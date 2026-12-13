@@ -19,6 +19,8 @@
 //! `(0, 1, 2)`, the output wants `(2, 0, 1)`, and that permutation is what
 //! [`ScanOrder::permutation`] returns.
 
+use std::collections::BTreeSet;
+
 use binding::binding_input_rows;
 use binding::contributor_form;
 use binding::export_rows;
@@ -103,7 +105,7 @@ impl ScanOrder {
     /// arriving rows do not hold.
     #[must_use]
     pub(super) fn permutation(&self) -> Option<Vec<usize>> {
-        let row = self.distinct.as_ref().unwrap_or(&self.rows);
+        let row = self.scored_rows();
         let mut placed = vec![false; row.sorted_by.len()];
         let mut permutation = Vec::with_capacity(placed.len());
         for &slot in &self.slots {
@@ -124,6 +126,13 @@ impl ScanOrder {
         Some(permutation)
     }
 
+    /// Returns the rows the reordering is scored on: those with repeated
+    /// and constant columns merged, when the term has them.
+    #[must_use]
+    fn scored_rows(&self) -> &SortedRows {
+        self.distinct.as_ref().unwrap_or(&self.rows)
+    }
+
     /// Returns the slots the output is sorted by, in the order their
     /// values arrive sorted by: the order that would leave the term nothing
     /// to sort. A slot that holds a constant comes last. Empty when the
@@ -133,14 +142,10 @@ impl ScanOrder {
         let Some(location) = self.output else {
             return Vec::new();
         };
+        let row = self.scored_rows();
         let arrival = |slot: &usize| {
-            self.rows.coordinates[*slot]
-                .and_then(|coordinate| {
-                    self.rows
-                        .sorted_by
-                        .iter()
-                        .position(|&other| other == coordinate)
-                })
+            row.coordinates[*slot]
+                .and_then(|coordinate| row.sorted_by.iter().position(|&other| other == coordinate))
                 .unwrap_or(usize::MAX)
         };
         let mut slots = self.slots.clone();
@@ -153,14 +158,20 @@ impl ScanOrder {
 
     /// Returns the slots of the inputs that the output's sort columns are
     /// copied from, in the order the output is sorted by: the order the
-    /// inputs would arrive in to leave the term nothing to sort. A column
-    /// that is computed, or copied from an input that selects no layout,
-    /// is left out.
+    /// inputs would arrive in to leave the term nothing to sort. Left out
+    /// are a column that is computed or copied from an input that selects
+    /// no layout, a constant, and a second copy of a value: none of them
+    /// asks an input for an order the score depends on.
     #[must_use]
     pub(super) fn source_slots(&self) -> Vec<LayoutSlot> {
+        let row = self.scored_rows();
+        let mut seen = BTreeSet::new();
         self.slots
             .iter()
-            .filter_map(|&slot| self.rows.origins[slot])
+            .filter(|&&slot| {
+                row.coordinates[slot].is_some_and(|coordinate| seen.insert(coordinate))
+            })
+            .filter_map(|&slot| row.origins[slot])
             .collect()
     }
 }
@@ -488,6 +499,52 @@ mod tests {
             evaluator.score(std::slice::from_ref(cost), &choice),
             Some(expected)
         );
+    }
+
+    /// The requests follow the rows the score is computed on, so a second
+    /// copy of a value and a constant ask for nothing.
+    // Cases: head, input columns, candidate order, target slots, source
+    // slots.
+    #[rstest]
+    #[case::copies("x,x,x", "x,_,_", &[0, 1, 2], &[0, 2], &[0])]
+    #[case::constants("0,x,0", "x,_,_", &[0, 1, 2], &[0, 2], &[])]
+    #[case::independent("x,v,y", "x,v,y", &[0, 1, 2], &[0, 2], &[0, 2])]
+    #[case::reordered_copy("x,x,y", "x,_,y", &[1, 2, 0], &[0, 2], &[2, 0])]
+    fn binding_contributors_request_only_independent_slots(
+        #[case] head: &str,
+        #[case] body: &str,
+        #[case] order: &[usize],
+        #[case] targets: &[usize],
+        #[case] sources: &[usize],
+    ) {
+        let (program, plan) = planned(&format!(
+            ".decl Cand(x:int32,v:int32,y:int32)\n.input Cand\n\
+             .decl Dist(a:int32,v:min<int32>,b:int32)\n.printsize Dist\n\
+             Dist({head}) :- Cand({body})."
+        ));
+        let costs = prepare_costs(plan.strata(), &program).unwrap();
+        let cost = costs
+            .iter()
+            .find(|cost| matches!(cost.site, SortSite::BindingInput { .. }))
+            .unwrap();
+        // A contributor is read at the location of its collapse.
+        let location = cost.output.layout().unwrap();
+        let mut choice = LayoutAssignment::default();
+        choice.layouts.insert(
+            location,
+            ColumnOrder::try_new(Vec::new(), order.to_vec()).unwrap(),
+        );
+        let named = |slots: &[usize]| -> Vec<LayoutSlot> {
+            slots
+                .iter()
+                .map(|&slot| LayoutSlot { location, slot })
+                .collect()
+        };
+
+        let scan = cost.analyze(&choice).unwrap();
+
+        assert_eq!(scan.target_slots(), named(targets));
+        assert_eq!(scan.source_slots(), named(sources));
     }
 
     /// Target columns distinguish values stored in weights from values in
