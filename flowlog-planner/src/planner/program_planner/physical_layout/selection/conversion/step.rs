@@ -32,8 +32,9 @@ use crate::planner::program_planner::physical_layout::assignment::StepLocation;
 /// - an aggregate emits by the group key, then by its result.
 ///
 /// Columns of an input that repeat a value share one coordinate, and those
-/// that hold a constant hold none. Each value the step computes takes a new
-/// coordinate from `next`.
+/// that hold a constant hold none; the matches of an aggregate over groups
+/// are the exception, each of their columns counting as a value of its own.
+/// Each value the step computes takes a new coordinate from `next`.
 ///
 /// Returns `None` when the inputs of a join or an antijoin differ in key
 /// width, or the output reads a slot its inputs do not hold.
@@ -49,8 +50,25 @@ pub(super) fn step_output_rows(
     let inputs = std::iter::once(left).chain(right);
     let arities: Vec<(usize, usize)> = inputs.map(|input| input.arity()).collect();
     let mut rows = Vec::with_capacity(sources.len());
-    for &source in sources {
+    // An aggregate over groups answers for a group with no match too, so
+    // its keys are the groups', whatever its matches equate or fix.
+    let answers_unmatched_groups = match step.operation() {
+        Operation::AggregateToRow | Operation::AggregateToKv => right.is_some(),
+        Operation::RowToRow
+        | Operation::RowToKv
+        | Operation::KvToRow
+        | Operation::KvToKv
+        | Operation::JoinToRow
+        | Operation::JoinToKv
+        | Operation::AntiJoinToRow
+        | Operation::AntiJoinToKv => false,
+    };
+    for (input, &source) in sources.iter().enumerate() {
         let arriving = sorted_rows(choice, source, next);
+        if input == 0 && answers_unmatched_groups {
+            rows.push(arriving);
+            continue;
+        }
         // A column that repeats another, or holds a constant, adds nothing
         // to the order: sorting by it again moves no row.
         let distinct = reader_form(source).and_then(|form| merged_copies(&arriving, form));
@@ -250,6 +268,32 @@ mod tests {
         let order = join.analyze(&LayoutAssignment::default()).unwrap();
 
         assert_eq!(order.permutation().unwrap(), [0, 1]);
+    }
+
+    /// A group with no match still answers, so what the matches equate
+    /// says nothing about the keys the aggregate emits.
+    #[test]
+    fn an_aggregate_over_groups_reads_no_copies_from_its_matches() {
+        let (program, plan) = planned(
+            ".decl A(x:int32,y:int32)\n.input A\n\
+             .decl G(y:int32,x:int32,n:int32)\n.output G\n\
+             G(y,x,n) :- A(x,y), n = count : { x = y }.",
+        );
+        let costs = prepare_costs(plan.strata(), &program).unwrap();
+        let aggregate = costs
+            .iter()
+            .find(|cost| {
+                matches!(
+                    cost.output,
+                    Source::Produced(Producer::Transformation { step, .. })
+                        if step.operation() == Operation::AggregateToRow
+                )
+            })
+            .unwrap();
+
+        let order = aggregate.analyze(&LayoutAssignment::default()).unwrap();
+
+        assert_eq!(order.permutation().unwrap(), [1, 0, 2]);
     }
 
     /// The right row holds its key columns, then one other column, 5.
