@@ -556,6 +556,7 @@ mod tests {
     use crate::planner::TransformationFlow;
     use crate::planner::program_planner::physical_layout::column_order::ColumnOrder;
     use crate::planner::program_planner::physical_layout::rewrite::rewrite_program;
+    use crate::planner::program_planner::physical_layout::selection::conversion::LayoutSlot;
     use crate::test_harness::planned;
 
     const JOIN_WITH_PRIVATE_KEYING: &str = "\
@@ -1378,6 +1379,69 @@ mod tests {
         assert_eq!(
             evaluator.score(std::slice::from_ref(&cost), &choice),
             Some(expected)
+        );
+    }
+
+    /// The seed holds `(a, b, c)` and the collapse `(c, a, b)`, so a column
+    /// sits at another slot in each. Requests name each end by its own
+    /// slots.
+    #[test]
+    fn a_seed_adapter_requests_slots_as_each_of_its_ends_numbers_them() {
+        let program = program(".decl R(a: int32, b: int32, c: int32)\n.input R\n.output R\n");
+        let seed = Arc::new(Collection::from_relation(
+            &program.relations()[0],
+            Mutability::Static,
+        ));
+        let relation = seed.fingerprint();
+        let collapse = ColumnOrder::try_new(Vec::new(), vec![2, 0, 1])
+            .unwrap()
+            .apply(&seed)
+            .unwrap()
+            .renamed(compute_fp("R collapse"));
+        let read = |slot| ArithmeticArgument {
+            init: FactorArgument::Var(TransformationArgument::KV((false, slot))),
+            rest: Vec::new(),
+        };
+        let binding = RelationBinding::Dedup {
+            input_seed: Some(Arc::clone(&seed)),
+            input_contributors: Vec::new(),
+            collapse: Arc::new(collapse),
+            flow: TransformationFlow::KVToKV {
+                key: Arc::new(Vec::new()),
+                value: Arc::new(vec![read(1), read(2), read(0)]),
+                constraints: Constraints::new(Vec::new(), Vec::new()),
+                compares: Vec::new(),
+            },
+            output: seed,
+        };
+        let stratum = 0;
+        let input = Producer::Input { relation, width: 3 };
+        let output = Producer::BindingCollapse {
+            stratum,
+            relation,
+            binding: &binding,
+            feedback: false,
+        };
+        let cost = CostTerm::new(
+            SortSite::SeedAdapter { stratum, relation },
+            vec![Source::Produced(input)],
+            Source::Produced(output),
+            SortColumns::All,
+        );
+
+        let order = cost.analyze(&LayoutAssignment::default()).unwrap();
+
+        // The collapse is sorted by `c`, `a`, `b`, which the seed holds at
+        // slots 2, 0, 1; the seed arrives by `a`, `b`, `c`, which the
+        // collapse holds at slots 1, 2, 0.
+        let named = |location, slots: [usize; 3]| slots.map(|slot| LayoutSlot { location, slot });
+        assert_eq!(
+            order.source_slots(),
+            named(input.layout().unwrap(), [2, 0, 1])
+        );
+        assert_eq!(
+            order.target_slots(),
+            named(output.layout().unwrap(), [1, 2, 0])
         );
     }
 }

@@ -108,11 +108,13 @@ pub(super) fn step_output_rows(
             *next += 1;
             let row = &mut rows[0];
             row.coordinates.truncate(key_width);
+            row.origins.truncate(key_width);
             let keys: BTreeSet<usize> = row.coordinates.iter().flatten().copied().collect();
             let mut sorted_by = std::mem::take(&mut row.sorted_by);
             sorted_by.retain(|coordinate| keys.contains(coordinate));
             sorted_by.push(result);
             row.coordinates.push(Some(result));
+            row.origins.push(None);
             // The output reads the aggregated row alone.
             rows.truncate(1);
             (sorted_by, false)
@@ -174,8 +176,9 @@ fn share_key_coordinates(
 /// `sorted_by`. `rows` and `arities` hold one entry for each input side, left
 /// first; `keeps_right` says the one-sided arguments of `flow` read the
 /// right side, as an antijoin's do. A column `flow` copies keeps its
-/// coordinate, a constant holds none, and any other expression takes a new
-/// coordinate from `next`, sorted after all of `sorted_by`.
+/// coordinate and its origin, a constant holds neither, and any other
+/// expression takes a new coordinate from `next`, sorted after all of
+/// `sorted_by`, and has no origin.
 ///
 /// Returns `None` when `flow` reads a side or a slot `rows` does not hold.
 #[must_use]
@@ -188,6 +191,7 @@ pub(super) fn projected_rows(
     next: &mut usize,
 ) -> Option<SortedRows> {
     let mut coordinates = Vec::new();
+    let mut origins = Vec::new();
     let expressions = flow.key().iter().chain(flow.value().iter());
     for expression in expressions {
         let lone = expression.rest.is_empty();
@@ -208,9 +212,11 @@ pub(super) fn projected_rows(
                     arities.get(side)?.0 + slot
                 };
                 coordinates.push(*row.coordinates.get(slot)?);
+                origins.push(row.origins.get(slot).copied().flatten());
             }
             FactorArgument::Const(_) if lone => {
                 coordinates.push(None);
+                origins.push(None);
             }
             FactorArgument::Var(_)
             | FactorArgument::Const(_)
@@ -223,6 +229,7 @@ pub(super) fn projected_rows(
                 // the values it is computed from, so it counts as a column
                 // of its own, sorted last.
                 coordinates.push(Some(*next));
+                origins.push(None);
                 sorted_by.push(*next);
                 *next += 1;
             }
@@ -231,6 +238,7 @@ pub(super) fn projected_rows(
     Some(SortedRows {
         coordinates,
         sorted_by,
+        origins,
     })
 }
 
@@ -242,6 +250,42 @@ mod tests {
     use crate::planner::program_planner::physical_layout::selection::Producer;
     use crate::planner::program_planner::physical_layout::selection::cost::prepare_costs;
     use crate::test_harness::planned;
+
+    /// `p` and `q` are value columns of `R` that copy its keys `b` and `a`.
+    /// The output arrives in the order of the keys, so those are the slots
+    /// to ask for; reordering the copies would move no row.
+    #[test]
+    fn a_copy_of_a_key_column_requests_the_key_slot() {
+        let (program, plan) = planned(
+            ".decl R(p:int32,q:int32,a:int32,b:int32)\n.input R\n\
+             .decl S(a:int32,b:int32,z:int32)\n.input S\n\
+             .decl Out(p:int32,q:int32,z:int32)\n.output Out\n\
+             Out(p,q,z) :- R(p,q,a,b), S(a,b,z), p = b, q = a.",
+        );
+        let costs = prepare_costs(plan.strata(), &program).unwrap();
+        let join = costs
+            .iter()
+            .find(|cost| {
+                matches!(
+                    cost.output,
+                    Source::Produced(Producer::Transformation { step, .. })
+                        if step.operation() == Operation::JoinToRow
+                )
+            })
+            .unwrap();
+        let left = join.inputs[0].layout().unwrap();
+
+        let order = join.analyze(&LayoutAssignment::default()).unwrap();
+
+        let requested: Vec<_> = order
+            .source_slots()
+            .into_iter()
+            .filter(|slot| slot.location == left)
+            .map(|slot| slot.slot)
+            .collect();
+        assert_eq!(order.permutation().unwrap(), [1, 0, 2]);
+        assert_eq!(requested, [1, 0]);
+    }
 
     /// `x = y` makes the two columns of `R` copies of one value, so the
     /// join, which arrives sorted by `y`, is already sorted by `x`.
@@ -322,6 +366,7 @@ mod tests {
             let mut sorted_by: Vec<usize> = coordinates.iter().flatten().copied().collect();
             sorted_by.dedup();
             SortedRows {
+                origins: vec![None; coordinates.len()],
                 coordinates,
                 sorted_by,
             }
@@ -341,6 +386,7 @@ mod tests {
         let row = |width: usize| SortedRows {
             coordinates: (0..width).map(Some).collect(),
             sorted_by: (0..width).collect(),
+            origins: vec![None; width],
         };
         let mut rows = [row(2), row(1)];
 

@@ -105,9 +105,11 @@ pub(super) fn seed_adapter(
     let mut row = SortedRows {
         coordinates: vec![None; width],
         sorted_by: input.sorted_by,
+        origins: vec![None; width],
     };
     for (&source, &target) in columns {
         row.coordinates[target] = input.coordinates[source];
+        row.origins[target] = input.origins[source];
     }
     Some(SeedAdapter { row, required })
 }
@@ -143,7 +145,8 @@ pub(super) fn reader_form<'plan>(source: Source<'plan>) -> Option<&'plan Canonic
 /// Returns `rows`, whose columns compute what `form` says, with the columns
 /// that repeat a variable sharing the coordinate of the first, and those
 /// that hold a constant holding none: `P(x, x, 1)` has one independent
-/// column, not three. Returns `None` when no column does either.
+/// column, not three. A copy takes the origin of the column that stands
+/// for it. Returns `None` when no column does either.
 #[must_use]
 pub(super) fn merged_copies(rows: &SortedRows, form: &CanonicalForm) -> Option<SortedRows> {
     // Each coordinate to drop maps to the one that stands for it, or to
@@ -175,7 +178,7 @@ pub(super) fn merged_copies(rows: &SortedRows, form: &CanonicalForm) -> Option<S
             .copied()
             .unwrap_or(Some(coordinate))
     };
-    let coordinates = rows
+    let coordinates: Vec<Option<usize>> = rows
         .coordinates
         .iter()
         .map(|coordinate| coordinate.and_then(replace))
@@ -188,9 +191,21 @@ pub(super) fn merged_copies(rows: &SortedRows, form: &CanonicalForm) -> Option<S
         .filter_map(|&coordinate| replace(coordinate))
         .filter(|&coordinate| seen.insert(coordinate))
         .collect();
+    // A copy is requested where the column that stands for it is: moving
+    // the copy alone would leave the rows where that column puts them.
+    let origin_of = |(slot, coordinate): (usize, &Option<usize>)| {
+        let first = coordinate.and_then(|coordinate| {
+            rows.coordinates
+                .iter()
+                .position(|&other| other == Some(coordinate))
+        });
+        rows.origins[first.unwrap_or(slot)]
+    };
+    let origins = coordinates.iter().enumerate().map(origin_of).collect();
     Some(SortedRows {
         coordinates,
         sorted_by,
+        origins,
     })
 }
 

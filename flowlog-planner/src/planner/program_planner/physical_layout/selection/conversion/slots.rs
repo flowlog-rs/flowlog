@@ -9,6 +9,7 @@
 use super::super::InputView;
 use super::super::Producer;
 use super::super::Source;
+use super::LayoutSlot;
 use super::SortedRows;
 use crate::planner::RelationBinding;
 use crate::planner::program_planner::physical_layout::assignment::LayoutAssignment;
@@ -136,9 +137,9 @@ pub(super) fn sorting_slots(
 }
 
 /// Returns the rows of `source` as they arrive from it: every slot holds a
-/// coordinate of its own, taken from `next`, and the rows are sorted by the
-/// grouping slots, then by the others. An end that selects no layout is
-/// sorted in slot order.
+/// coordinate of its own, taken from `next`, and has itself as its origin,
+/// and the rows are sorted by the grouping slots, then by the others. An
+/// end that selects no layout is sorted in slot order and names no origin.
 #[must_use]
 pub(super) fn sorted_rows(
     choice: &LayoutAssignment,
@@ -150,8 +151,10 @@ pub(super) fn sorted_rows(
     let mut row = SortedRows {
         coordinates: vec![None; width],
         sorted_by: Vec::with_capacity(width),
+        origins: vec![None; width],
     };
-    let slots = if source.layout().is_some() {
+    let output = source.layout();
+    let slots = if output.is_some() {
         grouping_first_slots(choice, source)
     } else {
         (0..width).collect()
@@ -159,6 +162,7 @@ pub(super) fn sorted_rows(
     for slot in slots {
         row.coordinates[slot] = Some(*next);
         row.sorted_by.push(*next);
+        row.origins[slot] = output.map(|location| LayoutSlot { location, slot });
         *next += 1;
     }
     row
@@ -213,6 +217,14 @@ mod tests {
         let row = sorted_rows(&LayoutAssignment::default(), view, &mut 0);
 
         assert_eq!(row.coordinates, [Some(0), Some(2), Some(1)]);
+        assert_eq!(
+            row.origins,
+            [
+                Some(LayoutSlot { location, slot: 0 }),
+                Some(LayoutSlot { location, slot: 1 }),
+                Some(LayoutSlot { location, slot: 2 }),
+            ],
+        );
     }
 
     /// This private scan metadata distinguishes grouping order from the

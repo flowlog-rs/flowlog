@@ -19,6 +19,7 @@ use crate::planner::Transformation;
 
 mod conversion;
 pub(super) mod cost;
+mod direct_mapping;
 
 /// What a part of the plan emits: a loaded input, a step's output, or a
 /// binding's collapse or export. Native objects are borrowed so candidate
