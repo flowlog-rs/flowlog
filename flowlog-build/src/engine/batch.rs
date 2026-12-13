@@ -71,10 +71,14 @@ pub(crate) fn gen_lib_engine(
             /// # Errors
             ///
             /// Returns `RuntimeError::CannotStart` if the operating system
-            /// refuses a worker thread, and `RuntimeError::Run` if a loop
-            /// fails at its recursion limit, still changing in its last
-            /// iteration under `RecursionLimit::error_at`: it needs more
-            /// iterations to reach its fixpoint, or never reaches one.
+            /// refuses a worker thread. The workers already started then
+            /// panic on their own threads, which aborts a host built with
+            /// `panic = "abort"`.
+            ///
+            /// Returns `RuntimeError::Run` if a loop fails at its recursion
+            /// limit, still changing in its last iteration under
+            /// `RecursionLimit::error_at`: it needs more iterations to reach
+            /// its fixpoint, or never reaches one.
             ///
             /// # Panics
             ///
@@ -201,8 +205,11 @@ fn gen_run_body(
 
         #emitters
 
-        // Only spawning a thread can fail; the workers already started stay
-        // parked, waiting for peers that never come.
+        // Only spawning a thread can fail. Timely then drops the builders of
+        // the workers it has not started, so each worker it has started
+        // panics on its own thread, finding their channels closed. See
+        // `communication/src/allocator/process.rs` in timely 0.32.0,
+        // https://github.com/TimelyDataflow/timely-dataflow/tree/da506a1
         let guards = ::flowlog_runtime::timely::execute(::flowlog_runtime::timely::Config::process(workers), {
             #capture_loops
             #emitter_captures
