@@ -16,8 +16,11 @@ mod column_order;
     )
 )]
 mod rewrite;
-#[expect(
-    dead_code,
-    reason = "Later stack layers select and apply native layouts."
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Later stack layers select and apply native layouts."
+    )
 )]
 mod selection;
