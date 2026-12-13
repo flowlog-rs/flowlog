@@ -1,0 +1,31 @@
+// ============================================================================
+// Suite   : lib_stage_text
+// Feature : `stage_text`, which stages a row of the input it names
+// Covers  : main.rs stages rows of inputs named in any ASCII case. Each
+//           call it is refused stages nothing: a name no `.decl` gives, an
+//           input compilation prunes, a relation only a fact gives, a
+//           malformed cell, and text holding a line terminator. `Text`
+//           keeps its typed `insert_text` beside `stage_text`.
+// ============================================================================
+
+.decl Edge(src: int32, dst: int32)
+.input Edge
+
+.decl Text(word: string)
+.input Text
+
+// No output needs it, so compilation prunes it.
+.decl Unused(x: int32)
+.input Unused
+
+.decl Known(src: int32, dst: int32)
+Known(0, 1).
+
+.decl Pair(src: int32, dst: int32)
+Pair(x, y) :- Edge(x, y).
+Pair(x, y) :- Known(x, y).
+.output Pair
+
+.decl Word(word: string)
+Word(w) :- Text(w).
+.output Word

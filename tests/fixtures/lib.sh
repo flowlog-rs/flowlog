@@ -3,7 +3,8 @@
 # Library mode for `run.sh`: a runner crate links `flowlog-build` +
 # `flowlog-runtime`, and a synthesized `main.rs` (tests/lib/runner_synth.sh)
 # loads the fixture's CSVs, drives the engine on the fixture's worker count
-# and recursion limit, and writes `output/<rel>` files host-side. Defines
+# and recursion limit, and writes `output/<rel>` files host-side; a fixture
+# that ships its own `main.rs` runs that instead. Defines
 # `run_lib_task <fixture_dir>`. Sourced by run.sh; not executable on its own.
 
 source "$(dirname "${BASH_SOURCE[0]}")/../lib/runner_synth.sh"
@@ -134,7 +135,9 @@ run_lib_task() {
     local stderr_log="${LIB_RUNNER_DIR}/stderr.log"
     local synth=write_main_rs
     (( incremental )) && synth=write_main_rs_inc
-    if ! "$synth" "${LIB_RUNNER_DIR}/program.dl" 2>"$synth_log"; then
+    if [[ -f "$test_dir/main.rs" ]]; then
+        cp "$test_dir/main.rs" "${LIB_RUNNER_DIR}/src/main.rs"
+    elif ! "$synth" "${LIB_RUNNER_DIR}/program.dl" 2>"$synth_log"; then
         fail_task "main.rs synthesis failed" "$(log_tail "$synth_log")"
         return
     fi
