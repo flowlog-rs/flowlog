@@ -91,8 +91,9 @@ files: a SQLite input is still staged with `insert_<relation>`.
 ## Rows by Name
 
 A host that holds rows as text can stage them by relation name.
-`insert_text` takes one row as a line of an input file holds it, its cells
-separated by a tab or by the `delimiter` a file or command `.input` names.
+`stage_text` takes one row as a line of an input file holds it, without
+the terminator: cells separated by a tab or by the `delimiter` a file or
+command `.input` names.
 `INPUTS` and `OUTPUTS` list the program's inputs and outputs with their
 columns, and each input with the text file its `.input` reads, if any:
 
@@ -103,16 +104,16 @@ for input in INPUTS {
     println!("{} ({})", input.name, input.columns.join(", "));
 }
 let mut engine = BatchEngine::new(4);
-engine.insert_text("Edge", "1\t2")?;
+engine.stage_text("Edge", "1\t2")?;
 let results = engine.run()?;
 ```
 
-`insert_text` takes a name `INPUTS` lists, in any ASCII case, and returns
+`stage_text` takes a name `INPUTS` lists, in any ASCII case, and returns
 `RuntimeError::NotAnInput` for any other, including an input that no
 output needs, which compilation prunes. It returns `RuntimeError::Load`
-for text that is not a row of the relation; either way, nothing is staged.
-Only a `BatchEngine` has `insert_text`; both engines' modules have
-`INPUTS` and `OUTPUTS`.
+for text that holds a line terminator or is not a row of the relation;
+either way, nothing is staged. Only a `BatchEngine` has `stage_text`; both
+engines' modules have `INPUTS` and `OUTPUTS`.
 
 ## Advanced Options
 

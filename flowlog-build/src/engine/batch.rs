@@ -3,7 +3,7 @@
 //! The generated engine is a host-side buffer with a terminal `run()`
 //! method. Users stage typed tuples via `insert_<rel>(Vec<rel::Foo>)` (or
 //! `set_<rel>()` for nullary presence facts), stage text rows by relation
-//! name via `insert_text`, or name the directory `load_inputs` reads the
+//! name via `stage_text`, or name the directory `load_inputs` reads the
 //! program's text-file inputs from; `run()` spins up timely workers,
 //! builds the dataflow, steps to fixpoint, and drains the shared output
 //! buffers into `BatchResults`, beside the warnings of any loop that
@@ -45,7 +45,7 @@ pub(crate) fn gen_lib_engine(
     let struct_def = gen_engine_struct(&edbs, &files);
     let new_body = gen_new_body(&edbs, &files);
     let method_blocks = edbs.iter().map(|rel| gen_one_rel_methods(rel));
-    let insert_text = gen_insert_text(&edbs);
+    let stage_text = gen_stage_text(&edbs);
     let load_inputs = gen_load_inputs(&files);
     // Only a program with files to read can fail to read one.
     let file_errors = (!files.is_empty()).then(|| {
@@ -83,7 +83,7 @@ pub(crate) fn gen_lib_engine(
 
             #(#method_blocks)*
 
-            #insert_text
+            #stage_text
 
             #load_inputs
 
@@ -189,10 +189,13 @@ fn gen_one_rel_methods(rel: &Relation) -> TokenStream {
     }
 }
 
-/// `insert_text`, which every engine has, as it has `load_inputs`: a host
+/// `stage_text`, which every engine has, as it has `load_inputs`: a host
 /// that stages rows by name need not know which relations its program
 /// reads.
-fn gen_insert_text(edbs: &[&Relation]) -> TokenStream {
+fn gen_stage_text(edbs: &[&Relation]) -> TokenStream {
+    // Not `insert_text`: a relation named `Text` has a typed method of
+    // that name. No relation's method starts with `stage_`.
+    //
     // Keyed by the names `INPUTS` gives, in any ASCII case, as the
     // compiler binary matches the relation a command names.
     let arms: Vec<TokenStream> = edbs
@@ -215,7 +218,7 @@ fn gen_insert_text(edbs: &[&Relation]) -> TokenStream {
             /// # Errors
             ///
             /// Returns `RuntimeError::NotAnInput` for every `relation`.
-            pub fn insert_text(
+            pub fn stage_text(
                 &mut self,
                 relation: &str,
                 _text: &str,
@@ -226,17 +229,19 @@ fn gen_insert_text(edbs: &[&Relation]) -> TokenStream {
     }
     quote! {
         /// Stages one row of the input `relation`, given as text as a line
-        /// of an input file holds it: cells separated by a tab, or by the
-        /// delimiter a file or command `.input` names. `relation` is a
-        /// name `INPUTS` gives, in any ASCII case. Rows are loaded when
-        /// `run()` starts the workers, beside any staged with `insert_*`.
+        /// of an input file holds it, without its terminator: cells
+        /// separated by a tab, or by the delimiter a file or command
+        /// `.input` names. `relation` is a name `INPUTS` gives, in any
+        /// ASCII case. Rows are loaded when `run()` starts the workers,
+        /// beside any staged with `insert_*`.
         ///
         /// # Errors
         ///
         /// Returns `RuntimeError::NotAnInput` if `INPUTS` does not list
-        /// `relation`, or `RuntimeError::Load` if `text` is not a row of
-        /// it. Either way, nothing is staged.
-        pub fn insert_text(
+        /// `relation`, or `RuntimeError::Load` if `text` holds a line
+        /// terminator or is not a row of it. Either way, nothing is
+        /// staged.
+        pub fn stage_text(
             &mut self,
             relation: &str,
             text: &str,
@@ -501,7 +506,7 @@ mod tests {
         assert_eq!(engine.contains("load_file"), reads_file, "{engine}");
     }
 
-    /// Every engine has `insert_text`, which takes rows of a relation an
+    /// Every engine has `stage_text`, which takes rows of a relation an
     /// `.input` reads, wherever it reads them from, by its name in
     /// lowercase; a relation only the program's facts give is not an input.
     #[rstest]
@@ -509,9 +514,9 @@ mod tests {
     #[case::command(".input Edge(IO=\"command\")", true)]
     #[case::sqlite(".input Edge(IO=\"sqlite\")", true)]
     #[case::no_input("Edge(1).", false)]
-    fn insert_text_takes_rows_of_every_input(#[case] input: &str, #[case] takes: bool) {
+    fn stage_text_takes_rows_of_every_input(#[case] input: &str, #[case] takes: bool) {
         let engine = engine(input);
-        assert!(engine.contains("fn insert_text"), "{engine}");
+        assert!(engine.contains("fn stage_text"), "{engine}");
         assert_eq!(engine.contains("\"edge\" =>"), takes, "{engine}");
     }
 }
