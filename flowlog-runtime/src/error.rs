@@ -173,6 +173,12 @@ pub enum RuntimeError {
     #[error("{at} is not UTF-8")]
     NotUtf8 { at: Position },
 
+    /// Text given as one line that holds a line terminator: a `\n`
+    /// anywhere, or a `\r` at its end, which no line of a file holds once
+    /// its terminator is stripped.
+    #[error("{at} {text:?} holds a line terminator")]
+    LineTerminator { at: Position, text: String },
+
     /// A row that ended before the column a tuple asked for: it held
     /// exactly `column` cells.
     #[error("{at} has only {column} columns")]
@@ -236,6 +242,20 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "relation `Edge` from file `Edge.csv`: line 7 column 0: \"x\" is not i32"
+        );
+    }
+
+    /// A line terminator renders escaped, so the message shows the byte
+    /// that a terminal would otherwise print as a line break.
+    #[test]
+    fn a_line_terminator_error_renders_its_text_escaped() {
+        let error = RuntimeError::LineTerminator {
+            at: Position::Put,
+            text: "1\ta\r\n".to_owned(),
+        };
+        assert_eq!(
+            error.to_string(),
+            r#"tuple "1\ta\r\n" holds a line terminator"#
         );
     }
 }

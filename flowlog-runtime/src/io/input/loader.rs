@@ -13,6 +13,7 @@ use differential_dataflow::input::InputSession;
 use timely::progress::Timestamp;
 
 use crate::error::Origin;
+use crate::error::Position;
 use crate::error::RuntimeError;
 use crate::io::Relation;
 use crate::io::input::decode::Decode;
@@ -294,6 +295,20 @@ fn validate_delimiter(delimiter: u8) -> Result<(), RuntimeError> {
     Ok(())
 }
 
+/// Rejects a put's `text` that no line of a file holds once the file's
+/// reader strips its terminator: one with a `\n`, or ending in a `\r`.
+fn validate_line(text: &str) -> Result<(), RuntimeError> {
+    // Decoded, a terminator would end the last cell: a string column
+    // would keep it, where the same line read from a file would not.
+    if text.contains('\n') || text.ends_with('\r') {
+        return Err(RuntimeError::LineTerminator {
+            at: Position::Put,
+            text: text.to_owned(),
+        });
+    }
+    Ok(())
+}
+
 // =============================================================================
 // Host-staged puts
 // =============================================================================
@@ -304,18 +319,20 @@ fn validate_delimiter(delimiter: u8) -> Result<(), RuntimeError> {
 ///
 /// For a host that stages rows itself before any loader runs. `T` is the
 /// host's row, not necessarily [`Relation::Tuple`]: a `String` column
-/// stays a string rather than an interned symbol.
+/// stays a string rather than an interned symbol. `text` is one line
+/// without its terminator, as a file's reader gives it.
 ///
 /// # Errors
 ///
 /// Returns a [`RuntimeError::Load`] naming the relation, from
-/// [`Origin::Put`], if its delimiter is not ASCII or `text` is not a row
-/// of `T`.
+/// [`Origin::Put`], if its delimiter is not ASCII, `text` holds a `\n` or
+/// ends in a `\r`, or `text` is not a row of `T`.
 pub fn decode_put<R: Relation, T>(text: &str) -> Result<T, RuntimeError>
 where
     T: for<'l> Decode<TextRow<'l>>,
 {
     validate_delimiter(R::INPUT_DELIMITER)
+        .and_then(|()| validate_line(text))
         .and_then(|()| T::decode(&put_row(text, R::INPUT_DELIMITER)))
         .map_err(|source| RuntimeError::Load {
             relation: R::NAME,
@@ -338,7 +355,6 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::error::Position;
     use crate::intern::Symbol;
     use crate::intern::intern;
     use crate::io::input::decode::typed::DecodeField;
@@ -947,6 +963,36 @@ mod tests {
                 RuntimeError::InvalidDelimiter { delimiter: 0xA9 }
             )
         ));
+    }
+
+    /// A put's text is one line without its terminator, as a file's reader
+    /// gives it. Text holding a terminator is refused, rather than decoded
+    /// with the terminator in its last cell.
+    // Cases: text.
+    #[rstest]
+    #[case::newline("1\ta\n")]
+    #[case::crlf("1\ta\r\n")]
+    #[case::crlf_with_its_newline_stripped("1\ta\r")]
+    #[case::two_lines("1\ta\nb")]
+    fn decode_put_refuses_text_holding_a_line_terminator(#[case] text: &str) {
+        let error = decode_put::<WithFacts, (i32, String)>(text).expect_err("a line terminator");
+        let (relation, origin, source) = load_parts(error);
+        assert_eq!((relation, origin), ("WithFacts", Origin::Put));
+        assert!(
+            matches!(
+                &source,
+                RuntimeError::LineTerminator { at: Position::Put, text: refused } if refused == text
+            ),
+            "got: {source}"
+        );
+    }
+
+    /// A `\r` before the end of the text is a cell's data, as it is in a
+    /// line of a file.
+    #[test]
+    fn decode_put_keeps_a_carriage_return_inside_the_text() {
+        let row = decode_put::<WithFacts, (i32, String)>("1\ta\rb").expect("row");
+        assert_eq!(row, (1, "a\rb".to_owned()));
     }
 
     #[test]
