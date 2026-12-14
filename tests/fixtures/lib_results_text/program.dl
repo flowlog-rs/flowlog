@@ -2,33 +2,21 @@
 // Suite   : lib_results_text
 // Feature : `BatchResults::text`, which gives the rows of the output it
 //           names as the lines its output file holds
-// Covers  : main.rs writes each output `OUTPUTS` gives from `text`, so each
-//           file must match the compiler binary's: columns of each type, a
-//           variant, a nested tuple, a delimiter of the `.output`'s own, an
-//           order and limit, nullary outputs that hold and that do not, and
-//           an empty output. Names match in any ASCII case; `text` refuses
-//           a name no `.decl` gives, an input, and a `.printsize` relation.
+// Covers  : main.rs reads outputs named in any ASCII case: lines in the
+//           order and with the delimiter their `.output` gives, and nullary
+//           outputs that hold and that do not. It is refused for a name no
+//           `.decl` gives, an input, and a `.printsize` relation. That the
+//           lines match the binary's files, every batch fixture checks: its
+//           library run writes each output from `text`.
 // ============================================================================
-
-.type Sign = Neg {} | Zer {} | Pos {}
-.type Point = (x: f64, label: symbol)
 
 .decl Edge(src: int32, dst: int32)
 .input Edge
 
-.decl Mixed(n: int64, s: symbol, b: bool, f: float, sign: Sign)
-Mixed(-1, "two words", True, -0.0, $Neg()).
-Mixed(2, "", False, 100000000000000000000.0, $Pos()).
-.output Mixed
-
-.decl Nested(p: Point, n: int32)
-Nested(p, n) :- Piped(n, b), p = (2.5, b).
-.output Nested
-
 .decl Piped(a: int32, b: symbol)
 Piped(1, "x").
 Piped(2, "y").
-.output Piped(delimiter="|")
+.output Piped(delimiter="|", order_by="a")
 
 .decl Top(n: int32)
 Top(-5).
@@ -43,10 +31,6 @@ Holds() :- Piped(1, _).
 .decl Fails()
 Fails() :- Edge(_, _).
 .output Fails
-
-.decl Reach(src: int32, dst: int32)
-Reach(x, y) :- Edge(x, y).
-.output Reach
 
 .decl Sized(n: int32)
 Sized(n) :- Piped(n, _).
