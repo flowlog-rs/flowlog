@@ -34,7 +34,7 @@ pub enum BuiltinOperator {
 }
 
 impl BuiltinOperator {
-    /// Surface keyword used in `.dl` source; matches the grammar token.
+    /// Name a call uses in `.dl` source.
     #[must_use]
     pub fn keyword(self) -> &'static str {
         match self {
