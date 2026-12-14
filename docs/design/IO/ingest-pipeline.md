@@ -46,7 +46,7 @@ Paths below are relative to `flowlog-runtime/src/io/`.
 
 | file            | holds                                                          |
 |-----------------|----------------------------------------------------------------|
-| `relation.rs`   | `Relation` (`NAME`, `ARITY`, `Tuple`, `facts`) |
+| `relation.rs`   | `Relation` (`NAME`, `ARITY`, `Tuple`, `facts`), and `InputRelation` and `OutputRelation`, which list a program's inputs and outputs by name |
 | `input/loader.rs`     | `Loader<R, T, D>`: worker settings, loading sources, and managing the session |
 | `input/reader.rs`     | `Reader<T>`: the shared row-reading contract, and the `ingest` loop |
 | `input/reader/put.rs` | The single-text-row reader |
@@ -57,12 +57,13 @@ Paths below are relative to `flowlog-runtime/src/io/`.
 Two facts the rustdoc cannot carry on any one item:
 
 - Text-decode bounds sit on the entry points that read text (`load_file`,
-  `load_put`), not on `Relation`. A host program's relation never proves it
-  can parse a line. Every decoder is an impl that already exists in the
-  runtime, selected by the pair of slot tuple and record type; no relation
-  generates one, and a mispaired one does not compile. `Relation` is exposed
-  from `io`; `io::input` exposes only `Loader`. Readers and decoding are
-  internal.
+  `load_put`, `decode_put`), not on `Relation`. A host program's relation
+  never proves it can parse a line. Every decoder is an impl that already
+  exists in the runtime, selected by the pair of slot tuple and record
+  type; no relation generates one, and a mispaired one does not compile.
+  `Relation` is exposed from `io`; `io::input` exposes `Loader`, and
+  `decode_put` for a host that stages rows itself. Readers and decoders
+  are internal.
 - Readers yield finished tuples rather than records because a lending
   `Record<'_>` would need a generic associated type; decode running inside
   `next` is that constraint, not a preference.
@@ -117,13 +118,16 @@ loader.load_rows(&rows, diff)?;
 `Relation::INPUT_DELIMITER` selects the delimiter for files and text puts,
 with a tab default. `Relation::INPUT_HAS_HEADER` controls header handling,
 defaulting to false. Typed host rows do not consult these constants or
-carry text-format settings.
+carry text-format settings. A library's `INPUTS` gives both for each
+input, for a host that stages its rows as text.
 
 A compiled binary calls `load_file` at preload and `load_put` /
 `load_flag` per transaction op, passing the op's index as `ordinal`.
 A library-mode batch engine stages `insert_edge(rows)` into one flat
-`Vec` and shares it with the workers in an `Arc` at `run()`. An incremental
-engine retains each insert or remove call as `(rows, diff)` and shares
+`Vec` and shares it with the workers in an `Arc` at `run()`; its
+`stage_text` decodes a line with `decode_put`, as `load_put` decodes a
+put, and pushes the row onto the same `Vec`. An incremental engine
+retains each insert or remove call as `(rows, diff)` and shares
 these batches at `commit()`. Workers call `load_rows` for each batch in
 per-relation call order, with one weight for the whole batch. Retaining
 the incoming vectors avoids copying rows into a weighted buffer, at the
