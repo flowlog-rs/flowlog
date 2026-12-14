@@ -6,13 +6,15 @@
 //! position one built-in returns is one another takes.
 
 /// The position, in characters, where `part` first occurs in `text`, or
-/// `-1` if it never does. An empty `part` occurs at `0`.
+/// `-1` if it never does. An empty `part` occurs at `0`. A position past
+/// `i32::MAX` is `i32::MAX`, so a match is never read as missing.
 #[must_use]
 pub fn index_of(text: &str, part: &str) -> i32 {
     // `find` returns a byte offset on a character boundary, so the slice
     // before it is whole characters.
-    text.find(part)
-        .map_or(-1, |byte| text[..byte].chars().count() as i32)
+    text.find(part).map_or(-1, |byte| {
+        i32::try_from(text[..byte].chars().count()).unwrap_or(i32::MAX)
+    })
 }
 
 #[cfg(test)]
