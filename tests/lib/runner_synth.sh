@@ -513,12 +513,16 @@ EOF
     local delim
     delim=$(input_delimiter_for "$dl_file" "$lower_name")
 
+    # Rows split as the binary's reader splits them: a line ends at `\n` and
+    # drops one `\r` before it, or at the end of the file, where
+    # `str::lines` would keep it.
     cat <<EOF
     {
         let __src = std::fs::read_to_string("data/${csv}")
             .expect("read data/${csv}");
         let __items: Vec<${pascal}> = __src
-            .lines()
+            .split_terminator('\n')
+            .map(|l| l.strip_suffix('\r').unwrap_or(l))
             .filter(|l| !l.trim().is_empty())
             .map(|l| {
                 let mut cols = l.split('${delim}');
@@ -832,7 +836,7 @@ EOF
 }
 
 # Match arm for `insert <rel> @<path>` / `delete <rel> @<path>` on a
-# relation of positive arity.
+# relation of positive arity, its rows split as `gen_csv_loader` splits them.
 _inc_file_arm_nonnullary() {
     local dl_file="$1" rel="$2"
     local typed_fields arity=0 parse_lines=""
@@ -853,7 +857,8 @@ _inc_file_arm_nonnullary() {
     cat <<EOF
                     "${rel}" => {
                         let items: Vec<${tuple_ty}> = content
-                            .lines()
+                            .split_terminator('\n')
+                            .map(|l| l.strip_suffix('\r').unwrap_or(l))
                             .filter(|l| !l.trim().is_empty())
                             .map(|l| {
                                 let cols: Vec<&str> = l.split(',').collect();
@@ -1102,7 +1107,8 @@ EOF
         preload_inserts+=$(cat <<EOF
         if let Ok(content) = std::fs::read_to_string("${fname}") {
             let items: Vec<${tuple_ty}> = content
-                .lines()
+                .split_terminator('\n')
+                .map(|l| l.strip_suffix('\r').unwrap_or(l))
                 .filter(|l| !l.trim().is_empty())
                 .map(|l| {
                     let cols: Vec<&str> = l.split(',').collect();

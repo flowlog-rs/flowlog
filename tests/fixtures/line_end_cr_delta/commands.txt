@@ -1,0 +1,4 @@
+begin
+insert word @MoreWords.csv
+commit
+quit
