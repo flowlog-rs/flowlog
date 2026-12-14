@@ -400,8 +400,8 @@ mod tests {
 
     use super::*;
 
-    /// Every engine has `load_inputs`, but reads only a text file with it:
-    /// a SQLite input is still staged.
+    /// Every batch engine has `load_inputs`, but reads only a text file with
+    /// it: a SQLite input is still staged.
     #[rstest]
     #[case::named_file(".input E(filename=\"e.tsv\")", true)]
     #[case::default_file(".input E", true)]
