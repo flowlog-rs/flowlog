@@ -2,6 +2,7 @@
 //!
 //! [`FileWriter`] writes individual rows or worker partitions. Partitioned
 //! output formats one bounded wave in parallel, then writes it in input order.
+//! [`encode_lines`] gives a host's rows as the lines a file holds.
 
 use std::fmt;
 use std::fmt::Debug;
@@ -13,6 +14,7 @@ use std::path::Path;
 
 use rayon::prelude::*;
 
+use crate::error::RuntimeError;
 use crate::io::Relation;
 use crate::io::output::encode::Encode;
 use crate::io::output::encode::text::TextEncoder;
@@ -155,10 +157,7 @@ fn encode_row<const INCREMENTAL: bool, R: Relation>(
 ) where
     for<'a, 'r> TextEncoder<'a, Vec<u8>, false>: Encode<&'r R::Tuple, Output = io::Result<()>>,
 {
-    // Vec<u8>'s Write implementation cannot return an I/O error.
-    TextEncoder::<_, false>::new(bytes, &[delimiter], integers)
-        .encode(row)
-        .expect("writing to a Vec cannot fail");
+    encode_cells(row, delimiter, bytes, integers);
     if INCREMENTAL && R::ARITY > 0 {
         bytes.push(delimiter);
         if diff >= 0 {
@@ -167,6 +166,58 @@ fn encode_row<const INCREMENTAL: bool, R: Relation>(
         bytes.extend_from_slice(integers.format(diff).as_bytes());
     }
     bytes.push(b'\n');
+}
+
+/// Appends one row's cells, without a weight or a line terminator.
+#[inline]
+fn encode_cells<T>(row: &T, delimiter: u8, bytes: &mut Vec<u8>, integers: &mut itoa::Buffer)
+where
+    for<'a, 'r> TextEncoder<'a, Vec<u8>, false>: Encode<&'r T, Output = io::Result<()>>,
+{
+    // Vec<u8>'s Write implementation cannot return an I/O error.
+    TextEncoder::<_, false>::new(bytes, &[delimiter], integers)
+        .encode(row)
+        .expect("writing to a Vec cannot fail");
+}
+
+/// Encodes each of `rows` as the line an output file of `R` holds for it,
+/// without its terminator: cells separated by
+/// [`Relation::OUTPUT_DELIMITER`], and a nullary row as `True`.
+///
+/// For a host that holds the rows a run returned. `T` is the host's row,
+/// not necessarily [`Relation::Tuple`]: a float column holds a raw float,
+/// and a string column a `String` rather than an interned symbol; each is
+/// spelled as the engine spells its own.
+///
+/// # Errors
+///
+/// Returns [`RuntimeError::InvalidDelimiter`] if the delimiter is not ASCII.
+pub fn encode_lines<R: Relation, T>(rows: &[T]) -> Result<Vec<String>, RuntimeError>
+where
+    for<'a, 'r> TextEncoder<'a, Vec<u8>, false>: Encode<&'r T, Output = io::Result<()>>,
+{
+    // A byte past ASCII could split a character, which a `String` cannot
+    // hold. A file takes it as it is.
+    if !R::OUTPUT_DELIMITER.is_ascii() {
+        return Err(RuntimeError::InvalidDelimiter {
+            delimiter: R::OUTPUT_DELIMITER,
+        });
+    }
+    // As in a file, a string cell that holds the delimiter splits its line
+    // into more cells than the row has; a host that needs every cell exact
+    // reads the typed rows instead.
+    let mut bytes = Vec::new();
+    let mut integers = itoa::Buffer::new();
+    Ok(rows
+        .iter()
+        .map(|row| {
+            bytes.clear();
+            encode_cells(row, R::OUTPUT_DELIMITER, &mut bytes, &mut integers);
+            str::from_utf8(&bytes)
+                .expect("cells are UTF-8 and the delimiter is ASCII")
+                .to_owned()
+        })
+        .collect())
 }
 
 // =============================================================================
@@ -188,13 +239,17 @@ mod tests {
     use crate::intern::intern;
     use crate::io::input::decode::Decode;
     use crate::io::input::decode::text::TextRow;
+    use crate::io::input::decode_put;
 
     #[derive(Debug)]
-    struct TestRelation<T, const ARITY: usize>(T);
+    struct TestRelation<T, const ARITY: usize, const DELIMITER: u8 = b'\t'>(T);
 
-    impl<T: differential_dataflow::Data, const ARITY: usize> Relation for TestRelation<T, ARITY> {
+    impl<T: differential_dataflow::Data, const ARITY: usize, const DELIMITER: u8> Relation
+        for TestRelation<T, ARITY, DELIMITER>
+    {
         const NAME: &'static str = "Out";
         const ARITY: usize = ARITY;
+        const OUTPUT_DELIMITER: u8 = DELIMITER;
         type Tuple = T;
         type Loaded = Self::Tuple;
         type Stored = Self::Tuple;
@@ -445,5 +500,108 @@ mod tests {
             decoded,
             (7, intern("alpha"), false, OrderedFloat(2.5), Sign::Zer)
         );
+    }
+
+    /// A host's row holds raw floats and strings where the engine's holds
+    /// `OrderedFloat`s and symbols, yet gives the lines a file holds.
+    #[test]
+    fn host_rows_give_the_lines_a_file_holds() {
+        type Engine = (
+            i64,
+            Symbol,
+            bool,
+            OrderedFloat<f64>,
+            (OrderedFloat<f32>, Symbol),
+            Sign,
+        );
+        type Rows = TestRelation<Engine, 6, b'|'>;
+        let engine: [Engine; 2] = [
+            (
+                -1,
+                intern("two words"),
+                true,
+                OrderedFloat(-0.0),
+                (OrderedFloat(2.5), intern("q")),
+                Sign::Neg,
+            ),
+            (
+                2,
+                intern(""),
+                false,
+                OrderedFloat(1e20),
+                (OrderedFloat(0.1), intern("r")),
+                Sign::Pos,
+            ),
+        ];
+        let host = [
+            (
+                -1i64,
+                "two words".to_owned(),
+                true,
+                -0.0f64,
+                (2.5f32, "q".to_owned()),
+                Sign::Neg,
+            ),
+            (
+                2,
+                String::new(),
+                false,
+                1e20,
+                (0.1, "r".to_owned()),
+                Sign::Pos,
+            ),
+        ];
+        let lines = encode_lines::<Rows, _>(&host).expect("an ASCII delimiter");
+        assert_eq!(
+            lines,
+            [
+                "-1|two words|true|-0|(2.5, q)|$Neg",
+                "2||false|100000000000000000000|(0.1, r)|$Pos",
+            ]
+        );
+        let mut bytes = Vec::new();
+        let mut writer = FileWriter::new(&mut bytes, Rows::OUTPUT_DELIMITER);
+        for row in engine {
+            Writer::<Rows, ()>::write_row(&mut writer, (row, (), 1)).expect("file row");
+        }
+        Writer::<Rows, ()>::finish(writer).expect("flush output");
+        let file: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        assert_eq!(bytes, file.as_bytes());
+    }
+
+    #[rstest]
+    #[case::holds(&[()], &["True"])]
+    #[case::does_not_hold(&[], &[])]
+    fn a_nullary_relation_gives_true_while_it_holds(#[case] rows: &[()], #[case] lines: &[&str]) {
+        let encoded = encode_lines::<TestRelation<(), 0>, _>(rows).expect("an ASCII delimiter");
+        assert_eq!(encoded, lines);
+    }
+
+    /// A file takes any byte as its delimiter; a `String` holds none past
+    /// ASCII, which could split a character.
+    #[test]
+    fn a_delimiter_past_ascii_gives_no_lines() {
+        let error = encode_lines::<TestRelation<(i32, i32), 2, 0xA9>, _>(&[(1, 2)])
+            .expect_err("a delimiter past ASCII");
+        assert!(
+            matches!(error, RuntimeError::InvalidDelimiter { delimiter: 0xA9 }),
+            "{error:?}"
+        );
+    }
+
+    /// What a host reads as lines, it stages back as the same rows.
+    #[test]
+    fn host_lines_roundtrip_through_put_input() {
+        type Rows = TestRelation<(i32, Symbol, bool, OrderedFloat<f64>, Sign), 5>;
+        let rows = [
+            (7, "alpha".to_owned(), false, -0.0f64, Sign::Zer),
+            (-3, String::new(), true, 1e20, Sign::Pos),
+        ];
+        let lines = encode_lines::<Rows, _>(&rows).expect("an ASCII delimiter");
+        let staged: Vec<(i32, String, bool, f64, Sign)> = lines
+            .iter()
+            .map(|line| decode_put::<Rows, _>(line).expect("a row of the relation"))
+            .collect();
+        assert_eq!(staged, rows);
     }
 }

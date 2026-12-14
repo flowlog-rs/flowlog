@@ -1,0 +1,7 @@
+PIPED	["1|x", "2|y"]
+top	["-5", "1", "2"]
+HOLDS	["True"]
+fails	[]
+Nope	relation `Nope` is not an output of the program
+Edge	relation `Edge` is not an output of the program
+Sized	relation `Sized` is not an output of the program

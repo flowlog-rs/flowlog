@@ -36,7 +36,8 @@ pub trait Relation {
     /// Skips the first line of each input file, once across all workers.
     const INPUT_HAS_HEADER: bool = false;
 
-    /// Separates columns in output files; typed and stdout output ignore it.
+    /// Separates cells in output files and in a host's output text; typed
+    /// and stdout output ignore it. Must be ASCII.
     const OUTPUT_DELIMITER: u8 = b'\t';
 
     /// Whether output rows use [`compare`](Self::compare) for ordering.

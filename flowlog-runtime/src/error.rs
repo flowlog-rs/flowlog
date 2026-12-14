@@ -148,6 +148,10 @@ pub enum RuntimeError {
     #[error("relation `{relation}` is not an input of the program")]
     NotAnInput { relation: String },
 
+    /// A relation a host named as an output that no `.output` declares.
+    #[error("relation `{relation}` is not an output of the program")]
+    NotAnOutput { relation: String },
+
     /// A run that failed, with the messages [`crate::Failure`] recorded:
     /// each once, sorted, one per line.
     #[error("{}", messages.join("\n"))]
