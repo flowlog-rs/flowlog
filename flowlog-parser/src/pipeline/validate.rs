@@ -10,6 +10,8 @@
 //! - every variable of a negated atom or a comparison is bound (range
 //!   restriction);
 //! - only an EDB declares a mutability;
+//! - no two outputs write one file, unless both are SQLite outputs, each a
+//!   table of the database;
 //! - no two SQLite outputs of one database are named `X` and `_X`, and
 //!   none is named `_SymbolTable`.
 //!
@@ -20,6 +22,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashSet;
+use std::path::Path;
 
 use crate::OutputSink;
 use crate::Relation;
@@ -50,6 +53,7 @@ pub(crate) fn validate(program: &Program) -> Result<(), ParseError> {
         check_body_vars_bound(rule, &body_bound)?;
     }
     check_mutability_on_edbs_only(program)?;
+    check_output_files_distinct(program)?;
     check_sqlite_outputs_distinct(program)?;
     Ok(())
 }
@@ -222,6 +226,34 @@ fn check_mutability_on_edbs_only(program: &Program) -> Result<(), ParseError> {
                 span: rel.span(),
                 name: rel.raw_name().to_string(),
                 mutability,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Rejects two outputs that write one file, unless both are SQLite outputs.
+/// Paths compare as written, apart from repeated separators and `.`
+/// segments, so `./out//R.csv` is `out/R.csv`; links are not followed.
+fn check_output_files_distinct(program: &Program) -> Result<(), ParseError> {
+    let is_sqlite = |rel: &Relation| matches!(rel.output_sink(), Some(OutputSink::Sqlite { .. }));
+    let mut writers: BTreeMap<&Path, &Relation> = BTreeMap::new();
+    for rel in program.relations() {
+        let Some(sink) = rel.output_sink() else {
+            continue;
+        };
+        // `Path` equality ignores every `.` segment but a leading one.
+        let path = Path::new(sink.filename());
+        let path = path.strip_prefix(".").unwrap_or(path);
+        if let Some(prior) = writers.insert(path, rel)
+            && !(is_sqlite(prior) && is_sqlite(rel))
+        {
+            return Err(ParseError::SharedOutputFile {
+                span: rel.span(),
+                prior: prior.span(),
+                first: prior.raw_name().to_owned(),
+                second: rel.raw_name().to_owned(),
+                filename: sink.filename().to_owned(),
             });
         }
     }
@@ -538,6 +570,44 @@ mod tests {
             ),
             ParseError::MutabilityOnDerivedRelation { name, .. } if name == "R"
         );
+    }
+
+    // --- Output files ---
+
+    /// Returns a program deriving `A` and `B`, written as `outputs` gives.
+    fn with_outputs(outputs: &str) -> String {
+        format!(
+            ".decl In(x: int32) .input In .decl A(x: int32) .decl B(x: int32) \
+             A(x) :- In(x). B(x) :- In(x). {outputs}"
+        )
+    }
+
+    /// The relation declared later is reported against the earlier.
+    #[rstest]
+    #[case::the_same_filename(r#".output A(filename="r.csv") .output B(filename="r.csv")"#)]
+    #[case::a_default_filename(r#".output A .output B(filename="A.csv")"#)]
+    #[case::a_redundant_spelling(
+        r#".output A(filename="./out/r.csv") .output B(filename="out//r.csv")"#
+    )]
+    #[case::a_database_then_text(
+        r#".output A(IO="sqlite", filename="r.db") .output B(filename="r.db")"#
+    )]
+    #[case::text_then_a_database(
+        r#".output A(filename="r.db") .output B(IO="sqlite", filename="r.db")"#
+    )]
+    fn two_outputs_writing_one_file_are_rejected(#[case] outputs: &str) {
+        assert_err!(
+            validated(&with_outputs(outputs)),
+            ParseError::SharedOutputFile { first, second, .. } if first == "A" && second == "B"
+        );
+    }
+
+    #[test]
+    fn sqlite_outputs_may_share_a_database() {
+        validated(&with_outputs(
+            r#".output A(IO="sqlite", filename="r.db") .output B(IO="sqlite", filename="r.db")"#,
+        ))
+        .expect("each output is a table of the database");
     }
 
     // --- SQLite output names ---

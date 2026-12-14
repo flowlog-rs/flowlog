@@ -104,7 +104,8 @@ pub struct OutputRelation {
     /// advanced to, before the file name's extension if it has one. The
     /// first commit, the preload if there is one, advances to 1, so
     /// `v1.2/Result.csv` becomes `v1.2/Result_t1.csv`, then
-    /// `v1.2/Result_t2.csv`. `None` for an output written to a database.
+    /// `v1.2/Result_t2.csv`. No other output's `file` names the same path.
+    /// `None` for an output written to a database.
     pub file: Option<&'static str>,
     /// The ASCII byte that separates cells in the output's text: the lines
     /// its `.output` writes and those `text` gives. A tab unless a file
