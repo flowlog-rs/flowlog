@@ -107,8 +107,8 @@ impl LayoutTarget {
     /// Returns the target whose order this one follows, as `coupled` says:
     /// itself when it follows none.
     #[must_use]
-    pub(super) fn owner(self, coupled: &BTreeMap<Self, Self>) -> Self {
-        coupled.get(&self).copied().unwrap_or(self)
+    pub(super) fn owner(self, coupled: &Coupling) -> Self {
+        coupled.followed_by(self).unwrap_or(self)
     }
 
     /// Returns the order `choice` selects for this target, by the slots of
@@ -144,14 +144,12 @@ impl LayoutTarget {
         self,
         choice: &mut LayoutAssignment,
         sources: &BTreeMap<LayoutLocation, Source<'_>>,
-        coupled: &BTreeMap<Self, Self>,
+        coupled: &Coupling,
         order: &[usize],
     ) -> Result<(), PlanError> {
         let owner = self.owner(coupled);
-        let dependents = coupled
-            .iter()
-            .filter_map(|(&dependent, &followed)| (followed == owner).then_some(dependent))
-            .chain(std::iter::once(owner));
+        let followers = coupled.followers_of(owner).iter().copied();
+        let dependents = followers.chain(std::iter::once(owner));
         let mut updates = Vec::new();
         for target in dependents {
             let arity = source_arity(sources, target.location)?;
@@ -195,7 +193,7 @@ impl LayoutTarget {
         self,
         choice: &mut LayoutAssignment,
         sources: &BTreeMap<LayoutLocation, Source<'_>>,
-        coupled: &BTreeMap<Self, Self>,
+        coupled: &Coupling,
         requested: &[LayoutSlot],
     ) -> Result<(), PlanError> {
         let owner = self.owner(coupled);
@@ -273,6 +271,58 @@ fn source_arity(
 // Coupling
 // =============================================================================
 
+/// Which orders follow which. An order that follows another always equals
+/// it, and an order that is followed follows none itself.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Coupling {
+    /// For each order that follows another, the one it follows.
+    followed: BTreeMap<LayoutTarget, LayoutTarget>,
+    /// For each order that is followed, the ones that follow it. Kept
+    /// beside `followed` so that changing an order does not search every
+    /// coupling for its followers.
+    followers: BTreeMap<LayoutTarget, Vec<LayoutTarget>>,
+}
+
+impl Coupling {
+    /// Makes `follower` follow `followed`.
+    ///
+    /// # Panics
+    ///
+    /// Panics in debug builds if `follower` already follows an order or is
+    /// followed by one, or `followed` itself follows one.
+    fn follow(&mut self, follower: LayoutTarget, followed: LayoutTarget) {
+        debug_assert!(
+            !self.followed.contains_key(&follower),
+            "{follower} would follow {followed}, but already follows {}",
+            self.followed[&follower]
+        );
+        debug_assert!(
+            !self.followers.contains_key(&follower),
+            "{follower} would follow {followed}, but is itself followed"
+        );
+        debug_assert!(
+            !self.followed.contains_key(&followed),
+            "{follower} would follow {followed}, which follows {}",
+            self.followed[&followed]
+        );
+        self.followed.insert(follower, followed);
+        self.followers.entry(followed).or_default().push(follower);
+    }
+
+    /// Returns the order `target` follows; `None` when it follows none.
+    #[must_use]
+    pub(super) fn followed_by(&self, target: LayoutTarget) -> Option<LayoutTarget> {
+        self.followed.get(&target).copied()
+    }
+
+    /// Returns the orders that follow `target`, in the order they were
+    /// coupled; none when nothing follows it.
+    #[must_use]
+    pub(super) fn followers_of(&self, target: LayoutTarget) -> &[LayoutTarget] {
+        self.followers.get(&target).map_or(&[], Vec::as_slice)
+    }
+}
+
 /// Returns, for each order that has to follow another, the one it follows.
 ///
 /// The key of the right input of a join, an antijoin or a grouped
@@ -296,29 +346,16 @@ fn source_arity(
 ///
 /// # Panics
 ///
-/// Panics in debug builds if an order is given two orders to follow, or
-/// follows one that itself follows another.
+/// As [`Coupling::follow`].
 #[must_use]
-pub(super) fn coupled_targets(costs: &[CostTerm<'_>]) -> BTreeMap<LayoutTarget, LayoutTarget> {
-    fn couple(
-        coupled: &mut BTreeMap<LayoutTarget, LayoutTarget>,
-        dependent: LayoutTarget,
-        owner: LayoutTarget,
-    ) {
-        let previous = coupled.insert(dependent, owner);
-        debug_assert!(
-            previous.is_none(),
-            "layout target {dependent:?} already has owner {previous:?} while registering {owner:?}"
-        );
-    }
-    let mut coupled = BTreeMap::new();
+pub(super) fn coupled_targets(costs: &[CostTerm<'_>]) -> Coupling {
+    let mut coupled = Coupling::default();
     for cost in costs {
         if let Source::Produced(Producer::Transformation { .. }) = cost.output
             && let [left, right] = cost.inputs.as_slice()
             && let (Some(left), Some(right)) = (left.layout(), right.layout())
         {
-            couple(
-                &mut coupled,
+            coupled.follow(
                 LayoutTarget {
                     location: right,
                     part: LayoutPart::Key,
@@ -346,17 +383,8 @@ pub(super) fn coupled_targets(costs: &[CostTerm<'_>]) -> BTreeMap<LayoutTarget, 
         let parts = emitted.into_iter().zip(LayoutTarget::at(view));
         for (emitted, read) in parts {
             // A right input's key follows the left one's already.
-            let owner = coupled.get(&read).copied().unwrap_or(read);
-            couple(&mut coupled, emitted, owner);
+            coupled.follow(emitted, read.owner(&coupled));
         }
-    }
-    #[cfg(debug_assertions)]
-    for (dependent, owner) in &coupled {
-        debug_assert!(
-            !coupled.contains_key(owner),
-            "layout target {dependent:?} follows {owner:?}, which follows {:?}",
-            coupled[owner]
-        );
     }
     coupled
 }
@@ -387,7 +415,7 @@ impl Mapping {
     /// Returns what the score of `cost` depends on, each order named by
     /// the one it follows in `coupled`.
     #[must_use]
-    pub(super) fn new(cost: &CostTerm<'_>, coupled: &BTreeMap<LayoutTarget, LayoutTarget>) -> Self {
+    pub(super) fn new(cost: &CostTerm<'_>, coupled: &Coupling) -> Self {
         let targets = |source: Source<'_>| {
             source
                 .layout()
@@ -667,7 +695,7 @@ mod tests {
         );
 
         target
-            .align(&mut choice, &sources, &BTreeMap::new(), &requests)
+            .align(&mut choice, &sources, &Coupling::default(), &requests)
             .unwrap();
 
         assert_eq!(choice.layout(target.location, (0, 3)).value(), expected);
@@ -696,7 +724,7 @@ mod tests {
         let mut choice = LayoutAssignment::default();
 
         target
-            .align(&mut choice, &sources, &BTreeMap::new(), &requests)
+            .align(&mut choice, &sources, &Coupling::default(), &requests)
             .unwrap();
 
         let mut expected = LayoutAssignment::default();
@@ -716,7 +744,7 @@ mod tests {
         );
 
         target
-            .set_order(&mut choice, &sources, &BTreeMap::new(), &[0, 1, 2])
+            .set_order(&mut choice, &sources, &Coupling::default(), &[0, 1, 2])
             .unwrap();
 
         assert_eq!(choice, LayoutAssignment::default());
@@ -728,7 +756,7 @@ mod tests {
         let mut choice = LayoutAssignment::default();
 
         let error = target
-            .set_order(&mut choice, &sources, &BTreeMap::new(), &[1, 0])
+            .set_order(&mut choice, &sources, &Coupling::default(), &[1, 0])
             .unwrap_err();
 
         assert!(matches!(error, PlanError::Internal(_)));
@@ -738,6 +766,26 @@ mod tests {
              (0, 2)"
         ));
         assert_eq!(choice, LayoutAssignment::default());
+    }
+
+    /// Two orders follow the key of input 0; the key of input 3 follows
+    /// none and nothing follows it.
+    #[test]
+    fn a_coupling_answers_what_an_order_follows_and_what_follows_it() {
+        let key = |input| LayoutTarget {
+            location: LayoutLocation::Input(input),
+            part: LayoutPart::Key,
+        };
+        let mut coupled = Coupling::default();
+        coupled.follow(key(2), key(0));
+        coupled.follow(key(1), key(0));
+
+        assert_eq!(coupled.followers_of(key(0)), [key(2), key(1)]);
+        assert_eq!(coupled.followed_by(key(1)), Some(key(0)));
+        assert_eq!(coupled.followers_of(key(1)), []);
+        assert_eq!(coupled.followed_by(key(0)), None);
+        assert_eq!(coupled.followers_of(key(3)), []);
+        assert_eq!(coupled.followed_by(key(3)), None);
     }
 
     /// Reading, setting and aligning an order all need the collection at
@@ -750,7 +798,7 @@ mod tests {
             part: LayoutPart::Value,
         };
         let mut choice = LayoutAssignment::default();
-        let coupled = BTreeMap::new();
+        let coupled = Coupling::default();
 
         let errors = [
             target.order(&choice, &sources).unwrap_err(),
@@ -810,7 +858,7 @@ mod tests {
         );
         let costs = prepare_costs(plan.strata(), &program).unwrap();
 
-        assert_eq!(coupled_targets(&costs), BTreeMap::new());
+        assert_eq!(coupled_targets(&costs), Coupling::default());
     }
 
     /// Each input is read from a step that nothing else reads, so that
@@ -954,7 +1002,7 @@ mod tests {
 
         let followed = |location| {
             LayoutTarget::at(location)
-                .map(|target| coupled.get(&target).map(|owner| owner.location))
+                .map(|target| coupled.followed_by(target).map(|owner| owner.location))
         };
         assert_eq!(followed(keying_of("a")), [Some(left_of_v); 2]);
         // The key of the right input of `V`'s join follows its left one.
