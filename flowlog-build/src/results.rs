@@ -9,7 +9,7 @@
 //!     - `.printsize Foo`: `pub foo_size: usize`
 //!
 //!   Its `text` method gives the rows of an output, named in any ASCII
-//!   case, as the lines of its output file.
+//!   case, one at a time as the lines of its output file.
 //!
 //! - `IncrementalResults` (returned by `Transaction::commit()`) is a
 //!   delta. The engine forwards the per-epoch differential output
@@ -94,10 +94,13 @@ fn gen_text(program: &Program) -> TokenStream {
                 quote! { &self.#field }
             };
             quote! {
-                #key => ::flowlog_runtime::io::output::encode_lines::<#marker, _>(#rows),
+                #key => Box::new(::flowlog_runtime::io::output::encode_lines::<#marker, _>(#rows)?),
             }
         })
         .collect();
+    // Boxed, as each output's rows have a type of their own; not
+    // `impl Iterator`, which from the 2024 edition on borrows `relation`
+    // as well as `self`.
     if arms.is_empty() {
         return quote! {
             /// Gives no rows: the program has no output, so `OUTPUTS` is
@@ -109,7 +112,7 @@ fn gen_text(program: &Program) -> TokenStream {
             pub fn text(
                 &self,
                 relation: &str,
-            ) -> Result<Vec<String>, ::flowlog_runtime::RuntimeError> {
+            ) -> Result<Box<dyn Iterator<Item = String> + '_>, ::flowlog_runtime::RuntimeError> {
                 Err(::flowlog_runtime::RuntimeError::NotAnOutput { relation: relation.to_owned() })
             }
         };
@@ -118,8 +121,14 @@ fn gen_text(program: &Program) -> TokenStream {
         /// Returns the rows of the output `relation`, in its field's order,
         /// as the lines its output file holds, without terminators: cells
         /// separated by a tab, or by the delimiter its `.output` names,
-        /// and a nullary relation that holds as one line, `True`.
-        /// `relation` is a name `OUTPUTS` gives, in any ASCII case.
+        /// and a nullary relation that holds as one line, `True`. An
+        /// output to SQLite has no such file; its cells are separated by a
+        /// tab. `relation` is a name `OUTPUTS` gives, in any ASCII case.
+        ///
+        /// Each line is encoded only when the iterator reaches it. A string
+        /// cell is copied as it is: one that holds the delimiter gives its
+        /// line more cells, and one that holds a line break gives a line
+        /// `stage_text` refuses.
         ///
         /// # Errors
         ///
@@ -128,13 +137,15 @@ fn gen_text(program: &Program) -> TokenStream {
         pub fn text(
             &self,
             relation: &str,
-        ) -> Result<Vec<String>, ::flowlog_runtime::RuntimeError> {
-            match relation.to_ascii_lowercase().as_str() {
+        ) -> Result<Box<dyn Iterator<Item = String> + '_>, ::flowlog_runtime::RuntimeError> {
+            Ok(match relation.to_ascii_lowercase().as_str() {
                 #(#arms)*
-                _ => Err(::flowlog_runtime::RuntimeError::NotAnOutput {
-                    relation: relation.to_owned(),
-                }),
-            }
+                _ => {
+                    return Err(::flowlog_runtime::RuntimeError::NotAnOutput {
+                        relation: relation.to_owned(),
+                    });
+                }
+            })
         }
     }
 }

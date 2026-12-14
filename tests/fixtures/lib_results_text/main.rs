@@ -15,7 +15,7 @@ fn main() {
     std::fs::create_dir_all("output").expect("create output/");
     for output in prog::OUTPUTS {
         let lines = results.text(output.name).expect("the text of an output");
-        let file: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        let file: String = lines.map(|line| format!("{line}\n")).collect();
         std::fs::write(format!("output/{}.csv", output.name), file).expect("write an output");
     }
 
@@ -23,7 +23,7 @@ fn main() {
     // Names `OUTPUTS` gives, in any ASCII case, then names it does not give.
     for relation in ["PIPED", "top", "HOLDS", "fails", "Nope", "Edge", "Sized"] {
         let outcome = match results.text(relation) {
-            Ok(lines) => format!("{lines:?}"),
+            Ok(lines) => format!("{:?}", lines.collect::<Vec<_>>()),
             Err(error) => error.to_string(),
         };
         writeln!(calls, "{relation}\t{outcome}").expect("write to a String");

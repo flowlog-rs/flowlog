@@ -93,8 +93,8 @@ files: a SQLite input is still staged with `insert_<relation>`.
 A host that holds rows as text can stage and read them by relation name.
 `stage_text` takes one row as a line of an input file holds it, without
 the terminator: cells separated by a tab or by the `delimiter` a file or
-command `.input` names. `text` gives an output's rows as the lines its
-output file holds, likewise without terminators.
+command `.input` names. `text` gives an output's rows one at a time, as
+the lines its output file holds, likewise without terminators.
 `INPUTS` and `OUTPUTS` list the program's inputs and outputs with their
 columns, and each input with the text file its `.input` reads, if any:
 
@@ -124,8 +124,12 @@ either way, nothing is staged.
 `RuntimeError::NotAnOutput` for any other, including a relation that only
 `.printsize` names. Its lines follow the order of the relation's field,
 and so its `order_by` and `limit`; a nullary relation that holds gives one
-line, `True`. As in a file, a string cell that holds the delimiter splits
-its line: a host that needs every cell exact reads the typed field.
+line, `True`. Each line is encoded only when the iterator reaches it, so a
+large output's lines are never all held at once. An output to SQLite has
+no file; its cells are separated by a tab. As in a file, a string cell is
+copied as it is: one that holds the delimiter splits its line, and one
+that holds a line break gives a line `stage_text` refuses. A host that
+needs every cell exact reads the typed field.
 
 Only a `BatchEngine` has `stage_text`, and only its `BatchResults` have
 `text`; both engines' modules have `INPUTS` and `OUTPUTS`.

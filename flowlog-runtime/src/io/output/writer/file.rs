@@ -182,17 +182,25 @@ where
 
 /// Encodes each of `rows` as the line an output file of `R` holds for it,
 /// without its terminator: cells separated by
-/// [`Relation::OUTPUT_DELIMITER`], and a nullary row as `True`.
+/// [`Relation::OUTPUT_DELIMITER`], and a nullary row as `True`. A line is
+/// encoded only when the iterator reaches its row, so the lines are never
+/// all held at once.
 ///
 /// For a host that holds the rows a run returned. `T` is the host's row,
 /// not necessarily [`Relation::Tuple`]: a float column holds a raw float,
 /// and a string column a `String` rather than an interned symbol; each is
-/// spelled as the engine spells its own.
+/// spelled as the engine spells its own. As in a file, a string cell is
+/// copied as it is: one that holds the delimiter gives its line more cells
+/// than the row has, and one that holds a line break gives a line
+/// [`decode_put`](crate::io::input::decode_put) refuses. A host that needs
+/// every cell exact reads the typed rows instead.
 ///
 /// # Errors
 ///
 /// Returns [`RuntimeError::InvalidDelimiter`] if the delimiter is not ASCII.
-pub fn encode_lines<R: Relation, T>(rows: &[T]) -> Result<Vec<String>, RuntimeError>
+pub fn encode_lines<R: Relation, T>(
+    rows: &[T],
+) -> Result<impl Iterator<Item = String> + '_, RuntimeError>
 where
     for<'a, 'r> TextEncoder<'a, Vec<u8>, false>: Encode<&'r T, Output = io::Result<()>>,
 {
@@ -203,21 +211,15 @@ where
             delimiter: R::OUTPUT_DELIMITER,
         });
     }
-    // As in a file, a string cell that holds the delimiter splits its line
-    // into more cells than the row has; a host that needs every cell exact
-    // reads the typed rows instead.
     let mut bytes = Vec::new();
     let mut integers = itoa::Buffer::new();
-    Ok(rows
-        .iter()
-        .map(|row| {
-            bytes.clear();
-            encode_cells(row, R::OUTPUT_DELIMITER, &mut bytes, &mut integers);
-            str::from_utf8(&bytes)
-                .expect("cells are UTF-8 and the delimiter is ASCII")
-                .to_owned()
-        })
-        .collect())
+    Ok(rows.iter().map(move |row| {
+        bytes.clear();
+        encode_cells(row, R::OUTPUT_DELIMITER, &mut bytes, &mut integers);
+        str::from_utf8(&bytes)
+            .expect("cells are UTF-8 and the delimiter is ASCII")
+            .to_owned()
+    }))
 }
 
 // =============================================================================
@@ -551,7 +553,9 @@ mod tests {
                 Sign::Pos,
             ),
         ];
-        let lines = encode_lines::<Rows, _>(&host).expect("an ASCII delimiter");
+        let lines: Vec<String> = encode_lines::<Rows, _>(&host)
+            .expect("an ASCII delimiter")
+            .collect();
         assert_eq!(
             lines,
             [
@@ -573,7 +577,9 @@ mod tests {
     #[case::holds(&[()], &["True"])]
     #[case::does_not_hold(&[], &[])]
     fn a_nullary_relation_gives_true_while_it_holds(#[case] rows: &[()], #[case] lines: &[&str]) {
-        let encoded = encode_lines::<TestRelation<(), 0>, _>(rows).expect("an ASCII delimiter");
+        let encoded: Vec<String> = encode_lines::<TestRelation<(), 0>, _>(rows)
+            .expect("an ASCII delimiter")
+            .collect();
         assert_eq!(encoded, lines);
     }
 
@@ -581,8 +587,9 @@ mod tests {
     /// ASCII, which could split a character.
     #[test]
     fn a_delimiter_past_ascii_gives_no_lines() {
-        let error = encode_lines::<TestRelation<(i32, i32), 2, 0xA9>, _>(&[(1, 2)])
-            .expect_err("a delimiter past ASCII");
+        let Err(error) = encode_lines::<TestRelation<(i32, i32), 2, 0xA9>, _>(&[(1, 2)]) else {
+            panic!("a delimiter past ASCII gives lines");
+        };
         assert!(
             matches!(error, RuntimeError::InvalidDelimiter { delimiter: 0xA9 }),
             "{error:?}"
@@ -597,10 +604,9 @@ mod tests {
             (7, "alpha".to_owned(), false, -0.0f64, Sign::Zer),
             (-3, String::new(), true, 1e20, Sign::Pos),
         ];
-        let lines = encode_lines::<Rows, _>(&rows).expect("an ASCII delimiter");
-        let staged: Vec<(i32, String, bool, f64, Sign)> = lines
-            .iter()
-            .map(|line| decode_put::<Rows, _>(line).expect("a row of the relation"))
+        let staged: Vec<(i32, String, bool, f64, Sign)> = encode_lines::<Rows, _>(&rows)
+            .expect("an ASCII delimiter")
+            .map(|line| decode_put::<Rows, _>(&line).expect("a row of the relation"))
             .collect();
         assert_eq!(staged, rows);
     }
