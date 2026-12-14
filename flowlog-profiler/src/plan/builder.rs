@@ -29,6 +29,23 @@ impl PlanGraph {
         self.rules.push(Rule::new(rule_text, plan_tree_info));
     }
 
+    /// Replaces a recorded rule's transformation DAG, preserving its text.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error if `rule` has not been recorded.
+    pub fn replace_rule_plan(
+        &mut self,
+        rule: usize,
+        plan_tree_info: Vec<((u64, Option<u64>), u64)>,
+    ) -> Result<(), ProfilerError> {
+        let recorded = self.rules.get_mut(rule).ok_or_else(|| {
+            ProfilerError::internal(format!("cannot replace unrecorded rule {rule}"))
+        })?;
+        *recorded = Rule::new(std::mem::take(&mut recorded.text), plan_tree_info);
+        Ok(())
+    }
+
     /// Switch to the input block.
     pub fn update_input_block(&mut self) {
         self.node_manager.update_input_block();

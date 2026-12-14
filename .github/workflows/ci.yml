@@ -133,6 +133,12 @@ jobs:
         run: |
           bash tests/fixtures/run.sh -m compiler --profile -j 4 --shard ${{ matrix.shard }}/${{ strategy.job-total }}
 
+      # Layout optimization is off by default, so the runs above do not
+      # reach it.
+      - name: 🧮 Layout-optimized fixtures
+        run: |
+          bash tests/fixtures/run.sh --optimize-layouts -j 4 --shard ${{ matrix.shard }}/${{ strategy.job-total }}
+
       # The workers' Cargo caches are built with the generated crates' flags,
       # so the workspace cache cannot reuse them; keep them out of it.
       - name: 🧹 Drop fixture worker caches
