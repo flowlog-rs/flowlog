@@ -84,9 +84,10 @@ let results = engine.run()?;
 `run()` returns a `RuntimeError` if a file cannot be opened or holds a row
 that cannot be decoded. As in the binary, each worker stops at the first
 file it cannot read and names it: a missing file is named once, and a file
-with bad rows once for each worker whose share holds one. Every engine has
-`load_inputs`, as every binary takes a fact directory, but reads only text
-files: a SQLite input is still staged with `insert_<relation>`.
+with bad rows once for each worker whose share holds one. Every batch
+engine has `load_inputs`, but it reads only text files: a SQLite input is
+still staged with `insert_<relation>`. An incremental engine has no
+`load_inputs`, so its inputs are all staged with `insert_<relation>`.
 
 ## Rows by Name
 
@@ -119,7 +120,9 @@ for output in OUTPUTS {
 `RuntimeError::NotAnInput` for any other, including an input that no
 output needs, which compilation prunes. It returns `RuntimeError::Load`
 for text that holds a line terminator or is not a row of the relation;
-either way, nothing is staged.
+either way, nothing is staged. An empty text is decoded like any other, so
+a host forwarding a file's lines skips those `load_inputs` would: a header,
+and an empty line of an input with columns.
 
 `text` takes a name `OUTPUTS` lists, in any ASCII case, and returns
 `RuntimeError::NotAnOutput` for any other, including a relation that only
