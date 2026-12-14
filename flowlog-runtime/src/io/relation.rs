@@ -37,7 +37,9 @@ pub trait Relation {
     const INPUT_HAS_HEADER: bool = false;
 
     /// Separates cells in output files and in a host's output text; typed
-    /// and stdout output ignore it. Must be ASCII.
+    /// and stdout output ignore it. Must be ASCII and neither `\n` nor
+    /// `\r`. A file writes any other byte as is;
+    /// [`encode_lines`](crate::io::output::encode_lines) refuses it.
     const OUTPUT_DELIMITER: u8 = b'\t';
 
     /// Whether output rows use [`compare`](Self::compare) for ordering.

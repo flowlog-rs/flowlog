@@ -229,7 +229,8 @@ where
 ///
 /// # Errors
 ///
-/// Returns [`RuntimeError::InvalidDelimiter`] if the delimiter is not ASCII.
+/// Returns [`RuntimeError::InvalidDelimiter`] if the delimiter is not
+/// ASCII, and [`RuntimeError::LineBreakDelimiter`] if it is `\n` or `\r`.
 pub fn encode_lines<R: Relation, T>(
     rows: &[T],
 ) -> Result<impl Iterator<Item = String> + '_, RuntimeError>
@@ -238,17 +239,20 @@ where
     for<'a, 'r> TextEncoder<'a, Vec<u8>, false>: Encode<&'r T, Output = io::Result<()>>,
 {
     // A byte past ASCII could split a character, which a `String` cannot
-    // hold. A file takes it as it is.
-    if !R::OUTPUT_DELIMITER.is_ascii() {
-        return Err(RuntimeError::InvalidDelimiter {
-            delimiter: R::OUTPUT_DELIMITER,
-        });
+    // hold, and a line break would end a line inside a row. A file takes
+    // either as it is.
+    let delimiter = R::OUTPUT_DELIMITER;
+    if !delimiter.is_ascii() {
+        return Err(RuntimeError::InvalidDelimiter { delimiter });
+    }
+    if matches!(delimiter, b'\n' | b'\r') {
+        return Err(RuntimeError::LineBreakDelimiter { delimiter });
     }
     let mut bytes = Vec::new();
     let mut integers = itoa::Buffer::new();
     Ok(rows.iter().map(move |row| {
         bytes.clear();
-        encode_cells(row, R::OUTPUT_DELIMITER, &mut bytes, &mut integers);
+        encode_cells(row, delimiter, &mut bytes, &mut integers);
         str::from_utf8(&bytes)
             .expect("cells are UTF-8 and the delimiter is ASCII")
             .to_owned()
@@ -626,6 +630,26 @@ mod tests {
         assert!(
             matches!(error, RuntimeError::InvalidDelimiter { delimiter: 0xA9 }),
             "{error:?}"
+        );
+    }
+
+    /// A file takes a line break as its delimiter; a line cannot hold one
+    /// between its cells.
+    #[test]
+    fn a_line_break_delimiter_gives_no_lines() {
+        let errors = [
+            encode_lines::<TestRelation<(i32, i32), 2, b'\n'>, _>(&[(1, 2)]).err(),
+            encode_lines::<TestRelation<(i32, i32), 2, b'\r'>, _>(&[(1, 2)]).err(),
+        ];
+        assert!(
+            matches!(
+                errors,
+                [
+                    Some(RuntimeError::LineBreakDelimiter { delimiter: b'\n' }),
+                    Some(RuntimeError::LineBreakDelimiter { delimiter: b'\r' }),
+                ]
+            ),
+            "{errors:?}"
         );
     }
 

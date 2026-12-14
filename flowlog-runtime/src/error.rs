@@ -134,6 +134,14 @@ pub enum RuntimeError {
     #[error("delimiter byte {delimiter} must be ASCII")]
     InvalidDelimiter { delimiter: u8 },
 
+    /// `\n` or `\r` as the delimiter of the lines a host reads: either
+    /// ends a line, so no line can hold one between its cells.
+    #[error(
+        "delimiter {:?} ends a line, so it cannot separate a line's cells",
+        char::from(*.delimiter)
+    )]
+    LineBreakDelimiter { delimiter: u8 },
+
     /// An update to a static relation once its initial load has closed it.
     #[error("relation `{relation}` is static and cannot change after its initial load")]
     StaticRelation { relation: &'static str },
@@ -259,6 +267,17 @@ mod tests {
         assert_eq!(
             error.to_string(),
             r#"tuple "1\ta\r\n" holds a line terminator"#
+        );
+    }
+
+    /// A line break delimiter renders escaped, as a terminal would
+    /// otherwise print the byte itself.
+    #[test]
+    fn a_line_break_delimiter_error_renders_its_byte_escaped() {
+        let error = RuntimeError::LineBreakDelimiter { delimiter: b'\r' };
+        assert_eq!(
+            error.to_string(),
+            r"delimiter '\r' ends a line, so it cannot separate a line's cells"
         );
     }
 }
