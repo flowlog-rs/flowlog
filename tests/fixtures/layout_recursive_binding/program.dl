@@ -1,0 +1,12 @@
+// A recursive binding carries three different column types through a join,
+// its seed and its export. Physical permutations must preserve all three.
+
+.decl Seed(n: int32, label: symbol, amount: int64)
+.input Seed(IO="file", filename="Seed.csv", delimiter=",")
+.decl Link(label: symbol, next: symbol)
+.input Link(IO="file", filename="Link.csv", delimiter=",")
+
+.decl Reach(n: int32, label: symbol, amount: int64)
+Reach(n, label, amount) :- Seed(n, label, amount).
+Reach(n, next, amount) :- Reach(n, label, amount), Link(label, next).
+.output Reach(order_by="n, label, amount")

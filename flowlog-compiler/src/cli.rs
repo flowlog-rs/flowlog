@@ -45,6 +45,12 @@ pub struct Cli {
     #[arg(long)]
     pub str_intern: bool,
 
+    /// Search for column orders and join directions that sort less, and
+    /// plan the program with them. Experimental: the search knows no row
+    /// counts and does not promise a faster program.
+    #[arg(long)]
+    pub optimize_layouts: bool,
+
     /// Path to a Rust source file containing UDF implementations.
     /// Functions declared with `.extern fn` in the Datalog
     /// program must be defined in this file.
@@ -81,6 +87,7 @@ impl Cli {
             program: self.program.clone(),
             profile: self.profile,
             str_intern: self.str_intern,
+            optimize_layouts: self.optimize_layouts,
             udf_file: self.udf_file.clone(),
             include_dirs: self.include_dirs.clone(),
             output_to_stdout: self.output_dir.as_deref() == Some("-"),
@@ -100,5 +107,28 @@ impl Cli {
             self.target_dir.clone(),
             self.check,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+    use rstest::rstest;
+
+    use super::*;
+
+    // Cases: arguments after the program, layout optimization.
+    #[rstest]
+    #[case::by_default(&[], false)]
+    #[case::asked_for(&["--optimize-layouts"], true)]
+    fn layouts_are_optimized_only_when_the_flag_asks_for_it(
+        #[case] flags: &[&str],
+        #[case] enabled: bool,
+    ) {
+        let arguments = ["flowlog-compiler", "program.dl"].iter().chain(flags);
+
+        let config = Cli::parse_from(arguments).to_config();
+
+        assert_eq!(config.layout_optimization_enabled(), enabled);
     }
 }
