@@ -10,13 +10,14 @@ use std::rc::Rc;
 
 use regex::Regex;
 use regex::RegexBuilder;
+use regex_syntax::ast::parse::Parser;
 use rustc_hash::FxHashMap;
 
 /// Compiles `pattern` to match only a whole string, or returns `None` if it
 /// does not compile.
 #[must_use]
 pub fn compile(pattern: &str) -> Option<Regex> {
-    Regex::new(&anchored(pattern)).ok()
+    Regex::new(&anchored(pattern)?).ok()
 }
 
 /// Returns `pattern` compiled as by [`compile`], from this thread's cache.
@@ -52,18 +53,26 @@ pub fn cached(pattern: &str) -> Option<Rc<Regex>> {
     }
 }
 
-/// Returns `pattern` anchored to match only a whole string.
-fn anchored(pattern: &str) -> String {
+/// Returns `pattern` anchored to match only a whole string, or `None` if it
+/// does not parse.
+fn anchored(pattern: &str) -> Option<String> {
     // A regex search matches anywhere in the text, so the anchors make the
     // match whole. The group makes them bind the whole pattern: without it,
     // `a|b` would anchor as `^a|b$`, which accepts "ab".
     //
-    // Wrapping the text is free but not exact: `a)|(b` is invalid but
-    // compiles once wrapped, and `(?x)a #c` is valid but does not, as its
-    // comment hides the group's close. Anchoring the parsed pattern,
-    // printed back to text, would be exact, but makes a compile up to about
-    // 50% slower.
-    format!("^(?:{pattern})$")
+    // Wrapping the text keeps the pattern's meaning only if the pattern
+    // parses alone, so it is parsed first, at a small cost next to the
+    // compile. Otherwise the `)` of the invalid `a)|(b` would close the
+    // group early, and the wrapped pattern would compile. A comment that
+    // ends the pattern, as in `(?x)a #c`, would hide the group's close, so
+    // a newline ends it first.
+    let parsed = Parser::new().parse_with_comments(pattern).ok()?;
+    let ends_in_comment = parsed
+        .comments
+        .last()
+        .is_some_and(|comment| comment.span.end.offset == pattern.len());
+    let newline = if ends_in_comment { "\n" } else { "" };
+    Some(format!("^(?:{pattern}{newline})$"))
 }
 
 /// What compiling a pattern gave, as a thread keeps it.
@@ -80,7 +89,10 @@ enum Compiled {
 impl Compiled {
     /// Compiles `pattern` within the size a thread keeps.
     fn new(pattern: &str) -> Self {
-        match RegexBuilder::new(&anchored(pattern))
+        let Some(anchored) = anchored(pattern) else {
+            return Self::Invalid;
+        };
+        match RegexBuilder::new(&anchored)
             .size_limit(MAX_KEPT_REGEX_BYTES)
             .dfa_size_limit(MAX_KEPT_REGEX_BYTES)
             .build()
@@ -155,7 +167,8 @@ mod tests {
     }
 
     /// A pattern matches only a whole string, and its alternatives anchor
-    /// together rather than one at each end.
+    /// together rather than one at each end. A comment that ends a pattern
+    /// hides none of the anchoring.
     #[rstest]
     #[case::prefix_and_rest("a.*", "applet", true)]
     #[case::inside_only("a.*", "java", false)]
@@ -163,6 +176,8 @@ mod tests {
     #[case::one_alternative("a|b", "b", true)]
     #[case::empty_on_empty("", "", true)]
     #[case::empty_on_text("", "a", false)]
+    #[case::ending_comment("(?x)a|b # either", "b", true)]
+    #[case::ending_comment_on_both("(?x)a|b # either", "ab", false)]
     fn a_pattern_matches_only_a_whole_string(
         #[case] pattern: &str,
         #[case] s: &str,
@@ -176,12 +191,15 @@ mod tests {
     }
 
     /// A pattern that does not compile matches nothing, not even itself,
-    /// whether compiled anew or found in the cache.
-    #[test]
-    fn an_invalid_pattern_matches_nothing() {
-        assert!(compile("(").is_none());
-        assert!(!is_match("(", "("));
-        assert!(!is_match("(", "("));
+    /// whether compiled anew or found in the cache. So does one that
+    /// compiles only once anchored, as its `)` closes the anchors' group.
+    #[rstest]
+    #[case::unclosed("(", "(")]
+    #[case::closing_the_anchors_group("a)|(b", "ab")]
+    fn an_invalid_pattern_matches_nothing(#[case] pattern: &str, #[case] s: &str) {
+        assert!(compile(pattern).is_none());
+        assert!(!is_match(pattern, s));
+        assert!(!is_match(pattern, s));
     }
 
     /// A thread keeps every pattern it compiled, valid or not, keyed by

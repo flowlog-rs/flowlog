@@ -496,6 +496,7 @@ dependencies = [
  "ordered-float",
  "rayon",
  "regex",
+ "regex-syntax",
  "rstest",
  "rusqlite",
  "rustc-hash",
