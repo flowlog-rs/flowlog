@@ -1,6 +1,6 @@
 // Writes what each call to `BatchResults::text` gives to `output/calls`: an
 // output's lines, in its field's order, or the error for a name `OUTPUTS`
-// does not give.
+// does not give. `OUTPUTS` goes to `output/manifest`.
 
 pub mod prog {
     include!(concat!(env!("OUT_DIR"), "/program.rs"));
@@ -23,4 +23,6 @@ fn main() {
     }
     std::fs::create_dir_all("output").expect("create output/");
     std::fs::write("output/calls", calls).expect("write output/calls");
+    std::fs::write("output/manifest", format!("{:?}\n", prog::OUTPUTS))
+        .expect("write output/manifest");
 }

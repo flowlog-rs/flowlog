@@ -3,7 +3,8 @@
 //! [`Relation`] supplies the name, tuple type, and inline facts independently
 //! of the state used to read or write rows. [`InputRelation`] and
 //! [`OutputRelation`] name a compiled program's inputs and outputs, their
-//! columns, and their files, for a host that moves rows by name.
+//! columns, and their files and delimiters, for a host that moves rows by
+//! name.
 
 use std::cmp::Ordering;
 use std::iter;
@@ -102,6 +103,10 @@ pub struct OutputRelation {
     /// adds `_t` and the epoch before its extension. `None` for an output
     /// written to a database.
     pub file: Option<&'static str>,
+    /// The ASCII byte that separates cells in the output's text: the lines
+    /// its `.output` writes and those `text` gives. A tab unless a file
+    /// `.output` names another.
+    pub delimiter: u8,
 }
 
 #[cfg(test)]

@@ -1,2 +1,2 @@
 [InputRelation { name: "Edge", columns: ["src", "dst"], file: Some("Edge.facts"), delimiter: 44, has_header: true }, InputRelation { name: "Text", columns: ["word"], file: Some("Text.facts"), delimiter: 9, has_header: false }]
-[OutputRelation { name: "Pair", columns: ["src", "dst"], file: Some("Pair.csv") }, OutputRelation { name: "Word", columns: ["word"], file: Some("Word.csv") }]
+[OutputRelation { name: "Pair", columns: ["src", "dst"], file: Some("Pair.csv"), delimiter: 9 }, OutputRelation { name: "Word", columns: ["word"], file: Some("Word.csv"), delimiter: 9 }]

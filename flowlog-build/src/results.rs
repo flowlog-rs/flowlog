@@ -120,10 +120,10 @@ fn gen_text(program: &Program) -> TokenStream {
     quote! {
         /// Returns the rows of the output `relation`, in its field's order,
         /// as the lines its output file holds, without terminators: cells
-        /// separated by a tab, or by the delimiter its `.output` names,
-        /// and a nullary relation that holds as one line, `True`. An
-        /// output to SQLite has no such file; its cells are separated by a
-        /// tab. `relation` is a name `OUTPUTS` gives, in any ASCII case.
+        /// separated by the `delimiter` `OUTPUTS` gives for it, and a
+        /// nullary relation that holds as one line, `True`. An output to
+        /// SQLite has no such file; its lines take the same form.
+        /// `relation` is a name `OUTPUTS` gives, in any ASCII case.
         ///
         /// Each line is encoded only when the iterator reaches it. A string
         /// cell is copied as it is: one that holds the delimiter gives its

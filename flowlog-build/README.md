@@ -97,10 +97,9 @@ the terminator: cells separated by a tab or by the `delimiter` a file or
 command `.input` names. `text` gives an output's rows one at a time, as
 the lines its output file holds, likewise without terminators.
 `INPUTS` and `OUTPUTS` list the program's inputs and outputs with their
-columns and, if any, the text file each `.input` reads or `.output`
-writes, as its `filename` gives it. Each input also gives the
-`delimiter` its cells use and `has_header`, whether that file starts
-with a header line:
+columns, the `delimiter` their cells use, and, if any, the text file each
+`.input` reads or `.output` writes, as its `filename` gives it. Each input
+also gives `has_header`, whether that file starts with a header line:
 
 ```rust,ignore
 use policy::{BatchEngine, INPUTS, OUTPUTS};
@@ -113,7 +112,8 @@ engine.stage_text("Edge", "1\t2")?;
 let results = engine.run()?;
 for output in OUTPUTS {
     for line in results.text(output.name)? {
-        println!("{}: {line}", output.name);
+        let cells: Vec<&str> = line.split(char::from(output.delimiter)).collect();
+        println!("{}: {cells:?}", output.name);
     }
 }
 ```
@@ -132,7 +132,7 @@ when `has_header` is set, and an empty line of an input with columns.
 and so its `order_by` and `limit`; a nullary relation that holds gives one
 line, `True`. Each line is encoded only when the iterator reaches it, so a
 large output's lines are never all held at once. An output to SQLite has
-no file; its cells are separated by a tab. As in a file, a string cell is
+no file; its lines take the same form. As in a file, a string cell is
 copied as it is: one that holds the delimiter splits its line, and one
 that holds a line break gives a line `stage_text` refuses. A host that
 needs every cell exact reads the typed field.

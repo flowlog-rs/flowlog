@@ -5,9 +5,11 @@
 // Covers  : main.rs reads outputs named in any ASCII case: lines in the
 //           order and with the delimiter their `.output` gives, and nullary
 //           outputs that hold and that do not. It is refused for a name no
-//           `.decl` gives, an input, and a `.printsize` relation. That the
-//           lines match the binary's files, every batch fixture checks: its
-//           library run writes each output from `text`.
+//           `.decl` gives, an input, and a `.printsize` relation. `OUTPUTS`
+//           gives each output's delimiter: `Piped`'s `|`, a tab for the
+//           rest. That the lines match the binary's files, every batch
+//           fixture checks: its library run writes each output from
+//           `text`.
 // ============================================================================
 
 .decl Edge(src: int32, dst: int32)

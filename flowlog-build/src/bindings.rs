@@ -128,9 +128,11 @@ fn collect_user_rels(program: &Program) -> Vec<&Relation> {
 /// outputs with their columns and text files, for a host that moves rows
 /// by name.
 ///
-/// An input's `delimiter` and `has_header` are its relation's own
-/// `INPUT_DELIMITER` and `INPUT_HAS_HEADER`, the settings `stage_text` and
-/// the file reader use, so the manifest cannot disagree with them.
+/// Each text setting is its relation's own constant, so the manifest
+/// cannot disagree with the code that uses it: an input's `delimiter` and
+/// `has_header` are `INPUT_DELIMITER` and `INPUT_HAS_HEADER`, which
+/// `stage_text` and the file reader use, and an output's `delimiter` is
+/// `OUTPUT_DELIMITER`, which `text` and the file writer use.
 pub(super) fn gen_manifest(program: &Program) -> TokenStream {
     let inputs = program.edbs().into_iter().filter_map(|rel| {
         let file = match rel.input()? {
@@ -157,8 +159,14 @@ pub(super) fn gen_manifest(program: &Program) -> TokenStream {
         };
         let name = rel.raw_name();
         let columns = rel.attributes().iter().map(Attribute::name);
+        let marker = relation_marker_ident(rel.name());
         Some(quote! {
-            ::flowlog_runtime::io::OutputRelation { name: #name, columns: &[#(#columns),*], file: #file }
+            ::flowlog_runtime::io::OutputRelation {
+                name: #name,
+                columns: &[#(#columns),*],
+                file: #file,
+                delimiter: <#marker as ::flowlog_runtime::io::Relation>::OUTPUT_DELIMITER,
+            }
         })
     });
     quote! {
@@ -456,7 +464,8 @@ mod tests {
     }
 
     /// `OUTPUTS` gives each output as its `.decl` spells it, its columns in
-    /// lowercase, and the text file its `.output` writes, if any.
+    /// lowercase, the text file its `.output` writes, if any, and the
+    /// delimiter its relation declares.
     // Cases: directive, file.
     #[rstest]
     #[case::named_file(".output Reach(filename=\"r.tsv\")", quote! { Some("r.tsv") })]
@@ -467,9 +476,15 @@ mod tests {
             ".decl Seed(x: int32)\nSeed(1).\n\
              .decl Reach(X: int32)\nReach(x) :- Seed(x).\n{output}\n"
         ));
+        let marker = relation_marker_ident(program.output_idbs()[0].name());
         let expected = quote! {
             pub const OUTPUTS: &[::flowlog_runtime::io::OutputRelation] = &[
-                ::flowlog_runtime::io::OutputRelation { name: "Reach", columns: &["x"], file: #file }
+                ::flowlog_runtime::io::OutputRelation {
+                    name: "Reach",
+                    columns: &["x"],
+                    file: #file,
+                    delimiter: <#marker as ::flowlog_runtime::io::Relation>::OUTPUT_DELIMITER,
+                }
             ];
         };
         let manifest = gen_manifest(&program).to_string();
@@ -488,9 +503,15 @@ mod tests {
         let inputs = quote! {
             pub const INPUTS: &[::flowlog_runtime::io::InputRelation] = &[];
         };
+        let marker = relation_marker_ident(program.output_idbs()[0].name());
         let outputs = quote! {
             pub const OUTPUTS: &[::flowlog_runtime::io::OutputRelation] = &[
-                ::flowlog_runtime::io::OutputRelation { name: "Reach", columns: &["x"], file: Some("Reach.csv") }
+                ::flowlog_runtime::io::OutputRelation {
+                    name: "Reach",
+                    columns: &["x"],
+                    file: Some("Reach.csv"),
+                    delimiter: <#marker as ::flowlog_runtime::io::Relation>::OUTPUT_DELIMITER,
+                }
             ];
         };
         let manifest = gen_manifest(&program).to_string();
