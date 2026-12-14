@@ -100,8 +100,9 @@ pub struct OutputRelation {
     pub columns: &'static [&'static str],
     /// The text file the `.output` writes: a path relative to the output
     /// directory, or an absolute one, written as is. An incremental binary
-    /// adds `_t` and the epoch before its extension. `None` for an output
-    /// written to a database.
+    /// adds `_t` and the epoch to the file name, before its extension if
+    /// it has one: `v1.2/Result.csv` becomes `v1.2/Result_t0.csv`. `None`
+    /// for an output written to a database.
     pub file: Option<&'static str>,
     /// The ASCII byte that separates cells in the output's text: the lines
     /// its `.output` writes and those `text` gives. A tab unless a file

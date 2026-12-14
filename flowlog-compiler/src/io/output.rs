@@ -155,10 +155,7 @@ impl Compiler {
     fn gen_emit_file(&self, emitter: &Ident, filename: &str) -> TokenStream {
         let is_incremental = self.program.is_incremental();
         let path = if is_incremental {
-            let (stem, ext) = match filename.rfind('.') {
-                Some(idx) if idx > 0 => (&filename[..idx], &filename[idx..]),
-                Some(_) | None => (filename, ""),
-            };
+            let (stem, ext) = split_extension(filename);
             quote! { output_dir.join(format!("{}_t{}{}", #stem, time_stamp, #ext)) }
         } else {
             quote! { output_dir.join(#filename) }
@@ -170,5 +167,40 @@ impl Compiler {
                 std::process::exit(1);
             }
         }}
+    }
+}
+
+/// Splits `path` before its file name's extension, where an incremental
+/// engine adds `_t` and the epoch: `v1.2/R.csv` gives `v1.2/R` and `.csv`.
+/// As for [`Path::extension`](std::path::Path::extension), a file name
+/// whose only `.` starts it has none.
+fn split_extension(path: &str) -> (&str, &str) {
+    let name = path.rfind(std::path::is_separator).map_or(0, |at| at + 1);
+    match path[name..].rfind('.') {
+        Some(dot) if dot > 0 => path.split_at(name + dot),
+        _ => (path, ""),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::split_extension;
+
+    /// The epoch goes before the file name's extension, never into a
+    /// directory, and after a file name with none.
+    #[rstest]
+    #[case::extension("R.csv", ("R", ".csv"))]
+    #[case::no_extension("R", ("R", ""))]
+    #[case::hidden(".R", (".R", ""))]
+    #[case::dotted_directory("v1.2/R", ("v1.2/R", ""))]
+    #[case::dotted_directory_and_extension("v1.2/R.csv", ("v1.2/R", ".csv"))]
+    #[case::hidden_in_a_directory("out/.R", ("out/.R", ""))]
+    fn an_epoch_goes_before_the_file_names_extension(
+        #[case] path: &str,
+        #[case] split: (&str, &str),
+    ) {
+        assert_eq!(split_extension(path), split);
     }
 }
