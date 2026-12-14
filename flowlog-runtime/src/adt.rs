@@ -18,8 +18,9 @@ use crate::intern::resolve;
 ///
 /// [`Display`] prints a value as output writes it: `$Top`, `$Cst(3)`,
 /// `$Pair(1, x)`, a string field as its text alone. The alternate form,
-/// `{:#}`, quotes and escapes each string field, `$Pair(1, "x")`, so that
-/// no two values print alike.
+/// `{:#}`, is one text for each value: it quotes and escapes each string
+/// field, `$Pair(1, "x")`, so that no two values print alike, and writes
+/// a float field's zero without its sign, as the two zeros are equal.
 ///
 /// The enum's own derived order compares variants in declaration order.
 /// It keeps rows sorted in an arrangement and is no order of the program:

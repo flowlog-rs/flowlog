@@ -7,9 +7,11 @@
 //!   whole, as it has no registry downstream to look its variants up in.
 //! - [`Variant`]: one variant of such a type.
 
+use std::cmp::Ordering;
 use std::fmt;
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::ptr;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -301,7 +303,7 @@ impl fmt::Display for DataType {
 
 /// An algebraic data type, `.type Val = Top {} | Cst { v: number }`: its
 /// name and its variants, each as written and in declaration order.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AdtType {
     name: String,
     variants: Vec<Variant>,
@@ -356,6 +358,25 @@ impl Hash for AdtType {
     /// every variant of its type, as the derived one would.
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.name.hash(state);
+    }
+}
+
+impl Ord for AdtType {
+    /// Orders by name, then by the variants in turn. A type equals itself
+    /// without a look at its variants: the derived order would compare a
+    /// type that several variants hold once along every path to it.
+    fn cmp(&self, other: &Self) -> Ordering {
+        if ptr::eq(self, other) {
+            return Ordering::Equal;
+        }
+        let by_name = self.name.cmp(&other.name);
+        by_name.then_with(|| self.variants.cmp(&other.variants))
+    }
+}
+
+impl PartialOrd for AdtType {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -533,19 +554,25 @@ mod tests {
         assert_eq!(format!("{sign:?}"), "Adt(Sign)");
     }
 
-    /// A type several variants hold is looked into once: a chain of 21
-    /// types, each holding the one before it twice, asks of 21 types and
-    /// of the first one's two numbers, where a walk of every path would
-    /// ask over four million times.
-    #[test]
-    fn any_scalar_looks_into_a_shared_adt_once() {
+    /// Returns the last of `types` algebraic data types, each of which
+    /// holds the one before it twice, and the first two numbers.
+    fn chain_of_shared_adts(types: usize) -> DataType {
         let mut held = DataType::Int32;
-        for depth in 0..=20 {
+        for depth in 0..types {
             let variants = ["L", "R"]
                 .map(|side| Variant::new(side.to_string(), vec![held.clone()]))
                 .to_vec();
             held = DataType::Adt(Arc::new(AdtType::new(format!("T{depth}"), variants)));
         }
+        held
+    }
+
+    /// A type several variants hold is looked into once: a chain of 21
+    /// types asks of 21 types and of the first one's two numbers, where a
+    /// walk of every path would ask over four million times.
+    #[test]
+    fn any_scalar_looks_into_a_shared_adt_once() {
+        let held = chain_of_shared_adts(21);
         let asked = std::cell::Cell::new(0);
         let found = held.any_scalar(&|_| {
             asked.set(asked.get() + 1);
@@ -553,6 +580,16 @@ mod tests {
         });
         assert!(!found);
         assert_eq!(asked.get(), 23);
+    }
+
+    /// A type is ordered against itself without a walk of its variants:
+    /// the last of 64 chained types reaches the first along 2^63 paths,
+    /// each of which the derived order would compare.
+    #[test]
+    fn an_adt_is_ordered_against_itself_without_a_walk() {
+        let held = chain_of_shared_adts(64);
+        let again = held.clone();
+        assert_eq!(held.cmp(&again), Ordering::Equal);
     }
 
     #[test]

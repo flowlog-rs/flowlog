@@ -221,7 +221,8 @@ fn variant_value_cmp(variant: &Variant) -> Option<TokenStream> {
 
 /// Returns the `match` arm that prints a value of `variant` as Souffle
 /// writes one to a file: `$Top`, `$Cst(3)`, `$Pair(1, x)`, and in the
-/// alternate form with each string quoted, `$Pair(1, "x")`.
+/// alternate form with each string quoted, `$Pair(1, "x")`, and each
+/// float's zero without its sign.
 fn variant_display(variant: &Variant, string_intern: bool) -> TokenStream {
     let ident = format_ident!("{}", variant.name());
     if variant.fields().is_empty() {
@@ -248,6 +249,16 @@ fn variant_display(variant: &Variant, string_intern: bool) -> TokenStream {
                     ::core::fmt::Debug::fmt(#text, f)?;
                 } else {
                     f.write_str(#text)?;
+                }
+            }
+        } else if matches!(field, DataType::Float32 | DataType::Float64) {
+            // The two zeros are one value, so the alternate form spells
+            // both `0`.
+            quote! {
+                if f.alternate() && #binding.0 == 0.0 {
+                    f.write_str("0")?;
+                } else {
+                    ::core::fmt::Display::fmt(#binding, f)?;
                 }
             }
         } else {
@@ -356,8 +367,9 @@ mod tests {
     }
 
     /// A field is stored as a column of its type is, and a value prints its
-    /// fields in parentheses, a string quoted in the alternate form. Only
-    /// a variant without fields is a value its name alone spells.
+    /// fields in parentheses, in the alternate form a string quoted and a
+    /// float's zero without its sign. Only a variant without fields is a
+    /// value its name alone spells.
     #[test]
     fn a_variant_with_fields_holds_them_by_position() {
         let types = ".type Sign = Neg {} | Pos {}\n\
@@ -381,7 +393,11 @@ mod tests {
                 Self::Top => f.write_str("$Top"),
                 Self::Num(f0, f1) => {
                     f.write_str("$Num(")?;
-                    ::core::fmt::Display::fmt(f0, f)?;
+                    if f.alternate() && f0.0 == 0.0 {
+                        f.write_str("0")?;
+                    } else {
+                        ::core::fmt::Display::fmt(f0, f)?;
+                    }
                     f.write_str(", ")?;
                     ::core::fmt::Display::fmt(f1, f)?;
                     f.write_str(")")

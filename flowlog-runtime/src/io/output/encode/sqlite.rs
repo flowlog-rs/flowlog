@@ -125,8 +125,8 @@ impl EncodeField for String {
 }
 
 /// A value is stored in the alternate form of its display, `$Top`,
-/// `$Pair(1, "x")`: a reader of the table may group rows by the cell, and
-/// no two values share that form.
+/// `$Pair(1, "x")`: a reader of the table may group rows by the cell, as
+/// no two values share that form and no value has two.
 impl<A: Adt> EncodeField for A {
     fn columns(name: &str, columns: &mut Vec<(String, Column)>) {
         columns.push((name.to_owned(), Column::Text));
