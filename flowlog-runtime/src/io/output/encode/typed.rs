@@ -18,13 +18,14 @@ use crate::row::row_value;
 // TypedEncoder
 // =============================================================================
 
+// Public for the reason `Encode` is.
 /// Converts an owned value without cloning its owned fields.
 ///
 /// Only interned strings require a new allocation. Tuple conversions
 /// preserve nesting and field order. Interned keys must belong to the runtime
 /// interner.
 #[derive(Debug)]
-pub(in crate::io::output) struct TypedEncoder;
+pub struct TypedEncoder;
 
 macro_rules! identity {
     ($($ty:ty),+ $(,)?) => {$(

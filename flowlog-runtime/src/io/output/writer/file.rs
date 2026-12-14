@@ -18,6 +18,7 @@ use crate::error::RuntimeError;
 use crate::io::Relation;
 use crate::io::output::encode::Encode;
 use crate::io::output::encode::text::TextEncoder;
+use crate::io::output::encode::typed::TypedEncoder;
 use crate::io::output::writer::Writer;
 
 // A 1 MiB buffer amortizes writes across small rows; 8K-row segments bound
@@ -186,12 +187,43 @@ where
 /// encoded only when the iterator reaches its row, so the lines are never
 /// all held at once.
 ///
-/// For a host that holds the rows a run returned. `T` is the host's row,
-/// not necessarily [`Relation::Tuple`]: a float column holds a raw float,
-/// and a string column a `String` rather than an interned symbol; each is
-/// spelled as the engine spells its own. As in a file, a string cell is
-/// copied as it is: one that holds the delimiter gives its line more cells
-/// than the row has, and one that holds a line break gives a line
+/// For a host that holds the rows a run returned. `T` is the row a run
+/// returns for `R`, not necessarily [`Relation::Tuple`]: a float column
+/// holds a raw float, and a string column a `String` rather than an
+/// interned symbol; each is spelled as the engine spells its own. Rows of
+/// any other type, such as the engine's own, are rejected:
+///
+/// ```compile_fail,E0271
+/// use flowlog_runtime::intern::Symbol;
+/// use flowlog_runtime::io::Relation;
+/// use flowlog_runtime::io::output::encode_lines;
+///
+/// struct Names;
+///
+/// impl Relation for Names {
+///     const NAME: &'static str = "Names";
+///     const ARITY: usize = 1;
+///     type Tuple = (Symbol,);
+///     type Loaded = Self::Tuple;
+///     type Stored = Self::Tuple;
+///
+///     fn load(row: Self::Tuple) -> Self::Loaded {
+///         row
+///     }
+///
+///     fn restore(row: &Self::Stored) -> Self::Tuple {
+///         *row
+///     }
+/// }
+///
+/// fn lines(engine_rows: &[(Symbol,)]) {
+///     let _ = encode_lines::<Names, _>(engine_rows);
+/// }
+/// ```
+///
+/// As in a file, a string cell is copied as it is: one that holds the
+/// delimiter gives its line more cells than the row has, and one that
+/// holds a line break gives a line
 /// [`decode_put`](crate::io::input::decode_put) refuses. A host that needs
 /// every cell exact reads the typed rows instead.
 ///
@@ -202,6 +234,7 @@ pub fn encode_lines<R: Relation, T>(
     rows: &[T],
 ) -> Result<impl Iterator<Item = String> + '_, RuntimeError>
 where
+    TypedEncoder: Encode<R::Tuple, Output = T>,
     for<'a, 'r> TextEncoder<'a, Vec<u8>, false>: Encode<&'r T, Output = io::Result<()>>,
 {
     // A byte past ASCII could split a character, which a `String` cannot
