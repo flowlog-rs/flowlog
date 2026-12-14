@@ -10,9 +10,11 @@ pub(super) mod sqlite;
 pub(super) mod text;
 pub(super) mod typed;
 
+// Public in a private module, so that the public `encode_lines` can name it
+// in its bounds while no caller outside the crate can reach it.
 /// Converts a source value without requiring an intermediate row or buffer.
 /// `Src` determines ownership: text borrows rows, typed output moves them.
-pub(super) trait Encode<Src> {
+pub trait Encode<Src> {
     type Output;
 
     /// Encodes one value, returning sink errors when the output is fallible.

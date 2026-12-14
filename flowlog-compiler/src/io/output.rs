@@ -3,6 +3,8 @@
 //! Generated code selects paths or stdout and delegates collection and writing
 //! to runtime emitters. SQLite destinations share database transactions.
 
+use std::path::Path;
+
 use flowlog_codegen::output_emitter_ident;
 use flowlog_parser::OutputSink;
 use proc_macro2::Ident;
@@ -155,10 +157,7 @@ impl Compiler {
     fn gen_emit_file(&self, emitter: &Ident, filename: &str) -> TokenStream {
         let is_incremental = self.program.is_incremental();
         let path = if is_incremental {
-            let (stem, ext) = match filename.rfind('.') {
-                Some(idx) if idx > 0 => (&filename[..idx], &filename[idx..]),
-                Some(_) | None => (filename, ""),
-            };
+            let (stem, ext) = split_extension(filename);
             quote! { output_dir.join(format!("{}_t{}{}", #stem, time_stamp, #ext)) }
         } else {
             quote! { output_dir.join(#filename) }
@@ -170,5 +169,45 @@ impl Compiler {
                 std::process::exit(1);
             }
         }}
+    }
+}
+
+/// Splits `path` before its file name's extension, as
+/// [`Path::extension`] finds it, where an incremental engine adds `_t` and
+/// the epoch: `v1.2/R.csv` gives `v1.2/R` and `.csv`. Separators that end
+/// `path` stay after the epoch, so a path naming a directory fails to
+/// open, as it does in a batch engine, rather than gaining a file inside.
+fn split_extension(path: &str) -> (&str, &str) {
+    let trimmed = path.trim_end_matches(std::path::is_separator);
+    let stem = Path::new(trimmed)
+        .extension()
+        .and_then(|ext| trimmed.strip_suffix(ext.to_str()?)?.strip_suffix('.'))
+        .unwrap_or(trimmed);
+    path.split_at(stem.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::split_extension;
+
+    /// The epoch goes before the file name's extension, never into a
+    /// directory, and after a file name with none. Separators that end the
+    /// path stay after it.
+    #[rstest]
+    #[case::extension("R.csv", ("R", ".csv"))]
+    #[case::no_extension("R", ("R", ""))]
+    #[case::hidden(".R", (".R", ""))]
+    #[case::dotted_directory("v1.2/R", ("v1.2/R", ""))]
+    #[case::dotted_directory_and_extension("v1.2/R.csv", ("v1.2/R", ".csv"))]
+    #[case::hidden_in_a_directory("out/.R", ("out/.R", ""))]
+    #[case::directory("R.csv/", ("R", ".csv/"))]
+    #[case::directory_without_extension("out/R//", ("out/R", "//"))]
+    fn an_epoch_goes_before_the_file_names_extension(
+        #[case] path: &str,
+        #[case] split: (&str, &str),
+    ) {
+        assert_eq!(split_extension(path), split);
     }
 }

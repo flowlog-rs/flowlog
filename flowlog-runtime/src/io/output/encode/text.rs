@@ -24,9 +24,10 @@ use crate::row::row_type;
 // TextEncoder
 // =============================================================================
 
+// Public for the reason `Encode` is.
 /// Writes borrowed columns without a newline or surrounding parentheses.
 /// Nullary rows write `True`. Sink errors are returned immediately.
-pub(in crate::io::output) struct TextEncoder<'a, W: Write, const DEBUG: bool> {
+pub struct TextEncoder<'a, W: Write, const DEBUG: bool> {
     out: &'a mut W,
     separator: &'a [u8],
     integers: &'a mut itoa::Buffer,
@@ -164,6 +165,25 @@ where
         }
     }
 }
+
+// A host's row holds a raw float where the engine's holds an
+// `OrderedFloat`; both spell a number the same.
+macro_rules! encode_float {
+    ($($ty:ty),+ $(,)?) => {$(
+        impl EncodeField for $ty {
+            #[inline]
+            fn encode_field<const DEBUG: bool, W: Write>(
+                &self,
+                out: &mut W,
+                integers: &mut itoa::Buffer,
+            ) -> io::Result<()> {
+                OrderedFloat(*self).encode_field::<DEBUG, _>(out, integers)
+            }
+        }
+    )+};
+}
+
+encode_float!(f32, f64);
 
 impl EncodeField for () {
     #[inline]
@@ -351,6 +371,8 @@ mod tests {
         "(-0, 1)",
         "(-0.0, 1.0)",
     )]
+    #[case::raw_f32((-0.0f32, 1.0f32), "(-0, 1)", "(-0.0, 1.0)")]
+    #[case::raw_f64((-0.0f64, 1e20f64), "(-0, 100000000000000000000)", "(-0.0, 1e20)")]
     #[case::non_finite_f32(
         (OrderedFloat(f32::NEG_INFINITY), OrderedFloat(f32::INFINITY), OrderedFloat(f32::NAN)),
         "(-inf, inf, NaN)",

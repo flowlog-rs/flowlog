@@ -1,0 +1,1 @@
+[OutputRelation { name: "Piped", columns: ["a", "b"], file: Some("Piped.csv"), delimiter: 124 }, OutputRelation { name: "Top", columns: ["n"], file: Some("Top.csv"), delimiter: 9 }, OutputRelation { name: "Holds", columns: [], file: Some("Holds.csv"), delimiter: 9 }, OutputRelation { name: "Fails", columns: [], file: Some("Fails.csv"), delimiter: 9 }]

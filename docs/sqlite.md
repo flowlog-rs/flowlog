@@ -12,9 +12,12 @@ Reach(x, z) :- Reach(x, y), Edge(y, z).
 .output Reach(IO="sqlite", filename="results.sqlite")
 ```
 
-The table name preserves the relation's spelling. The default filename is
-`<Relation>.sqlite`. Input paths resolve against `-F`; output paths resolve
-against `-D`. `-D -` selects existing stdout output instead of writing a database.
+The table name preserves the relation's spelling. Several outputs may share a
+database, a table each; the compiler refuses any other two outputs with the
+same filename, ignoring `.` segments and repeated separators. The default
+filename is `<Relation>.sqlite`. Input paths resolve against `-F`; output paths
+resolve against `-D`. `-D -` selects existing stdout output instead of writing
+a database.
 Parent directories within a filename must already exist.
 
 The compiler enables the runtime's optional `sqlite` feature, which bundles

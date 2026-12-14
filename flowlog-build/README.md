@@ -91,17 +91,18 @@ still staged with `insert_<relation>`. An incremental engine has no
 
 ## Rows by Name
 
-A host that holds rows as text can stage them by relation name.
+A host that holds rows as text can stage and read them by relation name.
 `stage_text` takes one row as a line of an input file holds it, without
 the terminator: cells separated by a tab or by the `delimiter` a file or
-command `.input` names.
+command `.input` names. `text` gives an output's rows one at a time, as
+the lines its output file holds, likewise without terminators.
 `INPUTS` and `OUTPUTS` list the program's inputs and outputs with their
-columns. Each input also gives the text file its `.input` reads, if any,
-the `delimiter` its cells use, and `has_header`, whether that file starts
-with a header line:
+columns, the `delimiter` their cells use, and, if any, the text file each
+`.input` reads or `.output` writes, as its `filename` gives it. Each input
+also gives `has_header`, whether that file starts with a header line:
 
 ```rust,ignore
-use policy::{BatchEngine, INPUTS};
+use policy::{BatchEngine, INPUTS, OUTPUTS};
 
 for input in INPUTS {
     println!("{} ({})", input.name, input.columns.join(", "));
@@ -109,6 +110,11 @@ for input in INPUTS {
 let mut engine = BatchEngine::new(4);
 engine.stage_text("Edge", "1\t2")?;
 let results = engine.run()?;
+for output in OUTPUTS {
+    for line in results.text(output.name)? {
+        println!("{}: {line}", output.name);
+    }
+}
 ```
 
 `stage_text` takes a name `INPUTS` lists, in any ASCII case, and returns
@@ -117,9 +123,22 @@ output needs, which compilation prunes. It returns `RuntimeError::Load`
 for text that holds a line terminator or is not a row of the relation;
 either way, nothing is staged. An empty text is decoded like any other, so
 a host forwarding a file's lines skips those `load_inputs` would: a header
-when `has_header` is set, and an empty line of an input with columns. Only
-a `BatchEngine` has `stage_text`; both engines' modules have `INPUTS` and
-`OUTPUTS`.
+when `has_header` is set, and an empty line of an input with columns.
+
+`text` takes a name `OUTPUTS` lists, in any ASCII case, and returns
+`RuntimeError::NotAnOutput` for any other, including a relation that only
+`.printsize` names. Its lines follow the order of the relation's field,
+and so its `order_by` and `limit`; a nullary relation that holds gives one
+line, `True`. Each line is encoded only when the iterator reaches it, so a
+large output's lines are never all held at once. An output to SQLite has
+no file; its lines take the same form. As in a file, cells are neither
+quoted nor escaped: a cell whose text holds the delimiter, a string or,
+under a comma, a tuple such as `(1, 2)`, splits its line, and a string
+that holds a `\n` gives a line `stage_text` refuses; it keeps a `\r` as
+data. A host that needs every cell exact reads the typed field.
+
+Only a `BatchEngine` has `stage_text`, and only its `BatchResults` have
+`text`; both engines' modules have `INPUTS` and `OUTPUTS`.
 
 ## Advanced Options
 

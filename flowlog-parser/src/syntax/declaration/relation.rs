@@ -112,6 +112,11 @@ pub struct Relation {
     /// The resolved `.output` specification.
     output: Option<OutputSink>,
 
+    /// Where the `.output` directive names this relation, or `None` when
+    /// none does.
+    #[educe(PartialEq(ignore))]
+    output_span: Option<Span>,
+
     /// Whether to print results size (e.g. row count)
     printsize: bool,
 
@@ -162,6 +167,7 @@ impl Relation {
             attributes,
             input: None,
             output: None,
+            output_span: None,
             printsize: false,
             mutability: None,
             overridable: None,
@@ -350,6 +356,14 @@ impl Relation {
         self.output.as_ref()
     }
 
+    /// Where the `.output` directive names this relation, or `None` when
+    /// FlowLog does not write it.
+    #[must_use]
+    #[inline]
+    pub(crate) fn output_span(&self) -> Option<Span> {
+        self.output_span
+    }
+
     /// Returns `true` if this relation's row count is reported
     /// (`.printsize`).
     #[must_use]
@@ -400,7 +414,8 @@ impl Relation {
     /// relation's name and attributes.
     ///
     /// `span` labels the directive, which is where a parameter this relation
-    /// cannot be written with is reported.
+    /// cannot be written with is reported, and what [`Self::output_span`]
+    /// returns.
     pub(crate) fn set_output(
         &mut self,
         params: &HashMap<String, String>,
@@ -408,6 +423,7 @@ impl Relation {
     ) -> Result<(), ParseError> {
         let sink = OutputSink::from_params(params, &self.raw_name, &self.attributes, span)?;
         self.output = Some(sink);
+        self.output_span = Some(span);
         Ok(())
     }
 
@@ -554,6 +570,7 @@ impl Lexeme for Relation {
             attributes,
             input: None,
             output: None,
+            output_span: None,
             printsize: false,
             mutability,
             overridable,

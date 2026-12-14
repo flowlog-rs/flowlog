@@ -443,76 +443,6 @@ EOF
 # main.rs synthesis
 ###############################################################################
 
-# Build the writer block for one output relation.
-#
-# The caller controls the output filename via `output_basename` (3rd arg).
-# Unit mode passes the lowercase stem (`reach`); complex mode may pass the
-# same or a suffixed form; the complex verifier accepts either.
-#
-# For nullary IDBs (no fields), writes `True` if the bool is set.
-gen_writer_block() {
-    local dl_file="$1"
-    local lower_name="$2"
-    local output_basename="$3"
-
-    local fields
-    fields=$(parse_decl_fields "$dl_file" "$lower_name") || {
-        echo "// no decl for $lower_name" >&2
-        return 1
-    }
-
-    if [[ -z "$fields" ]]; then
-        cat <<EOF
-    {
-        let f = std::fs::File::create("output/${output_basename}")
-            .expect("create output/${output_basename}");
-        let mut w = std::io::BufWriter::new(f);
-        if results.${lower_name} {
-            writeln!(w, "True").expect("write");
-        }
-        w.flush().expect("flush");
-    }
-EOF
-        return 0
-    fi
-
-    # `.output Rel(delimiter="...")` controls the column separator; the raw
-    # value uses the same escape spelling Rust's `format!` accepts (`\t`,
-    # `\n`, `\r`, `\\`), so it's spliced directly into the format string.
-    local delim
-    delim=$(output_delimiter_for "$dl_file" "$lower_name")
-
-    # Per-column formatting. The user-facing relation is a positional tuple
-    # (`r.0, r.1, ...`); a column whose declared type is itself a `.type` tuple is
-    # rendered in the FlowLog tuple form `(a, b)` (via `fmt_col_expr`) so the
-    # output matches the binary-mode serializer. Other columns use `Display`.
-    local typed_fields
-    typed_fields=$(parse_decl_typed_fields "$dl_file" "$lower_name")
-    local fmt="" accessors="" i=0 first=1 pair dltype expr
-    for pair in $typed_fields; do
-        dltype="${pair#*:}"
-        expr=$(fmt_col_expr "$dl_file" "r.${i}" "$dltype")
-        if (( first )); then
-            fmt="{}"; accessors="$expr"; first=0
-        else
-            fmt+="${delim}{}"; accessors+=", $expr"
-        fi
-        i=$((i + 1))
-    done
-
-    cat <<EOF
-    {
-        let f = std::fs::File::create("output/${output_basename}")
-            .expect("create output/${output_basename}");
-        let mut w = std::io::BufWriter::new(f);
-        for r in &results.${lower_name} {
-            writeln!(w, "${fmt}", ${accessors}).expect("write");
-        }
-        w.flush().expect("flush");
-    }
-EOF
-}
-
 # Rust helpers that both synthesized mains share: the recursion limit in
 # `RECURSION_LIMIT`, and the writer of `output/warnings`.
 gen_runtime_fns() {
@@ -561,20 +491,6 @@ write_main_rs() {
     local dl_file="$1"
     local main_rs="${LIB_RUNNER_DIR}/src/main.rs"
 
-    # Output writers; one block per `.output` relation. File name
-    # is the case-preserved `<RawName>.csv` (via output_filename_for), matching
-    # the compiler's Souffle-compat convention that compare_expected_outputs
-    # diffs against.
-    local writer_blocks=""
-    local lower
-    while IFS= read -r lower; do
-        [[ -n "$lower" ]] || continue
-        local block fname
-        fname=$(output_filename_for "$dl_file" "$lower")
-        block=$(gen_writer_block "$dl_file" "$lower" "$fname")
-        writer_blocks+="${block}"$'\n'
-    done < <(parse_output_relations "$dl_file")
-
     local runtime_fns
     runtime_fns=$(gen_runtime_fns)
 
@@ -587,7 +503,6 @@ pub mod prog {
 }
 
 use prog::BatchEngine;
-use prog::rel::*;
 use std::io::Write;
 
 fn main() {
@@ -607,9 +522,51 @@ fn main() {
         eprintln!("{error}");
         std::process::exit(1)
     });
-    write_warnings(&results.warnings);
 
-${writer_blocks}
+    // Writes each output to the file its .output names, a line a row, and
+    // fails as the binary does if it cannot. An output to a database has
+    // no file.
+    for output in prog::OUTPUTS {
+        let Some(file) = output.file else { continue };
+        let path = output_path(file);
+        let lines = results.text(output.name).expect("the text of an output");
+        if let Err(error) = write_lines(&path, lines) {
+            eprintln!("failed to write output '{}': {error}", path.display());
+            std::process::exit(1);
+        }
+    }
+    // Writes the warnings after the outputs, as the binary prints them, so
+    // a failed write leaves none.
+    write_warnings(&results.warnings);
+}
+
+/// Resolves an output's file against output/, as the binary's -D output
+/// does. The harness compares only the files in output/, and writes
+/// errors, printsize, and warnings there itself, so it refuses a file
+/// outside output/ or one of those three.
+fn output_path(file: &str) -> std::path::PathBuf {
+    use std::path::Component;
+    use std::path::Path;
+    let path = Path::new("output").join(file);
+    let inside =
+        path.starts_with("output") && !path.components().any(|part| part == Component::ParentDir);
+    let reserved = ["errors", "printsize", "warnings"]
+        .iter()
+        .any(|name| path == Path::new("output").join(name));
+    assert!(
+        inside && !reserved,
+        "{file:?}: an .output must write a file in output/ other than errors, printsize, and warnings",
+    );
+    path
+}
+
+/// Writes each line to a new file at path.
+fn write_lines(path: &std::path::Path, lines: impl Iterator<Item = String>) -> std::io::Result<()> {
+    let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+    for line in lines {
+        writeln!(out, "{line}")?;
+    }
+    out.flush()
 }
 
 ${runtime_fns}

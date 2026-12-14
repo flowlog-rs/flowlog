@@ -149,7 +149,10 @@ run_lib_task() {
         return
     fi
     # The synthesized main reads `data/<csv>` and writes `output/<rel>`
-    # relative to the crate root.
+    # relative to the crate root. As in compiler mode, the run starts with
+    # no output/: one the fixture has holds `.include` sources, which only
+    # the build reads.
+    rm -rf "${LIB_RUNNER_DIR}/output"
     local status=0
     (cd "${LIB_RUNNER_DIR}" && env -u RECURSION_LIMIT "${run_env[@]}" "$LIB_RUNNER_BIN" >"$run_log" 2>"$stderr_log") \
         || status=$?

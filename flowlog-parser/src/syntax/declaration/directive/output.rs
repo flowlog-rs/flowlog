@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::path::Path;
 
 use educe::Educe;
 use flowlog_common::Span;
@@ -176,6 +177,16 @@ impl OutputSink {
         match self {
             Self::File { filename, .. } | Self::Sqlite { filename, .. } => filename,
         }
+    }
+
+    /// The file this sink writes, as a path that equals other spellings of
+    /// it: `Path` equality skips repeated separators and inner `.`
+    /// segments, and this drops a leading one, so `./out//R.csv` equals
+    /// `out/R.csv`. A `..` segment or a link is left as written.
+    #[must_use]
+    pub(crate) fn path(&self) -> &Path {
+        let path = Path::new(self.filename());
+        path.strip_prefix(".").unwrap_or(path)
     }
 
     /// The byte written between columns, `None` for a sink that writes typed

@@ -841,6 +841,18 @@ pub enum ParseError {
         mutability: Mutability,
     },
 
+    /// Two outputs write one file, not both to SQLite, where each has a
+    /// table of its own. A text file holds one relation's rows, and a
+    /// binary writes its outputs in parallel.
+    #[error("outputs `{first}` and `{second}` both write `{filename}`")]
+    SharedOutputFile {
+        span: Span,
+        prior: Span,
+        first: String,
+        second: String,
+        filename: String,
+    },
+
     /// Two SQLite outputs to one database whose names differ by a leading
     /// underscore: the dictionary layout stores `name` in a table named
     /// `shadow`, the view the other relation would present.
@@ -1648,6 +1660,14 @@ impl Diagnostic for ParseError {
                 .with_notes(vec![format!(
                     "remove `{mutability}` from `.decl {name}`, or give it an `.input` or inline facts"
                 )]),
+
+            ParseError::SharedOutputFile { span, prior, .. } => base
+                .with_labels(dup_labels(*span, *prior, "writes it too", "writes the file"))
+                .with_notes(vec![
+                    "give each output its own file; SQLite outputs may share a database, a \
+                     table each"
+                        .into(),
+                ]),
 
             ParseError::SqliteOutputCollision { span, prior, .. } => base
                 .with_labels(dup_labels(

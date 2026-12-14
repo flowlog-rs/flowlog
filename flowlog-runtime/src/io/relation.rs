@@ -2,8 +2,9 @@
 //!
 //! [`Relation`] supplies the name, tuple type, and inline facts independently
 //! of the state used to read or write rows. [`InputRelation`] and
-//! [`OutputRelation`] name a compiled program's inputs and outputs and their
-//! columns, for a host that moves rows by name.
+//! [`OutputRelation`] name a compiled program's inputs and outputs, their
+//! columns, and their files and delimiters, for a host that moves rows by
+//! name.
 
 use std::cmp::Ordering;
 use std::iter;
@@ -36,7 +37,10 @@ pub trait Relation {
     /// Skips the first line of each input file, once across all workers.
     const INPUT_HAS_HEADER: bool = false;
 
-    /// Separates columns in output files; typed and stdout output ignore it.
+    /// Separates cells in output files and in a host's output text; typed
+    /// and stdout output ignore it. Must be ASCII and neither `\n` nor
+    /// `\r`. A file still writes a delimiter that breaks this rule, but
+    /// [`encode_lines`](crate::io::output::encode_lines) refuses it.
     const OUTPUT_DELIMITER: u8 = b'\t';
 
     /// Whether output rows use [`compare`](Self::compare) for ordering.
@@ -87,13 +91,26 @@ pub struct InputRelation {
     pub has_header: bool,
 }
 
-/// An output of a compiled program, as its `.decl` gives it.
+/// An output of a compiled program, as its `.decl` and `.output` give it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OutputRelation {
     /// The name as the `.decl` spells it.
     pub name: &'static str,
     /// The column names in declaration order, in lowercase.
     pub columns: &'static [&'static str],
+    /// The text file the `.output` writes: a path relative to the output
+    /// directory, or an absolute one, written as is. An incremental binary
+    /// writes a file for each commit, adding `_t` and the epoch the commit
+    /// advanced to, before the file name's extension if it has one. The
+    /// first commit, the preload if there is one, advances to 1, so
+    /// `v1.2/Result.csv` becomes `v1.2/Result_t1.csv`, then
+    /// `v1.2/Result_t2.csv`. No other output's `file` names the same path.
+    /// `None` for an output written to a database.
+    pub file: Option<&'static str>,
+    /// The ASCII byte that separates cells in the output's text: the lines
+    /// its `.output` writes and those `text` gives. A tab unless a file
+    /// `.output` names another.
+    pub delimiter: u8,
 }
 
 #[cfg(test)]
