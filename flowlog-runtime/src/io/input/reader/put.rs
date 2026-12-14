@@ -1,6 +1,8 @@
 //! Reading a single text tuple broadcast to all workers.
 //!
 //! [`PutReader`] uses the operation's ordinal to select the owning worker.
+//! [`put_row`] is the row a put's text gives, for it and for a host that
+//! decodes a put itself.
 
 use crate::error::Position;
 use crate::error::RuntimeError;
@@ -16,9 +18,20 @@ use crate::io::input::reader::Reader;
 #[derive(Debug)]
 pub(crate) struct PutReader<'src>(Option<TextRow<'src>>);
 
-// A static rather than a closure in `open`: the row borrows its locator
-// for `'src`, which a closure made there could not outlive.
+// A static rather than a closure in `put_row`: the row borrows its
+// locator for as long as its text, which a closure made there could not
+// outlive.
 static AT_PUT: fn() -> Result<Position, RuntimeError> = || Ok(Position::Put);
+
+/// The row a put's `text` gives, which an error places as a tuple.
+/// `delimiter` must be ASCII.
+pub(crate) fn put_row(text: &str, delimiter: u8) -> TextRow<'_> {
+    TextRow {
+        text,
+        delim: delimiter,
+        locate: &AT_PUT,
+    }
+}
 
 impl<'src> PutReader<'src> {
     /// Selects the worker at `ordinal % peers`, returning `None` for others.
@@ -35,11 +48,7 @@ impl<'src> PutReader<'src> {
         peers: usize,
         index: usize,
     ) -> Option<Self> {
-        let row = TextRow {
-            text,
-            delim: delimiter,
-            locate: &AT_PUT,
-        };
+        let row = put_row(text, delimiter);
         (ordinal % peers == index).then_some(Self(Some(row)))
     }
 }

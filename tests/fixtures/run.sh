@@ -34,6 +34,9 @@ set -euo pipefail
 #     compile_flags  Optional compiler flags (e.g. --str-intern)
 #     udf.rs         Optional user-defined functions
 #     include_dirs   Optional `-I` directories, one per line
+#     main.rs        Optional library-mode main in place of the synthesized
+#                    one, for a fixture of the library API itself (`lib_*`),
+#                    which compiler mode skips
 #
 # Naming: an incremental fixture is `txn_*` (transaction shell mechanics),
 # `mixed_*` (static and mutable inputs in one program), `append_*` (an
@@ -126,12 +129,15 @@ main() {
         mapfile -t dirs < <(all_test_dirs)
     fi
 
-    # SQLite fixtures need the compiler's I/O; library engines read text files.
+    # SQLite fixtures need the compiler's I/O; library engines read text
+    # files. A fixture with its own main.rs tests the library API, which a
+    # compiled binary does not have.
     local -a tasks=()
     local test_dir mode
     for test_dir in "${dirs[@]}"; do
         for mode in "${modes[@]}"; do
             [[ "$mode" == lib && -f "$test_dir/sqlite_setup.sql" ]] && continue
+            [[ "$mode" == compiler && -f "$test_dir/main.rs" ]] && continue
             tasks+=("${mode}|${test_dir}")
         done
     done

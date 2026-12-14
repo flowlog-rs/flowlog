@@ -11,6 +11,7 @@ use flowlog_common::pretty_print;
 use proc_macro2::TokenStream;
 use quote::quote;
 
+use crate::bindings::gen_manifest;
 use crate::bindings::gen_public_rel_module;
 use crate::engine::gen_lib_engine;
 use crate::engine::gen_lib_incremental_engine;
@@ -27,6 +28,7 @@ pub(crate) fn assemble(pipeline: &Pipeline) -> io::Result<String> {
     let lib_imports = gen_lib_imports(&pipeline.relations);
     let declarations = &pipeline.skeleton.declarations;
     let rel_module = gen_public_rel_module(&pipeline.program);
+    let manifest = gen_manifest(&pipeline.program);
     // Public, so that the host can name the type of a row's column.
     let adt_module = gen_adt_types(&pipeline.program).map(|adts| {
         quote! {
@@ -83,6 +85,7 @@ pub(crate) fn assemble(pipeline: &Pipeline) -> io::Result<String> {
             #declarations
             #adt_module
             #rel_module
+            #manifest
             #results_struct
             #udf_mod
             #lib_engine

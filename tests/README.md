@@ -53,6 +53,12 @@ The compiler runner sources `fixtures/sqlite_helper.sh` for these steps.
 The library runner skips them: a library engine reads text files, not
 SQLite databases.
 
+Library API fixtures (`lib_*`) ship their own `main.rs`, which library mode
+builds in place of the synthesized one to call a generated engine's methods
+directly. It writes what each call returned to an output file, which
+`expected/` pins beside the relations. Compiler mode skips them: a compiled
+binary has no library API.
+
 ## How to run
 
 Unit and integration tests run under [cargo-nextest](https://nexte.st)

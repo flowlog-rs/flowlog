@@ -1,7 +1,9 @@
 //! Relation declarations for runtime I/O.
 //!
 //! [`Relation`] supplies the name, tuple type, and inline facts independently
-//! of the state used to read or write rows.
+//! of the state used to read or write rows. [`InputRelation`] and
+//! [`OutputRelation`] name a compiled program's inputs and outputs and their
+//! columns, for a host that moves rows by name.
 
 use std::cmp::Ordering;
 use std::iter;
@@ -62,6 +64,36 @@ pub trait Relation {
     fn facts() -> impl IntoIterator<Item = Self::Tuple> {
         iter::empty()
     }
+}
+
+/// An input of a compiled program, as its `.decl` and `.input` give it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputRelation {
+    /// The name as the `.decl` spells it.
+    pub name: &'static str,
+    /// The column names in declaration order, in lowercase.
+    pub columns: &'static [&'static str],
+    /// The text file the `.input` reads: a path relative to the fact
+    /// directory, or an absolute one, opened as is. `None` for an input
+    /// read from a command stream or a database.
+    pub file: Option<&'static str>,
+    /// The ASCII byte that separates cells in the input's text: the lines
+    /// its `.input` reads and the rows `stage_text` takes. A tab unless a
+    /// file or command `.input` names another.
+    pub delimiter: u8,
+    /// Whether `file` starts with a header line, which names columns
+    /// rather than holding a row, so a host forwarding its lines skips
+    /// it. `false` for an input with no `file`.
+    pub has_header: bool,
+}
+
+/// An output of a compiled program, as its `.decl` gives it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutputRelation {
+    /// The name as the `.decl` spells it.
+    pub name: &'static str,
+    /// The column names in declaration order, in lowercase.
+    pub columns: &'static [&'static str],
 }
 
 #[cfg(test)]

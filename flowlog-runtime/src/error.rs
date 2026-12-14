@@ -142,6 +142,12 @@ pub enum RuntimeError {
     #[error("relation `{relation}` is append and accepts no deletion")]
     AppendRelation { relation: &'static str },
 
+    /// A relation a host named as an input that the compiled program does
+    /// not read: no `.input` declares it, or no output needs it and
+    /// compilation pruned it.
+    #[error("relation `{relation}` is not an input of the program")]
+    NotAnInput { relation: String },
+
     /// A run that failed, with the messages [`crate::Failure`] recorded:
     /// each once, sorted, one per line.
     #[error("{}", messages.join("\n"))]
@@ -166,6 +172,11 @@ pub enum RuntimeError {
     /// A line whose bytes are not UTF-8.
     #[error("{at} is not UTF-8")]
     NotUtf8 { at: Position },
+
+    /// Text given as one line that holds a `\n`, where a file's reader
+    /// would have ended the line.
+    #[error("{at} {text:?} holds a line terminator")]
+    LineTerminator { at: Position, text: String },
 
     /// A row that ended before the column a tuple asked for: it held
     /// exactly `column` cells.
@@ -230,6 +241,20 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "relation `Edge` from file `Edge.csv`: line 7 column 0: \"x\" is not i32"
+        );
+    }
+
+    /// A line terminator renders escaped, so the message shows the byte
+    /// that a terminal would otherwise print as a line break.
+    #[test]
+    fn a_line_terminator_error_renders_its_text_escaped() {
+        let error = RuntimeError::LineTerminator {
+            at: Position::Put,
+            text: "1\ta\r\n".to_owned(),
+        };
+        assert_eq!(
+            error.to_string(),
+            r#"tuple "1\ta\r\n" holds a line terminator"#
         );
     }
 }

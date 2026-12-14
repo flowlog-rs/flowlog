@@ -1,7 +1,8 @@
 //! Relation declarations, input loading, output sinks, and atomic writing.
 //!
-//! [`Relation`] declares relations independently of their I/O. [`input`]
-//! owns loading and [`output`] owns output conversion and writing.
+//! [`Relation`] declares relations independently of their I/O, and
+//! [`InputRelation`] and [`OutputRelation`] list a program's by name.
+//! [`input`] owns loading and [`output`] owns output conversion and writing.
 //! [`write_atomic`] replaces completed files without exposing a partial write.
 //! With the `sqlite` feature, `SqliteLayout` is the shape both sides give
 //! a SQLite database, and `sqlite_identifier` provides the quoting both
@@ -12,6 +13,8 @@ pub mod output;
 mod relation;
 
 pub use output::atomic::write_atomic;
+pub use relation::InputRelation;
+pub use relation::OutputRelation;
 pub use relation::Relation;
 
 /// SQLite relation storage format.

@@ -2,7 +2,8 @@
 //!
 //! [`Loader`] binds a [`Relation`] to its session and worker partition.
 //! Readers supply decoded rows; the loader applies weights, stops at the
-//! first error, and names the relation and origin on it.
+//! first error, and names the relation and origin on it. [`decode_put`]
+//! decodes a put for a host that stages the row itself.
 
 use std::fs::File;
 use std::path::Path;
@@ -12,6 +13,7 @@ use differential_dataflow::input::InputSession;
 use timely::progress::Timestamp;
 
 use crate::error::Origin;
+use crate::error::Position;
 use crate::error::RuntimeError;
 use crate::io::Relation;
 use crate::io::input::decode::Decode;
@@ -23,6 +25,7 @@ use crate::io::input::reader::file::FileReader;
 use crate::io::input::reader::host::HostReader;
 use crate::io::input::reader::ingest;
 use crate::io::input::reader::put::PutReader;
+use crate::io::input::reader::put::put_row;
 #[cfg(feature = "sqlite")]
 use crate::io::input::reader::sqlite;
 
@@ -292,6 +295,54 @@ fn validate_delimiter(delimiter: u8) -> Result<(), RuntimeError> {
     Ok(())
 }
 
+/// Rejects a put's `text` that holds a `\n`, where a file's reader ends a
+/// line: no line it gives holds one.
+fn validate_line(text: &str) -> Result<(), RuntimeError> {
+    // Decoded, the `\n` would stay in a string cell. A `\r` is data, even
+    // at the end: the reader strips one before the `\n`, so a line of a
+    // file can end in another.
+    if text.contains('\n') {
+        return Err(RuntimeError::LineTerminator {
+            at: Position::Put,
+            text: text.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+// =============================================================================
+// Host-staged puts
+// =============================================================================
+
+/// Decodes `text` into `T` as [`Loader::load_put`] decodes a put of `R`:
+/// cells split at [`Relation::INPUT_DELIMITER`], each parsed as its
+/// column's type.
+///
+/// For a host that stages rows itself before any loader runs. `T` is the
+/// host's row, not necessarily [`Relation::Tuple`]: a `String` column
+/// stays a string rather than an interned symbol. `text` is one line
+/// without its terminator, as a file's reader gives it: a `\r` in it,
+/// even at its end, is a cell's data.
+///
+/// # Errors
+///
+/// Returns a [`RuntimeError::Load`] naming the relation, from
+/// [`Origin::Put`], if its delimiter is not ASCII, `text` holds a `\n`,
+/// or `text` is not a row of `T`.
+pub fn decode_put<R: Relation, T>(text: &str) -> Result<T, RuntimeError>
+where
+    T: for<'l> Decode<TextRow<'l>>,
+{
+    validate_delimiter(R::INPUT_DELIMITER)
+        .and_then(|()| validate_line(text))
+        .and_then(|()| T::decode(&put_row(text, R::INPUT_DELIMITER)))
+        .map_err(|source| RuntimeError::Load {
+            relation: R::NAME,
+            origin: Origin::Put,
+            source: Box::new(source),
+        })
+}
+
 // =============================================================================
 // Tests
 // =============================================================================
@@ -306,7 +357,6 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::error::Position;
     use crate::intern::Symbol;
     use crate::intern::intern;
     use crate::io::input::decode::typed::DecodeField;
@@ -875,6 +925,91 @@ mod tests {
             );
         });
         assert!(got.is_empty());
+    }
+
+    /// A host's row keeps a string column as a `String`, and its cells
+    /// split at the relation's delimiter, here `,`.
+    #[test]
+    fn decode_put_gives_the_hosts_row() {
+        let row = decode_put::<Mixed, (i32, String, bool, f64)>("7,z,true,2.5").expect("row");
+        assert_eq!(row, (7, "z".to_owned(), true, 2.5));
+    }
+
+    #[test]
+    fn decode_put_names_the_relation_of_a_refused_row() {
+        let error = decode_put::<Mixed, (i32, String, bool, f64)>("x,z,true,2.5")
+            .expect_err("x is not i32");
+        let (relation, origin, source) = load_parts(error);
+        assert_eq!((relation, origin), ("Mixed", Origin::Put));
+        assert!(
+            matches!(
+                source,
+                RuntimeError::Malformed {
+                    at: Position::Put,
+                    column: 0,
+                    ..
+                }
+            ),
+            "got: {source}"
+        );
+    }
+
+    #[test]
+    fn decode_put_refuses_a_non_ascii_delimiter() {
+        let error = decode_put::<Flagged<0xA9>, ()>("").expect_err("invalid delimiter");
+        assert!(matches!(
+            load_parts(error),
+            (
+                "Flagged",
+                Origin::Put,
+                RuntimeError::InvalidDelimiter { delimiter: 0xA9 }
+            )
+        ));
+    }
+
+    /// A put's text is one line without its terminator, as a file's reader
+    /// gives it. Text holding a `\n` is refused, rather than decoded with
+    /// the `\n` in its last cell.
+    // Cases: text.
+    #[rstest]
+    #[case::newline("1\ta\n")]
+    #[case::crlf("1\ta\r\n")]
+    #[case::two_lines("1\ta\nb")]
+    fn decode_put_refuses_text_holding_a_line_terminator(#[case] text: &str) {
+        let error = decode_put::<WithFacts, (i32, String)>(text).expect_err("a line terminator");
+        let (relation, origin, source) = load_parts(error);
+        assert_eq!((relation, origin), ("WithFacts", Origin::Put));
+        assert!(
+            matches!(
+                &source,
+                RuntimeError::LineTerminator { at: Position::Put, text: refused } if refused == text
+            ),
+            "got: {source}"
+        );
+    }
+
+    /// A `\r` is a cell's data in a put, even at its end, as it is in the
+    /// line a file's reader gives: the reader strips one `\r` before the
+    /// `\n`, so a file holding `1\ta\r\r\n` gives the line `1\ta\r`.
+    // Cases: the file's bytes, the line its reader gives, that line's cell.
+    #[rstest]
+    #[case::inside(b"1\ta\rb\n", "1\ta\rb", "a\rb")]
+    #[case::at_the_end(b"1\ta\r\r\n", "1\ta\r", "a\r")]
+    fn decode_put_keeps_a_carriage_return_as_a_file_does(
+        #[case] content: &[u8],
+        #[case] line: &str,
+        #[case] cell: &str,
+    ) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("rows.tsv");
+        fs::write(&path, content).expect("write");
+        let file = deliveries::<WithFacts>(1, 0, false, move |loader| {
+            loader.load_file(&path, 1).expect("file");
+        });
+        assert_eq!(file, vec![((1, intern(cell)), 1)]);
+
+        let row = decode_put::<WithFacts, (i32, String)>(line).expect("row");
+        assert_eq!(row, (1, cell.to_owned()));
     }
 
     #[test]

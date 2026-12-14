@@ -89,6 +89,38 @@ engine has `load_inputs`, but it reads only text files: a SQLite input is
 still staged with `insert_<relation>`. An incremental engine has no
 `load_inputs`, so its inputs are all staged with `insert_<relation>`.
 
+## Rows by Name
+
+A host that holds rows as text can stage them by relation name.
+`stage_text` takes one row as a line of an input file holds it, without
+the terminator: cells separated by a tab or by the `delimiter` a file or
+command `.input` names.
+`INPUTS` and `OUTPUTS` list the program's inputs and outputs with their
+columns. Each input also gives the text file its `.input` reads, if any,
+the `delimiter` its cells use, and `has_header`, whether that file starts
+with a header line:
+
+```rust,ignore
+use policy::{BatchEngine, INPUTS};
+
+for input in INPUTS {
+    println!("{} ({})", input.name, input.columns.join(", "));
+}
+let mut engine = BatchEngine::new(4);
+engine.stage_text("Edge", "1\t2")?;
+let results = engine.run()?;
+```
+
+`stage_text` takes a name `INPUTS` lists, in any ASCII case, and returns
+`RuntimeError::NotAnInput` for any other, including an input that no
+output needs, which compilation prunes. It returns `RuntimeError::Load`
+for text that holds a line terminator or is not a row of the relation;
+either way, nothing is staged. An empty text is decoded like any other, so
+a host forwarding a file's lines skips those `load_inputs` would: a header
+when `has_header` is set, and an empty line of an input with columns. Only
+a `BatchEngine` has `stage_text`; both engines' modules have `INPUTS` and
+`OUTPUTS`.
+
 ## Advanced Options
 
 Use `Builder` when you need multiple programs, include directories, UDFs,

@@ -1,0 +1,14 @@
+// ============================================================================
+// Suite   : lib_stage_text_no_input
+// Feature : `stage_text` on the engine of a program that reads no input
+// Covers  : main.rs is refused for `Text`, which only a fact gives, and the
+//           call stages nothing. `Text` keeps its typed `insert_text`
+//           beside `stage_text`.
+// ============================================================================
+
+.decl Text(word: string)
+Text("fact").
+
+.decl Word(word: string)
+Word(w) :- Text(w).
+.output Word
