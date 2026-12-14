@@ -18,15 +18,15 @@ fn main() {
     let mut calls = String::new();
     for (relation, text) in [
         // Names `INPUTS` gives, in any ASCII case.
-        ("Edge", "1\t2"),
-        ("EDGE", "2\t3"),
+        ("Edge", "1,2"),
+        ("EDGE", "2,3"),
         ("text", "staged"),
         // Names it does not give.
         ("Nope", "1"),
         ("Unused", "1"),
         ("Known", "5\t6"),
         // Text that is not a row of the relation.
-        ("Edge", "x\t4"),
+        ("Edge", "x,4"),
         ("Text", "refused\n"),
     ] {
         let outcome = match engine.stage_text(relation, text) {

@@ -1,8 +1,8 @@
-Edge	"1\t2"	staged
-EDGE	"2\t3"	staged
+Edge	"1,2"	staged
+EDGE	"2,3"	staged
 text	"staged"	staged
 Nope	"1"	relation `Nope` is not an input of the program
 Unused	"1"	relation `Unused` is not an input of the program
 Known	"5\t6"	relation `Known` is not an input of the program
-Edge	"x\t4"	relation `Edge` from put: tuple column 0: "x" is not i32
+Edge	"x,4"	relation `Edge` from put: tuple column 0: "x" is not i32
 Text	"refused\n"	relation `Text` from put: tuple "refused\n" holds a line terminator

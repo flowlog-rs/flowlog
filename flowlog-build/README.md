@@ -98,7 +98,9 @@ command `.input` names. `text` gives an output's rows one at a time, as
 the lines its output file holds, likewise without terminators.
 `INPUTS` and `OUTPUTS` list the program's inputs and outputs with their
 columns and, if any, the text file each `.input` reads or `.output`
-writes, as its `filename` gives it:
+writes, as its `filename` gives it. Each input also gives the
+`delimiter` its cells use and `has_header`, whether that file starts
+with a header line:
 
 ```rust,ignore
 use policy::{BatchEngine, INPUTS, OUTPUTS};
@@ -121,8 +123,8 @@ for output in OUTPUTS {
 output needs, which compilation prunes. It returns `RuntimeError::Load`
 for text that holds a line terminator or is not a row of the relation;
 either way, nothing is staged. An empty text is decoded like any other, so
-a host forwarding a file's lines skips those `load_inputs` would: a header,
-and an empty line of an input with columns.
+a host forwarding a file's lines skips those `load_inputs` would: a header
+when `has_header` is set, and an empty line of an input with columns.
 
 `text` takes a name `OUTPUTS` lists, in any ASCII case, and returns
 `RuntimeError::NotAnOutput` for any other, including a relation that only

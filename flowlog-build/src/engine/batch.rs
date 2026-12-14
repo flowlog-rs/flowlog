@@ -230,14 +230,15 @@ fn gen_stage_text(edbs: &[&Relation]) -> TokenStream {
     quote! {
         /// Stages one row of the input `relation`, given as text as a line
         /// of an input file holds it, without its terminator: cells
-        /// separated by a tab, or by the delimiter a file or command
-        /// `.input` names. `relation` is a name `INPUTS` gives, in any
-        /// ASCII case. Rows are loaded when `run()` starts the workers,
-        /// beside any staged with `insert_*`.
+        /// separated by the `delimiter` `INPUTS` gives for it. `relation`
+        /// is a name `INPUTS` gives, in any ASCII case. Rows are loaded
+        /// when `run()` starts the workers, beside any staged with
+        /// `insert_*`.
         ///
         /// An empty `text` is decoded like any other. A host forwarding a
-        /// file's lines skips those `load_inputs` would: a header, and an
-        /// empty line of an input with columns.
+        /// file's lines skips those `load_inputs` would: a header, which
+        /// `INPUTS` gives as `has_header`, and an empty line of an input
+        /// with columns.
         ///
         /// # Errors
         ///
