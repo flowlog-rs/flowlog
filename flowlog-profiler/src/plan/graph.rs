@@ -125,6 +125,36 @@ mod tests {
         assert_eq!(rules[1].text, "r1");
     }
 
+    #[test]
+    fn replacing_a_rule_plan_preserves_text_and_other_rules() {
+        let mut graph = PlanGraph::new(/* incremental */ false);
+        graph.insert_rule("first".into(), vec![((1, None), 2)]);
+        graph.insert_rule("second".into(), vec![((1, None), 2)]);
+        graph
+            .replace_rule_plan(1, vec![((1, None), 2), ((2, None), 3)])
+            .unwrap();
+        assert_eq!(graph.rules()[0].text, "first");
+        assert_eq!(graph.rules()[0].plan_tree.len(), 1);
+        assert_eq!(graph.rules()[1].text, "second");
+        assert_eq!(graph.rules()[1].plan_tree.len(), 2);
+        assert_eq!(
+            graph.rules()[1].plan_tree[1].parents,
+            ["0x0000000000000002"]
+        );
+    }
+
+    #[test]
+    fn replacing_an_unrecorded_rule_is_an_internal_error() {
+        let mut graph = PlanGraph::new(/* incremental */ false);
+        let Err(ProfilerError::Internal(error)) = graph.replace_rule_plan(0, vec![]) else {
+            panic!("an unrecorded rule must be an internal error");
+        };
+        assert_eq!(
+            error.to_string(),
+            "internal compiler error at stage `profiler`: cannot replace unrecorded rule 0",
+        );
+    }
+
     /// A recorded graph serializes and deserializes back to the same nodes.
     #[test]
     fn to_json_string_round_trips_through_serde() {

@@ -68,6 +68,10 @@ bash tests/fixtures/run.sh -m lib recursive_tc_delta   # one fixture, one mode
 # Fixtures compiled with -P: each run's profile must match its plan
 bash tests/fixtures/run.sh -m compiler --profile -j 8
 
+# Fixtures compiled with --optimize-layouts (off by default); outputs
+# without order_by are then compared as sorted lines
+bash tests/fixtures/run.sh --optimize-layouts -j 8
+
 # Soufflé oracle, both lowering paths by default
 make oracle CONFIG=tests/oracle/config.txt
 make oracle CONFIG=tests/oracle/config.txt MODE=lib

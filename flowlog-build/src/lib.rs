@@ -112,6 +112,7 @@ pub fn compile<P: AsRef<Path>>(program_path: P) -> io::Result<()> {
 #[derive(Default)]
 pub struct Builder {
     pub(crate) string_intern: bool,
+    pub(crate) optimize_layouts: bool,
     pub(crate) profile: bool,
     pub(crate) include_dirs: Vec<PathBuf>,
     pub(crate) udf_file: Option<PathBuf>,
@@ -123,6 +124,14 @@ impl Builder {
     /// interning is applied at `insert_<rel>` / drain.
     pub fn string_intern(mut self, enabled: bool) -> Self {
         self.string_intern = enabled;
+        self
+    }
+
+    /// Search for column orders and join directions that sort less, and
+    /// plan the program with them. Experimental: the search knows no row
+    /// counts and does not promise a faster program.
+    pub fn optimize_layouts(mut self, enabled: bool) -> Self {
+        self.optimize_layouts = enabled;
         self
     }
 
