@@ -26,6 +26,7 @@ use super::Source;
 use super::cost::CostEvaluator;
 use super::cost::CostTerm;
 use super::cost::SortSite;
+use super::direct_mapping::Coupling;
 use super::direct_mapping::LayoutTarget;
 use super::direct_mapping::Mapping;
 use super::direct_mapping::Neighbor;
@@ -331,10 +332,7 @@ fn traversal_order(
 /// change it. An order that others follow is changed at the location of
 /// each of them, so it has several.
 #[must_use]
-fn visit_positions(
-    order: &[VisitTarget],
-    coupled: &BTreeMap<LayoutTarget, LayoutTarget>,
-) -> BTreeMap<Target, Vec<usize>> {
+fn visit_positions(order: &[VisitTarget], coupled: &Coupling) -> BTreeMap<Target, Vec<usize>> {
     let mut positions = BTreeMap::<Target, Vec<usize>>::new();
     let visits = order.iter().copied().enumerate();
     for (position, visit) in visits {
@@ -387,7 +385,7 @@ fn is_choice_collapse(source: Source<'_>) -> bool {
 fn prepare_phases<'plan>(
     plan: &[StratumPlanner],
     sources: &BTreeMap<LayoutLocation, Source<'_>>,
-    coupled: &BTreeMap<LayoutTarget, LayoutTarget>,
+    coupled: &Coupling,
     costs: &[CostTerm<'plan>],
     mappings: &[Mapping],
     order: &[VisitTarget],
@@ -495,7 +493,7 @@ fn prepare_phases<'plan>(
 #[must_use]
 fn random_targets(
     sources: &BTreeMap<LayoutLocation, Source<'_>>,
-    coupled: &BTreeMap<LayoutTarget, LayoutTarget>,
+    coupled: &Coupling,
 ) -> Vec<LayoutTarget> {
     let mut targets = BTreeSet::new();
     for (&location, &source) in sources {
@@ -533,7 +531,7 @@ struct Candidate {
 #[derive(Debug)]
 struct PhaseSearch<'search, 'plan> {
     sources: &'search BTreeMap<LayoutLocation, Source<'plan>>,
-    coupled: &'search BTreeMap<LayoutTarget, LayoutTarget>,
+    coupled: &'search Coupling,
     /// The plan's terms, which the visits of `phase` name by position.
     costs: &'search [CostTerm<'plan>],
     phase: &'search Phase<'plan>,
@@ -1096,7 +1094,7 @@ mod tests {
         let mut evaluator = CostEvaluator::default();
         let search = PhaseSearch {
             sources: &BTreeMap::new(),
-            coupled: &BTreeMap::new(),
+            coupled: &Coupling::default(),
             costs: &costs,
             phase: &phase,
             frozen_from: &frozen_from,
@@ -1142,7 +1140,7 @@ mod tests {
         let phase = phase_of(&costs, Vec::new());
         let search = PhaseSearch {
             sources: &BTreeMap::new(),
-            coupled: &BTreeMap::new(),
+            coupled: &Coupling::default(),
             costs: &costs,
             phase: &phase,
             frozen_from: &BTreeMap::new(),
