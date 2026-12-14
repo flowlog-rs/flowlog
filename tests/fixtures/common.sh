@@ -241,14 +241,19 @@ print_summary() {
 # Output comparison
 ###############################################################################
 
-# Succeeds when the fixture's `compile_flags` lists `flag`. The file is
-# whitespace-split and `#` starts a comment, so a flag that is commented
-# out does not count.
+# Prints the flags in the fixture's `compile_flags`, one per line; nothing
+# without the file. The file is split as a shell would split it, so a flag
+# can be quoted, and `#` starts a comment.
+fixture_compile_flags() {
+    local test_dir="$1"
+    [[ -f "$test_dir/compile_flags" ]] || return 0
+    sed 's/#.*//' "$test_dir/compile_flags" | xargs -n1 2>/dev/null || true
+}
+
+# Succeeds when the fixture's `compile_flags` lists `flag`.
 fixture_has_compile_flag() {
-    local test_dir="$1" flag="$2"
-    [[ -f "$test_dir/compile_flags" ]] || return 1
-    local flags
-    flags=$(sed 's/#.*//' "$test_dir/compile_flags" | tr -s '[:space:]' '\n')
+    local test_dir="$1" flag="$2" flags
+    flags=$(fixture_compile_flags "$test_dir")
     grep -Fxq -- "$flag" <<< "$flags"
 }
 
@@ -272,6 +277,8 @@ compare_expected_outputs() {
     # Optimized layouts change the order rows arrive in, so a fixture
     # compiled with them pins the row order only of an output that declares
     # `order_by`. A transcript's `<rel>_t<N>.csv` snapshots follow `<rel>`.
+    # `printsize` and `warnings` are not rows, so they are compared as the
+    # caller asked, sorted or not.
     local optimized=0 ordered_outputs=""
     optimizes_layouts "$test_dir" && optimized=1
     if (( optimized )); then

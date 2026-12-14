@@ -108,7 +108,8 @@ fn untaken_arrangement(plan: &[StratumPlanner]) -> Option<&Transformation> {
                 .collect(),
         };
         let takers = steps.iter().filter(|step| !step.is_map());
-        for read in takers.flat_map(|step| step.input_fingerprints()) {
+        let taken_inputs = takers.flat_map(|step| step.input_fingerprints());
+        for read in taken_inputs {
             let produced = if local.contains(&read) {
                 *scope
             } else {

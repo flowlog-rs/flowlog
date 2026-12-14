@@ -35,9 +35,7 @@ build_compiler_tools() {
 compile_flags_for() {
     local test_dir="$1"
     [[ -f "$test_dir/udf.rs" ]] && printf '%s\n' --udf-file "$test_dir/udf.rs"
-    if [[ -f "$test_dir/compile_flags" ]]; then
-        sed 's/#.*//' "$test_dir/compile_flags" | xargs -n1 2>/dev/null || true
-    fi
+    fixture_compile_flags "$test_dir"
     if [[ -f "$test_dir/include_dirs" ]]; then
         local line
         while IFS= read -r line || [[ -n "$line" ]]; do
