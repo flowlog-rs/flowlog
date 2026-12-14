@@ -263,9 +263,9 @@ fn gen_stage_text(edbs: &[&Relation]) -> TokenStream {
     }
 }
 
-/// `load_inputs`, which every engine has, as every compiler binary takes a
-/// fact directory: a host need not know whether its program reads a file,
-/// and still builds after an edit leaves it none to read.
+/// `load_inputs`, which every batch engine has, as every compiler binary
+/// takes a fact directory: a host need not know whether its program reads
+/// a file, and still builds after an edit leaves it none to read.
 fn gen_load_inputs(files: &[(&Relation, &str)]) -> TokenStream {
     if files.is_empty() {
         return quote! {
@@ -497,8 +497,8 @@ mod tests {
         gen_lib_engine(&program(&source), /* uses_ord */ false, &skeleton).to_string()
     }
 
-    /// Every engine has `load_inputs`, but reads only a text file with it:
-    /// a SQLite input is still staged.
+    /// Every batch engine has `load_inputs`, but reads only a text file with
+    /// it: a SQLite input is still staged.
     #[rstest]
     #[case::named_file(".input Edge(filename=\"e.tsv\")", true)]
     #[case::default_file(".input Edge", true)]

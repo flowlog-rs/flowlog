@@ -557,11 +557,14 @@ fn gen_commit_body(
         // stay allocated while the engine waits for the next transaction.
         #(#release_rows)*
 
+        // Workers publish a failed epoch's rows too. Drain them before the
+        // check below returns, or an engine its host keeps after a failure
+        // holds the rows of every later epoch.
+        #(#drain_blocks)*
+
         // A loop that failed at its recursion limit, in this epoch or an
         // earlier one, ended the session: no result is right.
         self.failure.check()?;
-
-        #(#drain_blocks)*
 
         Ok(IncrementalResults {
             #(#result_field_names,)*
@@ -809,14 +812,9 @@ mod tests {
 
     use super::*;
 
-    /// A worker closes the static inputs before its first step loop, which
-    /// waits for the static outputs that only closed inputs complete.
-    #[test]
-    fn static_inputs_close_before_the_first_step_loop() {
-        let program = program(
-            ".decl S(x: int32)\n.input S\n.decl M(x: int32) mutable\n.input M\n\
-             .decl Out(x: int32)\nOut(x) :- S(x), M(x).\n.output Out\n",
-        );
+    /// The engine generated for `source` around a skeleton whose one step
+    /// is `skeleton_step_and_publish()`.
+    fn generated(source: &str) -> String {
         let skeleton = Skeleton {
             declarations: TokenStream::new(),
             emitters: TokenStream::new(),
@@ -826,12 +824,35 @@ mod tests {
             has_loops: false,
             step_and_publish: quote! { skeleton_step_and_publish(); },
         };
-        let engine =
-            gen_lib_incremental_engine(&program, /* uses_ord */ false, &skeleton).to_string();
+        gen_lib_incremental_engine(&program(source), /* uses_ord */ false, &skeleton).to_string()
+    }
+
+    /// A worker closes the static inputs before its first step loop, which
+    /// waits for the static outputs that only closed inputs complete.
+    #[test]
+    fn static_inputs_close_before_the_first_step_loop() {
+        let engine = generated(
+            ".decl S(x: int32)\n.input S\n.decl M(x: int32) mutable\n.input M\n\
+             .decl Out(x: int32)\nOut(x) :- S(x), M(x).\n.output Out\n",
+        );
         let close = engine
             .find("inputs . close_static ()")
             .expect("closes the static inputs");
         let step = engine.find("skeleton_step_and_publish ()").expect("steps");
         assert!(close < step, "{engine}");
+    }
+
+    /// Workers publish a failed epoch's rows too, so a commit that returned
+    /// its error first would leave them to the engine.
+    #[test]
+    fn a_commit_drains_its_outputs_before_it_checks_for_failure() {
+        let engine = generated(
+            ".decl E(x: int32)\n.input E\n.decl Out(x: int32)\nOut(x) :- E(x).\n.output Out\n",
+        );
+        let drain = engine.find("emit_host").expect("drains the output");
+        let check = engine
+            .find("failure . check ()")
+            .expect("checks for failure");
+        assert!(drain < check, "{engine}");
     }
 }
