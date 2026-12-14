@@ -1,12 +1,18 @@
 // ============================================================================
 // Suite   : output_missing_dir
 // Feature : a text `.output` whose file cannot be written
-// Covers  : the run fails, naming the file, as its directory is missing
+// Covers  : the run fails, naming the file, as its directory is missing.
+//           `Hop` stops at its recursion limit of 1 iteration, which warns,
+//           but the failed run prints no warning: warnings follow the
+//           outputs.
 // ============================================================================
 
 .decl Edge(src: int32, dst: int32)
 Edge(1, 2).
+Edge(2, 3).
+Edge(3, 4).
 
 .decl Hop(src: int32, dst: int32)
 Hop(x, y) :- Edge(x, y).
+Hop(x, z) :- Hop(x, y), Edge(y, z).
 .output Hop(filename="missing/hop.csv")

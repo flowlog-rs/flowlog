@@ -503,7 +503,6 @@ pub mod prog {
 }
 
 use prog::BatchEngine;
-use prog::rel::*;
 use std::io::Write;
 
 fn main() {
@@ -523,7 +522,6 @@ fn main() {
         eprintln!("{error}");
         std::process::exit(1)
     });
-    write_warnings(&results.warnings);
 
     // Writes each output to the file its .output names, a line a row, and
     // fails as the binary does if it cannot. An output to a database has
@@ -537,6 +535,9 @@ fn main() {
             std::process::exit(1);
         }
     }
+    // Writes the warnings after the outputs, as the binary prints them, so
+    // a failed write leaves none.
+    write_warnings(&results.warnings);
 }
 
 /// Resolves an output's file against output/, as the binary's -D output

@@ -67,10 +67,11 @@ stage_fixture() {
         (( incremental )) && cp "$test_dir"/data/* "$crate/"
     fi
     # Sibling directories other than data/ and expected/ hold `.include`
-    # sources; copy them so relative includes resolve.
+    # sources; copy them so relative includes resolve. Skip output/, so
+    # that, as in compiler mode, output/ holds only what the run writes.
     for sibling in "$test_dir"/*/; do
         case "$(basename "$sibling")" in
-            data|expected) ;;
+            data|expected|output) ;;
             *) cp -r "$sibling" "$crate/" ;;
         esac
     done
