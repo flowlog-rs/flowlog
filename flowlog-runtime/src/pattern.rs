@@ -201,6 +201,18 @@ mod tests {
         });
     }
 
+    /// A hit returns the very regex the thread kept, with the search
+    /// caches its matches filled, rather than compiling the pattern anew;
+    /// a pattern too large to keep compiles anew on every call.
+    #[test]
+    fn only_a_kept_pattern_shares_its_regex() {
+        let kept = cached("a.*").unwrap();
+        assert!(Rc::ptr_eq(&kept, &cached("a.*").unwrap()));
+        let large = r"\w{20}";
+        let first = cached(large).unwrap();
+        assert!(!Rc::ptr_eq(&first, &cached(large).unwrap()));
+    }
+
     /// A pattern too long to keep, or one that compiles too large, matches
     /// as a kept one would; only the large one leaves an entry, and that
     /// entry keeps no regex.
