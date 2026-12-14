@@ -8,6 +8,7 @@
 //! direction change.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 use flowlog_parser::Program;
 use flowlog_profiler::PlanGraph;
@@ -60,26 +61,69 @@ pub(super) fn optimize_layouts(
     }
 }
 
+/// Where a collection is produced: outside every loop, where a
+/// fingerprint names one collection, or inside the loop of one stratum,
+/// which can produce a collection of its own under a fingerprint that is
+/// also produced outside or in another loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ProducedIn {
+    Outside,
+    Loop { stratum: usize },
+}
+
 /// Returns a step of `plan` that arranges its output although no step
 /// takes the arrangement. A join, an antijoin or an aggregate takes the
-/// arrangement of each input; a map reads rows. Every plan has a taker for
-/// each arrangement before its layouts are rewritten. An assignment loses
-/// one by selecting, for every step input that reads an output, another
-/// order than the output's own: each then reads an adapter instead. The
-/// generated program would build the arrangement for nothing, and does not
-/// compile with a binding it never uses.
+/// arrangement of each input; a map reads rows. A step in a loop reads the
+/// loop's own producer of a fingerprint when it has one, and the one
+/// outside otherwise, so a taker of one does not count for the other.
+///
+/// Every plan has a taker for each arrangement before its layouts are
+/// rewritten. An assignment loses one by selecting, for every step input
+/// that reads an output, another order than the output's own: each then
+/// reads an adapter instead. The generated program would build the
+/// arrangement for nothing, and does not compile with a binding it never
+/// uses.
 #[must_use]
 fn untaken_arrangement(plan: &[StratumPlanner]) -> Option<&Transformation> {
-    let steps = || {
-        plan.iter().flat_map(|stratum| {
-            stratum
-                .non_recursive_transformations()
-                .chain(stratum.recursive_transformations())
-        })
-    };
-    steps().filter(|step| step.need_arrange()).find(|step| {
-        let arranged = step.output().fingerprint();
-        !steps().any(|reader| !reader.is_map() && reader.input_fingerprints().contains(&arranged))
+    let mut scopes: Vec<(ProducedIn, Vec<&Transformation>)> = Vec::new();
+    let strata = plan.iter().enumerate();
+    for (stratum, planned) in strata {
+        scopes.push((
+            ProducedIn::Outside,
+            planned.non_recursive_transformations().collect(),
+        ));
+        scopes.push((
+            ProducedIn::Loop { stratum },
+            planned.recursive_transformations().iter().collect(),
+        ));
+    }
+
+    let mut taken = BTreeSet::new();
+    for (scope, steps) in &scopes {
+        let local: BTreeSet<u64> = match scope {
+            ProducedIn::Outside => BTreeSet::new(),
+            ProducedIn::Loop { .. } => steps
+                .iter()
+                .map(|step| step.output().fingerprint())
+                .collect(),
+        };
+        let takers = steps.iter().filter(|step| !step.is_map());
+        for read in takers.flat_map(|step| step.input_fingerprints()) {
+            let produced = if local.contains(&read) {
+                *scope
+            } else {
+                ProducedIn::Outside
+            };
+            taken.insert((produced, read));
+        }
+    }
+
+    scopes.iter().find_map(|(scope, steps)| {
+        steps
+            .iter()
+            .copied()
+            .filter(|step| step.need_arrange())
+            .find(|step| !taken.contains(&(*scope, step.output().fingerprint())))
     })
 }
 
@@ -106,6 +150,47 @@ mod tests {
         let plan = program_planner(JOIN);
 
         assert!(untaken_arrangement(plan.strata()).is_none());
+    }
+
+    /// The loop's join reads a keying of `Arc` that is produced outside it.
+    /// Given a copy of that keying of its own, the loop reads the copy, and
+    /// nothing takes what the one outside arranges.
+    #[test]
+    fn a_taker_in_a_loop_counts_for_the_loops_own_producer_of_a_fingerprint() {
+        let mut plan = program_planner(
+            ".decl Arc(x:int32,y:int32)\n.input Arc\n\
+             .decl Tc(x:int32,y:int32)\n.printsize Tc\n\
+             Tc(x,y) :- Arc(x,y).\nTc(x,z) :- Tc(x,y), Arc(y,z).",
+        )
+        .into_strata();
+        assert!(untaken_arrangement(&plan).is_none());
+        let looped = plan.iter().position(StratumPlanner::is_recursive).unwrap();
+        let read_in_loop: BTreeSet<u64> = plan[looped]
+            .recursive_transformations()
+            .iter()
+            .flat_map(Transformation::input_fingerprints)
+            .collect();
+        let keying = plan
+            .iter()
+            .flat_map(StratumPlanner::non_recursive_transformations)
+            .find(|step| step.need_arrange() && read_in_loop.contains(&step.output().fingerprint()))
+            .unwrap()
+            .clone();
+        plan[looped]
+            .recursive_transformations_mut()
+            .insert(0, keying.clone());
+
+        let untaken = untaken_arrangement(&plan).unwrap();
+
+        assert_eq!(
+            untaken.output().fingerprint(),
+            keying.output().fingerprint()
+        );
+        let outside = plan
+            .iter()
+            .flat_map(StratumPlanner::non_recursive_transformations)
+            .any(|step| std::ptr::eq(step, untaken));
+        assert!(outside, "the copy in the loop is the one the join takes");
     }
 
     /// Both inputs of the join select a key order their keyings do not
