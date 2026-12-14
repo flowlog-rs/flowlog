@@ -1,0 +1,5 @@
+// Included by program.dl; only the build reads it.
+
+.decl Edge(src: int32, dst: int32)
+Edge(1, 2).
+Edge(2, 3).

@@ -1,0 +1,14 @@
+// ════════════════════════════════════════════════════════════════════════════
+// Suite   : syntax_include_output_dir
+// Feature : .include of a source kept in a directory named output/
+// Verifies:
+//   - library mode stages output/ for the build, as compiler mode reads
+//     the fixture's own tree, so the include resolves in both modes
+// ════════════════════════════════════════════════════════════════════════════
+
+.include "output/edge.dl"
+
+.decl Reach(src: int32, dst: int32)
+Reach(X, Y) :- Edge(X, Y).
+Reach(X, Z) :- Reach(X, Y), Edge(Y, Z).
+.output Reach

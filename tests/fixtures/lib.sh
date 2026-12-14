@@ -67,11 +67,10 @@ stage_fixture() {
         (( incremental )) && cp "$test_dir"/data/* "$crate/"
     fi
     # Sibling directories other than data/ and expected/ hold `.include`
-    # sources; copy them so relative includes resolve. Skip output/, so
-    # that, as in compiler mode, output/ holds only what the run writes.
+    # sources; copy them so relative includes resolve.
     for sibling in "$test_dir"/*/; do
         case "$(basename "$sibling")" in
-            data|expected|output) ;;
+            data|expected) ;;
             *) cp -r "$sibling" "$crate/" ;;
         esac
     done
@@ -150,7 +149,10 @@ run_lib_task() {
         return
     fi
     # The synthesized main reads `data/<csv>` and writes `output/<rel>`
-    # relative to the crate root.
+    # relative to the crate root. As in compiler mode, the run starts with
+    # no output/: one the fixture has holds `.include` sources, which only
+    # the build reads.
+    rm -rf "${LIB_RUNNER_DIR}/output"
     local status=0
     (cd "${LIB_RUNNER_DIR}" && env -u RECURSION_LIMIT "${run_env[@]}" "$LIB_RUNNER_BIN" >"$run_log" 2>"$stderr_log") \
         || status=$?
