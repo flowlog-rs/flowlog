@@ -73,8 +73,9 @@ pub struct InputRelation {
     pub name: &'static str,
     /// The column names in declaration order, in lowercase.
     pub columns: &'static [&'static str],
-    /// The text file the `.input` reads, relative to the fact directory;
-    /// `None` for an input read from a command stream or a database.
+    /// The text file the `.input` reads: a path relative to the fact
+    /// directory, or an absolute one, opened as is. `None` for an input
+    /// read from a command stream or a database.
     pub file: Option<&'static str>,
 }
 

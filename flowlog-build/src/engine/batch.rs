@@ -189,8 +189,8 @@ fn gen_one_rel_methods(rel: &Relation) -> TokenStream {
     }
 }
 
-/// `stage_text`, which every engine has, as it has `load_inputs`: a host
-/// that stages rows by name need not know which relations its program
+/// `stage_text`, which every batch engine has, as it has `load_inputs`: a
+/// host that stages rows by name need not know which relations its program
 /// reads.
 fn gen_stage_text(edbs: &[&Relation]) -> TokenStream {
     // Not `insert_text`: a relation named `Text` has a typed method of
@@ -234,6 +234,10 @@ fn gen_stage_text(edbs: &[&Relation]) -> TokenStream {
         /// `.input` names. `relation` is a name `INPUTS` gives, in any
         /// ASCII case. Rows are loaded when `run()` starts the workers,
         /// beside any staged with `insert_*`.
+        ///
+        /// An empty `text` is decoded like any other. A host forwarding a
+        /// file's lines skips those `load_inputs` would: a header, and an
+        /// empty line of an input with columns.
         ///
         /// # Errors
         ///

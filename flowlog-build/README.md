@@ -112,8 +112,10 @@ let results = engine.run()?;
 `RuntimeError::NotAnInput` for any other, including an input that no
 output needs, which compilation prunes. It returns `RuntimeError::Load`
 for text that holds a line terminator or is not a row of the relation;
-either way, nothing is staged. Only a `BatchEngine` has `stage_text`; both
-engines' modules have `INPUTS` and `OUTPUTS`.
+either way, nothing is staged. An empty text is decoded like any other, so
+a host forwarding a file's lines skips those `load_inputs` would: a header,
+and an empty line of an input with columns. Only a `BatchEngine` has
+`stage_text`; both engines' modules have `INPUTS` and `OUTPUTS`.
 
 ## Advanced Options
 
