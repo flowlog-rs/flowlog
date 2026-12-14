@@ -523,16 +523,17 @@ fn main() {
     let results = engine.run().unwrap_or_else(exit_on_failure);
     write_warnings(&results.warnings);
 
-    // Writes each output to `<Name>.csv`, a line a row, as the binary does.
+    // Writes each output to the file its .output names, a line a row, as
+    // the binary does. An output to a database has no file.
     for output in prog::OUTPUTS {
-        let path = format!("output/{}.csv", output.name);
-        let mut file = std::io::BufWriter::new(
-            std::fs::File::create(&path).expect("create an output file"),
+        let Some(file) = output.file else { continue };
+        let mut out = std::io::BufWriter::new(
+            std::fs::File::create(format!("output/{file}")).expect("create an output file"),
         );
         for line in results.text(output.name).expect("the text of an output") {
-            writeln!(file, "{line}").expect("write a line");
+            writeln!(out, "{line}").expect("write a line");
         }
-        file.flush().expect("flush an output file");
+        out.flush().expect("flush an output file");
     }
 }
 

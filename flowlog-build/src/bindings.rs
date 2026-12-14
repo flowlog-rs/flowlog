@@ -5,7 +5,7 @@
 //! collide after conversion. Runtime loaders and emitters convert between
 //! engine storage and these public tuple types. `INPUTS` and `OUTPUTS`
 //! list the relations by the names their `.decl`s spell, with their
-//! columns.
+//! columns and text files.
 
 use std::collections::HashMap;
 use std::io;
@@ -14,6 +14,7 @@ use flowlog_codegen::user_tuple_tokens;
 use flowlog_common::is_plain_rust_ident;
 use flowlog_parser::Attribute;
 use flowlog_parser::InputSource;
+use flowlog_parser::OutputSink;
 use flowlog_parser::Program;
 use flowlog_parser::Relation;
 use proc_macro2::Ident;
@@ -123,7 +124,8 @@ fn collect_user_rels(program: &Program) -> Vec<&Relation> {
 // =============================================================================
 
 /// Emits `INPUTS` and `OUTPUTS`, which list the program's inputs and
-/// outputs with their columns, for a host that moves rows by name.
+/// outputs with their columns and text files, for a host that moves rows
+/// by name.
 pub(super) fn gen_manifest(program: &Program) -> TokenStream {
     let inputs = program.edbs().into_iter().filter_map(|rel| {
         let file = match rel.input()? {
@@ -136,12 +138,16 @@ pub(super) fn gen_manifest(program: &Program) -> TokenStream {
             ::flowlog_runtime::io::InputRelation { name: #name, columns: &[#(#columns),*], file: #file }
         })
     });
-    let outputs = program.output_idbs().into_iter().map(|rel| {
+    let outputs = program.output_idbs().into_iter().filter_map(|rel| {
+        let file = match rel.output_sink()? {
+            OutputSink::File { filename, .. } => quote! { Some(#filename) },
+            OutputSink::Sqlite { .. } => quote! { None },
+        };
         let name = rel.raw_name();
         let columns = rel.attributes().iter().map(Attribute::name);
-        quote! {
-            ::flowlog_runtime::io::OutputRelation { name: #name, columns: &[#(#columns),*] }
-        }
+        Some(quote! {
+            ::flowlog_runtime::io::OutputRelation { name: #name, columns: &[#(#columns),*], file: #file }
+        })
     });
     quote! {
         /// The program's inputs in declaration order: every relation an
@@ -429,6 +435,27 @@ mod tests {
         assert!(manifest.contains(&expected.to_string()), "{manifest}");
     }
 
+    /// `OUTPUTS` gives each output as its `.decl` spells it, its columns in
+    /// lowercase, and the text file its `.output` writes, if any.
+    // Cases: directive, file.
+    #[rstest]
+    #[case::named_file(".output Reach(filename=\"r.tsv\")", quote! { Some("r.tsv") })]
+    #[case::default_file(".output reach", quote! { Some("Reach.csv") })]
+    #[case::sqlite(".output Reach(IO=\"sqlite\")", quote! { None })]
+    fn outputs_name_the_text_file_each_writes(#[case] output: &str, #[case] file: TokenStream) {
+        let program = program(&format!(
+            ".decl Seed(x: int32)\nSeed(1).\n\
+             .decl Reach(X: int32)\nReach(x) :- Seed(x).\n{output}\n"
+        ));
+        let expected = quote! {
+            pub const OUTPUTS: &[::flowlog_runtime::io::OutputRelation] = &[
+                ::flowlog_runtime::io::OutputRelation { name: "Reach", columns: &["x"], file: #file }
+            ];
+        };
+        let manifest = gen_manifest(&program).to_string();
+        assert!(manifest.contains(&expected.to_string()), "{manifest}");
+    }
+
     /// A relation only the program's facts give is not an input, and one
     /// only `.printsize` counts is not an output.
     #[test]
@@ -443,7 +470,7 @@ mod tests {
         };
         let outputs = quote! {
             pub const OUTPUTS: &[::flowlog_runtime::io::OutputRelation] = &[
-                ::flowlog_runtime::io::OutputRelation { name: "Reach", columns: &["x"] }
+                ::flowlog_runtime::io::OutputRelation { name: "Reach", columns: &["x"], file: Some("Reach.csv") }
             ];
         };
         let manifest = gen_manifest(&program).to_string();

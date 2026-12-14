@@ -2,8 +2,8 @@
 //!
 //! [`Relation`] supplies the name, tuple type, and inline facts independently
 //! of the state used to read or write rows. [`InputRelation`] and
-//! [`OutputRelation`] name a compiled program's inputs and outputs and their
-//! columns, for a host that moves rows by name.
+//! [`OutputRelation`] name a compiled program's inputs and outputs, their
+//! columns, and their files, for a host that moves rows by name.
 
 use std::cmp::Ordering;
 use std::iter;
@@ -79,13 +79,16 @@ pub struct InputRelation {
     pub file: Option<&'static str>,
 }
 
-/// An output of a compiled program, as its `.decl` gives it.
+/// An output of a compiled program, as its `.decl` and `.output` give it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OutputRelation {
     /// The name as the `.decl` spells it.
     pub name: &'static str,
     /// The column names in declaration order, in lowercase.
     pub columns: &'static [&'static str],
+    /// The text file the `.output` writes, relative to the output
+    /// directory; `None` for an output written to a database.
+    pub file: Option<&'static str>,
 }
 
 #[cfg(test)]
