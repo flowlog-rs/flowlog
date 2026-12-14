@@ -356,7 +356,7 @@ mod tests {
             cost.analyze(&choice).unwrap().permutation().unwrap(),
             permutation
         );
-        let mut evaluator = CostEvaluator::new(usize::MAX);
+        let mut evaluator = CostEvaluator::default();
         assert_eq!(
             evaluator.score(std::slice::from_ref(cost), &choice),
             Some(expected_score)
@@ -494,7 +494,7 @@ mod tests {
             cost.analyze(&choice).unwrap().permutation().unwrap(),
             permutation
         );
-        let mut evaluator = CostEvaluator::new(usize::MAX);
+        let mut evaluator = CostEvaluator::default();
         assert_eq!(
             evaluator.score(std::slice::from_ref(cost), &choice),
             Some(expected)

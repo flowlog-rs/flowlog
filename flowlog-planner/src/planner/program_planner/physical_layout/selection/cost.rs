@@ -1,9 +1,9 @@
 //! The cost terms of a plan and their score under an assignment.
 //!
 //! [`prepare_costs`] walks a plan once and lists its [`CostTerm`]s.
-//! [`CostEvaluator`] then scores them for one assignment after another,
-//! within a work budget: each term's reordering (see `conversion`) is
-//! scored by [`binary_inversions`].
+//! [`CostEvaluator`] then scores them for one assignment after another:
+//! each term's reordering (see `conversion`) is scored by
+//! [`binary_inversions`].
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -77,15 +77,11 @@ pub(super) struct CostTerm<'plan> {
     pub(super) inputs: Vec<Source<'plan>>,
     pub(super) output: Source<'plan>,
     pub(super) sort_columns: SortColumns,
-    /// An estimate of what scoring this term once costs, charged against
-    /// the budget of a [`CostEvaluator`]: the square of its column count,
-    /// one added for each end.
-    pub(super) work: usize,
 }
 
 impl<'plan> CostTerm<'plan> {
     /// Returns the term at `site` that sorts `inputs` into `output` by
-    /// `sort_columns`, with its work estimated from the columns of its ends.
+    /// `sort_columns`.
     #[must_use]
     fn new(
         site: SortSite,
@@ -93,21 +89,11 @@ impl<'plan> CostTerm<'plan> {
         output: Source<'plan>,
         sort_columns: SortColumns,
     ) -> Self {
-        let mut columns = 0_usize;
-        let ends = inputs.iter().chain(std::iter::once(&output));
-        for end in ends {
-            let (key, value) = end.arity();
-            columns = columns
-                .saturating_add(key)
-                .saturating_add(value)
-                .saturating_add(1);
-        }
         Self {
             site,
             inputs,
             output,
             sort_columns,
-            work: columns.saturating_mul(columns),
         }
     }
 }
@@ -416,69 +402,29 @@ fn lookup_producer<'plan>(
         })
 }
 
-/// Returns the work one scoring of `costs` takes: the sum of each term's,
-/// at least one, and `limit + 1` once the sum passes `limit`, so a sum past
-/// a budget cannot overflow.
-#[must_use]
-pub(super) fn cost_work(costs: &[CostTerm<'_>], limit: usize) -> usize {
-    let mut work = 0_usize;
-    for cost in costs {
-        work = work.saturating_add(cost.work);
-        if work > limit {
-            return limit.saturating_add(1);
-        }
-    }
-    work.max(1)
-}
-
-/// Scores assignments within a work budget. Every call of
-/// [`Self::score`] spends from the budget, whatever it is scored for.
-#[derive(Debug)]
+/// Scores assignments, remembering the score of each reordering it has
+/// scored.
+#[derive(Debug, Default)]
 pub(super) struct CostEvaluator {
-    remaining_work: usize,
     /// The score of each reordering scored so far.
     cache: HashMap<Vec<usize>, u128>,
-    /// How many times [`Self::score`] had the budget to run.
+    /// How many times [`Self::score`] ran.
     pub(super) evaluations: usize,
 }
 
 impl CostEvaluator {
-    /// Returns an evaluator that can spend `work_budget` on scoring.
-    #[must_use]
-    pub(super) fn new(work_budget: usize) -> Self {
-        Self {
-            remaining_work: work_budget,
-            cache: HashMap::new(),
-            evaluations: 0,
-        }
-    }
-
-    /// Returns `true` if any of the work budget remains.
-    #[must_use]
-    pub(super) fn has_budget(&self) -> bool {
-        self.remaining_work > 0
-    }
-
     /// Returns the sum of the scores of `costs` with the layouts `choice`
     /// selects; lower is better.
     ///
-    /// Returns `None` when the budget does not cover the work of `costs`,
-    /// which also spends what remained of it. Returns `None` as well when
-    /// a layout has another arity than its collection, a term has no
-    /// reordering of at most 64 columns, or the sum overflows; the work is
-    /// spent all the same.
+    /// Returns `None` when a layout has another arity than its collection,
+    /// a term has no reordering of at most 64 columns, or the sum
+    /// overflows.
     #[must_use]
     pub(super) fn score(
         &mut self,
         costs: &[CostTerm<'_>],
         choice: &LayoutAssignment,
     ) -> Option<u128> {
-        let work = cost_work(costs, self.remaining_work);
-        if work > self.remaining_work {
-            self.remaining_work = 0;
-            return None;
-        }
-        self.remaining_work -= work;
         self.evaluations += 1;
         let mut total = 0_u128;
         for cost in costs {
@@ -589,7 +535,7 @@ mod tests {
         let order = ColumnOrder::try_new(vec![1, 0], vec![0, 1]).unwrap();
         let mut choice = LayoutAssignment::default();
         choice.layouts.insert(reader, order.clone());
-        let mut evaluator = CostEvaluator::new(usize::MAX);
+        let mut evaluator = CostEvaluator::default();
         let unaligned = evaluator.score(std::slice::from_ref(adapter), &choice);
         assert_eq!(unaligned, Some(16));
 
@@ -673,7 +619,7 @@ mod tests {
             })
             .collect();
         assert_eq!(emitted_adapters.len(), emitted);
-        let mut evaluator = CostEvaluator::new(usize::MAX);
+        let mut evaluator = CostEvaluator::default();
         assert_eq!(
             evaluator.score(&emitted_adapters, &LayoutAssignment::default()),
             Some(expected)
@@ -747,7 +693,7 @@ mod tests {
         }
         rewrite_program(&mut strata, &program, &mut inputs, &choice, &mut None).unwrap();
         let costs = prepare_costs(&strata, &program).unwrap();
-        let mut evaluator = CostEvaluator::new(usize::MAX);
+        let mut evaluator = CostEvaluator::default();
         let emitted_scores = [((0, 4), projection_score), ((0, 3), adapter_score)];
         for (arity, expected) in emitted_scores {
             let emitted_maps: Vec<_> = costs
@@ -792,7 +738,7 @@ mod tests {
             },
             reverse,
         );
-        let mut evaluator = CostEvaluator::new(usize::MAX);
+        let mut evaluator = CostEvaluator::default();
         let costs = prepare_costs(&strata, &program).unwrap();
         assert_eq!(evaluator.score(&costs, &choice), Some(9));
 
@@ -819,61 +765,21 @@ mod tests {
         );
     }
 
-    // Cases: available scoring work, conversion score.
-    #[rstest]
-    #[case::zero_work(0, None)]
-    #[case::insufficient_work(1, None)]
-    #[case::sufficient_work(usize::MAX, Some(0))]
-    fn scoring_requires_enough_work_for_the_entire_conversion(
-        #[case] budget: usize,
-        #[case] expected: Option<u128>,
-    ) {
-        let (program, plan) = planned(
-            ".decl R(x:int32)\n.input R\n.decl Out(x:int32)\n.printsize Out\n\
-             Out(x) :- R(x).",
-        );
-        let costs = prepare_costs(plan.strata(), &program).unwrap();
-        let mut evaluator = CostEvaluator::new(budget);
-        assert_eq!(
-            evaluator.score(&costs, &LayoutAssignment::default()),
-            expected,
-        );
-    }
-
     #[test]
-    fn a_score_past_the_budget_spends_what_remained() {
+    fn a_layout_of_another_arity_has_no_score() {
         let (program, plan) = planned(
             ".decl R(x:int32)\n.input R\n.decl Out(x:int32)\n.printsize Out\n\
              Out(x) :- R(x).",
         );
         let costs = prepare_costs(plan.strata(), &program).unwrap();
-        let mut evaluator = CostEvaluator::new(1);
-
-        assert_eq!(evaluator.score(&costs, &LayoutAssignment::default()), None);
-        assert!(!evaluator.has_budget());
-        assert_eq!(evaluator.evaluations, 0);
-        // Scoring no term still takes one unit of work.
-        assert_eq!(evaluator.score(&[], &LayoutAssignment::default()), None);
-    }
-
-    #[test]
-    fn a_score_that_fails_within_the_budget_still_spends_its_work() {
-        let (program, plan) = planned(
-            ".decl R(x:int32)\n.input R\n.decl Out(x:int32)\n.printsize Out\n\
-             Out(x) :- R(x).",
-        );
-        let costs = prepare_costs(plan.strata(), &program).unwrap();
-        let work = cost_work(&costs, usize::MAX);
         let mut wrong_arity = LayoutAssignment::default();
         wrong_arity.layouts.insert(
             costs[0].output.layout().unwrap(),
             ColumnOrder::identity((0, 2)),
         );
-        let mut evaluator = CostEvaluator::new(work);
+        let mut evaluator = CostEvaluator::default();
 
         assert_eq!(evaluator.score(&costs, &wrong_arity), None);
-        assert_eq!(evaluator.evaluations, 1);
-        assert!(!evaluator.has_budget());
     }
 
     #[test]
@@ -973,7 +879,7 @@ mod tests {
                 SortColumns::All,
             )
         });
-        let mut evaluator = CostEvaluator::new(usize::MAX);
+        let mut evaluator = CostEvaluator::default();
         assert_eq!(evaluator.score(&adapters, &choice), Some(2));
     }
 
@@ -1029,7 +935,7 @@ mod tests {
         choice
             .layouts
             .insert(join_buffers[0].output.layout().unwrap(), permutation);
-        let mut evaluator = CostEvaluator::new(usize::MAX);
+        let mut evaluator = CostEvaluator::default();
         assert_eq!(evaluator.score(std::slice::from_ref(p), &choice), Some(0));
         let q = bindings
             .iter()
@@ -1089,7 +995,7 @@ mod tests {
             .filter(|cost| matches!(cost.site, SortSite::BindingInput { .. }))
             .cloned()
             .collect();
-        let mut evaluator = CostEvaluator::new(usize::MAX);
+        let mut evaluator = CostEvaluator::default();
         let choice = LayoutAssignment::default();
         assert_eq!(evaluator.score(&costs, &choice), Some(6));
         assert_eq!(evaluator.score(&binding_inputs, &choice), Some(0));
@@ -1144,7 +1050,7 @@ mod tests {
                 0,
             ),
         ];
-        let mut evaluator = CostEvaluator::new(usize::MAX);
+        let mut evaluator = CostEvaluator::default();
         for (site, expected) in cases {
             let cost = costs.iter().find(|cost| cost.site == site).unwrap();
             assert_eq!(
@@ -1190,7 +1096,7 @@ mod tests {
                 input: 0,
             },
         ];
-        let mut evaluator = CostEvaluator::new(usize::MAX);
+        let mut evaluator = CostEvaluator::default();
         let mut selected = Vec::new();
         for site in sites {
             let cost = costs.iter().find(|cost| cost.site == site).unwrap();
@@ -1262,7 +1168,7 @@ mod tests {
             .chain(reduction)
             .cloned()
             .collect();
-        let mut evaluator = CostEvaluator::new(usize::MAX);
+        let mut evaluator = CostEvaluator::default();
         assert_eq!(
             [
                 evaluator.score(std::slice::from_ref(seed), &choice),
@@ -1375,7 +1281,7 @@ mod tests {
         let order = cost.analyze(&choice).unwrap();
 
         assert_eq!(order.permutation().unwrap(), permutation);
-        let mut evaluator = CostEvaluator::new(usize::MAX);
+        let mut evaluator = CostEvaluator::default();
         assert_eq!(
             evaluator.score(std::slice::from_ref(&cost), &choice),
             Some(expected)

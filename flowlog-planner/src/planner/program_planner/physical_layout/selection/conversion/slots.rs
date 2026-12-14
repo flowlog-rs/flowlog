@@ -310,7 +310,7 @@ mod tests {
         assert_eq!(grouping_slots(&choice, source), grouping);
         let row = sorted_rows(&choice, source, &mut 0);
         assert_eq!(row.coordinates, coordinates);
-        let mut evaluator = CostEvaluator::new(usize::MAX);
+        let mut evaluator = CostEvaluator::default();
         assert_eq!(
             evaluator.score(std::slice::from_ref(cost), &choice),
             Some(score)
