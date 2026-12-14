@@ -1,6 +1,6 @@
-//! SQLite snapshot queries feeding the borrowed row decoder, through one
-//! connection per worker and input database during the startup load, and
-//! one per load after it.
+//! SQLite snapshot queries handing each borrowed row to its caller, through
+//! one connection per worker and input database during the startup load,
+//! and one per load after it.
 
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -16,10 +16,7 @@ use rusqlite::params_from_iter;
 
 use crate::error::RuntimeError;
 use crate::intern::dictionary;
-use crate::io::Relation;
 use crate::io::SqliteLayout;
-use crate::io::input::decode::Decode;
-use crate::io::input::decode::sqlite::ReadSqlite;
 use crate::io::input::decode::sqlite::SqliteRow;
 use crate::io::sqlite_identifier;
 
@@ -32,25 +29,18 @@ use crate::io::sqlite_identifier;
 /// that table by position; any other is read by attribute name, through
 /// the layout's view `R` or a plain table. A relation named `_SymbolTable`
 /// is read by name in every database: its `_R` would be the symbol table.
-pub(crate) fn read<R: Relation>(
+///
+/// Each row goes to `apply` undecoded; its cells are those of `names`, in
+/// their order. An error from `apply` stops the read.
+pub(crate) fn read(
     relation: &str,
     path: &Path,
     names: &[&str],
     peers: usize,
     index: usize,
     uses_ord: bool,
-    apply: impl FnMut(R::Tuple),
-) -> Result<(), RuntimeError>
-where
-    R::Tuple: ReadSqlite,
-{
-    if names.len() != R::Tuple::COLUMNS {
-        return Err(RuntimeError::SqliteSchema(format!(
-            "{} attribute names for {} columns",
-            names.len(),
-            R::Tuple::COLUMNS,
-        )));
-    }
+    apply: impl FnMut(&SqliteRow<'_, '_>) -> Result<(), RuntimeError>,
+) -> Result<(), RuntimeError> {
     let mut seen = HashSet::new();
     for name in names {
         let folded = name.to_ascii_lowercase();
@@ -69,7 +59,7 @@ where
     if !KEEPING.get() {
         let mut database = Database::open(path)?;
         database.refresh()?;
-        return read_from::<R>(
+        return read_from(
             relation,
             &mut database,
             names,
@@ -87,7 +77,7 @@ where
             Entry::Vacant(closed) => closed.insert(Database::open(path)?),
         };
         database.refresh()?;
-        read_from::<R>(
+        read_from(
             relation, database, names, peers, index, uses_ord, loaded, apply,
         )
     })
@@ -170,7 +160,7 @@ impl Database {
     clippy::too_many_arguments,
     reason = "a struct of the query's inputs would serve this function alone"
 )]
-fn read_from<R: Relation>(
+fn read_from(
     relation: &str,
     database: &mut Database,
     names: &[&str],
@@ -178,11 +168,8 @@ fn read_from<R: Relation>(
     index: usize,
     uses_ord: bool,
     loaded: bool,
-    mut apply: impl FnMut(R::Tuple),
-) -> Result<(), RuntimeError>
-where
-    R::Tuple: ReadSqlite,
-{
+    mut apply: impl FnMut(&SqliteRow<'_, '_>) -> Result<(), RuntimeError>,
+) -> Result<(), RuntimeError> {
     let shadow = format!("_{relation}");
     // Every loaded database has the symbol table, and no relation is stored
     // in it.
@@ -265,11 +252,7 @@ where
     let mut statement = transaction.prepare(&sql)?;
     let mut rows = statement.query(params_from_iter(bounds.into_iter().flatten()))?;
     while let Some(row) = rows.next()? {
-        let tuple = match layout {
-            SqliteLayout::Dictionary => R::Tuple::read::<true>(row, &mut 0)?,
-            SqliteLayout::Plain => R::Tuple::decode(&SqliteRow(row))?,
-        };
-        apply(tuple);
+        apply(&SqliteRow { cells: row, layout })?;
     }
     Ok(())
 }
@@ -305,27 +288,14 @@ mod tests {
 
     use super::*;
 
-    struct Rows;
-
-    impl Relation for Rows {
-        type Tuple = (i64,);
-        type Loaded = Self::Tuple;
-        type Stored = Self::Tuple;
-
-        fn name(&self) -> &str {
-            "Rows"
-        }
-
-        fn arity(&self) -> usize {
-            1
-        }
-
-        fn load(&self, row: Self::Tuple) -> Self::Loaded {
-            row
-        }
-
-        fn restore(&self, row: &Self::Stored) -> Self::Tuple {
-            *row
+    /// Collects each row a read hands over into `rows`, as the one integer
+    /// cell it holds.
+    fn collect(
+        rows: &mut Vec<(i64,)>,
+    ) -> impl FnMut(&SqliteRow<'_, '_>) -> Result<(), RuntimeError> {
+        move |row| {
+            rows.push((row.cells.get(0)?,));
+            Ok(())
         }
     }
 
@@ -370,9 +340,15 @@ mod tests {
                     let path = &path;
                     scope.spawn(move || {
                         let mut rows = Vec::new();
-                        read::<Rows>("Rows", path, &["value"], 2, index, false, |row| {
-                            rows.push(row)
-                        })
+                        read(
+                            "Rows",
+                            path,
+                            &["value"],
+                            2,
+                            index,
+                            false,
+                            collect(&mut rows),
+                        )
                         .unwrap();
                         rows.sort();
                         rows
@@ -418,9 +394,15 @@ mod tests {
         let actual: Vec<_> = (0..2)
             .map(|index| {
                 let mut rows = Vec::new();
-                read::<Rows>("Rows", &path, &["value"], 2, index, false, |row| {
-                    rows.push(row)
-                })
+                read(
+                    "Rows",
+                    &path,
+                    &["value"],
+                    2,
+                    index,
+                    false,
+                    collect(&mut rows),
+                )
                 .unwrap();
                 rows.sort();
                 rows
@@ -442,7 +424,7 @@ mod tests {
             .unwrap();
         let mut rows = Vec::new();
 
-        read::<Rows>("Rows", &path, &["value"], 1, 0, true, |row| rows.push(row)).unwrap();
+        read("Rows", &path, &["value"], 1, 0, true, collect(&mut rows)).unwrap();
 
         assert_eq!(rows, vec![(30,), (10,), (20,)]);
     }
@@ -450,7 +432,7 @@ mod tests {
     fn missing_database_is_not_created() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("absent.sqlite");
-        let error = read::<Rows>("Rows", &path, &["value"], 1, 0, false, |_| {}).unwrap_err();
+        let error = read("Rows", &path, &["value"], 1, 0, false, |_| Ok(())).unwrap_err();
         assert!(matches!(
             error,
             RuntimeError::Sqlite(rusqlite::Error::SqliteFailure(_, _))
@@ -469,8 +451,8 @@ mod tests {
             .execute_batch("CREATE TABLE Rows(value INTEGER)")
             .unwrap();
         with_kept_sqlite_connections(|| {
-            read::<Rows>("Rows", &path, &["value"], 1, 0, false, |_| {}).unwrap();
-            read::<Rows>("Rows", &path, &["value"], 1, 0, false, |_| {}).unwrap();
+            read("Rows", &path, &["value"], 1, 0, false, |_| Ok(())).unwrap();
+            read("Rows", &path, &["value"], 1, 0, false, |_| Ok(())).unwrap();
             assert!(DATABASES.with(|databases| databases.borrow().contains_key(&path)));
         });
     }
@@ -481,14 +463,14 @@ mod tests {
         let path = dir.path().join("late.sqlite");
         Connection::open(&path).unwrap();
         let rows = with_kept_sqlite_connections(|| {
-            let error = read::<Rows>("Rows", &path, &["value"], 1, 0, false, |_| {}).unwrap_err();
+            let error = read("Rows", &path, &["value"], 1, 0, false, |_| Ok(())).unwrap_err();
             assert!(error.to_string().contains("no such table"), "{error}");
             Connection::open(&path)
                 .unwrap()
                 .execute_batch("CREATE TABLE Rows(value INTEGER); INSERT INTO Rows VALUES (5)")
                 .unwrap();
             let mut rows = Vec::new();
-            read::<Rows>("Rows", &path, &["value"], 1, 0, false, |row| rows.push(row)).unwrap();
+            read("Rows", &path, &["value"], 1, 0, false, collect(&mut rows)).unwrap();
             rows
         });
         assert_eq!(rows, [(5,)]);
@@ -502,7 +484,7 @@ mod tests {
         let path = dir.path().join("replaced.sqlite");
         Connection::open(&path).unwrap();
         with_kept_sqlite_connections(|| {
-            let error = read::<Rows>("Rows", &path, &["value"], 1, 0, false, |_| {}).unwrap_err();
+            let error = read("Rows", &path, &["value"], 1, 0, false, |_| Ok(())).unwrap_err();
             assert!(error.to_string().contains("no such table"), "{error}");
         });
         assert!(DATABASES.with(|databases| databases.borrow().is_empty()));
@@ -513,32 +495,8 @@ mod tests {
             .unwrap();
         std::fs::rename(&replacement, &path).unwrap();
         let mut rows = Vec::new();
-        read::<Rows>("Rows", &path, &["value"], 1, 0, false, |row| rows.push(row)).unwrap();
+        read("Rows", &path, &["value"], 1, 0, false, collect(&mut rows)).unwrap();
         assert_eq!(rows, [(5,)]);
-    }
-
-    struct NamedLikeTheSymbolTable;
-
-    impl Relation for NamedLikeTheSymbolTable {
-        type Tuple = (i64,);
-        type Loaded = Self::Tuple;
-        type Stored = Self::Tuple;
-
-        fn name(&self) -> &str {
-            "_SymbolTable"
-        }
-
-        fn arity(&self) -> usize {
-            1
-        }
-
-        fn load(&self, row: Self::Tuple) -> Self::Loaded {
-            row
-        }
-
-        fn restore(&self, row: &Self::Stored) -> Self::Tuple {
-            *row
-        }
     }
 
     /// Driven through `read_from` with `loaded` given: the process loads at
@@ -557,7 +515,7 @@ mod tests {
         let mut database = Database::open(&path).unwrap();
         database.refresh().unwrap();
         let mut rows = Vec::new();
-        read_from::<NamedLikeTheSymbolTable>(
+        read_from(
             "_SymbolTable",
             &mut database,
             &["value"],
@@ -565,7 +523,7 @@ mod tests {
             0,
             false,
             /* loaded */ true,
-            |row| rows.push(row),
+            collect(&mut rows),
         )
         .unwrap();
         assert_eq!(rows, [(5,)]);
@@ -574,7 +532,6 @@ mod tests {
     #[rstest]
     #[case(vec!["missing"], "no such column: Rows.missing")]
     #[case(vec!["__FLOWLOG_timestamp"], "invalid SQLite schema: column `__FLOWLOG_timestamp` is empty, contains NUL, or uses the reserved __flowlog_ prefix")]
-    #[case(vec![], "invalid SQLite schema: 0 attribute names for 1 columns")]
     fn invalid_input_schemas_are_reported(#[case] names: Vec<&str>, #[case] message: &str) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rows.sqlite");
@@ -582,7 +539,7 @@ mod tests {
         connection
             .execute_batch("CREATE TABLE Rows(value INTEGER); INSERT INTO Rows VALUES (7)")
             .unwrap();
-        let error = read::<Rows>("Rows", &path, &names, 1, 0, false, |_| {}).unwrap_err();
+        let error = read("Rows", &path, &names, 1, 0, false, |_| Ok(())).unwrap_err();
         assert!(error.to_string().starts_with(message), "{error}");
     }
 }

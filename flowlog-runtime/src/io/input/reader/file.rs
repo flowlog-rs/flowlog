@@ -12,7 +12,6 @@ use std::io::SeekFrom;
 
 use crate::error::Position;
 use crate::error::RuntimeError;
-use crate::io::input::decode::Decode;
 use crate::io::input::decode::text::TextRow;
 use crate::io::input::reader::Reader;
 
@@ -98,10 +97,11 @@ fn byte_range(
 /// An error names the line by its number in the whole file, found by
 /// counting the lines before it only then, so the read itself never looks
 /// outside the range.
-#[derive(Debug)]
-pub(crate) struct FileReader {
+// No `Debug`: `F` is a closure, and a closure has none.
+pub(crate) struct FileReader<F> {
     reader: BufReader<File>,
     delimiter: u8,
+    decode: F,
     remaining: u64,
     line: Vec<u8>,
     /// Offset in the file of the current line's first byte.
@@ -111,17 +111,21 @@ pub(crate) struct FileReader {
     keep_empty_lines: bool,
 }
 
-impl FileReader {
+// `Fn`, not `FnMut`: the row `next` hands to `decode` borrows the reader to
+// locate itself, so `decode` is called through a shared borrow of it.
+impl<T, F: Fn(&TextRow<'_>) -> Result<T, RuntimeError>> FileReader<F> {
     /// Prepares a worker's share, skipping the header only where the file
     /// begins.
     ///
     /// The file must be positioned at byte zero and `delimiter` must be ASCII.
-    /// Empty lines are skipped unless `keep_empty_lines` is set.
+    /// Empty lines are skipped unless `keep_empty_lines` is set. Each other
+    /// line goes to `decode`, whose row the reader yields.
     pub(crate) fn open(
         file: File,
         keep_empty_lines: bool,
         delimiter: u8,
         has_header: bool,
+        decode: F,
         peers: usize,
         index: usize,
     ) -> Result<Self, RuntimeError> {
@@ -130,6 +134,7 @@ impl FileReader {
         let mut reader = Self {
             reader: range.reader,
             delimiter,
+            decode,
             remaining: range.budget,
             line: Vec::new(),
             line_start: range.first_byte,
@@ -191,7 +196,7 @@ impl FileReader {
     }
 }
 
-impl<T: for<'l> Decode<TextRow<'l>>> Reader<T> for FileReader {
+impl<T, F: Fn(&TextRow<'_>) -> Result<T, RuntimeError>> Reader<T> for FileReader<F> {
     #[inline]
     fn next(&mut self) -> Result<Option<T>, RuntimeError> {
         while self.read_line()? {
@@ -203,7 +208,7 @@ impl<T: for<'l> Decode<TextRow<'l>>> Reader<T> for FileReader {
                     at: self.position()?,
                 });
             };
-            return Ok(Some(T::decode(&TextRow {
+            return Ok(Some((self.decode)(&TextRow {
                 text,
                 delim: self.delimiter,
                 locate: &|| self.position(),
@@ -227,6 +232,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::io::input::decode::Decode;
 
     #[derive(Debug)]
     struct Line {
@@ -235,7 +241,7 @@ mod tests {
         at: Position,
     }
 
-    impl Decode<TextRow<'_>> for Line {
+    impl Line {
         fn decode(row: &TextRow<'_>) -> Result<Self, RuntimeError> {
             Ok(Self {
                 text: row.text.to_owned(),
@@ -243,6 +249,13 @@ mod tests {
                 at: row.position()?,
             })
         }
+    }
+
+    /// Decodes a line as the one number it holds.
+    // Not `<(i32,)>::decode` itself: named as a function, that decodes rows
+    // of one lifetime, and a reader's decoder takes a row of any.
+    fn number(row: &TextRow<'_>) -> Result<(i32,), RuntimeError> {
+        Decode::decode(row)
     }
 
     fn text_file(content: &[u8]) -> (TempDir, PathBuf) {
@@ -260,8 +273,16 @@ mod tests {
         index: usize,
     ) -> Vec<Line> {
         let file = File::open(path).expect("open file");
-        let mut reader = FileReader::open(file, keep_empty_lines, b',', has_header, peers, index)
-            .expect("open reader");
+        let mut reader = FileReader::open(
+            file,
+            keep_empty_lines,
+            b',',
+            has_header,
+            Line::decode,
+            peers,
+            index,
+        )
+        .expect("open reader");
         let mut rows = Vec::new();
         while let Some(row) = reader.next().expect("row") {
             rows.push(row);
@@ -333,7 +354,8 @@ mod tests {
     fn decoder_receives_the_delimiter_and_line_number_including_header_and_blanks() {
         let (_dir, path) = text_file(b"header\n\na|1\n");
         let file = File::open(&path).expect("open file");
-        let mut reader = FileReader::open(file, false, b'|', true, 1, 0).expect("open reader");
+        let mut reader =
+            FileReader::open(file, false, b'|', true, Line::decode, 1, 0).expect("open reader");
         let line = Reader::<Line>::next(&mut reader)
             .expect("row")
             .expect("line");
@@ -412,7 +434,8 @@ mod tests {
     fn a_line_that_is_not_utf8_is_refused_at_its_line() {
         let (_dir, path) = text_file(b"a,1\n\xFF\xFE,2\n");
         let file = File::open(&path).expect("open file");
-        let mut reader = FileReader::open(file, false, b',', false, 1, 0).expect("open reader");
+        let mut reader =
+            FileReader::open(file, false, b',', false, Line::decode, 1, 0).expect("open reader");
         Reader::<Line>::next(&mut reader)
             .expect("row")
             .expect("first row");
@@ -445,8 +468,8 @@ mod tests {
     ) {
         let (_dir, path) = text_file(content);
         let file = File::open(&path).expect("open file");
-        let mut reader =
-            FileReader::open(file, false, b',', has_header, peers, index).expect("open reader");
+        let mut reader = FileReader::open(file, false, b',', has_header, number, peers, index)
+            .expect("open reader");
         let error = loop {
             match Reader::<(i32,)>::next(&mut reader) {
                 Ok(Some(_)) => continue,
@@ -471,7 +494,8 @@ mod tests {
     fn a_rejected_row_is_an_error_with_its_coordinates() {
         let (_dir, path) = text_file(b"bad\n2\n");
         let file = File::open(&path).expect("open file");
-        let mut reader = FileReader::open(file, false, b',', false, 1, 0).expect("open reader");
+        let mut reader =
+            FileReader::open(file, false, b',', false, number, 1, 0).expect("open reader");
         let error = Reader::<(i32,)>::next(&mut reader).expect_err("rejected row");
         assert!(matches!(
             error,

@@ -1,7 +1,8 @@
 //! Parsing text rows into tuples and standalone booleans.
 //!
 //! [`TextRow`] carries input text. [`DecodeCell`] parses individual cells;
-//! the [`Decode`] implementations handle complete rows.
+//! the [`Decode`] implementations handle complete rows. A
+//! [`dynamic::Relation`] decodes its rows itself, by the kinds it holds.
 
 use std::fmt;
 
@@ -9,11 +10,16 @@ use ordered_float::FloatCore;
 use ordered_float::OrderedFloat;
 
 use crate::adt::Adt;
+use crate::dynamic;
+use crate::dynamic::Kind;
+use crate::dynamic::Row;
+use crate::dynamic::Value;
 use crate::error::Position;
 use crate::error::RuntimeError;
 use crate::intern::Symbol;
 use crate::intern::intern;
 use crate::io::input::decode::Decode;
+use crate::io::input::decode::Decoder;
 use crate::row::for_each_row;
 use crate::row::row_type;
 use crate::row::row_value;
@@ -228,12 +234,69 @@ macro_rules! decode_tuple {
 
 for_each_row!(decode_tuple);
 
+// =============================================================================
+// Decoder<TextRow>
+// =============================================================================
+
+/// A row takes one cell per kind the relation holds, in order, and is
+/// refused as a tuple of that many columns is. The row of a relation
+/// without columns is empty and decodes from any text, as a nullary tuple
+/// does.
+impl Decoder<TextRow<'_>> for dynamic::Relation {
+    fn decode(&self, row: &TextRow<'_>) -> Result<Row, RuntimeError> {
+        let kinds = self.kinds();
+        let mut values = Row::default();
+        if kinds.is_empty() {
+            return Ok(values);
+        }
+        let mut rest = Some(row.text);
+        for (column, kind) in kinds.iter().enumerate() {
+            let cell = row.take(&mut rest, column)?;
+            values.push(decode_value(*kind, cell, row, column)?);
+        }
+        if rest.is_some() {
+            return Err(RuntimeError::ExtraColumns {
+                at: row.position()?,
+                expected: kinds.len(),
+            });
+        }
+        Ok(values)
+    }
+}
+
+/// Parses `cell` as a value of `kind`, as a tuple's column of that kind is
+/// parsed. A string borrows `cell`, which is already its text.
+fn decode_value<'text>(
+    kind: Kind,
+    cell: &'text str,
+    row: &TextRow<'_>,
+    column: usize,
+) -> Result<Value<'text>, RuntimeError> {
+    Ok(match kind {
+        Kind::Int8 => Value::Int8(i8::decode_cell(cell, row, column)?),
+        Kind::Int16 => Value::Int16(i16::decode_cell(cell, row, column)?),
+        Kind::Int32 => Value::Int32(i32::decode_cell(cell, row, column)?),
+        Kind::Int64 => Value::Int64(i64::decode_cell(cell, row, column)?),
+        Kind::UInt8 => Value::UInt8(u8::decode_cell(cell, row, column)?),
+        Kind::UInt16 => Value::UInt16(u16::decode_cell(cell, row, column)?),
+        Kind::UInt32 => Value::UInt32(u32::decode_cell(cell, row, column)?),
+        Kind::UInt64 => Value::UInt64(u64::decode_cell(cell, row, column)?),
+        Kind::Float32 => Value::Float32(OrderedFloat::<f32>::decode_cell(cell, row, column)?),
+        Kind::Float64 => Value::Float64(OrderedFloat::<f64>::decode_cell(cell, row, column)?),
+        Kind::String => Value::String(cell),
+        Kind::Symbol => Value::Symbol(Symbol::decode_cell(cell, row, column)?),
+        Kind::Bool => Value::Bool(bool::decode_cell(cell, row, column)?),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
 
     use super::*;
     use crate::adt::Sign;
+    use crate::dynamic::EVERY_KIND;
+    use crate::dynamic::EveryType;
     use crate::row::Row13;
 
     /// A comma-delimited row, read as line 7 of its file.
@@ -516,5 +579,120 @@ mod tests {
                 expected: "bool",
             } if value == text
         ));
+    }
+
+    // --- Dynamic relations ---
+
+    /// One line decoded both ways: a number is trimmed and a string kept
+    /// whole in each, and the relation's kinds pick the widths the tuple's
+    /// types do.
+    #[test]
+    fn a_dynamic_row_holds_what_the_tuple_of_its_kinds_holds() {
+        let text = " -8 ,-16,-32,-64,8,16,32,64,0.5,-0.25, text ,symbol,true";
+        let tuple: EveryType = Decode::decode(&row(text)).expect("tuple");
+        assert_eq!(
+            tuple,
+            Row13(
+                -8,
+                -16,
+                -32,
+                -64,
+                8,
+                16,
+                32,
+                64,
+                OrderedFloat(0.5),
+                OrderedFloat(-0.25),
+                " text ".to_owned(),
+                intern("symbol"),
+                true,
+            )
+        );
+        let relation = dynamic::Relation::new("Dynamic".to_owned(), EVERY_KIND.to_vec());
+        let decoded = relation.decode(&row(text)).expect("dynamic row");
+        assert_eq!(
+            decoded.values().collect::<Vec<_>>(),
+            vec![
+                Value::Int8(-8),
+                Value::Int16(-16),
+                Value::Int32(-32),
+                Value::Int64(-64),
+                Value::UInt8(8),
+                Value::UInt16(16),
+                Value::UInt32(32),
+                Value::UInt64(64),
+                Value::Float32(OrderedFloat(0.5)),
+                Value::Float64(OrderedFloat(-0.25)),
+                Value::String(" text "),
+                Value::Symbol(intern("symbol")),
+                Value::Bool(true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_dynamic_row_with_a_cell_that_is_not_its_kind_is_refused_at_that_cell() {
+        let err = dynamic::Relation::new("Dynamic".to_owned(), vec![Kind::Int32, Kind::Int32])
+            .decode(&row("1,x"))
+            .expect_err("x is not int32");
+        assert!(
+            matches!(
+                &err,
+                RuntimeError::Malformed {
+                    at: Position::Line(7),
+                    column: 1,
+                    value,
+                    expected: "i32",
+                } if value == "x"
+            ),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn a_dynamic_row_with_fewer_cells_than_kinds_is_refused_where_it_ran_out() {
+        let err = dynamic::Relation::new("Dynamic".to_owned(), vec![Kind::Int32; 3])
+            .decode(&row("1,2"))
+            .expect_err("two cells");
+        assert!(
+            matches!(
+                err,
+                RuntimeError::MissingColumn {
+                    at: Position::Line(7),
+                    column: 2,
+                }
+            ),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn a_dynamic_row_with_more_cells_than_kinds_is_refused() {
+        let err = dynamic::Relation::new("Dynamic".to_owned(), vec![Kind::Int32, Kind::Int32])
+            .decode(&row("1,2,3"))
+            .expect_err("three cells");
+        assert!(
+            matches!(
+                err,
+                RuntimeError::ExtraColumns {
+                    at: Position::Line(7),
+                    expected: 2,
+                }
+            ),
+            "got: {err}"
+        );
+    }
+
+    /// The row of a relation without columns is a nullary tuple's: a file
+    /// row is one assertion whatever its bytes.
+    // Cases: row text.
+    #[rstest]
+    #[case("")]
+    #[case("anything, at all")]
+    fn a_dynamic_row_of_a_relation_without_columns_decodes_from_any_text(#[case] text: &str) {
+        let nullary = dynamic::Relation::new("Dynamic".to_owned(), vec![])
+            .decode(&row(text))
+            .expect("nullary row");
+        assert_eq!(nullary.values().next(), None);
     }
 }

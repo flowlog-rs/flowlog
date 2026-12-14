@@ -21,12 +21,11 @@ use rusqlite::TransactionBehavior;
 
 use crate::error::RuntimeError;
 use crate::intern::dictionary;
-use crate::io::Relation;
 use crate::io::SqliteLayout;
 use crate::io::output::encode::sqlite::Column;
 use crate::io::output::encode::sqlite::EncodeField;
-use crate::io::output::encode::sqlite::EncodeRow;
 use crate::io::output::encode::sqlite::SqliteEncoder;
+use crate::io::output::encode::sqlite::SqliteTable;
 use crate::io::output::writer::Writer;
 use crate::io::sqlite_identifier;
 
@@ -138,24 +137,22 @@ pub struct TableWriter<'a> {
 
 impl<'a> TableWriter<'a> {
     /// Prepares the table of the relation named `relation` in `layout`,
-    /// replacing it on `reset`.
+    /// replacing it on `reset`. `schema` is the relation's flattened
+    /// columns.
     ///
     /// # Errors
     ///
     /// If the plain layout is asked to store a symbol column: it has no
     /// symbol table to resolve the ids through.
-    pub(in crate::io::output) fn new<R: Relation, const INCREMENTAL: bool>(
+    pub(in crate::io::output) fn new<const INCREMENTAL: bool>(
         relation: &'a str,
         transaction: &'a Transaction<'_>,
-        names: &[&str],
+        schema: Vec<(String, Column)>,
         reset: bool,
         layout: SqliteLayout,
-    ) -> Result<Self, RuntimeError>
-    where
-        R::Tuple: EncodeRow,
-    {
+    ) -> Result<Self, RuntimeError> {
         let dictionary_layout = layout == SqliteLayout::Dictionary;
-        let mut columns = columns::<R::Tuple>(names)?;
+        let mut columns = columns(schema)?;
         if !dictionary_layout && columns.iter().any(|(_, column)| *column == Column::Symbol) {
             return Err(RuntimeError::SqliteSchema(format!(
                 "relation `{relation}` has interned string columns, which only the dictionary layout stores"
@@ -325,10 +322,8 @@ fn view_sql(
     sql
 }
 
-impl<R: Relation, T: EncodeField, const INCREMENTAL: bool> Writer<R, T, INCREMENTAL>
+impl<R: SqliteTable, T: EncodeField, const INCREMENTAL: bool> Writer<R, T, INCREMENTAL>
     for TableWriter<'_>
-where
-    R::Tuple: EncodeRow,
 {
     type Output = ();
     type Error = RuntimeError;
@@ -341,7 +336,7 @@ where
             });
         }
         let mut encoder = SqliteEncoder::new(&mut self.statement, &mut self.text);
-        row.write(&mut encoder)?;
+        R::bind(&row, &mut encoder)?;
         if encoder.is_empty() {
             encoder.bind(1)?;
         }
@@ -367,12 +362,12 @@ where
     }
 }
 
-/// Validates the flattened columns and supplies a storage column for an empty
-/// tuple. Names beginning with `__flowlog_` belong to the storage format.
-fn columns<R: EncodeRow>(names: &[&str]) -> Result<Vec<(String, Column)>, RuntimeError> {
-    let columns = R::schema(names)?;
+/// Validates the flattened columns of `schema` and supplies a storage column
+/// for a relation that has none. Names beginning with `__flowlog_` belong to
+/// the storage format.
+fn columns(schema: Vec<(String, Column)>) -> Result<Vec<(String, Column)>, RuntimeError> {
     let mut seen = HashSet::new();
-    for (name, _) in &columns {
+    for (name, _) in &schema {
         let folded = name.to_ascii_lowercase();
         if name.is_empty() || name.contains('\0') || folded.starts_with("__flowlog_") {
             return Err(RuntimeError::SqliteSchema(format!(
@@ -385,10 +380,10 @@ fn columns<R: EncodeRow>(names: &[&str]) -> Result<Vec<(String, Column)>, Runtim
             )));
         }
     }
-    if columns.is_empty() {
+    if schema.is_empty() {
         Ok(vec![("__flowlog_present".to_owned(), Column::Integer)])
     } else {
-        Ok(columns)
+        Ok(schema)
     }
 }
 
@@ -404,6 +399,10 @@ mod tests {
     use super::SqliteWriter;
     use super::view_sql;
     use crate::differential_dataflow::input::InputSession;
+    use crate::dynamic;
+    use crate::dynamic::Kind;
+    use crate::dynamic::Row;
+    use crate::dynamic::Value;
     use crate::error::RuntimeError as Error;
     use crate::intern::Symbol;
     use crate::io::Relation;
@@ -700,9 +699,11 @@ mod tests {
             .write(&mut SqliteEncoder::new(&mut query, &mut String::new()))
             .unwrap();
         let mut rows = query.raw_query();
-        let row = rows.next().unwrap().unwrap();
-        let decoded =
-            <((i64, u32), (bool, OrderedFloat<f64>), String)>::decode(&SqliteRow(row)).unwrap();
+        let row = SqliteRow {
+            cells: rows.next().unwrap().unwrap(),
+            layout: SqliteLayout::Plain,
+        };
+        let decoded = <((i64, u32), (bool, OrderedFloat<f64>), String)>::decode(&row).unwrap();
         assert_eq!(
             decoded,
             (
@@ -711,8 +712,7 @@ mod tests {
                 " \u{e9}\0\t\n ".to_owned()
             )
         );
-        let interned =
-            <((i64, u32), (bool, OrderedFloat<f64>), Symbol)>::decode(&SqliteRow(row)).unwrap();
+        let interned = <((i64, u32), (bool, OrderedFloat<f64>), Symbol)>::decode(&row).unwrap();
         let mut output = connection.prepare("SELECT ?, ?, ?, ?, ?").unwrap();
         interned
             .write(&mut SqliteEncoder::new(&mut output, &mut String::new()))
@@ -720,6 +720,55 @@ mod tests {
         let mut rows = output.raw_query();
         let id: u32 = rows.next().unwrap().unwrap().get(4).unwrap();
         assert_eq!(id, interned.2.ordinal());
+    }
+
+    /// A dynamic relation's kinds reach both ends: output creates the
+    /// table's columns from them, and input reads its cells back by them.
+    #[test]
+    fn dynamic_rows_written_to_a_table_are_read_back_from_it() {
+        let relation =
+            dynamic::Relation::new("Dynamic".to_owned(), vec![Kind::Int32, Kind::String]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dynamic.sqlite");
+        let emitter = Emitter::<_, ()>::new(relation.clone());
+        let worker = emitter.worker();
+        worker.record(
+            &Row::from_iter([Value::Int32(7), Value::String("a")]),
+            &(),
+            1,
+        );
+        worker.publish();
+        SqliteWriter::default()
+            .write(
+                std::slice::from_ref(&path),
+                SqliteLayout::Plain,
+                |_, tx, reset| {
+                    emitter.emit_sqlite::<false>(tx, &["n", "s"], reset, SqliteLayout::Plain)
+                },
+            )
+            .unwrap();
+
+        let updates = timely::execute_directly(move |worker| {
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let mut session = InputSession::<u32, Row, i32>::new();
+            let probe = worker.dataflow::<u32, _, _>(|scope| {
+                let seen = Rc::clone(&seen);
+                let (probe, _) = session
+                    .to_collection(scope)
+                    .inspect(move |update| seen.borrow_mut().push(update.clone()))
+                    .probe();
+                probe
+            });
+            let mut loader = Loader::new(relation, session, 1, 0, /* uses_ord */ false).unwrap();
+            loader.load_sqlite(&path, &["n", "s"], 1).unwrap();
+            loader.close();
+            worker.step_while(|| !probe.done());
+            seen.take()
+        });
+        assert_eq!(
+            updates,
+            vec![(Row::from_iter([Value::Int32(7), Value::String("a")]), 0, 1)]
+        );
     }
 
     /// The dictionary layout: `_R` holds symbol ids under positional column
