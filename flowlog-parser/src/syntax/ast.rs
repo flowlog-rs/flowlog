@@ -11,7 +11,8 @@
 //!     |-- Compare: ComparisonExpr (comparison)
 //!     |   `-- Arithmetic (arithmetic)
 //!     |       `-- Factor: Var(Variable) | Const(Constant) | FnCall (fn_call)
-//!     |               | Builtin (builtin) | Cast (cast) | Group
+//!     |               | Builtin (builtin) | Cast (cast)
+//!     |               | Variant(VariantExpr) (variant) | Group
 //!     |               | Tuple | Placeholder | TupleProj
 //!     |               | Aggregate(AggregateExpr)
 //!     `-- Aggregate: AggregateExpr (aggregation), binding its var
@@ -37,6 +38,7 @@ mod head;
 mod predicate;
 mod rule;
 mod variable;
+mod variant;
 
 // Re-exported at the crate root for the downstream pipeline crates.
 pub use aggregation::AggregateExpr;
@@ -59,3 +61,4 @@ pub use head::HeadArg;
 pub use predicate::Predicate;
 pub use rule::FlowLogRule;
 pub use variable::Variable;
+pub use variant::VariantExpr;

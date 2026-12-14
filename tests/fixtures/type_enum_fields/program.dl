@@ -1,0 +1,62 @@
+// =============================================================================
+// Suite   : type_enum_fields
+// Feature : algebraic data types whose variants hold fields,
+//           `.type T = A {} | B { f: number }`, and the values a rule
+//           builds of them, `$B(n + 1)`
+// Covers  : a value built in a rule head from a variable, an expression and
+//           a constant, with one field and with two; a string field; a
+//           field of another algebraic data type; a value compared whole
+//           with `=` and `!=`; a value assigned to a variable; a join and a
+//           count grouped on a column of the type; the type as a tuple's
+//           field; output as `$B(3)`
+// =============================================================================
+
+.type Val = Top {} | Cst { v: number } | Pair { a: number, s: symbol }
+.type Wrap = W { inner: Val }
+.type Tagged = (v: Val, n: number)
+
+.decl Lit(x: symbol, n: number)
+.input Lit(IO="file", filename="Lit.csv", delimiter=",")
+
+// R1: values built in a rule head, beside a variant without fields
+.decl Vals(x: symbol, v: Val)
+Vals(x, $Cst(n)) :- Lit(x, n).
+Vals(x, $Cst(n + 10)) :- Lit(x, n), n > 0.
+Vals(x, $Pair(n, x)) :- Lit(x, n), n < 0.
+Vals(x, $Pair(0, "zero")) :- Lit(x, 0).
+Vals(x, $Top()) :- Lit(x, 0).
+.output Vals
+
+// R2: a value compared whole with a column
+.decl IsOne(x: symbol)
+IsOne(x) :- Vals(x, v), v = $Cst(1).
+.output IsOne
+.decl NotOne(x: symbol, v: Val)
+NotOne(x, v) :- Vals(x, v), v != $Cst(1).
+.output NotOne
+
+// R3: a value assigned to a variable
+.decl Doubled(v: Val)
+Doubled(v) :- Lit(_, n), v = $Cst(n * 2).
+.output Doubled
+
+// R4: a field of another algebraic data type
+.decl Wrapped(w: Wrap)
+Wrapped($W(v)) :- Vals(_, v).
+Wrapped($W($Cst(n))) :- Lit(_, n), n > 2.
+.output Wrapped
+
+// R5: a join on a column of the type
+.decl SameVal(x: symbol, y: symbol)
+SameVal(x, y) :- Vals(x, v), Vals(y, v), x != y.
+.output SameVal
+
+// R6: a count grouped on a column of the type
+.decl PerVal(v: Val, c: number)
+PerVal(v, c) :- Vals(_, v), c = count : { Vals(y, v) }.
+.output PerVal
+
+// R7: the type as a tuple's field
+.decl TaggedLit(p: Tagged)
+TaggedLit(p) :- Vals(x, v), Lit(x, n), p = (v, n).
+.output TaggedLit

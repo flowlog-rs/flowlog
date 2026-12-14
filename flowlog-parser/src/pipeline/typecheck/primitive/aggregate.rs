@@ -634,6 +634,11 @@ impl WidthSearch<'_> {
                     });
                 self.ask_exprs(call.args().iter().zip(params))
             }
+            // A field asks of its argument what a parameter does.
+            Factor::Variant(variant) => {
+                let fields = variant.field_types()?.iter().map(Some);
+                self.ask_exprs(variant.args().iter().zip(fields))
+            }
             Factor::Tuple(fields) => {
                 let types: &[DataType] = match ty {
                     Some(DataType::FixedTuple(types)) => types,

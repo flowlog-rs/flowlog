@@ -6,7 +6,8 @@
 //! It rejects, following Souffle 2.x:
 //!
 //! - a variable bound at two sibling subtypes,
-//! - a head column narrowed (parent to subtype) without an `as()`, and
+//! - a head column, or a variant's field, narrowed (parent to subtype)
+//!   without an `as()`, and
 //! - an `as()` between types of different primitive roots.
 //!
 //! Function names read `<verb>_<node>`, with the verbs of the primitive
@@ -31,6 +32,7 @@ use crate::ParseError;
 use crate::Predicate;
 use crate::TypeId;
 use crate::Variable;
+use crate::VariantExpr;
 use crate::error::grammar_bug;
 use crate::pipeline::typecheck::env::SubtypeEnv;
 
@@ -319,8 +321,8 @@ fn check_head(rule: &FlowLogRule, env: &SubtypeEnv, bindings: &Bindings) -> Resu
                 .map(|(found, _)| (found.clone(), expected_id)),
             // Widening rule only applies when a single value flows
             // through. Multi-factor arithmetic drops subtype identity.
-            // Tuple constructs descend field-wise (see `head_mismatch`).
-            HeadArg::Arith(expr) => head_mismatch(expr, expected_id, env, bindings)?,
+            // Tuple constructs descend field-wise (see `widening_mismatch`).
+            HeadArg::Arith(expr) => widening_mismatch(expr, expected_id, env, bindings)?,
         };
         if let Some((found, expected_id)) = mismatch {
             return Err(ParseError::HeadSubtypeMismatch {
@@ -338,13 +340,13 @@ fn check_head(rule: &FlowLogRule, env: &SubtypeEnv, bindings: &Bindings) -> Resu
     Ok(())
 }
 
-/// Returns the `(found, expected)` types of the first value of the head
-/// argument `expr` that does not widen into `expected_id`, its declared
-/// column or field type; `None` if every value widens. A tuple construct
-/// flowing into a tuple column descends field-wise, so nominal field
-/// identities (which the erased primitive pass collapses to bare roots) are
-/// still validated.
-fn head_mismatch(
+/// Returns the `(found, expected)` types of the first value of `expr`
+/// that does not widen into `expected_id`, the declared type of the head
+/// column or variant field `expr` fills; `None` if every value widens. A
+/// tuple construct flowing into a tuple type descends field-wise, so
+/// nominal field identities (which the erased primitive pass collapses to
+/// bare roots) are still validated.
+fn widening_mismatch(
     expr: &Arithmetic,
     expected_id: TypeId,
     env: &SubtypeEnv,
@@ -355,7 +357,7 @@ fn head_mismatch(
     {
         let typed_fields = fields.iter().zip(field_ids);
         for (field, &field_id) in typed_fields {
-            if let Some(mismatch) = head_mismatch(field, field_id, env, bindings)? {
+            if let Some(mismatch) = widening_mismatch(field, field_id, env, bindings)? {
                 return Ok(Some(mismatch));
             }
         }
@@ -409,10 +411,11 @@ fn infer_expr(
             Some(_) | None => None,
         },
         // A tuple construct has no single identity (validated field-wise by
-        // `head_mismatch`); constants/arithmetic/calls carry none either.
+        // `widening_mismatch`); constants/arithmetic/calls carry none either.
         Factor::Const(_)
         | Factor::FnCall(_)
         | Factor::Builtin(_)
+        | Factor::Variant(_)
         | Factor::Group(_)
         | Factor::Placeholder
         | Factor::Tuple(_)
@@ -447,7 +450,8 @@ fn check_comparison(
     Ok(())
 }
 
-/// Validates every `as()` cast inside an expression.
+/// Validates every `as()` cast inside an expression, and every argument
+/// of a variant expression inside it.
 fn check_expr_casts(
     expr: &Arithmetic,
     env: &SubtypeEnv,
@@ -459,7 +463,36 @@ fn check_expr_casts(
     Ok(())
 }
 
-/// Validates every `as()` cast inside a factor.
+/// Checks each argument of a variant expression against the declared type
+/// of its field, which it has to widen into as a head's value does into
+/// its column, and validates the casts inside it.
+fn check_variant_args(
+    variant: &VariantExpr,
+    env: &SubtypeEnv,
+    bindings: &Bindings,
+) -> Result<(), ParseError> {
+    let reg = env.registry;
+    let field_ids = reg
+        .variant_field_ids(variant.name())
+        .ok_or_else(|| grammar_bug(format!("subtype pass: variant `{variant}` is of no type")))?;
+    let typed_args = variant.args().iter().zip(field_ids).enumerate();
+    for (index, (arg, &field_id)) in typed_args {
+        if let Some((found, expected_id)) = widening_mismatch(arg, field_id, env, bindings)? {
+            return Err(ParseError::VariantFieldSubtype {
+                span: arg.span(),
+                variant: variant.name().to_string(),
+                index,
+                expected: reg.name_of(expected_id).to_string(),
+                found: reg.name_of_held(&found),
+            });
+        }
+        check_expr_casts(arg, env, bindings)?;
+    }
+    Ok(())
+}
+
+/// Validates every `as()` cast inside a factor, and every argument of a
+/// variant expression inside it.
 fn check_factor_casts(
     factor: &Factor,
     env: &SubtypeEnv,
@@ -475,6 +508,7 @@ fn check_factor_casts(
             .args()
             .iter()
             .try_for_each(|arg| check_expr_casts(arg, env, bindings)),
+        Factor::Variant(variant) => check_variant_args(variant, env, bindings),
         Factor::Cast(cast) => {
             if let Some(inner) = factor_primitive_root(cast.inner(), env, bindings)?
                 && &inner != cast.target()?.root()
@@ -514,7 +548,7 @@ fn factor_primitive_root(
             .get(var)
             .and_then(|(held, _)| held.first())
             .map(|&id| env.registry.root_primitive(id)),
-        Factor::Const(_) | Factor::FnCall(_) | Factor::Builtin(_) => None,
+        Factor::Const(_) | Factor::FnCall(_) | Factor::Builtin(_) | Factor::Variant(_) => None,
         Factor::Cast(cast) => Some(cast.target()?.root().clone()),
         // A grouped expression drops subtype identity, like multi-factor
         // arithmetic; the primitive pass already validated its contents.
@@ -601,6 +635,52 @@ mod tests {
             .output ProductsForUsers\n\
             ProductsForUsers(as(x, ProductId)) :- Friend(x).\n";
         checked(src).expect("sibling-subtype cast must be allowed");
+    }
+
+    /// The program whose `Owner` holds a `UserId`, with `Users`,
+    /// `Products` and `Plain` to build one from in `head`.
+    fn owners_from(head: &str) -> String {
+        format!(
+            ".type UserId <: number\n\
+             .type ProductId <: number\n\
+             .type Owner = Nobody {{}} | User {{ id: UserId }}\n\
+             .type Deed = D {{ owner: Owner }}\n\
+             .decl Users(u: UserId)\n\
+             .decl Products(p: ProductId)\n\
+             .decl Plain(x: number)\n\
+             .decl Owners(o: Owner)\n\
+             .decl Deeds(d: Deed)\n\
+             .input Users(IO=\"file\", filename=\"Users.csv\", delimiter=\",\")\n\
+             .input Products(IO=\"file\", filename=\"Products.csv\", delimiter=\",\")\n\
+             .input Plain(IO=\"file\", filename=\"Plain.csv\", delimiter=\",\")\n\
+             .output Owners\n\
+             .output Deeds\n\
+             {head} :- Users(u), Products(p), Plain(x).\n"
+        )
+    }
+
+    #[rstest]
+    #[case::the_fields_type("Owners($User(u))")]
+    #[case::a_cast_to_it("Owners($User(as(x, UserId)))")]
+    #[case::an_expression("Owners($User(x + 1))")]
+    fn a_variant_field_takes_a_value_that_widens_into_its_type(#[case] head: &str) {
+        checked(&owners_from(head)).unwrap();
+    }
+
+    // Cases: head, the value's type as the registry names it.
+    #[rstest]
+    #[case::a_sibling_subtype("Owners($User(p))", "productid")]
+    #[case::the_parent("Owners($User(x))", "int32")]
+    #[case::inside_another_variant("Deeds($D($User(p)))", "productid")]
+    fn a_variant_field_refuses_a_value_of_another_subtype(
+        #[case] head: &str,
+        #[case] value_type: &str,
+    ) {
+        assert_err!(
+            checked(&owners_from(head)),
+            ParseError::VariantFieldSubtype { variant, index: 0, expected, found, .. }
+                if variant == "User" && expected == "userid" && found == value_type
+        );
     }
 
     fn users_from(rule: &str) -> String {

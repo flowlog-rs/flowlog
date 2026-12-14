@@ -143,6 +143,7 @@ fn factor(
         FactorArgument::Const(_) => {}
         FactorArgument::FnCall { args, .. }
         | FactorArgument::Builtin { args, .. }
+        | FactorArgument::Variant { args, .. }
         | FactorArgument::Tuple { fields: args } => {
             for argument in args {
                 arithmetic(argument, remap)?;
@@ -160,6 +161,7 @@ mod tests {
     use flowlog_parser::ArithmeticOperator;
     use flowlog_parser::Constant;
     use flowlog_parser::DataType;
+    use flowlog_parser::test_harness::program;
     use rstest::rstest;
 
     use super::*;
@@ -184,8 +186,25 @@ mod tests {
         }
     }
 
-    /// Calls, tuples, and tuple projections reach a rewrite only through a
-    /// whole planned rule, so the traversal is pinned on `arithmetic` itself.
+    /// Returns the variant expression `$Cst(...)` of `args`. Only a parsed
+    /// program holds an algebraic data type, so `Val` is read off a column.
+    fn variant(args: Vec<ArithmeticArgument>) -> FactorArgument {
+        let program = program(
+            ".type Val = Top {} | Cst { n: int32 }\n.decl R(v: Val)\nR($Top()).\n.output R\n",
+        );
+        let DataType::Adt(adt) = program.relations()[0].data_type().remove(0) else {
+            panic!("`R`'s column is an algebraic data type");
+        };
+        FactorArgument::Variant {
+            adt,
+            name: "Cst".to_string(),
+            args,
+        }
+    }
+
+    /// Calls, variants, tuples, and tuple projections reach a rewrite only
+    /// through a whole planned rule, so the traversal is pinned on
+    /// `arithmetic` itself.
     // Cases: expression, the same expression with each slot ten higher.
     #[rstest]
     #[case::operand(
@@ -199,6 +218,7 @@ mod tests {
         }
     )]
     #[case::call(bare(call(vec![slot(0), slot(1)])), bare(call(vec![slot(10), slot(11)])))]
+    #[case::variant(bare(variant(vec![slot(6)])), bare(variant(vec![slot(16)])))]
     #[case::tuple(
         bare(FactorArgument::Tuple { fields: vec![slot(2)] }),
         bare(FactorArgument::Tuple { fields: vec![slot(12)] })

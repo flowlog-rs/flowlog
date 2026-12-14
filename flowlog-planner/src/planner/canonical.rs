@@ -1189,6 +1189,7 @@ impl CanonicalForm {
                 | FactorPos::Const(_)
                 | FactorPos::FnCall { .. }
                 | FactorPos::Builtin { .. }
+                | FactorPos::Variant { .. }
                 | FactorPos::Tuple { .. }
                 | FactorPos::TupleProj { .. } => None,
             })

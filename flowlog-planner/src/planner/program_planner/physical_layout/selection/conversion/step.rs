@@ -222,6 +222,7 @@ pub(super) fn projected_rows(
             | FactorArgument::Const(_)
             | FactorArgument::FnCall { .. }
             | FactorArgument::Builtin { .. }
+            | FactorArgument::Variant { .. }
             | FactorArgument::Group(_)
             | FactorArgument::Tuple { .. }
             | FactorArgument::TupleProj { .. } => {
