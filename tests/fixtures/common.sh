@@ -241,6 +241,23 @@ print_summary() {
 # Output comparison
 ###############################################################################
 
+# Succeeds when the fixture's `compile_flags` lists `flag`. The file is
+# whitespace-split and `#` starts a comment, so a flag that is commented
+# out does not count.
+fixture_has_compile_flag() {
+    local test_dir="$1" flag="$2"
+    [[ -f "$test_dir/compile_flags" ]] || return 1
+    local flags
+    flags=$(sed 's/#.*//' "$test_dir/compile_flags" | tr -s '[:space:]' '\n')
+    grep -Fxq -- "$flag" <<< "$flags"
+}
+
+# Succeeds when the fixture is compiled with layout optimization: the run
+# asks for it for every fixture, or the fixture asks for it itself.
+optimizes_layouts() {
+    (( PARSED_OPTIMIZE_LAYOUTS )) || fixture_has_compile_flag "$1" --optimize-layouts
+}
+
 # Diff every `expected/<name>` against `<output_dir>/<name>`. `use_sort`
 # compares as sorted lines, for outputs whose row order is not pinned.
 # `skip_names` (space-separated) leaves expectations one mode cannot
@@ -252,11 +269,12 @@ print_summary() {
 compare_expected_outputs() {
     local test_dir="$1" output_dir="$2" use_sort="${3:-0}" skip_names="${4:-}"
 
-    # Optimized layouts change the order rows arrive in, so under
-    # `--optimize-layouts` only an output that declares `order_by` pins its
-    # row order. A transcript's `<rel>_t<N>.csv` snapshots follow `<rel>`.
-    local ordered_outputs=""
-    if (( PARSED_OPTIMIZE_LAYOUTS )); then
+    # Optimized layouts change the order rows arrive in, so a fixture
+    # compiled with them pins the row order only of an output that declares
+    # `order_by`. A transcript's `<rel>_t<N>.csv` snapshots follow `<rel>`.
+    local optimized=0 ordered_outputs=""
+    optimizes_layouts "$test_dir" && optimized=1
+    if (( optimized )); then
         ordered_outputs=$(find "$test_dir" -name '*.dl' -exec sed -nE \
             's/^[[:space:]]*\.output[[:space:]]+([A-Za-z_][A-Za-z0-9_.]*)[[:space:]]*\([^)]*order_by[[:space:]]*=.*/\1.csv/p' {} +)
     fi
@@ -275,7 +293,7 @@ compare_expected_outputs() {
         fi
 
         sorted=$use_sort
-        if (( PARSED_OPTIMIZE_LAYOUTS )) && [[ "$rel_name" != printsize && "$rel_name" != warnings ]]; then
+        if (( optimized )) && [[ "$rel_name" != printsize && "$rel_name" != warnings ]]; then
             declared_file="$rel_name"
             if [[ -f "$test_dir/commands.txt" && "$rel_name" =~ ^(.*)_t[0-9]+\.csv$ ]]; then
                 declared_file="${BASH_REMATCH[1]}.csv"
