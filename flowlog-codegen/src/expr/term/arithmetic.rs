@@ -1,7 +1,7 @@
 //! Arithmetic terms: a rule argument's factors and operators as a Rust
 //! expression. [`Codegen::arithmetic_to_token`] lowers any argument, given
-//! how a variable lowers; the row, key-value, and join builders at the
-//! bottom fix that for each closure shape.
+//! where each variable is bound; the row, key-value, and join builders at
+//! the bottom fix that for each closure shape.
 //! [`Codegen::factor_to_display_token`] lowers a `cat` argument to text.
 
 use flowlog_parser::ArithmeticOperator;
@@ -16,6 +16,7 @@ use syn::Index;
 
 use crate::Codegen;
 use crate::CodegenError;
+use crate::expr::term::Binding;
 use crate::expr::term::builtin::lowers_to_cast;
 use crate::expr::term::constant::const_to_token;
 use crate::row_tokens;
@@ -42,21 +43,19 @@ fn is_call_form(op: &ArithmeticOperator) -> bool {
     }
 }
 
-/// Returns `binding`, which holds slot `idx` of `types`' keys (`is_key`) or
-/// values, as an owned value: itself for a `Copy` column, its clone
-/// otherwise.
-fn read_slot(
-    binding: TokenStream,
+/// Returns `tokens` as the binding of slot `idx` of `types`' keys
+/// (`is_key`) or values.
+fn slot_binding(
+    tokens: TokenStream,
     types: &KvTypes,
     is_key: bool,
     idx: usize,
     string_intern: bool,
-) -> Result<TokenStream, CodegenError> {
+) -> Result<Binding, CodegenError> {
     let column = slot_type(types, is_key, idx)?;
-    Ok(if column_is_copy(column, string_intern) {
-        binding
-    } else {
-        quote! { #binding.clone() }
+    Ok(Binding {
+        tokens,
+        is_copy: column_is_copy(column, string_intern),
     })
 }
 
@@ -115,7 +114,7 @@ impl Codegen {
         resolve_var: &F,
     ) -> Result<TokenStream, CodegenError>
     where
-        F: Fn(&TransformationArgument) -> Result<TokenStream, CodegenError>,
+        F: Fn(&TransformationArgument) -> Result<Binding, CodegenError>,
     {
         // An infix step followed by another infix step is parenthesized, so
         // Rust's operator precedence cannot reorder the fold. A call step is
@@ -155,7 +154,7 @@ impl Codegen {
         resolve_var: &F,
     ) -> Result<TokenStream, CodegenError>
     where
-        F: Fn(&TransformationArgument) -> Result<TokenStream, CodegenError>,
+        F: Fn(&TransformationArgument) -> Result<Binding, CodegenError>,
     {
         if expr.rest().is_empty() {
             self.factor_to_argument(expr.init(), string_intern, resolve_var)
@@ -173,7 +172,7 @@ impl Codegen {
         resolve_var: &F,
     ) -> Result<TokenStream, CodegenError>
     where
-        F: Fn(&TransformationArgument) -> Result<TokenStream, CodegenError>,
+        F: Fn(&TransformationArgument) -> Result<Binding, CodegenError>,
     {
         match factor {
             FactorArgument::Group(a) => self.arithmetic_to_argument(a, string_intern, resolve_var),
@@ -198,10 +197,10 @@ impl Codegen {
         resolve_var: &F,
     ) -> Result<TokenStream, CodegenError>
     where
-        F: Fn(&TransformationArgument) -> Result<TokenStream, CodegenError>,
+        F: Fn(&TransformationArgument) -> Result<Binding, CodegenError>,
     {
         match factor {
-            FactorArgument::Var(arg) => resolve_var(arg),
+            FactorArgument::Var(arg) => resolve_var(arg).map(Binding::value),
             FactorArgument::Const(c) => const_to_token(c, string_intern),
             FactorArgument::FnCall { name, args } => {
                 self.fncall_to_token(name, args, string_intern, resolve_var)
@@ -242,15 +241,16 @@ impl Codegen {
         resolve_var: &F,
     ) -> Result<TokenStream, CodegenError>
     where
-        F: Fn(&TransformationArgument) -> Result<TokenStream, CodegenError>,
+        F: Fn(&TransformationArgument) -> Result<Binding, CodegenError>,
     {
         match factor {
             FactorArgument::Var(arg) => {
-                let var_token = resolve_var(arg)?;
+                // `format!` borrows its arguments, so text is read in place.
+                let binding = resolve_var(arg)?.in_place();
                 Ok(if string_intern {
-                    quote! { ::flowlog_runtime::intern::resolve(#var_token) }
+                    quote! { ::flowlog_runtime::intern::resolve(#binding) }
                 } else {
-                    var_token
+                    binding
                 })
             }
             FactorArgument::Const(c) => {
@@ -273,14 +273,7 @@ impl Codegen {
                 })
             }
             FactorArgument::Builtin { op, args } => {
-                let call = self.builtin_to_token(*op, args, string_intern, resolve_var)?;
-                // A built-in inside a `cat` returns a string, which is an
-                // interned key in intern mode; resolve it to text.
-                Ok(if string_intern {
-                    quote! { ::flowlog_runtime::intern::resolve(#call) }
-                } else {
-                    call
-                })
+                self.builtin_display(*op, args, string_intern, resolve_var)
             }
             FactorArgument::Group(a) => {
                 // Grammar guarantees a `Group` is multi-term, hence numeric
@@ -325,7 +318,7 @@ impl Codegen {
                         fields.len()
                     ))
                 })?;
-                read_slot(quote! { #ident }, input_type, false, *idx, string_intern)
+                slot_binding(quote! { #ident }, input_type, false, *idx, string_intern)
             }
             TransformationArgument::Jn(_) => Err(CodegenError::internal(format!(
                 "join argument {arg:?} in a row expression"
@@ -356,7 +349,7 @@ impl Codegen {
                 } else {
                     quote! { v }
                 };
-                read_slot(
+                slot_binding(
                     quote! { #side.#i },
                     input_type,
                     *is_key,
@@ -385,9 +378,9 @@ impl Codegen {
                     (true, false) => (quote! { lv }, left_type),
                     (false, false) => (quote! { rv }, right_type),
                 };
-                // Join parameters are references; an expression yields an
-                // owned value, copied or cloned out.
-                read_slot(quote! { #side.#i }, types, *is_key, *idx, string_intern)
+                // Join parameters are references, which a term reads in
+                // place or copies or clones a value out of.
+                slot_binding(quote! { #side.#i }, types, *is_key, *idx, string_intern)
             }
             TransformationArgument::KV(_) => Err(CodegenError::internal(format!(
                 "key-value argument {arg:?} in a join expression"
@@ -477,6 +470,20 @@ mod tests {
             .kv_arithmetic(&expr(value(0), Vec::new()), string_intern, &input_type)
             .expect("kv variable");
         assert_eq!(tokens.to_string(), expected.to_string());
+    }
+
+    /// A string built-in only borrows its operand, so it reads a `String`
+    /// column in place rather than cloning it on every row.
+    #[test]
+    fn a_string_built_in_reads_its_column_in_place() {
+        let input_type: KvTypes = (Vec::new(), vec![DataType::String]);
+        let tokens = codegen("")
+            .kv_arithmetic(&expr(strlen(0), Vec::new()), false, &input_type)
+            .expect("kv strlen");
+        assert_eq!(
+            tokens.to_string(),
+            quote! { (v.0.as_str().chars().count() as i32) }.to_string()
+        );
     }
 
     // Cases: variable, expression.
@@ -665,11 +672,11 @@ mod tests {
 
     // Cases: factor, string_intern, text.
     #[rstest]
-    #[case::variable(value(0), false, quote! { v.0.clone() })]
+    #[case::variable(value(0), false, quote! { v.0 })]
     #[case::interned_variable(
         value(0),
         true,
-        quote! { ::flowlog_runtime::intern::resolve(v.0.clone()) }
+        quote! { ::flowlog_runtime::intern::resolve(v.0) }
     )]
     #[case::interned_literal(
         FactorArgument::Const(Constant::new(DataType::String, "a")),
@@ -693,7 +700,10 @@ mod tests {
             .factor_to_display_token(&factor, string_intern, &|arg| match arg {
                 KV((false, idx)) => {
                     let i = Index::from(*idx);
-                    Ok(quote! { v.#i.clone() })
+                    Ok(Binding {
+                        tokens: quote! { v.#i },
+                        is_copy: false,
+                    })
                 }
                 other => Err(CodegenError::internal(format!("unexpected {other:?}"))),
             })
