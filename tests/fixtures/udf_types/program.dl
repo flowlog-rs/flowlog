@@ -9,6 +9,8 @@
 .extern fn tag(id: int32, name: string) -> string
 .extern fn score(name: string, price: int32) -> int32
 
+// Item 9's name has 4 characters in 6 bytes, so the rules below tell the
+// UDF `byte_len` from the built-in `strlen`, which counts characters.
 .decl Item(id: int32, name: string, price: int32, qty: int32)
 .input Item(IO="file", filename="Item.csv", delimiter=",")
 
