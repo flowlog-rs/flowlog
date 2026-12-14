@@ -1,0 +1,18 @@
+// ============================================================================
+// Suite   : lib_load_inputs
+// Feature : `load_inputs`, which reads a batch engine's text-file inputs
+//           beside the rows staged with `insert_*`
+// Covers  : main.rs runs two engines of 4 workers, each with the edge
+//           `2 -> 3` staged. One also loads `Edge.csv`: its `Reach` holds
+//           paths that need edges from both, such as `1 -> 4`. The other
+//           never calls `load_inputs`, so it reads no file: its `Reach` is
+//           the staged edge alone.
+// ============================================================================
+
+.decl Edge(src: int32, dst: int32)
+.input Edge(IO="file", filename="Edge.csv", delimiter=",")
+
+.decl Reach(src: int32, dst: int32)
+Reach(x, y) :- Edge(x, y).
+Reach(x, z) :- Reach(x, y), Edge(y, z).
+.output Reach
