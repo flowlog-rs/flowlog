@@ -602,8 +602,7 @@ EOF
 }
 
 # Rust helpers that both synthesized mains share: the recursion limit in
-# `RECURSION_LIMIT`, the writer of `output/warnings`, and the exit of a
-# failed run.
+# `RECURSION_LIMIT`, and the writer of `output/warnings`.
 gen_runtime_fns() {
     cat <<'EOF'
 /// The recursion limit in `RECURSION_LIMIT`: `error:N` or `return:N`, as
@@ -638,12 +637,6 @@ fn write_warnings(warnings: &[std::string::String]) {
     for warning in warnings {
         writeln!(file, "warning: {warning}").expect("write a warning");
     }
-}
-
-/// Prints a failed run's error and exits 1, as the binary does.
-fn exit_on_failure<T>(error: flowlog_runtime::RuntimeError) -> T {
-    eprintln!("{error}");
-    std::process::exit(1);
 }
 EOF
 }
@@ -707,7 +700,11 @@ fn main() {
 
     let mut engine = BatchEngine::with_recursion_limit(workers, recursion_limit());
 ${load_calls}
-    let results = engine.run().unwrap_or_else(exit_on_failure);
+    // A failed run prints its error and exits 1, as the binary does.
+    let results = engine.run().unwrap_or_else(|error| {
+        eprintln!("{error}");
+        std::process::exit(1)
+    });
     write_warnings(&results.warnings);
 
 ${writer_blocks}
@@ -1019,9 +1016,9 @@ EOF
 # inputs, and writes to `output/`; but drives `Transaction`-scoped commits
 # from `commands.txt` and emits per-commit delta files keyed to the
 # commit index, and each commit's warnings, as the binary prints them.
-# A commit from `commands.txt` that fails prints its error, as the binary
-# does, and the transcript reads on: each later commit must fail alike,
-# and the engine must drop before the run exits 1.
+# A commit that fails, the preload's included, prints its error, as the
+# binary does, and the transcript reads on: each later commit must fail
+# with the same error, and the engine must drop before the run exits 1.
 write_main_rs_inc() {
     local dl_file="$1"
     local main_rs="${LIB_RUNNER_DIR}/src/main.rs"
@@ -1136,9 +1133,13 @@ EOF
         engine.begin();
 ${preload_inserts}
         commit_num += 1;
-        let results = engine.commit().unwrap_or_else(exit_on_failure);
-        write_warnings(&results.warnings);
+        match engine.commit() {
+            Ok(results) => {
+                write_warnings(&results.warnings);
 ${delta_blocks}
+            }
+            Err(error) => record_failure(&mut failure, error),
+        }
     }
 EOF
 )
@@ -1171,7 +1172,7 @@ fn main() {
 ${prev_decls}
 
     let mut commit_num: u32 = 0;
-    let mut failed = false;
+    let mut failure: Option<String> = None;
 
 ${preload_block}
 
@@ -1187,18 +1188,14 @@ ${preload_block}
             "begin" | "txn" => engine.begin(),
             "commit" | "done" => {
                 commit_num += 1;
-                // A failed run fails every later commit, with its error.
-                let results = match engine.commit() {
-                    Ok(results) => results,
-                    Err(error) => {
-                        eprintln!("{error}");
-                        failed = true;
-                        continue;
-                    }
-                };
-                assert!(!failed, "commit {commit_num} succeeded after a failed run");
-                write_warnings(&results.warnings);
+                match engine.commit() {
+                    Ok(results) => {
+                        assert!(failure.is_none(), "commit {commit_num} succeeded after a failed run");
+                        write_warnings(&results.warnings);
 ${delta_blocks}
+                    }
+                    Err(error) => record_failure(&mut failure, error),
+                }
             }
             "abort" | "rollback" => engine.abort(),
             "insert" | "delete" => {
@@ -1232,8 +1229,22 @@ ${put_arms}                            _ => eprintln!("unknown rel: {}", rel),
 
     // Dropping a failed engine must return, as for any other.
     drop(engine);
-    if failed {
+    if failure.is_some() {
         std::process::exit(1);
+    }
+}
+
+/// Records a failed commit's error. The first is printed, as the binary
+/// prints it before it quits; a failed engine fails every later commit
+/// alike, so each later error must match the first.
+fn record_failure(failure: &mut Option<String>, error: flowlog_runtime::RuntimeError) {
+    let error = error.to_string();
+    match failure {
+        None => {
+            eprintln!("{error}");
+            *failure = Some(error);
+        }
+        Some(first) => assert_eq!(*first, error, "a later commit failed with another error"),
     }
 }
 
