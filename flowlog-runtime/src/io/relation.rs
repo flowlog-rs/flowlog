@@ -89,10 +89,10 @@ pub struct OutputRelation {
     pub name: &'static str,
     /// The column names in declaration order, in lowercase.
     pub columns: &'static [&'static str],
-    /// The text file the `.output` writes, as its `filename` gives it: a
-    /// relative path is resolved against the output directory, and an
-    /// incremental binary adds `_t` and the epoch before the extension.
-    /// `None` for an output written to a database.
+    /// The text file the `.output` writes: a path relative to the output
+    /// directory, or an absolute one, written as is. An incremental binary
+    /// adds `_t` and the epoch before its extension. `None` for an output
+    /// written to a database.
     pub file: Option<&'static str>,
 }
 
