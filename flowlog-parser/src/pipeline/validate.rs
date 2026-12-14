@@ -10,6 +10,8 @@
 //! - every variable of a negated atom or a comparison is bound (range
 //!   restriction);
 //! - only an EDB declares a mutability;
+//! - no two outputs write one file, unless both are SQLite outputs, each a
+//!   table of the database;
 //! - no two SQLite outputs of one database are named `X` and `_X`, and
 //!   none is named `_SymbolTable`.
 //!
@@ -21,6 +23,8 @@
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::path::Path;
+
+use flowlog_common::Span;
 
 use crate::OutputSink;
 use crate::Relation;
@@ -51,6 +55,7 @@ pub(crate) fn validate(program: &Program) -> Result<(), ParseError> {
         check_body_vars_bound(rule, &body_bound)?;
     }
     check_mutability_on_edbs_only(program)?;
+    check_output_files_distinct(program)?;
     check_sqlite_outputs_distinct(program)?;
     Ok(())
 }
@@ -223,6 +228,32 @@ fn check_mutability_on_edbs_only(program: &Program) -> Result<(), ParseError> {
                 span: rel.span(),
                 name: rel.raw_name().to_string(),
                 mutability,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Rejects two outputs that write one file, unless both are SQLite outputs.
+/// Files compare by [`OutputSink::path`], so `./out//R.csv` is `out/R.csv`.
+/// Runs after prune, so an output pruned for having nothing to derive
+/// writes no file and shares none.
+fn check_output_files_distinct(program: &Program) -> Result<(), ParseError> {
+    let is_sqlite = |rel: &Relation| matches!(rel.output_sink(), Some(OutputSink::Sqlite { .. }));
+    let mut writers: BTreeMap<&Path, (&Relation, Span)> = BTreeMap::new();
+    for rel in program.relations() {
+        let (Some(sink), Some(span)) = (rel.output_sink(), rel.output_span()) else {
+            continue;
+        };
+        if let Some((prior, prior_span)) = writers.insert(sink.path(), (rel, span))
+            && !(is_sqlite(prior) && is_sqlite(rel))
+        {
+            return Err(ParseError::SharedOutputFile {
+                span,
+                prior: prior_span,
+                first: prior.raw_name().to_owned(),
+                second: rel.raw_name().to_owned(),
+                filename: sink.filename().to_owned(),
             });
         }
     }
@@ -539,6 +570,86 @@ mod tests {
                 ".decl E(x: number) .input E .decl R(x: number) mutable .output R R(x) :- E(x).",
             ),
             ParseError::MutabilityOnDerivedRelation { name, .. } if name == "R"
+        );
+    }
+
+    // --- Output files ---
+
+    /// Returns a program deriving `A` and `B`, written as `outputs` gives.
+    fn with_outputs(outputs: &str) -> String {
+        format!(
+            ".decl In(x: int32) .input In .decl A(x: int32) .decl B(x: int32) \
+             A(x) :- In(x). B(x) :- In(x). {outputs}"
+        )
+    }
+
+    /// The relation declared later is reported against the earlier.
+    // Cases: outputs, (first, second).
+    #[rstest]
+    #[case::the_same_filename(
+        r#".output A(filename="r.csv") .output B(filename="r.csv")"#,
+        ("A", "B")
+    )]
+    #[case::a_default_filename(r#".output A .output B(filename="A.csv")"#, ("A", "B"))]
+    #[case::a_redundant_spelling(
+        r#".output A(filename="./out/r.csv") .output B(filename="out//r.csv")"#,
+        ("A", "B")
+    )]
+    #[case::a_database_then_text(
+        r#".output A(IO="sqlite", filename="r.db") .output B(filename="r.db")"#,
+        ("A", "B")
+    )]
+    #[case::text_then_a_database(
+        r#".output A(filename="r.db") .output B(IO="sqlite", filename="r.db")"#,
+        ("A", "B")
+    )]
+    #[case::by_two_instances(
+        r#".comp W { .decl R(x: int32) R(1). .output R(filename="r.csv") } .init a = W .init b = W"#,
+        ("a.R", "b.R")
+    )]
+    fn two_outputs_writing_one_file_are_rejected(
+        #[case] outputs: &str,
+        #[case] expected: (&str, &str),
+    ) {
+        assert_err!(
+            validated(&with_outputs(outputs)),
+            ParseError::SharedOutputFile { first, second, .. }
+                if (first.as_str(), second.as_str()) == expected
+        );
+    }
+
+    #[test]
+    fn sqlite_outputs_may_share_a_database() {
+        validated(&with_outputs(
+            r#".output A(IO="sqlite", filename="r.db") .output B(IO="sqlite", filename="r.db")"#,
+        ))
+        .expect("each output is a table of the database");
+    }
+
+    /// Prune drops `A`, which derives nothing, so it writes no file.
+    #[test]
+    fn a_pruned_output_shares_no_file() {
+        validated(
+            r#".decl A(x: int32) .decl B(x: int32) B(1).
+               .output A(filename="r.csv") .output B(filename="r.csv")"#,
+        )
+        .expect("only `B` writes `r.csv`");
+    }
+
+    #[test]
+    fn a_shared_output_file_is_reported_at_its_directives() {
+        let src = with_outputs(r#".output A(filename="r.csv") .output B(filename="r.csv")"#);
+        let Err(ParseError::SharedOutputFile { span, prior, .. }) = validated(&src) else {
+            panic!("`A` and `B` both write `r.csv`");
+        };
+        // A directive's span is the relation name it targets.
+        let name_at = |rel: &str| {
+            src.find(&format!(".output {rel}("))
+                .map(|at| at + ".output ".len())
+        };
+        assert_eq!(
+            (Some(prior.range().start), Some(span.range().start)),
+            (name_at("A"), name_at("B"))
         );
     }
 

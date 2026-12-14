@@ -112,6 +112,11 @@ pub struct Relation {
     /// The resolved `.output` specification.
     output: Option<OutputSink>,
 
+    /// Where the `.output` directive names this relation, or `None` when
+    /// none does.
+    #[educe(PartialEq(ignore))]
+    output_span: Option<Span>,
+
     /// Whether to print results size (e.g. row count)
     printsize: bool,
 
@@ -162,6 +167,7 @@ impl Relation {
             attributes,
             input: None,
             output: None,
+            output_span: None,
             printsize: false,
             mutability: None,
             overridable: None,
@@ -350,6 +356,14 @@ impl Relation {
         self.output.as_ref()
     }
 
+    /// Where the `.output` directive names this relation, or `None` when
+    /// FlowLog does not write it.
+    #[must_use]
+    #[inline]
+    pub(crate) fn output_span(&self) -> Option<Span> {
+        self.output_span
+    }
+
     /// Returns `true` if this relation's row count is reported
     /// (`.printsize`).
     #[must_use]
@@ -397,17 +411,20 @@ impl Relation {
     }
 
     /// Adopt a `.output` directive's parameters, resolving them against this
-    /// relation's name and attributes, and return the sink they resolve to.
+    /// relation's name and attributes.
     ///
     /// `span` labels the directive, which is where a parameter this relation
-    /// cannot be written with is reported.
+    /// cannot be written with is reported, and what [`Self::output_span`]
+    /// returns.
     pub(crate) fn set_output(
         &mut self,
         params: &HashMap<String, String>,
         span: Span,
-    ) -> Result<&OutputSink, ParseError> {
+    ) -> Result<(), ParseError> {
         let sink = OutputSink::from_params(params, &self.raw_name, &self.attributes, span)?;
-        Ok(self.output.insert(sink))
+        self.output = Some(sink);
+        self.output_span = Some(span);
+        Ok(())
     }
 
     /// Whether this `.output` relation takes the parallel file-drain path
@@ -553,6 +570,7 @@ impl Lexeme for Relation {
             attributes,
             input: None,
             output: None,
+            output_span: None,
             printsize: false,
             mutability,
             overridable,
