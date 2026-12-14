@@ -527,8 +527,9 @@ fn main() {
     // the binary does. An output to a database has no file.
     for output in prog::OUTPUTS {
         let Some(file) = output.file else { continue };
+        let path = std::path::Path::new("output").join(file);
         let mut out = std::io::BufWriter::new(
-            std::fs::File::create(format!("output/{file}")).expect("create an output file"),
+            std::fs::File::create(path).expect("create an output file"),
         );
         for line in results.text(output.name).expect("the text of an output") {
             writeln!(out, "{line}").expect("write a line");
