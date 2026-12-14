@@ -1,9 +1,10 @@
 //! Built-in functions: Souffle's intrinsics and FlowLog's string functions,
 //! each lowered to its own Rust template.
 //!
-//! A string built-in's result stays [`Text`] until it must be a value:
-//! another built-in reads it in place and `cat` formats it, so only a
-//! result kept as a value is copied into a `String` or interned.
+//! A built-in reads a string variable in place, where its closure binds
+//! it, and a string built-in's result stays [`Text`] until it must be a
+//! value: another built-in reads it in place and `cat` formats it, so
+//! only a result kept as a value is copied into a `String` or interned.
 
 use flowlog_parser::BuiltinOperator;
 use flowlog_parser::DataType;
@@ -16,6 +17,7 @@ use quote::quote;
 
 use crate::Codegen;
 use crate::CodegenError;
+use crate::expr::term::Binding;
 use crate::expr::term::as_str;
 
 impl Codegen {
@@ -32,7 +34,7 @@ impl Codegen {
         resolve_var: &F,
     ) -> Result<TokenStream, CodegenError>
     where
-        F: Fn(&TransformationArgument) -> Result<TokenStream, CodegenError>,
+        F: Fn(&TransformationArgument) -> Result<Binding, CodegenError>,
     {
         match op {
             BuiltinOperator::Strlen => {
@@ -81,7 +83,7 @@ impl Codegen {
         resolve_var: &F,
     ) -> Result<Text, CodegenError>
     where
-        F: Fn(&TransformationArgument) -> Result<TokenStream, CodegenError>,
+        F: Fn(&TransformationArgument) -> Result<Binding, CodegenError>,
     {
         match op {
             BuiltinOperator::Substr => {
@@ -156,7 +158,7 @@ impl Codegen {
         resolve_var: &F,
     ) -> Result<TokenStream, CodegenError>
     where
-        F: Fn(&TransformationArgument) -> Result<TokenStream, CodegenError>,
+        F: Fn(&TransformationArgument) -> Result<Binding, CodegenError>,
     {
         match op {
             BuiltinOperator::ToString => {
@@ -187,7 +189,7 @@ impl Codegen {
         parts: &mut Vec<TokenStream>,
     ) -> Result<(), CodegenError>
     where
-        F: Fn(&TransformationArgument) -> Result<TokenStream, CodegenError>,
+        F: Fn(&TransformationArgument) -> Result<Binding, CodegenError>,
     {
         // After typecheck each argument is a string and so a single factor:
         // only `cat` itself builds a compound string, and it is a factor.
@@ -221,7 +223,7 @@ impl Codegen {
         resolve_var: &F,
     ) -> Result<TokenStream, CodegenError>
     where
-        F: Fn(&TransformationArgument) -> Result<TokenStream, CodegenError>,
+        F: Fn(&TransformationArgument) -> Result<Binding, CodegenError>,
     {
         if let Some(index) = index_literal(arg) {
             let literal = Literal::usize_suffixed(index);
@@ -245,7 +247,7 @@ impl Codegen {
         resolve_var: &F,
     ) -> Result<[TokenStream; N], CodegenError>
     where
-        F: Fn(&TransformationArgument) -> Result<TokenStream, CodegenError>,
+        F: Fn(&TransformationArgument) -> Result<Binding, CodegenError>,
     {
         let args: &[ArithmeticArgument; N] = operands(op, args)?;
         let mut texts: [TokenStream; N] = std::array::from_fn(|_| TokenStream::new());
@@ -256,9 +258,9 @@ impl Codegen {
     }
 
     /// Returns a string argument as a `&str` expression. A literal is read
-    /// as itself and a string built-in's [`Text`] in place, neither made a
-    /// value only to be read; any other string is a value, resolved when
-    /// interned.
+    /// as itself, and a variable and a string built-in's [`Text`] in place,
+    /// none made a value only to be read; any other string is a value,
+    /// resolved when interned.
     fn str_operand<F>(
         &mut self,
         arg: &ArithmeticArgument,
@@ -266,7 +268,7 @@ impl Codegen {
         resolve_var: &F,
     ) -> Result<TokenStream, CodegenError>
     where
-        F: Fn(&TransformationArgument) -> Result<TokenStream, CodegenError>,
+        F: Fn(&TransformationArgument) -> Result<Binding, CodegenError>,
     {
         debug_assert!(
             arg.rest.is_empty(),
@@ -277,15 +279,17 @@ impl Codegen {
                 let text = c.text();
                 Ok(quote! { #text })
             }
+            FactorArgument::Var(var) => Ok(as_str(&resolve_var(var)?.in_place(), string_intern)),
             FactorArgument::Builtin { op, args } => Ok(self
                 .builtin_text(*op, args, string_intern, resolve_var)?
                 .into_str()),
-            FactorArgument::Var(_)
-            | FactorArgument::Const(_)
+            FactorArgument::Const(_)
             | FactorArgument::FnCall { .. }
             | FactorArgument::Group(_)
             | FactorArgument::Tuple { .. }
-            | FactorArgument::TupleProj { .. } => {
+            | FactorArgument::TupleProj { .. }
+            | FactorArgument::Variant { .. }
+            | FactorArgument::VariantRead { .. } => {
                 let value = self.arithmetic_to_token(arg, string_intern, resolve_var)?;
                 Ok(as_str(&value, string_intern))
             }
@@ -413,7 +417,10 @@ mod tests {
             .builtin_to_token(op, args, string_intern, &|arg| match arg {
                 KV((false, idx)) => {
                     let i = Index::from(*idx);
-                    Ok(quote! { v.#i.clone() })
+                    Ok(Binding {
+                        tokens: quote! { v.#i },
+                        is_copy: false,
+                    })
                 }
                 other => Err(CodegenError::internal(format!("unexpected {other:?}"))),
             })
@@ -426,12 +433,12 @@ mod tests {
     #[case::strlen(
         BuiltinOperator::Strlen,
         false,
-        quote! { v.0.clone().as_str().chars().count() as i32 }
+        quote! { v.0.as_str().chars().count() as i32 }
     )]
     #[case::interned_strlen(
         BuiltinOperator::Strlen,
         true,
-        quote! { ::flowlog_runtime::intern::resolve(v.0.clone()).chars().count() as i32 }
+        quote! { ::flowlog_runtime::intern::resolve(v.0).chars().count() as i32 }
     )]
     #[case::ord(
         BuiltinOperator::Ord,
@@ -447,28 +454,28 @@ mod tests {
     #[case::to_number(
         BuiltinOperator::ToNumber,
         false,
-        quote! { v.0.clone().as_str().parse::<i32>().unwrap_or(0) }
+        quote! { v.0.as_str().parse::<i32>().unwrap_or(0) }
     )]
     #[case::lower(
         BuiltinOperator::Lower,
         false,
-        quote! { v.0.clone().as_str().to_lowercase() }
+        quote! { v.0.as_str().to_lowercase() }
     )]
     #[case::interned_upper(
         BuiltinOperator::Upper,
         true,
         quote! {
             ::flowlog_runtime::intern::intern(
-                &::flowlog_runtime::intern::resolve(v.0.clone()).to_uppercase()
+                &::flowlog_runtime::intern::resolve(v.0).to_uppercase()
             )
         }
     )]
-    #[case::trim(BuiltinOperator::Trim, false, quote! { v.0.clone().as_str().trim().to_string() })]
+    #[case::trim(BuiltinOperator::Trim, false, quote! { v.0.as_str().trim().to_string() })]
     #[case::interned_trim(
         BuiltinOperator::Trim,
         true,
         quote! {
-            ::flowlog_runtime::intern::intern(::flowlog_runtime::intern::resolve(v.0.clone()).trim())
+            ::flowlog_runtime::intern::intern(::flowlog_runtime::intern::resolve(v.0).trim())
         }
     )]
     fn a_unary_built_in_lowers_to_its_template(
@@ -488,8 +495,8 @@ mod tests {
             lower(BuiltinOperator::IndexOf, &[value(0), value(1)], true),
             quote! {
                 ::flowlog_runtime::text::index_of(
-                    ::flowlog_runtime::intern::resolve(v.0.clone()),
-                    ::flowlog_runtime::intern::resolve(v.1.clone())
+                    ::flowlog_runtime::intern::resolve(v.0),
+                    ::flowlog_runtime::intern::resolve(v.1)
                 )
             }
             .to_string()
@@ -508,7 +515,7 @@ mod tests {
             ),
             quote! {
                 ::flowlog_runtime::text::index_of(
-                    ::flowlog_runtime::intern::resolve(v.0.clone()),
+                    ::flowlog_runtime::intern::resolve(v.0),
                     "="
                 )
             }
@@ -525,7 +532,7 @@ mod tests {
         BuiltinOperator::Lower,
         BuiltinOperator::Trim,
         false,
-        quote! { v.0.clone().as_str().trim().to_lowercase() }
+        quote! { v.0.as_str().trim().to_lowercase() }
     )]
     #[case::interned_lower_of_trim(
         BuiltinOperator::Lower,
@@ -533,7 +540,7 @@ mod tests {
         true,
         quote! {
             ::flowlog_runtime::intern::intern(
-                &::flowlog_runtime::intern::resolve(v.0.clone()).trim().to_lowercase()
+                &::flowlog_runtime::intern::resolve(v.0).trim().to_lowercase()
             )
         }
     )]
@@ -542,7 +549,7 @@ mod tests {
         BuiltinOperator::Upper,
         true,
         quote! {
-            ::flowlog_runtime::intern::resolve(v.0.clone())
+            ::flowlog_runtime::intern::resolve(v.0)
                 .to_uppercase()
                 .as_str()
                 .chars()
@@ -570,7 +577,7 @@ mod tests {
                 false
             ),
             quote! {
-                v.0.clone().as_str()
+                v.0.as_str()
                     .chars()
                     .skip((v.1.clone()) as usize)
                     .take((v.2.clone()) as usize)
@@ -586,11 +593,11 @@ mod tests {
     #[rstest]
     #[case::zero_start(
         "0",
-        quote! { v.0.clone().as_str().chars().take(2usize).collect::<String>() }
+        quote! { v.0.as_str().chars().take(2usize).collect::<String>() }
     )]
     #[case::literal_start(
         "1",
-        quote! { v.0.clone().as_str().chars().skip(1usize).take(2usize).collect::<String>() }
+        quote! { v.0.as_str().chars().skip(1usize).take(2usize).collect::<String>() }
     )]
     fn substr_literal_indices_need_no_cast(#[case] start: &str, #[case] expected: TokenStream) {
         let literal = |n: &str| ArithmeticArgument {
@@ -619,7 +626,7 @@ mod tests {
             },
             rest: Vec::new(),
         },
-        quote! { .skip((v.1.clone().as_str().chars().count() as i32) as usize) }
+        quote! { .skip((v.1.as_str().chars().count() as i32) as usize) }
     )]
     #[case::group(
         ArithmeticArgument {
@@ -656,7 +663,7 @@ mod tests {
         };
         assert_eq!(
             lower(BuiltinOperator::Cat, &[value(0), inner], false),
-            quote! { format!("{}{}{}", v.0.clone(), " ", v.1.clone()) }.to_string()
+            quote! { format!("{}{}{}", v.0, " ", v.1) }.to_string()
         );
     }
 
@@ -673,7 +680,7 @@ mod tests {
             quote! {
                 ::flowlog_runtime::intern::intern(&format!(
                     "{}{}",
-                    ::flowlog_runtime::intern::resolve(v.0.clone()),
+                    ::flowlog_runtime::intern::resolve(v.0),
                     "-"
                 ))
             }
@@ -694,7 +701,7 @@ mod tests {
     #[case::trim(
         BuiltinOperator::Trim,
         false,
-        quote! { format!("{}{}", v.0.clone().as_str().trim(), "!") }
+        quote! { format!("{}{}", v.0.as_str().trim(), "!") }
     )]
     #[case::interned_trim(
         BuiltinOperator::Trim,
@@ -702,7 +709,7 @@ mod tests {
         quote! {
             ::flowlog_runtime::intern::intern(&format!(
                 "{}{}",
-                ::flowlog_runtime::intern::resolve(v.0.clone()).trim(),
+                ::flowlog_runtime::intern::resolve(v.0).trim(),
                 "!"
             ))
         }
@@ -713,7 +720,7 @@ mod tests {
         quote! {
             ::flowlog_runtime::intern::intern(&format!(
                 "{}{}",
-                ::flowlog_runtime::intern::resolve(v.0.clone()).to_uppercase(),
+                ::flowlog_runtime::intern::resolve(v.0).to_uppercase(),
                 "!"
             ))
         }
