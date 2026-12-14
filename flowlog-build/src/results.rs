@@ -112,7 +112,7 @@ fn gen_text(program: &Program) -> TokenStream {
             pub fn text(
                 &self,
                 relation: &str,
-            ) -> Result<Box<dyn Iterator<Item = String> + '_>, ::flowlog_runtime::RuntimeError> {
+            ) -> Result<Box<dyn Iterator<Item = String> + Send + '_>, ::flowlog_runtime::RuntimeError> {
                 Err(::flowlog_runtime::RuntimeError::NotAnOutput { relation: relation.to_owned() })
             }
         };
@@ -137,7 +137,7 @@ fn gen_text(program: &Program) -> TokenStream {
         pub fn text(
             &self,
             relation: &str,
-        ) -> Result<Box<dyn Iterator<Item = String> + '_>, ::flowlog_runtime::RuntimeError> {
+        ) -> Result<Box<dyn Iterator<Item = String> + Send + '_>, ::flowlog_runtime::RuntimeError> {
             Ok(match relation.to_ascii_lowercase().as_str() {
                 #(#arms)*
                 _ => {
