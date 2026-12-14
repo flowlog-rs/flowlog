@@ -515,7 +515,8 @@ EOF
 
     # Rows split as the binary's reader splits them: a line ends at `\n` and
     # drops one `\r` before it, or at the end of the file, where
-    # `str::lines` would keep it.
+    # `str::lines` would keep it. An empty line is skipped, but a line of
+    # white space is a row.
     cat <<EOF
     {
         let __src = std::fs::read_to_string("data/${csv}")
@@ -523,7 +524,7 @@ EOF
         let __items: Vec<${pascal}> = __src
             .split_terminator('\n')
             .map(|l| l.strip_suffix('\r').unwrap_or(l))
-            .filter(|l| !l.trim().is_empty())
+            .filter(|l| !l.is_empty())
             .map(|l| {
                 let mut cols = l.split('${delim}');
                 $(_row_ctor "$arity")(${tuple_exprs})
@@ -859,7 +860,7 @@ _inc_file_arm_nonnullary() {
                         let items: Vec<${tuple_ty}> = content
                             .split_terminator('\n')
                             .map(|l| l.strip_suffix('\r').unwrap_or(l))
-                            .filter(|l| !l.trim().is_empty())
+                            .filter(|l| !l.is_empty())
                             .map(|l| {
                                 let cols: Vec<&str> = l.split(',').collect();
                                 $(_row_ctor "$arity")(
@@ -1109,7 +1110,7 @@ EOF
             let items: Vec<${tuple_ty}> = content
                 .split_terminator('\n')
                 .map(|l| l.strip_suffix('\r').unwrap_or(l))
-                .filter(|l| !l.trim().is_empty())
+                .filter(|l| !l.is_empty())
                 .map(|l| {
                     let cols: Vec<&str> = l.split(',').collect();
                     $(_row_ctor "$i")(
