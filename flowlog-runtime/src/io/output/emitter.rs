@@ -55,18 +55,21 @@ type Updates<D, T> = Vec<(D, T, i32)>;
 ///
 /// Operations on shared state panic if a previous operation poisoned its lock.
 pub struct Emitter<R: Relation, T> {
-    shared: Arc<Mutex<Shared<R::Tuple, T>>>,
+    state: Arc<State<R, T>>,
 }
 
 impl<R: Relation, T> Emitter<R, T> {
-    /// Starts with no rows and no count change.
-    pub fn new() -> Self {
+    /// Starts `relation` with no rows and no count change.
+    pub fn new(relation: R) -> Self {
         Self {
-            shared: Arc::new(Mutex::new(Shared {
-                published: Vec::new(),
-                spare: Vec::new(),
-                size: 0,
-            })),
+            state: Arc::new(State {
+                relation,
+                shared: Mutex::new(Shared {
+                    published: Vec::new(),
+                    spare: Vec::new(),
+                    size: 0,
+                }),
+            }),
         }
     }
 }
@@ -103,16 +106,21 @@ impl<R: Relation, T> Emitter<R, T> {
     where
         T: Debug,
     {
-        StdoutWriter::write_size(R::NAME, time, self.take_size())
+        StdoutWriter::write_size(self.relation().name(), time, self.take_size())
+    }
+
+    fn relation(&self) -> &R {
+        &self.state.relation
     }
 
     fn shared(&self) -> MutexGuard<'_, Shared<R::Tuple, T>> {
-        self.shared.lock().expect("output buffer poisoned")
+        self.state.shared.lock().expect("output buffer poisoned")
     }
 }
 
-// Sorting batches on Rayon's pool requires transferable rows and timestamps.
-impl<R: Relation, T: Send> Emitter<R, T>
+// Sorting batches on Rayon's pool requires transferable rows and timestamps,
+// and a relation its lanes can share to compare them.
+impl<R: Relation + Sync, T: Send> Emitter<R, T>
 where
     R::Tuple: Send,
 {
@@ -127,19 +135,21 @@ where
     where
         HostWriter<S>: Writer<R, T, INCREMENTAL, Output = S, Error = Infallible>,
     {
+        let relation = self.relation();
         let mut shared = self.shared();
-        let ordered = !INCREMENTAL && R::ARITY > 0;
-        let capacity = if R::ARITY == 0 {
+        let ordered = !INCREMENTAL && relation.arity() > 0;
+        let capacity = if relation.arity() == 0 {
             0
         } else {
             let rows = shared.published.iter().map(Vec::len).sum();
-            if ordered && R::ORDERED {
-                R::LIMIT.map_or(rows, |limit| limit.min(rows))
+            if ordered && relation.is_ordered() {
+                relation.limit().map_or(rows, |limit| limit.min(rows))
             } else {
                 rows
             }
         };
         Self::emit::<_, INCREMENTAL>(
+            relation,
             &mut shared,
             ordered,
             HostWriter::new(S::with_capacity(capacity)),
@@ -153,11 +163,13 @@ where
     where
         StdoutWriter: Writer<R, T, Output = (), Error = io::Error>,
     {
-        Self::emit::<_, false>(&mut self.shared(), true, StdoutWriter::new(R::NAME))
+        let relation = self.relation();
+        let writer = StdoutWriter::new(relation.name(), relation.arity());
+        Self::emit::<_, false>(relation, &mut self.shared(), true, writer)
     }
 
     /// Creates or truncates a file and consumes published rows into it,
-    /// separating columns with [`Relation::OUTPUT_DELIMITER`].
+    /// separating columns with [`Relation::output_delimiter`].
     ///
     /// Incremental rows include signed weights. Unordered, non-nullary output
     /// formats bounded waves in parallel. A write or flush error may leave a
@@ -166,8 +178,9 @@ where
     where
         FileWriter: Writer<R, T, INCREMENTAL, Output = (), Error = io::Error>,
     {
-        let writer = FileWriter::create(path, R::OUTPUT_DELIMITER)?;
-        Self::emit::<_, INCREMENTAL>(&mut self.shared(), true, writer)
+        let relation = self.relation();
+        let writer = FileWriter::create(path, relation.output_delimiter(), relation.arity())?;
+        Self::emit::<_, INCREMENTAL>(relation, &mut self.shared(), true, writer)
     }
 
     /// Consumes rows into a table within the supplied transaction. `reset`
@@ -190,11 +203,19 @@ where
         R::Tuple: EncodeRow,
         T: EncodeField,
     {
-        let writer = TableWriter::new::<R, INCREMENTAL>(transaction, columns, reset, layout)?;
-        Self::emit::<_, INCREMENTAL>(&mut self.shared(), !INCREMENTAL, writer)
+        let relation = self.relation();
+        let writer = TableWriter::new::<R, INCREMENTAL>(
+            relation.name(),
+            transaction,
+            columns,
+            reset,
+            layout,
+        )?;
+        Self::emit::<_, INCREMENTAL>(relation, &mut self.shared(), !INCREMENTAL, writer)
     }
 
     fn emit<W, const INCREMENTAL: bool>(
+        relation: &R,
         shared: &mut Shared<R::Tuple, T>,
         ordered: bool,
         mut writer: W,
@@ -202,8 +223,8 @@ where
     where
         W: Writer<R, T, INCREMENTAL>,
     {
-        if ordered && R::ORDERED {
-            Self::drain(shared, |row| writer.write_row(row))?;
+        if ordered && relation.is_ordered() {
+            Self::drain(relation, shared, |row| writer.write_row(row))?;
         } else {
             let result = writer.write_batch(&mut shared.published);
             shared.recycle();
@@ -214,14 +235,15 @@ where
 
     #[inline]
     fn drain<E>(
+        relation: &R,
         shared: &mut Shared<R::Tuple, T>,
         mut sink: impl FnMut((R::Tuple, T, i32)) -> Result<(), E>,
     ) -> Result<(), E> {
         let result = (|| {
-            if R::ORDERED {
+            if relation.is_ordered() {
                 let compare =
-                    |a: &(R::Tuple, T, i32), b: &(R::Tuple, T, i32)| R::compare(&a.0, &b.0);
-                if let Some(limit) = R::LIMIT {
+                    |a: &(R::Tuple, T, i32), b: &(R::Tuple, T, i32)| relation.compare(&a.0, &b.0);
+                if let Some(limit) = relation.limit() {
                     if limit == 0 {
                         return Ok(());
                     }
@@ -251,16 +273,10 @@ where
     }
 }
 
-impl<R: Relation, T> Default for Emitter<R, T> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl<R: Relation, T> Clone for Emitter<R, T> {
     fn clone(&self) -> Self {
         Self {
-            shared: Arc::clone(&self.shared),
+            state: Arc::clone(&self.state),
         }
     }
 }
@@ -268,7 +284,7 @@ impl<R: Relation, T> Clone for Emitter<R, T> {
 impl<R: Relation, T> Debug for Emitter<R, T> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         out.debug_struct("Emitter")
-            .field("relation", &R::NAME)
+            .field("relation", &self.relation().name())
             .finish_non_exhaustive()
     }
 }
@@ -302,7 +318,7 @@ impl<R: Relation, T> Worker<R, T> {
         {
             *local = spare;
         }
-        local.push((R::restore(row), time.clone(), diff));
+        local.push((self.emitter.relation().restore(row), time.clone(), diff));
     }
 
     /// Publishes this batch without copying rows. Repeated calls publish
@@ -324,9 +340,20 @@ impl<R: Relation, T> Clone for Worker<R, T> {
 impl<R: Relation, T> Debug for Worker<R, T> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         out.debug_struct("Worker")
-            .field("relation", &R::NAME)
+            .field("relation", &self.emitter.relation().name())
             .finish_non_exhaustive()
     }
+}
+
+// =============================================================================
+// State
+// =============================================================================
+
+/// What an emitter's clones share: the relation beside its updates, so a
+/// clone copies neither.
+struct State<R: Relation, T> {
+    relation: R,
+    shared: Mutex<Shared<R::Tuple, T>>,
 }
 
 // =============================================================================
@@ -368,23 +395,35 @@ mod tests {
     struct Numbers<const ORDERED: bool = false, const LIMIT: usize = { usize::MAX }>;
 
     impl<const ORDERED: bool, const LIMIT: usize> Relation for Numbers<ORDERED, LIMIT> {
-        const NAME: &'static str = "Numbers";
-        const ARITY: usize = 1;
-        const ORDERED: bool = ORDERED;
-        const LIMIT: Option<usize> = if LIMIT == usize::MAX {
-            None
-        } else {
-            Some(LIMIT)
-        };
         type Tuple = (i32,);
         type Loaded = Self::Tuple;
         type Stored = Self::Tuple;
 
-        fn load(row: Self::Tuple) -> Self::Loaded {
+        fn name(&self) -> &str {
+            "Numbers"
+        }
+
+        fn arity(&self) -> usize {
+            1
+        }
+
+        fn is_ordered(&self) -> bool {
+            ORDERED
+        }
+
+        fn limit(&self) -> Option<usize> {
+            if LIMIT == usize::MAX {
+                None
+            } else {
+                Some(LIMIT)
+            }
+        }
+
+        fn load(&self, row: Self::Tuple) -> Self::Loaded {
             row
         }
 
-        fn restore(row: &Self::Stored) -> Self::Tuple {
+        fn restore(&self, row: &Self::Stored) -> Self::Tuple {
             *row
         }
     }
@@ -392,24 +431,30 @@ mod tests {
     struct Flag;
 
     impl Relation for Flag {
-        const NAME: &'static str = "Flag";
-        const ARITY: usize = 0;
         type Tuple = ();
         type Loaded = Self::Tuple;
         type Stored = Self::Tuple;
 
-        fn load(row: Self::Tuple) -> Self::Loaded {
+        fn name(&self) -> &str {
+            "Flag"
+        }
+
+        fn arity(&self) -> usize {
+            0
+        }
+
+        fn load(&self, row: Self::Tuple) -> Self::Loaded {
             row
         }
 
-        fn restore(row: &Self::Stored) -> Self::Tuple {
+        fn restore(&self, row: &Self::Stored) -> Self::Tuple {
             *row
         }
     }
 
     #[test]
     fn updates_are_visible_only_after_publication_and_consumed_once() {
-        let emitter = Emitter::<Numbers, u32>::new();
+        let emitter = Emitter::<Numbers, u32>::new(Numbers);
         let worker = emitter.worker();
         let inspector = worker.clone();
         inspector.record(&(7,), &4, -2);
@@ -426,21 +471,27 @@ mod tests {
     fn recorded_rows_are_restored_to_their_declared_rows() {
         struct Swapped;
         impl Relation for Swapped {
-            const NAME: &'static str = "Swapped";
-            const ARITY: usize = 2;
             type Tuple = (i32, i64);
             type Loaded = Self::Tuple;
             type Stored = (i64, i32);
 
-            fn load(row: Self::Tuple) -> Self::Loaded {
+            fn name(&self) -> &str {
+                "Swapped"
+            }
+
+            fn arity(&self) -> usize {
+                2
+            }
+
+            fn load(&self, row: Self::Tuple) -> Self::Loaded {
                 row
             }
 
-            fn restore(row: &Self::Stored) -> Self::Tuple {
+            fn restore(&self, row: &Self::Stored) -> Self::Tuple {
                 (row.1, row.0)
             }
         }
-        let emitter = Emitter::<Swapped, u32>::new();
+        let emitter = Emitter::<Swapped, u32>::new(Swapped);
         let worker = emitter.worker();
         worker.record(&(5, 3), &0, 1);
         worker.publish();
@@ -450,7 +501,7 @@ mod tests {
     /// Host results omit timestamps and stdout cannot accept a test sink.
     #[test]
     fn worker_publication_preserves_timestamps_weights_and_row_order() {
-        let emitter = Emitter::<Numbers, u32>::new();
+        let emitter = Emitter::<Numbers, u32>::new(Numbers);
         for (value, time, weight) in [(9, 3, -2), (2, 4, 0), (7, 4, 3)] {
             let other = emitter.clone();
             std::thread::spawn(move || {
@@ -462,7 +513,7 @@ mod tests {
             .unwrap();
         }
         let mut rows = Vec::new();
-        Emitter::<Numbers, u32>::drain(&mut emitter.shared(), |row| {
+        Emitter::<Numbers, u32>::drain(emitter.relation(), &mut emitter.shared(), |row| {
             rows.push(row);
             Ok::<_, Infallible>(())
         })
@@ -472,7 +523,7 @@ mod tests {
 
     #[test]
     fn ordered_snapshots_merge_worker_partitions() {
-        let emitter = Emitter::<Numbers<true>, u32>::new();
+        let emitter = Emitter::<Numbers<true>, u32>::new(Numbers);
         for rows in [[9, 1, 5], [4, 7, 2]] {
             let worker = emitter.worker();
             for row in rows {
@@ -490,25 +541,34 @@ mod tests {
     fn equal_order_keys_keep_publication_and_partition_order() {
         struct Keyed;
         impl Relation for Keyed {
-            const NAME: &'static str = "Keyed";
-            const ARITY: usize = 2;
-            const ORDERED: bool = true;
             type Tuple = (i32, i32);
             type Loaded = Self::Tuple;
             type Stored = Self::Tuple;
 
-            fn load(row: Self::Tuple) -> Self::Loaded {
+            fn name(&self) -> &str {
+                "Keyed"
+            }
+
+            fn arity(&self) -> usize {
+                2
+            }
+
+            fn is_ordered(&self) -> bool {
+                true
+            }
+
+            fn load(&self, row: Self::Tuple) -> Self::Loaded {
                 row
             }
 
-            fn restore(row: &Self::Stored) -> Self::Tuple {
+            fn restore(&self, row: &Self::Stored) -> Self::Tuple {
                 *row
             }
-            fn compare(a: &Self::Tuple, b: &Self::Tuple) -> Ordering {
+            fn compare(&self, a: &Self::Tuple, b: &Self::Tuple) -> Ordering {
                 a.0.cmp(&b.0)
             }
         }
-        let emitter = Emitter::<Keyed, u32>::new();
+        let emitter = Emitter::<Keyed, u32>::new(Keyed);
         for rows in [[(2, 10), (1, 11), (1, 12)], [(1, 20), (2, 21), (1, 22)]] {
             let worker = emitter.worker();
             for row in rows {
@@ -524,7 +584,7 @@ mod tests {
 
     #[test]
     fn limit_does_not_change_the_independent_count() {
-        let emitter = Emitter::<Numbers<true, 2>, u32>::new();
+        let emitter = Emitter::<Numbers<true, 2>, u32>::new(Numbers);
         let worker = emitter.worker();
         for value in [5, 1, 3] {
             worker.record(&(value,), &0, 1);
@@ -539,7 +599,7 @@ mod tests {
     /// Output values cannot reveal whether worker storage was retained.
     #[test]
     fn zero_limit_discards_rows_and_reuses_worker_storage() {
-        let emitter = Emitter::<Numbers<true, 0>, u32>::new();
+        let emitter = Emitter::<Numbers<true, 0>, u32>::new(Numbers);
         let worker = emitter.worker();
         worker.record(&(8,), &0, 1);
         let storage = (
@@ -563,7 +623,7 @@ mod tests {
 
     #[test]
     fn incremental_library_deltas_bypass_ordering_and_limit() {
-        let emitter = Emitter::<Numbers<true, 1>, u32>::new();
+        let emitter = Emitter::<Numbers<true, 1>, u32>::new(Numbers);
         let worker = emitter.worker();
         for (row, diff) in [(9, -1), (2, 3), (9, 1)] {
             worker.record(&(row,), &6, diff);
@@ -581,7 +641,7 @@ mod tests {
     #[case(true)]
     fn completed_drains_reuse_worker_allocations(#[case] ordered: bool) {
         fn check<const ORDERED: bool>() {
-            let emitter = Emitter::<Numbers<ORDERED>, u32>::new();
+            let emitter = Emitter::<Numbers<ORDERED>, u32>::new(Numbers);
             let worker = emitter.worker();
             for row in 0..64 {
                 worker.record(&(row,), &0, 1);
@@ -609,21 +669,27 @@ mod tests {
     fn owned_strings_move_from_collected_rows_into_library_results() {
         struct Text;
         impl Relation for Text {
-            const NAME: &'static str = "Text";
-            const ARITY: usize = 1;
             type Tuple = (String,);
             type Loaded = Self::Tuple;
             type Stored = Self::Tuple;
 
-            fn load(row: Self::Tuple) -> Self::Loaded {
+            fn name(&self) -> &str {
+                "Text"
+            }
+
+            fn arity(&self) -> usize {
+                1
+            }
+
+            fn load(&self, row: Self::Tuple) -> Self::Loaded {
                 row
             }
 
-            fn restore(row: &Self::Stored) -> Self::Tuple {
+            fn restore(&self, row: &Self::Stored) -> Self::Tuple {
                 row.clone()
             }
         }
-        let emitter = Emitter::<Text, u32>::new();
+        let emitter = Emitter::<Text, u32>::new(Text);
         let worker = emitter.worker();
         worker.record(&("owned".to_owned(),), &0, 1);
         let pointer = worker.local.borrow()[0].0.0.as_ptr();
@@ -636,7 +702,7 @@ mod tests {
     /// The scalar result API cannot expose row buffer allocations.
     #[test]
     fn count_only_epochs_do_not_allocate_row_buffers() {
-        let emitter = Emitter::<Numbers, u32>::new();
+        let emitter = Emitter::<Numbers, u32>::new(Numbers);
         emitter.record_size(-4);
         assert_eq!(emitter.emit_host::<false, Vec<_>>(), []);
         let shared = emitter.shared();
@@ -650,7 +716,7 @@ mod tests {
     /// reports zero rather than the previous epoch's change.
     #[test]
     fn a_taken_count_change_sums_the_epoch_and_resets() {
-        let emitter = Emitter::<Numbers, u32>::new();
+        let emitter = Emitter::<Numbers, u32>::new(Numbers);
         assert_eq!(emitter.take_size(), 0);
         emitter.record_size(3);
         emitter.record_size(-4);
@@ -662,7 +728,7 @@ mod tests {
     /// empty relation.
     #[test]
     fn a_batch_count_clamps_a_negative_change_to_zero() {
-        let emitter = Emitter::<Numbers, u32>::new();
+        let emitter = Emitter::<Numbers, u32>::new(Numbers);
         emitter.record_size(-4);
         assert_eq!(emitter.batch_size(), 0);
         emitter.record_size(2);
@@ -671,7 +737,7 @@ mod tests {
 
     #[test]
     fn nullary_snapshots_and_deltas_use_presence_and_net_weight() {
-        let emitter = Emitter::<Flag, u32>::new();
+        let emitter = Emitter::<Flag, u32>::new(Flag);
         let worker = emitter.worker();
         assert!(!emitter.emit_host::<false, bool>());
         worker.record(&(), &0, -2);
@@ -691,24 +757,36 @@ mod tests {
         struct LimitedFlag;
 
         impl Relation for LimitedFlag {
-            const NAME: &'static str = "LimitedFlag";
-            const ARITY: usize = 0;
-            const ORDERED: bool = true;
-            const LIMIT: Option<usize> = Some(0);
             type Tuple = ();
             type Loaded = Self::Tuple;
             type Stored = Self::Tuple;
 
-            fn load(row: Self::Tuple) -> Self::Loaded {
+            fn name(&self) -> &str {
+                "LimitedFlag"
+            }
+
+            fn arity(&self) -> usize {
+                0
+            }
+
+            fn is_ordered(&self) -> bool {
+                true
+            }
+
+            fn limit(&self) -> Option<usize> {
+                Some(0)
+            }
+
+            fn load(&self, row: Self::Tuple) -> Self::Loaded {
                 row
             }
 
-            fn restore(row: &Self::Stored) -> Self::Tuple {
+            fn restore(&self, row: &Self::Stored) -> Self::Tuple {
                 *row
             }
         }
 
-        let emitter = Emitter::<LimitedFlag, u32>::new();
+        let emitter = Emitter::<LimitedFlag, u32>::new(LimitedFlag);
         let worker = emitter.worker();
         worker.record(&(), &0, 1);
         worker.publish();
@@ -730,7 +808,7 @@ mod tests {
         #[case] expected: &str,
     ) {
         fn write<const ORDERED: bool>(path: &Path) {
-            let emitter = Emitter::<Numbers<ORDERED>, u32>::new();
+            let emitter = Emitter::<Numbers<ORDERED>, u32>::new(Numbers);
             let worker = emitter.worker();
             worker.record(&(9,), &4, -2);
             worker.record(&(1,), &4, 3);
@@ -754,7 +832,7 @@ mod tests {
     #[test]
     fn file_creation_errors_preserve_published_rows() {
         let dir = tempfile::tempdir().unwrap();
-        let emitter = Emitter::<Numbers, u32>::new();
+        let emitter = Emitter::<Numbers, u32>::new(Numbers);
         let worker = emitter.worker();
         worker.record(&(8,), &0, 1);
         worker.publish();
@@ -767,25 +845,37 @@ mod tests {
     fn file_output_uses_its_relations_output_delimiter() {
         struct Pair;
         impl Relation for Pair {
-            const NAME: &'static str = "Pair";
-            const ARITY: usize = 2;
-            const INPUT_DELIMITER: u8 = b',';
-            const OUTPUT_DELIMITER: u8 = b'|';
             type Tuple = (i32, i32);
             type Loaded = Self::Tuple;
             type Stored = Self::Tuple;
 
-            fn load(row: Self::Tuple) -> Self::Loaded {
+            fn name(&self) -> &str {
+                "Pair"
+            }
+
+            fn arity(&self) -> usize {
+                2
+            }
+
+            fn input_delimiter(&self) -> u8 {
+                b','
+            }
+
+            fn output_delimiter(&self) -> u8 {
+                b'|'
+            }
+
+            fn load(&self, row: Self::Tuple) -> Self::Loaded {
                 row
             }
 
-            fn restore(row: &Self::Stored) -> Self::Tuple {
+            fn restore(&self, row: &Self::Stored) -> Self::Tuple {
                 *row
             }
         }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("out.txt");
-        let emitter = Emitter::<Pair, u32>::new();
+        let emitter = Emitter::<Pair, u32>::new(Pair);
         let worker = emitter.worker();
         worker.record(&(7, 8), &0, -2);
         worker.publish();
@@ -797,23 +887,35 @@ mod tests {
     fn typed_output_does_not_use_text_delimiters() {
         struct Typed;
         impl Relation for Typed {
-            const NAME: &'static str = "Typed";
-            const ARITY: usize = 1;
-            const INPUT_DELIMITER: u8 = 0xFF;
-            const OUTPUT_DELIMITER: u8 = 0xFF;
             type Tuple = (String,);
             type Loaded = Self::Tuple;
             type Stored = Self::Tuple;
 
-            fn load(row: Self::Tuple) -> Self::Loaded {
+            fn name(&self) -> &str {
+                "Typed"
+            }
+
+            fn arity(&self) -> usize {
+                1
+            }
+
+            fn input_delimiter(&self) -> u8 {
+                0xFF
+            }
+
+            fn output_delimiter(&self) -> u8 {
+                0xFF
+            }
+
+            fn load(&self, row: Self::Tuple) -> Self::Loaded {
                 row
             }
 
-            fn restore(row: &Self::Stored) -> Self::Tuple {
+            fn restore(&self, row: &Self::Stored) -> Self::Tuple {
                 row.clone()
             }
         }
-        let emitter = Emitter::<Typed, u32>::new();
+        let emitter = Emitter::<Typed, u32>::new(Typed);
         let worker = emitter.worker();
         worker.record(&("a,b|c".to_owned(),), &0, 1);
         worker.publish();
@@ -831,9 +933,9 @@ mod tests {
 
     /// The public sinks cannot inject a failure at a chosen row boundary.
     #[rstest]
-    #[case(Emitter::<Numbers, u32>::new())]
-    #[case(Emitter::<Numbers<true>, u32>::new())]
-    #[case(Emitter::<Numbers<true, 1>, u32>::new())]
+    #[case(Emitter::<Numbers, u32>::new(Numbers))]
+    #[case(Emitter::<Numbers<true>, u32>::new(Numbers))]
+    #[case(Emitter::<Numbers<true, 1>, u32>::new(Numbers))]
     fn failed_delivery_discards_rows_without_finishing<const ORDERED: bool, const LIMIT: usize>(
         #[case] emitter: Emitter<Numbers<ORDERED, LIMIT>, u32>,
     ) {
@@ -864,6 +966,7 @@ mod tests {
         worker.record(&(9,), &0, 1);
         worker.publish();
         let result = Emitter::<Numbers<ORDERED, LIMIT>, u32>::emit::<_, false>(
+            emitter.relation(),
             &mut emitter.shared(),
             true,
             Failing,
@@ -877,9 +980,9 @@ mod tests {
 
     /// Injecting a completion failure requires an internal writer.
     #[rstest]
-    #[case(Emitter::<Numbers, u32>::new())]
-    #[case(Emitter::<Numbers<true>, u32>::new())]
-    #[case(Emitter::<Numbers<true, 1>, u32>::new())]
+    #[case(Emitter::<Numbers, u32>::new(Numbers))]
+    #[case(Emitter::<Numbers<true>, u32>::new(Numbers))]
+    #[case(Emitter::<Numbers<true, 1>, u32>::new(Numbers))]
     fn failed_completion_does_not_replay_rows<const ORDERED: bool, const LIMIT: usize>(
         #[case] emitter: Emitter<Numbers<ORDERED, LIMIT>, u32>,
     ) {
@@ -910,6 +1013,7 @@ mod tests {
         worker.record(&(9,), &0, 1);
         worker.publish();
         let result = Emitter::<Numbers<ORDERED, LIMIT>, u32>::emit::<_, false>(
+            emitter.relation(),
             &mut emitter.shared(),
             true,
             Failing,

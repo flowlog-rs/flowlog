@@ -59,17 +59,17 @@ pub(super) fn gen_relation_declaration(
         .input()
         .and_then(|source| source.delim())
         .map(|delimiter| {
-            quote! { const INPUT_DELIMITER: u8 = #delimiter; }
+            quote! { fn input_delimiter(&self) -> u8 { #delimiter } }
         });
     let input_has_header = relation
         .input()
         .is_some_and(InputSource::has_header)
-        .then(|| quote! { const INPUT_HAS_HEADER: bool = true; });
+        .then(|| quote! { fn input_has_header(&self) -> bool { true } });
     let output_delimiter = relation
         .output_sink()
         .and_then(|sink| sink.delim())
         .map(|delimiter| {
-            quote! { const OUTPUT_DELIMITER: u8 = #delimiter; }
+            quote! { fn output_delimiter(&self) -> u8 { #delimiter } }
         });
     let facts = match program.facts().get(relation.name()) {
         Some(rows) if !rows.is_empty() => {
@@ -85,7 +85,7 @@ pub(super) fn gen_relation_declaration(
                 })
                 .collect::<Result<Vec<_>, CodegenError>>()?;
             quote! {
-                fn facts() -> impl IntoIterator<Item = Self::Tuple> {
+                fn facts(&self) -> impl IntoIterator<Item = Self::Tuple> {
                     [#(#tuples),*]
                 }
             }
@@ -100,8 +100,8 @@ pub(super) fn gen_relation_declaration(
                 None => quote! { None },
             };
             quote! {
-                const ORDERED: bool = true;
-                const LIMIT: Option<usize> = #limit;
+                fn is_ordered(&self) -> bool { true }
+                fn limit(&self) -> Option<usize> { #limit }
                 #compare
             }
         })
@@ -111,9 +111,9 @@ pub(super) fn gen_relation_declaration(
         pub(crate) struct #marker;
 
         impl ::flowlog_runtime::io::Relation for #marker {
-            const NAME: &'static str = #name;
-            const ARITY: usize = #arity;
             type Tuple = #tuple;
+            fn name(&self) -> &str { #name }
+            fn arity(&self) -> usize { #arity }
             #loading
             #storage
             #input_delimiter
@@ -187,7 +187,7 @@ fn gen_loading(
     let Some(layout) = layout.filter(|layout| !keeps_declared_row(layout)) else {
         return Ok(quote! {
             type Loaded = Self::Tuple;
-            fn load(row: Self::Tuple) -> Self::Loaded {
+            fn load(&self, row: Self::Tuple) -> Self::Loaded {
                 row
             }
         });
@@ -209,7 +209,7 @@ fn gen_loading(
     let held = row_tokens(fields);
     Ok(quote! {
         type Loaded = #loaded;
-        fn load(row: Self::Tuple) -> Self::Loaded {
+        fn load(&self, row: Self::Tuple) -> Self::Loaded {
             #held
         }
     })
@@ -252,7 +252,7 @@ fn gen_storage(
         };
         return Ok(quote! {
             type Stored = Self::Tuple;
-            fn restore(row: &Self::Stored) -> Self::Tuple {
+            fn restore(&self, row: &Self::Stored) -> Self::Tuple {
                 #copy
             }
         });
@@ -315,7 +315,7 @@ fn gen_storage(
     let declared = row_tokens(fields);
     Ok(quote! {
         type Stored = #stored;
-        fn restore(row: &Self::Stored) -> Self::Tuple {
+        fn restore(&self, row: &Self::Stored) -> Self::Tuple {
             #declared
         }
     })
@@ -348,7 +348,7 @@ fn gen_compare(spec: &[OrderKey], string_intern: bool) -> TokenStream {
         }
     });
     quote! {
-        fn compare(a: &Self::Tuple, b: &Self::Tuple) -> std::cmp::Ordering {
+        fn compare(&self, a: &Self::Tuple, b: &Self::Tuple) -> std::cmp::Ordering {
             #(#comparisons)*
             std::cmp::Ordering::Equal
         }
@@ -430,18 +430,18 @@ mod tests {
             pub(crate) struct Relr;
 
             impl ::flowlog_runtime::io::Relation for Relr {
-                const NAME: &'static str = "R";
-                const ARITY: usize = 2usize;
                 type Tuple = (i32, ::flowlog_runtime::intern::Symbol);
+                fn name(&self) -> &str { "R" }
+                fn arity(&self) -> usize { 2usize }
                 type Loaded = Self::Tuple;
-                fn load(row: Self::Tuple) -> Self::Loaded {
+                fn load(&self, row: Self::Tuple) -> Self::Loaded {
                     row
                 }
                 type Stored = Self::Tuple;
-                fn restore(row: &Self::Stored) -> Self::Tuple {
+                fn restore(&self, row: &Self::Stored) -> Self::Tuple {
                     *row
                 }
-                const INPUT_DELIMITER: u8 = 9u8;
+                fn input_delimiter(&self) -> u8 { 9u8 }
             }
         };
         assert_eq!(generated, expected.to_string());
@@ -456,9 +456,9 @@ mod tests {
             false,
         );
         for expected in [
-            quote! { const INPUT_DELIMITER: u8 = 44u8; },
-            quote! { const INPUT_HAS_HEADER: bool = true; },
-            quote! { const OUTPUT_DELIMITER: u8 = 124u8; },
+            quote! { fn input_delimiter(&self) -> u8 { 44u8 } },
+            quote! { fn input_has_header(&self) -> bool { true } },
+            quote! { fn output_delimiter(&self) -> u8 { 124u8 } },
         ] {
             assert!(generated.contains(&expected.to_string()), "{generated}");
         }
@@ -470,16 +470,16 @@ mod tests {
             ".decl Counted(id: int32)\nCounted(1).\n.printsize Counted\n",
             false,
         );
-        assert!(!generated.contains("INPUT_DELIMITER"), "{generated}");
-        assert!(!generated.contains("INPUT_HAS_HEADER"), "{generated}");
-        assert!(!generated.contains("OUTPUT_DELIMITER"), "{generated}");
+        assert!(!generated.contains("input_delimiter"), "{generated}");
+        assert!(!generated.contains("input_has_header"), "{generated}");
+        assert!(!generated.contains("output_delimiter"), "{generated}");
     }
 
     #[test]
     fn a_plain_relation_declares_no_facts_and_no_ordering() {
         let generated = generate(".decl Edge(id: int32)\n.input Edge\n.output Edge\n", false);
         assert!(!generated.contains("fn facts"), "{generated}");
-        assert!(!generated.contains("ORDERED"), "{generated}");
+        assert!(!generated.contains("is_ordered"), "{generated}");
         assert!(!generated.contains("fn compare"), "{generated}");
     }
 
@@ -487,7 +487,7 @@ mod tests {
     fn inline_facts_are_declared_in_source_order() {
         let generated = generate(".decl R(x: int32)\nR(2).\nR(1).\n.output R\n", false);
         let expected = quote! {
-            fn facts() -> impl IntoIterator<Item = Self::Tuple> {
+            fn facts(&self) -> impl IntoIterator<Item = Self::Tuple> {
                 [(2i32,), (1i32,)]
             }
         };
@@ -498,7 +498,7 @@ mod tests {
     fn a_nullary_fact_declares_a_presence() {
         let generated = generate(".decl Flag()\nFlag().\n.output Flag\n", false);
         let expected = quote! {
-            fn facts() -> impl IntoIterator<Item = Self::Tuple> {
+            fn facts(&self) -> impl IntoIterator<Item = Self::Tuple> {
                 [()]
             }
         };
@@ -507,7 +507,7 @@ mod tests {
 
     /// Keys compare in order, a `DESC` key with its sides swapped, and an
     /// interned string by its text; the limit is `None` unless declared.
-    // Cases: limit clause, LIMIT.
+    // Cases: limit clause, the limit declared.
     #[rstest]
     #[case::limited(", limit=\"3\"", quote! { Some(3usize) })]
     #[case::unlimited("", quote! { None })]
@@ -524,9 +524,9 @@ mod tests {
             true,
         );
         let expected = quote! {
-            const ORDERED: bool = true;
-            const LIMIT: Option<usize> = #expected_limit;
-            fn compare(a: &Self::Tuple, b: &Self::Tuple) -> std::cmp::Ordering {
+            fn is_ordered(&self) -> bool { true }
+            fn limit(&self) -> Option<usize> { #expected_limit }
+            fn compare(&self, a: &Self::Tuple, b: &Self::Tuple) -> std::cmp::Ordering {
                 let cmp = ::flowlog_runtime::intern::resolve(b.1)
                     .cmp(&::flowlog_runtime::intern::resolve(a.1));
                 if cmp != std::cmp::Ordering::Equal { return cmp; }
@@ -560,7 +560,7 @@ mod tests {
     fn a_declared_row_is_loaded_as_is(#[case] layout: Option<Vec<TransformationArgument>>) {
         let expected = quote! {
             type Loaded = Self::Tuple;
-            fn load(row: Self::Tuple) -> Self::Loaded {
+            fn load(&self, row: Self::Tuple) -> Self::Loaded {
                 row
             }
         };
@@ -574,7 +574,7 @@ mod tests {
         let layout = [kv(false, 1), kv(false, 2), kv(false, 0)];
         let expected = quote! {
             type Loaded = (i64, i32, String);
-            fn load(row: Self::Tuple) -> Self::Loaded {
+            fn load(&self, row: Self::Tuple) -> Self::Loaded {
                 (row.2, row.0, row.1)
             }
         };
@@ -623,7 +623,7 @@ mod tests {
     fn a_declared_row_is_stored_as_is(#[case] layout: Option<Vec<TransformationArgument>>) {
         let expected = quote! {
             type Stored = Self::Tuple;
-            fn restore(row: &Self::Stored) -> Self::Tuple {
+            fn restore(&self, row: &Self::Stored) -> Self::Tuple {
                 row.clone()
             }
         };
@@ -637,7 +637,7 @@ mod tests {
         let interned = gen_storage(&program.relations()[0], None, true).unwrap();
         let expected = quote! {
             type Stored = Self::Tuple;
-            fn restore(row: &Self::Stored) -> Self::Tuple {
+            fn restore(&self, row: &Self::Stored) -> Self::Tuple {
                 *row
             }
         };
@@ -674,7 +674,7 @@ mod tests {
     ) {
         let expected = quote! {
             type Stored = #stored;
-            fn restore(row: &Self::Stored) -> Self::Tuple {
+            fn restore(&self, row: &Self::Stored) -> Self::Tuple {
                 #declared
             }
         };
