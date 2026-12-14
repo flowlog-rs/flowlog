@@ -9,7 +9,7 @@ own operator:
 | | Aggregate expression | Lattice relation |
 |---|---|---|
 | Belongs to | one rule, as a value inside its body | a relation |
-| Syntax | `c = count : { Edge(x, _) }` | `.decl Dist(n: int32, d: min<int32>)` |
+| Syntax | `c = count : { Edge(x, y) }` | `.decl Dist(n: int32, d: min<int32>)` |
 | Meaning | for each binding of the outer variables, aggregate the inner matches | union every rule, keep the best value per key |
 | Operators | `count`, `sum`, `min`, `max`, `mean` | `min`, `max` |
 | Recursion | no, stratified | yes |

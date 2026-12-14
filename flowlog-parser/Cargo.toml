@@ -29,6 +29,7 @@ _test-harness = []
 [dev-dependencies]
 rstest.workspace = true
 tempfile.workspace = true
+tracing-test.workspace = true
 
 [lints]
 workspace = true

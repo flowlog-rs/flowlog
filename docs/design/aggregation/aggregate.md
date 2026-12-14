@@ -13,9 +13,9 @@ atom may drop the braces. The aggregate is an expression and may appear
 wherever a value may, in a head argument, a comparison or arithmetic:
 
 ```text
-Deg(x, c) :- Node(x), c = count : { Edge(x, _) }.
-Deg(x, count : Edge(x, _)) :- Node(x).
-Hub(x) :- Node(x), count : { Edge(x, _) } > 10.
+Deg(x, c) :- Node(x), c = count : { Edge(x, y) }.
+Deg(x, count : Edge(x, y)) :- Node(x).
+Hub(x) :- Node(x), count : { Edge(x, y) } > 10.
 ```
 
 The front end hoists every aggregate into a binding of a fresh variable,
@@ -81,7 +81,9 @@ recursion is a lattice column's job.
   Soufflé outlines the braces into a relation of the named variables
   (`__agg_subclause`), which drops `_`, and the two agree: over the data
   above, `count : { T(x, _, z), U(z) }` is 2 in both, and
-  `sum y : { T(x, y, _), V(y) }` is 30 in both.
+  `sum y : { T(x, y, _), V(y) }` is 30 in both. The compiler warns on a
+  count like `count : { T(x, _, _) }`, in whose braces only `_` varies: it
+  is always 0 or 1.
 - **Scoping.** Soufflé reads a target variable as fresh even when the rule
   binds it outside, so `E(d, w), s = sum w : E(d, w)` sums every `w` of
   `d` there, and FlowLog rejects it (`FixedAggregateTarget`). Soufflé also
