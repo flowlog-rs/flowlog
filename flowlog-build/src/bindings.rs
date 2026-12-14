@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::io;
 
+use flowlog_codegen::relation_marker_ident;
 use flowlog_codegen::user_tuple_tokens;
 use flowlog_common::is_plain_rust_ident;
 use flowlog_parser::Attribute;
@@ -124,6 +125,10 @@ fn collect_user_rels(program: &Program) -> Vec<&Relation> {
 
 /// Emits `INPUTS` and `OUTPUTS`, which list the program's inputs and
 /// outputs with their columns, for a host that moves rows by name.
+///
+/// An input's `delimiter` and `has_header` are its relation's own
+/// `INPUT_DELIMITER` and `INPUT_HAS_HEADER`, the settings `stage_text` and
+/// the file reader use, so the manifest cannot disagree with them.
 pub(super) fn gen_manifest(program: &Program) -> TokenStream {
     let inputs = program.edbs().into_iter().filter_map(|rel| {
         let file = match rel.input()? {
@@ -132,8 +137,15 @@ pub(super) fn gen_manifest(program: &Program) -> TokenStream {
         };
         let name = rel.raw_name();
         let columns = rel.attributes().iter().map(Attribute::name);
+        let marker = relation_marker_ident(rel.name());
         Some(quote! {
-            ::flowlog_runtime::io::InputRelation { name: #name, columns: &[#(#columns),*], file: #file }
+            ::flowlog_runtime::io::InputRelation {
+                name: #name,
+                columns: &[#(#columns),*],
+                file: #file,
+                delimiter: <#marker as ::flowlog_runtime::io::Relation>::INPUT_DELIMITER,
+                has_header: <#marker as ::flowlog_runtime::io::Relation>::INPUT_HAS_HEADER,
+            }
         })
     });
     let outputs = program.output_idbs().into_iter().map(|rel| {
@@ -409,7 +421,8 @@ mod tests {
     }
 
     /// `INPUTS` gives each input as its `.decl` spells it, its columns in
-    /// lowercase, and the text file its `.input` reads, if any.
+    /// lowercase, the text file its `.input` reads, if any, and the text
+    /// settings its relation declares.
     // Cases: directive, file.
     #[rstest]
     #[case::named_file(".input Edge(filename=\"e.tsv\")", quote! { Some("e.tsv") })]
@@ -420,9 +433,16 @@ mod tests {
         let program = program(&format!(
             ".decl Edge(Src: int32, dst: int32)\n{input}\n.output Edge\n"
         ));
+        let marker = relation_marker_ident(program.relations()[0].name());
         let expected = quote! {
             pub const INPUTS: &[::flowlog_runtime::io::InputRelation] = &[
-                ::flowlog_runtime::io::InputRelation { name: "Edge", columns: &["src", "dst"], file: #file }
+                ::flowlog_runtime::io::InputRelation {
+                    name: "Edge",
+                    columns: &["src", "dst"],
+                    file: #file,
+                    delimiter: <#marker as ::flowlog_runtime::io::Relation>::INPUT_DELIMITER,
+                    has_header: <#marker as ::flowlog_runtime::io::Relation>::INPUT_HAS_HEADER,
+                }
             ];
         };
         let manifest = gen_manifest(&program).to_string();

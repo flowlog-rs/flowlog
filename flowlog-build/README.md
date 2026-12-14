@@ -96,7 +96,9 @@ A host that holds rows as text can stage them by relation name.
 the terminator: cells separated by a tab or by the `delimiter` a file or
 command `.input` names.
 `INPUTS` and `OUTPUTS` list the program's inputs and outputs with their
-columns, and each input with the text file its `.input` reads, if any:
+columns. Each input also gives the text file its `.input` reads, if any,
+the `delimiter` its cells use, and `has_header`, whether that file starts
+with a header line:
 
 ```rust,ignore
 use policy::{BatchEngine, INPUTS};
@@ -114,9 +116,10 @@ let results = engine.run()?;
 output needs, which compilation prunes. It returns `RuntimeError::Load`
 for text that holds a line terminator or is not a row of the relation;
 either way, nothing is staged. An empty text is decoded like any other, so
-a host forwarding a file's lines skips those `load_inputs` would: a header,
-and an empty line of an input with columns. Only a `BatchEngine` has
-`stage_text`; both engines' modules have `INPUTS` and `OUTPUTS`.
+a host forwarding a file's lines skips those `load_inputs` would: a header
+when `has_header` is set, and an empty line of an input with columns. Only
+a `BatchEngine` has `stage_text`; both engines' modules have `INPUTS` and
+`OUTPUTS`.
 
 ## Advanced Options
 

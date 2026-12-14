@@ -1,17 +1,18 @@
 // ============================================================================
 // Suite   : lib_stage_text
 // Feature : `stage_text`, which stages a row of the input it names
-// Covers  : main.rs stages rows of inputs named in any ASCII case. Each
-//           call it is refused stages nothing: a name no `.decl` gives, an
-//           input compilation prunes, a relation only a fact gives, a
-//           malformed cell, and text holding a line terminator. `Text`
-//           keeps its typed `insert_text` beside `stage_text`. `INPUTS`
-//           lists `Edge` then `Text`, neither `Unused` nor `Known`, and
-//           `OUTPUTS` lists `Pair` then `Word`.
+// Covers  : main.rs stages rows of inputs named in any ASCII case, cells
+//           split at the delimiter each `.input` names. Each call it is
+//           refused stages nothing: a name no `.decl` gives, an input
+//           compilation prunes, a relation only a fact gives, a malformed
+//           cell, and text holding a line terminator. `Text` keeps its
+//           typed `insert_text` beside `stage_text`. `INPUTS` lists `Edge`,
+//           with its comma and header, then `Text`, neither `Unused` nor
+//           `Known`, and `OUTPUTS` lists `Pair` then `Word`.
 // ============================================================================
 
 .decl Edge(src: int32, dst: int32)
-.input Edge
+.input Edge(delimiter=",", header="true")
 
 .decl Text(word: string)
 .input Text
