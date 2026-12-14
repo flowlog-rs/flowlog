@@ -6,6 +6,8 @@
 //! computed per row through [`cached`].
 
 use std::cell::RefCell;
+use std::hash::BuildHasher;
+use std::hash::RandomState;
 use std::rc::Rc;
 
 use regex::Regex;
@@ -36,8 +38,13 @@ pub fn cached(pattern: &str) -> Option<Rc<Regex>> {
             if let Some(compiled) = cache.get(pattern) {
                 return compiled.clone();
             }
+            // Each `RandomState` is keyed anew, so its hash of nothing is a
+            // random number.
             if cache.len() == CACHE_CAPACITY
-                && let Some(evicted) = cache.keys().next().cloned()
+                && let Some(evicted) = cache
+                    .keys()
+                    .nth(RandomState::new().hash_one(()) as usize % CACHE_CAPACITY)
+                    .cloned()
             {
                 cache.remove(&evicted);
             }
@@ -117,11 +124,13 @@ impl Compiled {
 // leave the thread-local, and a cloned `Regex` starts without the search
 // caches its matches fill, so each row would fill them anew.
 //
-// A full cache evicts whichever entry the map yields first. Rows often
-// cycle through a set of patterns, one row per pattern in turn; when the
-// set outgrows the cache, evicting the oldest entry, or clearing the
-// cache, would then miss on every row. The first entry the map yields
-// churns while the others stay, so most rows still hit.
+// A full cache evicts an entry picked at random. Rows often cycle through
+// a set of patterns, one row per pattern in turn; when the set outgrows
+// the cache, evicting the oldest entry, or clearing the cache, would then
+// miss on every row, while a random pick still keeps part of the set. Nor
+// does it keep an entry for good, as evicting the first entry the map
+// yields would: a pattern the thread no longer uses gives way in time to
+// those it uses now.
 //
 // Capacity alone does not bound what a cache keeps: a pattern of a few
 // bytes, such as `\w{100}`, compiles to MiBs, and searches grow a regex's
@@ -266,5 +275,25 @@ mod tests {
             let kept = patterns.iter().filter(|p| cache.contains_key(p.as_str()));
             assert_eq!(kept.count(), CACHE_CAPACITY - 1);
         });
+    }
+
+    /// A full cache gives way to the patterns a thread uses now: in time,
+    /// every one of them hits, however full the cache was of others.
+    #[test]
+    fn a_full_cache_gives_way_to_the_patterns_in_use() {
+        for i in 0..CACHE_CAPACITY {
+            assert!(is_match(&format!("old{i}"), &format!("old{i}")));
+        }
+        let patterns: Vec<String> = (0..CACHE_CAPACITY / 4).map(|i| format!("new{i}")).collect();
+        let round = || -> Vec<Rc<Regex>> { patterns.iter().map(|p| cached(p).unwrap()).collect() };
+        for _ in 0..32 {
+            round();
+        }
+        let kept = round();
+        assert!(
+            kept.iter()
+                .zip(round())
+                .all(|(kept, now)| Rc::ptr_eq(kept, &now))
+        );
     }
 }
