@@ -35,9 +35,7 @@ build_compiler_tools() {
 compile_flags_for() {
     local test_dir="$1"
     [[ -f "$test_dir/udf.rs" ]] && printf '%s\n' --udf-file "$test_dir/udf.rs"
-    if [[ -f "$test_dir/compile_flags" ]]; then
-        sed 's/#.*//' "$test_dir/compile_flags" | xargs -n1 2>/dev/null || true
-    fi
+    fixture_compile_flags "$test_dir"
     if [[ -f "$test_dir/include_dirs" ]]; then
         local line
         while IFS= read -r line || [[ -n "$line" ]]; do
@@ -64,6 +62,10 @@ run_compiler_task() {
     mapfile -t compile_flags < <(compile_flags_for "$test_dir")
     if (( PARSED_PROFILE )); then
         compile_flags+=(-P)
+    fi
+    # A fixture can ask for it itself, and the compiler takes it once.
+    if (( PARSED_OPTIMIZE_LAYOUTS )) && [[ " ${compile_flags[*]} " != *" --optimize-layouts "* ]]; then
+        compile_flags+=(--optimize-layouts)
     fi
     if ! "$COMPILER_BIN" -D output "${compile_flags[@]}" "$test_dir/program.dl" \
             -o "$work_dir/program" >"$compile_log" 2>&1; then

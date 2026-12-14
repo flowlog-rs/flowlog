@@ -62,14 +62,15 @@ check_fixture_layout() {
 # Command line
 ###############################################################################
 
-# Parse `[-m MODE] [-j N] [--shard I/N] [--profile] [-h] [--] [name…]` into
-# `PARSED_MODE`, `PARSED_JOBS`, `PARSED_SHARD` ("I/N" or empty),
-# `PARSED_PROFILE` (0 or 1), and `PARSED_POSITIONAL`. `-h` prints `usage`
-# and exits 0.
+# Parse `[-m MODE] [-j N] [--shard I/N] [--profile] [--optimize-layouts] [-h]
+# [--] [name…]` into `PARSED_MODE`, `PARSED_JOBS`, `PARSED_SHARD` ("I/N" or
+# empty), `PARSED_PROFILE` and `PARSED_OPTIMIZE_LAYOUTS` (0 or 1), and
+# `PARSED_POSITIONAL`. `-h` prints `usage` and exits 0.
 PARSED_MODE=both
 PARSED_JOBS=1
 PARSED_SHARD=""
 PARSED_PROFILE=0
+PARSED_OPTIMIZE_LAYOUTS=0
 PARSED_POSITIONAL=()
 parse_args() {
     while [[ $# -gt 0 ]]; do
@@ -83,6 +84,7 @@ parse_args() {
             --shard) PARSED_SHARD="${2:?}"; shift 2 ;;
             --shard=*) PARSED_SHARD="${1#--shard=}"; shift ;;
             --profile) PARSED_PROFILE=1; shift ;;
+            --optimize-layouts) PARSED_OPTIMIZE_LAYOUTS=1; shift ;;
             --) shift; PARSED_POSITIONAL+=("$@"); break ;;
             -*) die "Unknown option: $1 (see -h)" ;;
             *) PARSED_POSITIONAL+=("$1"); shift ;;
@@ -239,6 +241,28 @@ print_summary() {
 # Output comparison
 ###############################################################################
 
+# Prints the flags in the fixture's `compile_flags`, one per line; nothing
+# without the file. The file is split as a shell would split it, so a flag
+# can be quoted, and `#` starts a comment.
+fixture_compile_flags() {
+    local test_dir="$1"
+    [[ -f "$test_dir/compile_flags" ]] || return 0
+    sed 's/#.*//' "$test_dir/compile_flags" | xargs -n1 2>/dev/null || true
+}
+
+# Succeeds when the fixture's `compile_flags` lists `flag`.
+fixture_has_compile_flag() {
+    local test_dir="$1" flag="$2" flags
+    flags=$(fixture_compile_flags "$test_dir")
+    grep -Fxq -- "$flag" <<< "$flags"
+}
+
+# Succeeds when the fixture is compiled with layout optimization: the run
+# asks for it for every fixture, or the fixture asks for it itself.
+optimizes_layouts() {
+    (( PARSED_OPTIMIZE_LAYOUTS )) || fixture_has_compile_flag "$1" --optimize-layouts
+}
+
 # Diff every `expected/<name>` against `<output_dir>/<name>`. `use_sort`
 # compares as sorted lines, for outputs whose row order is not pinned.
 # `skip_names` (space-separated) leaves expectations one mode cannot
@@ -250,8 +274,20 @@ print_summary() {
 compare_expected_outputs() {
     local test_dir="$1" output_dir="$2" use_sort="${3:-0}" skip_names="${4:-}"
 
+    # Optimized layouts change the order rows arrive in, so a fixture
+    # compiled with them pins the row order only of an output that declares
+    # `order_by`. A transcript's `<rel>_t<N>.csv` snapshots follow `<rel>`.
+    # `printsize` and `warnings` are not rows, so they are compared as the
+    # caller asked, sorted or not.
+    local optimized=0 ordered_outputs=""
+    optimizes_layouts "$test_dir" && optimized=1
+    if (( optimized )); then
+        ordered_outputs=$(find "$test_dir" -name '*.dl' -exec sed -nE \
+            's/^[[:space:]]*\.output[[:space:]]+([A-Za-z_][A-Za-z0-9_.]*)[[:space:]]*\([^)]*order_by[[:space:]]*=.*/\1.csv/p' {} +)
+    fi
+
     local all_match=1 diff_detail=""
-    local expected_file rel_name actual_file diff_out
+    local expected_file rel_name actual_file diff_out sorted declared_file
     for expected_file in "$test_dir"/expected/*; do
         rel_name="$(basename "$expected_file")"
         [[ " $skip_names " == *" $rel_name "* ]] && continue
@@ -263,7 +299,16 @@ compare_expected_outputs() {
             continue
         fi
 
-        if (( use_sort )); then
+        sorted=$use_sort
+        if (( optimized )) && [[ "$rel_name" != printsize && "$rel_name" != warnings ]]; then
+            declared_file="$rel_name"
+            if [[ -f "$test_dir/commands.txt" && "$rel_name" =~ ^(.*)_t[0-9]+\.csv$ ]]; then
+                declared_file="${BASH_REMATCH[1]}.csv"
+            fi
+            grep -Fxq -- "$declared_file" <<< "$ordered_outputs" || sorted=1
+        fi
+
+        if (( sorted )); then
             diff_out=$(diff \
                 --label "expected/${rel_name}" <(sort "$expected_file") \
                 --label "actual/${rel_name}"   <(sort "$actual_file") 2>&1) || true

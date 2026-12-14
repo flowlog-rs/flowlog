@@ -49,6 +49,41 @@ impl ProgramPlanner {
         program: &Program,
         plan_graph: &mut Option<PlanGraph>,
     ) -> Result<Self, BoxError> {
+        Self::build(program, plan_graph, /* optimize_layouts */ false)
+    }
+
+    /// Plans `program` as [`Self::from_program`] does, then selects column
+    /// orders and join directions that cost less sorting and rewrites the
+    /// plan to them. The relations hold what they held; where an input or
+    /// an output holds each declared column can differ.
+    ///
+    /// The selection is a heuristic search over a score that knows no row
+    /// counts: it does not promise a faster program.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::from_program`], and an internal error
+    /// when the plan cannot be scored, searched, or rewritten.
+    pub fn from_program_with_optimized_layouts(
+        program: &Program,
+        plan_graph: &mut Option<PlanGraph>,
+    ) -> Result<Self, BoxError> {
+        Self::build(program, plan_graph, /* optimize_layouts */ true)
+    }
+
+    /// Plans `program`, and rewrites the plan to the layouts the search
+    /// selects when `optimize_layouts` is set.
+    ///
+    /// # Errors
+    ///
+    /// Returns errors from stratification, rule planning or sharing, and
+    /// with `optimize_layouts` an internal error when the plan cannot be
+    /// scored, searched, or rewritten.
+    fn build(
+        program: &Program,
+        plan_graph: &mut Option<PlanGraph>,
+        optimize_layouts: bool,
+    ) -> Result<Self, BoxError> {
         // Index once because a relation can contribute to several strata.
         let declarations: HashMap<u64, &Relation> = program
             .relations()
@@ -88,7 +123,13 @@ impl ProgramPlanner {
             .iter()
             .map(|(relation, loaded)| (relation.fingerprint(), loaded.fingerprint()))
             .collect();
-        let input_layouts = infer_input_layouts(&inputs).map_err(BoxError::from)?;
+        let mut input_layouts = infer_input_layouts(&inputs).map_err(BoxError::from)?;
+        if optimize_layouts {
+            // Before the output layouts are read: the rewrite moves the
+            // columns of what the outputs are read from.
+            physical_layout::optimize_layouts(&mut strata, program, &mut input_layouts, plan_graph)
+                .map_err(BoxError::from)?;
+        }
         let output_layouts = infer_output_layouts(program, &declarations, &input_layouts, &strata)
             .map_err(BoxError::from)?;
         Ok(Self {
@@ -251,6 +292,7 @@ mod tests {
     use std::collections::HashSet;
 
     use flowlog_common::compute_fp;
+    use flowlog_parser::test_harness::program;
     use rstest::rstest;
 
     use super::*;
@@ -905,6 +947,62 @@ mod tests {
     fn a_relation_not_output_has_no_output_layout(#[case] relation: &str) {
         let pp = program_planner(OUTPUT_LAYOUTS);
         assert_eq!(pp.output_layout(compute_fp(relation)), None);
+    }
+
+    /// The join reads `R` and `S` keyed by `k` and emits `(b, k, a)`.
+    const REORDERED: &str = ".decl R(a:int32,k:symbol)\n.input R\n.output R\n\
+         .decl S(k:symbol,b:int64)\n.input S\n\
+         .decl P(b:int64,k:symbol,a:int32)\n.output P\n\
+         P(b,k,a) :- R(a,k), S(k,b).";
+
+    #[test]
+    fn optimized_layouts_move_the_columns_of_an_input_and_of_what_is_output() {
+        let program = program(REORDERED);
+        let plan =
+            ProgramPlanner::from_program_with_optimized_layouts(&program, &mut None).unwrap();
+
+        let row_slot = |index| TransformationArgument::KV((false, index));
+        let r = compute_fp("r");
+        let r_layout = [row_slot(1), row_slot(0)];
+        let p_layout = [row_slot(2), row_slot(0), row_slot(1)];
+        assert_eq!(plan.input_layout(r), Some(r_layout.as_slice()));
+        assert_eq!(plan.output_layout(r), Some(r_layout.as_slice()));
+        assert_eq!(
+            plan.output_layout(compute_fp("p")),
+            Some(p_layout.as_slice())
+        );
+    }
+
+    #[test]
+    fn layouts_stay_as_planned_unless_their_optimization_is_asked_for() {
+        let program = program(REORDERED);
+        let plan = ProgramPlanner::from_program(&program, &mut None).unwrap();
+
+        let row_slot = |index| TransformationArgument::KV((false, index));
+        let declared = [row_slot(0), row_slot(1)];
+        assert_eq!(
+            plan.input_layout(compute_fp("r")),
+            Some(declared.as_slice())
+        );
+    }
+
+    #[test]
+    fn a_plan_with_nothing_to_sort_is_the_same_with_optimized_layouts() {
+        let program = program(
+            ".decl E(a:int32,b:int32)\n.input E\n\
+             .decl Out(a:int32,b:int32)\n.output Out\n\
+             Out(a,b) :- E(a,b).",
+        );
+        let planned = ProgramPlanner::from_program(&program, &mut None).unwrap();
+        let optimized =
+            ProgramPlanner::from_program_with_optimized_layouts(&program, &mut None).unwrap();
+
+        assert_eq!(
+            format!("{:?}", optimized.strata()),
+            format!("{:?}", planned.strata())
+        );
+        assert_eq!(optimized.input_layouts, planned.input_layouts);
+        assert_eq!(optimized.output_layouts, planned.output_layouts);
     }
 
     /// Output relations of every kind (`E`, `R`, `L`, `Both`), and relations

@@ -38,13 +38,6 @@ impl ColumnOrder {
     ///
     /// Returns an internal error unless each block lists every position
     /// below its length exactly once.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "The layout optimizer of a later stack layer builds column orders."
-        )
-    )]
     pub(in crate::planner::program_planner::physical_layout) fn try_new(
         key: Vec<usize>,
         value: Vec<usize>,

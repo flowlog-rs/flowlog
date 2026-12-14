@@ -11,16 +11,38 @@
 //! conversion can happen. The rewrite can then share a map or an adapter
 //! that was charged here as separate conversions.
 
+use flowlog_parser::Program;
+
+use super::assignment::LayoutAssignment;
 use super::assignment::LayoutLocation;
 use super::assignment::StepLocation;
 use crate::planner::Collection;
+use crate::planner::PlanError;
 use crate::planner::RelationBinding;
+use crate::planner::StratumPlanner;
 use crate::planner::Transformation;
 
 mod conversion;
 pub(super) mod cost;
 mod direct_mapping;
 mod optimize;
+
+/// Returns the assignment the layout search selects for `plan`, which was
+/// planned from `program`; the empty assignment when it finds none that
+/// scores lower than the plan's own layouts.
+///
+/// # Errors
+///
+/// Returns an internal error when the cost terms of `plan` cannot be
+/// listed (see [`cost::prepare_costs`]) or searched (see
+/// [`optimize::optimize`]).
+pub(super) fn select(
+    plan: &[StratumPlanner],
+    program: &Program,
+) -> Result<LayoutAssignment, PlanError> {
+    let costs = cost::prepare_costs(plan, program)?;
+    optimize::optimize(plan, &costs)
+}
 
 /// What a part of the plan emits: a loaded input, a step's output, or a
 /// binding's collapse or export. Native objects are borrowed so candidate

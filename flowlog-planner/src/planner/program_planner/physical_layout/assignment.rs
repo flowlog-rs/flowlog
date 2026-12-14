@@ -103,6 +103,13 @@ impl LayoutAssignment {
             .unwrap_or_else(|| ColumnOrder::identity(arity))
     }
 
+    /// Returns `true` if this assignment keeps every layout and every join
+    /// direction of the plan.
+    #[must_use]
+    pub(super) fn is_empty(&self) -> bool {
+        self.layouts.is_empty() && self.swapped_joins.is_empty()
+    }
+
     /// Returns `true` if the join at `location` exchanges its sides.
     #[must_use]
     pub(super) fn is_swapped(&self, location: StepLocation) -> bool {
@@ -173,6 +180,29 @@ mod tests {
             assignment.layout(LayoutLocation::Input(7), (2, 1)),
             ColumnOrder::try_new(vec![0, 1], vec![0]).unwrap()
         );
+    }
+
+    // Cases: layouts selected, joins swapped, empty.
+    #[rstest]
+    #[case::nothing_selected(false, false, true)]
+    #[case::a_layout(true, false, false)]
+    #[case::a_swapped_join(false, true, false)]
+    fn an_assignment_is_empty_when_it_selects_no_layout_and_swaps_no_join(
+        #[case] selects_layout: bool,
+        #[case] swaps_join: bool,
+        #[case] empty: bool,
+    ) {
+        let mut assignment = LayoutAssignment::default();
+        if selects_layout {
+            assignment
+                .layouts
+                .insert(LayoutLocation::Input(1), ColumnOrder::identity((0, 2)));
+        }
+        if swaps_join {
+            assignment.swapped_joins.insert(STEP);
+        }
+
+        assert_eq!(assignment.is_empty(), empty);
     }
 
     #[test]

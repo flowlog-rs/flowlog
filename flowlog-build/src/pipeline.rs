@@ -61,7 +61,11 @@ impl Pipeline {
         let mut plan_graph = config
             .profiling_enabled()
             .then(|| PlanGraph::new(program.is_incremental()));
-        let program_planner = ProgramPlanner::from_program(&program, &mut plan_graph)?;
+        let program_planner = if config.layout_optimization_enabled() {
+            ProgramPlanner::from_program_with_optimized_layouts(&program, &mut plan_graph)?
+        } else {
+            ProgramPlanner::from_program(&program, &mut plan_graph)?
+        };
 
         let mut cg = Codegen::new(config.clone(), program.clone());
         let skeleton = cg.generate(&program_planner, &mut plan_graph)?;
@@ -97,6 +101,7 @@ fn build_config(builder: &Builder, program: &str) -> Config {
         program: program.to_string(),
         profile: builder.profile,
         str_intern: builder.string_intern,
+        optimize_layouts: builder.optimize_layouts,
         udf_file: builder
             .udf_file
             .as_ref()
@@ -109,5 +114,31 @@ fn build_config(builder: &Builder, program: &str) -> Config {
         output_to_stdout: false,
         serialize_load: false,
         metrics_flush_interval_ms: builder.metrics_flush_interval_ms,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    // Cases: builder knob, layout optimization.
+    #[rstest]
+    #[case::by_default(None, false)]
+    #[case::turned_on(Some(true), true)]
+    #[case::turned_off(Some(false), false)]
+    fn layouts_are_optimized_only_when_the_builder_asks_for_it(
+        #[case] knob: Option<bool>,
+        #[case] enabled: bool,
+    ) {
+        let mut builder = Builder::default();
+        if let Some(knob) = knob {
+            builder = builder.optimize_layouts(knob);
+        }
+
+        let config = build_config(&builder, "program.dl");
+
+        assert_eq!(config.layout_optimization_enabled(), enabled);
     }
 }
