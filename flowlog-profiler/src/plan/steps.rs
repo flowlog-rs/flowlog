@@ -47,6 +47,25 @@ const THRESHOLD_TOTAL: u32 = 2;
 /// arrangement alone.
 pub(crate) const ARRANGE: u32 = ONE;
 
+/// The form a step leaves its output in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputForm {
+    /// As computed, for the steps that read it as it streams.
+    Collection,
+    /// Arranged, for the steps that read it by key.
+    Arrangement,
+}
+
+/// Operators from leaving a step's output in `form`, beyond those that
+/// compute it: an arrangement's, or none for a collection.
+#[must_use]
+pub(crate) fn output(form: OutputForm) -> u32 {
+    match form {
+        OutputForm::Collection => 0,
+        OutputForm::Arrangement => ARRANGE,
+    }
+}
+
 /// How the times a step runs at are ordered. A runtime operator can pick
 /// its implementation by its exact time, as a dedup does at `()` and at an
 /// `Epoch`, but how many operators it builds depends on the order alone.

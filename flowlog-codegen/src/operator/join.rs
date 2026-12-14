@@ -18,6 +18,7 @@ use flowlog_planner::planner::FactorArgument;
 use flowlog_planner::planner::Range;
 use flowlog_planner::planner::Side;
 use flowlog_planner::planner::TransformationFlow;
+use flowlog_profiler::OutputForm;
 use flowlog_profiler::PlanGraph;
 use flowlog_profiler::with_plan_graph;
 use proc_macro2::Ident;
@@ -132,18 +133,20 @@ impl Codegen {
         with_plan_graph(plan_graph, |plan_graph| {
             let inputs = vec![l.to_string(), r.to_string()];
             let fp = output.fingerprint();
-            let arranged = arrange.is_some();
-            let variable = if arranged {
-                arrangement_ident(&out).to_string()
-            } else {
-                out.to_string()
+            let (variable, form) = match arrange.as_deref() {
+                Some(_) => (arrangement_ident(&out).to_string(), OutputForm::Arrangement),
+                None => (out.to_string(), OutputForm::Collection),
             };
-            match (&range, arranged) {
-                (Some((_, streamed)), arranged) => plan_graph.range_lookup_operator(
-                    name, inputs, variable, fp, /* copied */ !streamed, arranged,
+            match (&range, form) {
+                (Some((_, streamed)), form) => plan_graph.range_lookup_operator(
+                    name, inputs, variable, fp, /* copied */ !streamed, form,
                 ),
-                (None, true) => plan_graph.map_join_arrange_operator(name, inputs, variable, fp),
-                (None, false) => plan_graph.map_join_operator(name, inputs, variable, fp),
+                (None, OutputForm::Arrangement) => {
+                    plan_graph.map_join_arrange_operator(name, inputs, variable, fp)
+                }
+                (None, OutputForm::Collection) => {
+                    plan_graph.map_join_operator(name, inputs, variable, fp)
+                }
             }
         });
 
