@@ -510,8 +510,8 @@ mod tests {
         assert_eq!(engine.contains("load_file"), reads_file, "{engine}");
     }
 
-    /// Every engine has `stage_text`, which takes rows of a relation an
-    /// `.input` reads, wherever it reads them from, by its name in
+    /// Every batch engine has `stage_text`, which takes rows of a relation
+    /// an `.input` reads, wherever it reads them from, by its name in
     /// lowercase; a relation only the program's facts give is not an input.
     #[rstest]
     #[case::named_file(".input Edge(filename=\"e.tsv\")", true)]
