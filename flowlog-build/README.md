@@ -96,7 +96,8 @@ the terminator: cells separated by a tab or by the `delimiter` a file or
 command `.input` names. `text` gives an output's rows one at a time, as
 the lines its output file holds, likewise without terminators.
 `INPUTS` and `OUTPUTS` list the program's inputs and outputs with their
-columns, and the text file each `.input` reads or `.output` writes, if any:
+columns and, if any, the text file each `.input` reads or `.output`
+writes, as its `filename` gives it:
 
 ```rust,ignore
 use policy::{BatchEngine, INPUTS, OUTPUTS};

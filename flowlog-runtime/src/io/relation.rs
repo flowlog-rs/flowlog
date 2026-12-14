@@ -74,8 +74,9 @@ pub struct InputRelation {
     pub name: &'static str,
     /// The column names in declaration order, in lowercase.
     pub columns: &'static [&'static str],
-    /// The text file the `.input` reads, relative to the fact directory;
-    /// `None` for an input read from a command stream or a database.
+    /// The text file the `.input` reads, as its `filename` gives it: a
+    /// relative path is resolved against the fact directory. `None` for an
+    /// input read from a command stream or a database.
     pub file: Option<&'static str>,
 }
 
@@ -86,8 +87,10 @@ pub struct OutputRelation {
     pub name: &'static str,
     /// The column names in declaration order, in lowercase.
     pub columns: &'static [&'static str],
-    /// The text file the `.output` writes, relative to the output
-    /// directory; `None` for an output written to a database.
+    /// The text file the `.output` writes, as its `filename` gives it: a
+    /// relative path is resolved against the output directory, and an
+    /// incremental binary adds `_t` and the epoch before the extension.
+    /// `None` for an output written to a database.
     pub file: Option<&'static str>,
 }
 
