@@ -129,6 +129,10 @@ pub enum ParseError {
         name: String,
     },
 
+    /// An `.extern fn` has the name of a built-in function.
+    #[error("`{name}` is a built-in function and cannot name an extern function")]
+    ReservedExternFnName { span: Span, name: String },
+
     /// Two attributes in one `.decl` share a name (or case-colliding raw names).
     #[error("duplicate attribute `{name}` in relation `{relation}`")]
     DuplicateAttribute {
@@ -907,6 +911,12 @@ impl Diagnostic for ParseError {
             | ParseError::DuplicateExternFn { span, prior, .. } => {
                 base.with_labels(dup_labels(*span, *prior, "redeclared here", "first declared here"))
             }
+
+            ParseError::ReservedExternFnName { span, .. } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![
+                    "a call by this name reaches the built-in, so the extern function would never run".into(),
+                ]),
 
             ParseError::DuplicateDirective { span, prior, .. } => base.with_labels(dup_labels(
                 *span,
@@ -1839,6 +1849,23 @@ mod tests {
         );
         assert!(out.contains("redeclared here"), "got: {out}");
         assert!(out.contains("first declared here"), "got: {out}");
+    }
+
+    #[test]
+    fn reserved_extern_fn_name_says_the_built_in_would_win() {
+        let (sm, f) = make_sm_with(".extern fn strlen(s: string) -> int32\n");
+        let out = render(
+            ParseError::ReservedExternFnName {
+                span: Span::new(f, 0, 37),
+                name: "strlen".into(),
+            },
+            &sm,
+        );
+        assert!(
+            out.contains("`strlen` is a built-in function"),
+            "got: {out}"
+        );
+        assert!(out.contains("would never run"), "got: {out}");
     }
 
     #[test]
