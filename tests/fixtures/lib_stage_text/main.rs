@@ -1,6 +1,7 @@
 // Drives `stage_text` through the engine program.dl generates: each call's
 // outcome goes to `output/calls`, and the rows staged reach
-// `output/Pair.csv` and `output/Word.csv`.
+// `output/Pair.csv` and `output/Word.csv`. `INPUTS` and `OUTPUTS` go to
+// `output/manifest`.
 
 pub mod prog {
     include!(concat!(env!("OUT_DIR"), "/program.rs"));
@@ -36,6 +37,10 @@ fn main() {
     }
     std::fs::create_dir_all("output").expect("create output/");
     std::fs::write("output/calls", calls).expect("write output/calls");
+
+    // One line per constant: the harness sorts lines, not a line's items.
+    let manifest = format!("{:?}\n{:?}\n", prog::INPUTS, prog::OUTPUTS);
+    std::fs::write("output/manifest", manifest).expect("write output/manifest");
 
     let results = engine.run().expect("a run over the staged rows");
     let pairs: String = results
