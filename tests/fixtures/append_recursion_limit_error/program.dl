@@ -1,0 +1,17 @@
+// ============================================================================
+// Suite   : append_recursion_limit_error
+// Feature : an append loop that errs at a recursion limit of 3 iterations.
+//           `8` derives `8, 9` within it. `0` would derive `1` to `7` in 7
+//           iterations, so its commit fails the run, which exits 1. The
+//           binary quits there; a library engine fails the next commit with
+//           the same error, though `7` alone stays within the limit, then
+//           drops.
+// ============================================================================
+
+.decl Seed(n: int32) append
+.input Seed(IO="command", delimiter=",")
+
+.decl Nat(n: int32)
+Nat(n) :- Seed(n).
+Nat(n + 1) :- Nat(n), n < 9.
+.output Nat

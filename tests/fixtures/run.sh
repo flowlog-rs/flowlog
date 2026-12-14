@@ -20,9 +20,11 @@ set -euo pipefail
 #   tests/fixtures/<test_name>/
 #     program.dl     Datalog source (must use .output or .printsize directives)
 #     data/          Optional CSV input facts
-#     expected/      Expected output files (one per output relation), and
+#     expected/      Expected output files (one per output relation),
 #                    `warnings` for the warning lines a run prints, without
-#                    which a warning fails the fixture
+#                    which a warning fails the fixture, and `errors` for the
+#                    error lines of a run that fails, without which a failed
+#                    run fails the fixture
 #     commands.txt   Transaction transcript; present iff the program declares
 #                    an `append` or `mutable` input, which makes the fixture
 #                    incremental

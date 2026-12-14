@@ -5,7 +5,8 @@
 //! `set_<rel>()` for nullary presence facts); `run()` spins up timely
 //! workers, builds the dataflow, steps to fixpoint, and drains the shared
 //! output buffers into `BatchResults`, beside the warnings of any loop that
-//! returned at the recursion limit.
+//! returned at the recursion limit, or returns the error of one that failed
+//! at it.
 //!
 //! Runtime loaders partition and convert the staged rows on each worker.
 //! Library mode has no file I/O; users load their own data. See the
@@ -67,13 +68,13 @@ pub(crate) fn gen_lib_engine(
             /// Runs the dataflow over the staged inputs, each loop to its
             /// fixpoint or its recursion limit, and returns every output.
             ///
-            /// # Panics
+            /// # Errors
             ///
-            /// Panics if a loop fails at its recursion limit, still
-            /// changing in its last iteration under
+            /// Returns `RuntimeError::Run` if a loop fails at its recursion
+            /// limit, still changing in its last iteration under
             /// `RecursionLimit::error_at`: it needs more iterations to
             /// reach its fixpoint, or never reaches one.
-            pub fn run(self) -> BatchResults {
+            pub fn run(self) -> Result<BatchResults, ::flowlog_runtime::RuntimeError> {
                 #run_body
             }
         }
@@ -214,16 +215,15 @@ fn gen_run_body(
         })
         .expect("timely::execute failed");
 
-        let messages = failure.messages();
-        assert!(messages.is_empty(), "{}", messages.join("\n"));
+        failure.check()?;
 
         // Before the outputs' locals, one of which may be named `loops`.
         let #warnings = loops.warnings();
         #(#drain_locals)*
-        BatchResults {
+        Ok(BatchResults {
             #(#result_fields,)*
             #warnings,
-        }
+        })
     }
 }
 

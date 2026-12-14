@@ -60,12 +60,12 @@ use policy::BatchEngine;
 
 let mut engine = BatchEngine::new(4); // 4 timely workers
 engine.insert_edge(vec![(1, 2), (2, 3)]);
-let results = engine.run();
+let results = engine.run()?;
 ```
 
 The generated module exposes one `insert_<relation>` method per input
 relation declared in the `.dl` program, plus a `run()` that returns all
-output relations.
+output relations, or a `RuntimeError` if the run fails.
 
 ## Advanced Options
 
@@ -103,13 +103,14 @@ lower limit to fail sooner, or to return what its iterations derive:
 use std::num::NonZero;
 use flowlog_runtime::RecursionLimit;
 
-// `run()` panics, naming the relation, once a loop needs more iterations.
+// `run()` returns `RuntimeError::Run`, naming the relation, once a loop
+// needs more iterations.
 let limit = RecursionLimit::error_at(NonZero::new(100).unwrap());
 
 // `run()` returns, and `results.warnings` names each relation still changing.
 let limit = RecursionLimit::return_at(NonZero::new(100).unwrap());
 let mut engine = BatchEngine::with_recursion_limit(4, limit);
-let results = engine.run();
+let results = engine.run()?;
 for warning in &results.warnings {
     eprintln!("warning: {warning}");
 }
@@ -123,7 +124,9 @@ for warning in &results.warnings {
   bound, a negation over a missing row.
 - **Sticky.** An `IncrementalEngine` keeps a loop's warning in every later
   commit's results: a static or append loop never derives the rows it
-  missed. A mutable loop recomputes each epoch, and stays listed too.
+  missed. A mutable loop recomputes each epoch, and stays listed too. An
+  engine whose loop failed stays failed: every later `commit()` returns
+  the error too.
 - **Reserved.** The results name their warnings `warnings`, so no output
   relation can.
 

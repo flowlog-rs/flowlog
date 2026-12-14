@@ -102,27 +102,31 @@ pub(crate) fn gen_lib_incremental_engine(
             }
 
             /// Applies staged updates as one epoch and returns output deltas,
-            /// each loop run to its fixpoint or its recursion limit.
+            /// each loop run to its fixpoint or its recursion limit. The
+            /// transaction ends either way.
+            ///
+            /// # Errors
+            ///
+            /// Returns `RuntimeError::Run` if a loop fails at its recursion
+            /// limit, still changing in its last iteration under
+            /// `RecursionLimit::error_at`: it needs more iterations to
+            /// reach its fixpoint, or never reaches one. The engine stays
+            /// failed, and every later commit returns the error alike.
             ///
             /// # Panics
             ///
             /// Panics if no transaction is active. Call `begin()` or stage
             /// an update before committing.
-            ///
-            /// Panics if a loop fails at its recursion limit, still
-            /// changing in its last iteration under
-            /// `RecursionLimit::error_at`: it needs more iterations to
-            /// reach its fixpoint, or never reaches one. The engine stays
-            /// failed, and every later commit panics alike.
-            pub fn commit(&mut self) -> IncrementalResults {
+            pub fn commit(
+                &mut self,
+            ) -> Result<IncrementalResults, ::flowlog_runtime::RuntimeError> {
                 assert!(
                     self.in_txn,
                     "IncrementalEngine::commit called with no active transaction; \
                      call begin() or stage at least one update first",
                 );
-                let results = { #commit_body };
                 self.in_txn = false;
-                results
+                #commit_body
             }
 
             #staging_methods
@@ -536,6 +540,10 @@ fn gen_commit_body(
         quote! { *self.#slots.lock().expect("slot poisoned") = Arc::new(Vec::new()); }
     });
 
+    let discards = program.idbs().into_iter().map(|rel| {
+        let emitter = output_emitter_ident(rel.name());
+        quote! { self.#emitter.discard(); }
+    });
     let drain_blocks = gen_drain_blocks(program);
     let result_field_names = gen_result_field_names(program);
     let warnings = warnings_field_ident();
@@ -554,16 +562,20 @@ fn gen_commit_body(
         #(#release_rows)*
 
         // A loop that failed at its recursion limit, in this epoch or an
-        // earlier one, ended the session: no result is right.
-        let messages = self.failure.messages();
-        assert!(messages.is_empty(), "{}", messages.join("\n"));
+        // earlier one, ended the session: no result is right. Workers
+        // publish a failed epoch's rows too; drop them unread, so an engine
+        // its host keeps after a failure holds no rows between commits.
+        if let Err(error) = self.failure.check() {
+            #(#discards)*
+            return Err(error);
+        }
 
         #(#drain_blocks)*
 
-        IncrementalResults {
+        Ok(IncrementalResults {
             #(#result_field_names,)*
             #warnings: self.loops.warnings(),
-        }
+        })
     }
 }
 
@@ -806,14 +818,9 @@ mod tests {
 
     use super::*;
 
-    /// A worker closes the static inputs before its first step loop, which
-    /// waits for the static outputs that only closed inputs complete.
-    #[test]
-    fn static_inputs_close_before_the_first_step_loop() {
-        let program = program(
-            ".decl S(x: int32)\n.input S\n.decl M(x: int32) mutable\n.input M\n\
-             .decl Out(x: int32)\nOut(x) :- S(x), M(x).\n.output Out\n",
-        );
+    /// The engine generated for `source` around a skeleton whose one step
+    /// is `skeleton_step_and_publish()`.
+    fn generated(source: &str) -> String {
         let skeleton = Skeleton {
             declarations: TokenStream::new(),
             emitters: TokenStream::new(),
@@ -823,12 +830,45 @@ mod tests {
             has_loops: false,
             step_and_publish: quote! { skeleton_step_and_publish(); },
         };
-        let engine =
-            gen_lib_incremental_engine(&program, /* uses_ord */ false, &skeleton).to_string();
+        gen_lib_incremental_engine(&program(source), /* uses_ord */ false, &skeleton).to_string()
+    }
+
+    /// A worker closes the static inputs before its first step loop, which
+    /// waits for the static outputs that only closed inputs complete.
+    #[test]
+    fn static_inputs_close_before_the_first_step_loop() {
+        let engine = generated(
+            ".decl S(x: int32)\n.input S\n.decl M(x: int32) mutable\n.input M\n\
+             .decl Out(x: int32)\nOut(x) :- S(x), M(x).\n.output Out\n",
+        );
         let close = engine
             .find("inputs . close_static ()")
             .expect("closes the static inputs");
         let step = engine.find("skeleton_step_and_publish ()").expect("steps");
         assert!(close < step, "{engine}");
+    }
+
+    /// Workers publish a failed epoch's rows too: a failed commit drops
+    /// every output's rows unread, and only a commit that succeeds reads
+    /// them.
+    #[test]
+    fn a_failed_commit_discards_its_outputs_unread() {
+        let engine = generated(
+            ".decl E(x: int32)\n.input E\n.decl Out(x: int32)\nOut(x) :- E(x).\n.output Out\n\
+             .decl Size(x: int32)\nSize(x) :- E(x).\n.printsize Size\n",
+        );
+        let check = engine
+            .find("failure . check ()")
+            .expect("checks for failure");
+        let read = engine.find("emit_host").expect("reads the output");
+        let discards: Vec<usize> = engine
+            .match_indices(". discard ()")
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(discards.len(), 2, "{engine}");
+        assert!(
+            discards.iter().all(|&at| check < at && at < read),
+            "{engine}"
+        );
     }
 }

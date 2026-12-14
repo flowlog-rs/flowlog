@@ -19,13 +19,14 @@
 //! use policy::BatchEngine;
 //! let mut engine = BatchEngine::new(4);
 //! engine.insert_edge(vec![(1, 2), (2, 3)]);
-//! let results = engine.run();
+//! let results = engine.run()?;
 //! ```
 //!
 //! # Recursion limit
 //!
 //! A loop runs until its rows stop changing, and fails the run if it still
-//! changes after `RecursionLimit::MAX` iterations. Pass a lower limit to
+//! changes after `RecursionLimit::MAX` iterations: `run` or `commit`
+//! returns `RuntimeError::Run`, naming the relation. Pass a lower limit to
 //! fail sooner, or to return what its iterations derive, with a warning for
 //! each relation still changing when its loop stopped:
 //!
@@ -36,7 +37,7 @@
 //! let limit = RecursionLimit::return_at(NonZero::new(100).unwrap());
 //! let mut engine = BatchEngine::with_recursion_limit(4, limit);
 //! engine.insert_edge(vec![(1, 2), (2, 3)]);
-//! let results = engine.run();
+//! let results = engine.run()?;
 //! for warning in &results.warnings {
 //!     eprintln!("warning: {warning}");
 //! }
