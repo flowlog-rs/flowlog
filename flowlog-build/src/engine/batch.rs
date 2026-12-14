@@ -184,9 +184,9 @@ fn gen_one_rel_methods(rel: &Relation) -> TokenStream {
     }
 }
 
-/// `load_inputs`, which every engine has, as every compiler binary takes a
-/// fact directory: a host need not know whether its program reads a file,
-/// and still builds after an edit leaves it none to read.
+/// `load_inputs`, which every batch engine has, as every compiler binary
+/// takes a fact directory: a host need not know whether its program reads
+/// a file, and still builds after an edit leaves it none to read.
 fn gen_load_inputs(files: &[(&Relation, &str)]) -> TokenStream {
     if files.is_empty() {
         return quote! {
