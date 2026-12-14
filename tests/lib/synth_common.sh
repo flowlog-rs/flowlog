@@ -9,9 +9,8 @@
 # synthesizer in flowlog-bench will want the same primitives — and
 # because `runner_synth.sh` itself benefits from the separation.
 #
-# Read `.input` and `.output` directive parameters, and map FlowLog data
-# types to Rust types. Pure stateless functions: no globals, no side
-# effects.
+# Read `.input` directive parameters, and map FlowLog data types to Rust
+# types. Pure stateless functions: no globals, no side effects.
 
 [[ -n "${FLOWLOG_LIB_SYNTH_COMMON_LOADED:-}" ]] && return 0
 FLOWLOG_LIB_SYNTH_COMMON_LOADED=1
@@ -32,33 +31,6 @@ file_backed_filename() {
     fname=$(echo "$line" | grep -oE 'filename[[:space:]]*=[[:space:]]*"[^"]+"' | sed -E 's/.*"([^"]+)"/\1/')
     [[ -n "$fname" ]] || fname="${rel}.csv"
     echo "$fname"
-}
-
-# Echo the value of `<param>="…"` from a `.<directive> <rel>(…)` line.
-# Empty stdout (and non-zero status) when the directive line or param is
-# missing. Used by `output_delimiter_for` below.
-_extract_directive_param() {
-    local dl_file="$1" directive="$2" rel="$3" param="$4"
-    local line
-    line=$(grep -iE "^[[:space:]]*\.${directive}[[:space:]]+${rel}([[:space:]]|\\()" "$dl_file" 2>/dev/null | head -1 || true)
-    [[ -n "$line" ]] || return 1
-    local val
-    val=$(echo "$line" | grep -oE "${param}[[:space:]]*=[[:space:]]*\"[^\"]*\"" | sed -E 's/.*"([^"]*)"/\1/')
-    [[ -n "$val" ]] || return 1
-    echo "$val"
-}
-
-# Echo the raw delimiter declared by `.output <Rel>(delimiter="...", ...)`.
-# The returned string is the source form, so escape sequences (`\t`, `\n`,
-# `\r`, `\\`, `\0`) are intact. Rust's char/str escape syntax matches our
-# `.dl` convention, so callers emitting Rust source can splice the value
-# into a literal verbatim. Defaults to TAB (`\t`) when no delimiter is set,
-# matching the compiler's Soufflé-compat output convention
-# (`<RawName>.csv`, TAB-separated).
-output_delimiter_for() {
-    local dl_file="$1" rel="$2"
-    _extract_directive_param "$dl_file" "output" "$rel" "delimiter" 2>/dev/null \
-        || printf '%s' '\t'
 }
 
 ###############################################################################
