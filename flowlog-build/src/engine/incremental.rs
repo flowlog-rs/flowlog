@@ -540,6 +540,10 @@ fn gen_commit_body(
         quote! { *self.#slots.lock().expect("slot poisoned") = Arc::new(Vec::new()); }
     });
 
+    let discards = program.idbs().into_iter().map(|rel| {
+        let emitter = output_emitter_ident(rel.name());
+        quote! { self.#emitter.discard(); }
+    });
     let drain_blocks = gen_drain_blocks(program);
     let result_field_names = gen_result_field_names(program);
     let warnings = warnings_field_ident();
@@ -557,14 +561,16 @@ fn gen_commit_body(
         // stay allocated while the engine waits for the next transaction.
         #(#release_rows)*
 
-        // Workers publish a failed epoch's rows too. Drain them before the
-        // check below returns, or an engine its host keeps after a failure
-        // holds the rows of every later epoch.
-        #(#drain_blocks)*
-
         // A loop that failed at its recursion limit, in this epoch or an
-        // earlier one, ended the session: no result is right.
-        self.failure.check()?;
+        // earlier one, ended the session: no result is right. Workers
+        // publish a failed epoch's rows too; drop them unread, so an engine
+        // its host keeps after a failure holds no rows between commits.
+        if let Err(error) = self.failure.check() {
+            #(#discards)*
+            return Err(error);
+        }
+
+        #(#drain_blocks)*
 
         Ok(IncrementalResults {
             #(#result_field_names,)*
@@ -842,17 +848,27 @@ mod tests {
         assert!(close < step, "{engine}");
     }
 
-    /// Workers publish a failed epoch's rows too, so a commit that returned
-    /// its error first would leave them to the engine.
+    /// Workers publish a failed epoch's rows too: a failed commit drops
+    /// every output's rows unread, and only a commit that succeeds reads
+    /// them.
     #[test]
-    fn a_commit_drains_its_outputs_before_it_checks_for_failure() {
+    fn a_failed_commit_discards_its_outputs_unread() {
         let engine = generated(
-            ".decl E(x: int32)\n.input E\n.decl Out(x: int32)\nOut(x) :- E(x).\n.output Out\n",
+            ".decl E(x: int32)\n.input E\n.decl Out(x: int32)\nOut(x) :- E(x).\n.output Out\n\
+             .decl Size(x: int32)\nSize(x) :- E(x).\n.printsize Size\n",
         );
-        let drain = engine.find("emit_host").expect("drains the output");
         let check = engine
             .find("failure . check ()")
             .expect("checks for failure");
-        assert!(drain < check, "{engine}");
+        let read = engine.find("emit_host").expect("reads the output");
+        let discards: Vec<usize> = engine
+            .match_indices(". discard ()")
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(discards.len(), 2, "{engine}");
+        assert!(
+            discards.iter().all(|&at| check < at && at < read),
+            "{engine}"
+        );
     }
 }
