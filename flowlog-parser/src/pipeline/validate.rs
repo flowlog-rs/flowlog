@@ -521,10 +521,6 @@ mod tests {
         "@agg_0 = count : { Edge(_, _) }"
     )]
     #[case(
-        "Total(c) :- c = count : { Node(x), count : Edge(_, x) > 1 }.",
-        "@agg_1 = count : { Edge(_, x) }"
-    )]
-    #[case(
         "Deg(t, c) :- Node(x), t = x + 1, c = count : Edge(t, _).",
         "@agg_0 = count : { Edge(t, _), t = x + 1 }"
     )]
@@ -544,6 +540,20 @@ mod tests {
         assert!(logs_contain(&format!(
             "Count is always 0 or 1 (`{expected}`)"
         )));
+    }
+
+    /// Each count is judged by its own braces: the inner one, keyed by the
+    /// `x` the outer braces bind, is 0 or 1, while the outer one counts
+    /// those `x`s, a `_` beside them included. Only the inner one warns.
+    #[test]
+    #[traced_test]
+    fn only_the_inner_count_warns_when_the_outer_braces_bind_its_key() {
+        let rule = "Total(c) :- c = count : { Edge(x, _), count : Edge(_, x) > 1 }.";
+        validated(&format!("{AGGREGATE_DECLS}{rule}\n")).unwrap();
+        assert!(logs_contain(
+            "Count is always 0 or 1 (`@agg_1 = count : { Edge(_, x) }`)"
+        ));
+        assert!(!logs_contain("Count is always 0 or 1 (`@agg_0 ="));
     }
 
     /// A count whose braces name a variable that varies counts its
