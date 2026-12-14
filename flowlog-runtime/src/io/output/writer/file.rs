@@ -221,11 +221,13 @@ where
 /// }
 /// ```
 ///
-/// As in a file, a string cell is copied as it is: one that holds the
-/// delimiter gives its line more cells than the row has, and one that
-/// holds a line break gives a line
-/// [`decode_put`](crate::io::input::decode_put) refuses. A host that needs
-/// every cell exact reads the typed rows instead.
+/// As in a file, cells are neither quoted nor escaped: a cell whose text
+/// holds the delimiter, a string or, under a comma, a tuple such as
+/// `(1, 2)`, gives its line more cells than the row has, and a string
+/// that holds a `\n` gives a line
+/// [`decode_put`](crate::io::input::decode_put) refuses; it keeps a `\r`
+/// as data. A host that needs every cell exact reads the typed rows
+/// instead.
 ///
 /// # Errors
 ///

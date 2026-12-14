@@ -125,10 +125,11 @@ fn gen_text(program: &Program) -> TokenStream {
         /// SQLite has no such file; its lines take the same form.
         /// `relation` is a name `OUTPUTS` gives, in any ASCII case.
         ///
-        /// Each line is encoded only when the iterator reaches it. A string
-        /// cell is copied as it is: one that holds the delimiter gives its
-        /// line more cells, and one that holds a line break gives a line
-        /// `stage_text` refuses.
+        /// Each line is encoded only when the iterator reaches it. Cells are
+        /// neither quoted nor escaped: a cell whose text holds the
+        /// delimiter, a string or, under a comma, a tuple such as `(1, 2)`,
+        /// gives its line more cells, and a string that holds a `\n` gives
+        /// a line `stage_text` refuses; it keeps a `\r` as data.
         ///
         /// # Errors
         ///

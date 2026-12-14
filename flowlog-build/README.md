@@ -112,8 +112,7 @@ engine.stage_text("Edge", "1\t2")?;
 let results = engine.run()?;
 for output in OUTPUTS {
     for line in results.text(output.name)? {
-        let cells: Vec<&str> = line.split(char::from(output.delimiter)).collect();
-        println!("{}: {cells:?}", output.name);
+        println!("{}: {line}", output.name);
     }
 }
 ```
@@ -132,10 +131,11 @@ when `has_header` is set, and an empty line of an input with columns.
 and so its `order_by` and `limit`; a nullary relation that holds gives one
 line, `True`. Each line is encoded only when the iterator reaches it, so a
 large output's lines are never all held at once. An output to SQLite has
-no file; its lines take the same form. As in a file, a string cell is
-copied as it is: one that holds the delimiter splits its line, and one
-that holds a line break gives a line `stage_text` refuses. A host that
-needs every cell exact reads the typed field.
+no file; its lines take the same form. As in a file, cells are neither
+quoted nor escaped: a cell whose text holds the delimiter, a string or,
+under a comma, a tuple such as `(1, 2)`, splits its line, and a string
+that holds a `\n` gives a line `stage_text` refuses; it keeps a `\r` as
+data. A host that needs every cell exact reads the typed field.
 
 Only a `BatchEngine` has `stage_text`, and only its `BatchResults` have
 `text`; both engines' modules have `INPUTS` and `OUTPUTS`.
