@@ -1,0 +1,28 @@
+// ============================================================================
+// Suite   : match_computed_pattern
+// Feature : `match(pattern, s)` whose pattern is computed per row: read
+//           from a column or built with `cat`, negated, and with
+//           alternatives that anchor as a whole
+// ============================================================================
+
+.decl Pattern(p: symbol)
+.input Pattern(IO="file", filename="Pattern.tsv", delimiter="\t")
+
+.decl Word(w: symbol)
+.input Word(IO="file", filename="Word.tsv", delimiter="\t")
+
+// A pattern read from a column, tested against every word. `a|b` matches
+// "a" and "b" but not "ab".
+.decl Matched(p: symbol, w: symbol)
+Matched(p, w) :- Pattern(p), Word(w), match(p, w).
+.output Matched
+
+// Negated form: every pair whose pattern does not match the whole word.
+.decl Unmatched(p: symbol, w: symbol)
+Unmatched(p, w) :- Pattern(p), Word(w), !match(p, w).
+.output Unmatched
+
+// A pattern built per row: each word as the start of a longer one.
+.decl Extends(w: symbol, x: symbol)
+Extends(w, x) :- Word(w), Word(x), match(cat(w, ".+"), x).
+.output Extends

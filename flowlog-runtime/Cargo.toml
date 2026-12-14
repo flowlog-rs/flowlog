@@ -27,6 +27,7 @@ itoa = "1.0"
 ordered-float = { workspace = true, features = ["serde"] }
 rayon = "1.0"
 regex.workspace = true
+regex-syntax = "0.8"
 rusqlite = { version = "0.43", features = ["bundled"], optional = true }
 rustc-hash.workspace = true
 # History stays in memory, so persistent history support is unnecessary.
