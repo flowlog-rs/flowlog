@@ -3,6 +3,8 @@
 //! Generated code selects paths or stdout and delegates collection and writing
 //! to runtime emitters. SQLite destinations share database transactions.
 
+use std::path::Path;
+
 use flowlog_codegen::output_emitter_ident;
 use flowlog_parser::OutputSink;
 use proc_macro2::Ident;
@@ -170,16 +172,18 @@ impl Compiler {
     }
 }
 
-/// Splits `path` before its file name's extension, where an incremental
-/// engine adds `_t` and the epoch: `v1.2/R.csv` gives `v1.2/R` and `.csv`.
-/// As for [`Path::extension`](std::path::Path::extension), a file name
-/// whose only `.` starts it has none.
+/// Splits `path` before its file name's extension, as
+/// [`Path::extension`] finds it, where an incremental engine adds `_t` and
+/// the epoch: `v1.2/R.csv` gives `v1.2/R` and `.csv`. Separators that end
+/// `path` stay after the epoch, so a path naming a directory fails to
+/// open, as it does in a batch engine, rather than gaining a file inside.
 fn split_extension(path: &str) -> (&str, &str) {
-    let name = path.rfind(std::path::is_separator).map_or(0, |at| at + 1);
-    match path[name..].rfind('.') {
-        Some(dot) if dot > 0 => path.split_at(name + dot),
-        _ => (path, ""),
-    }
+    let trimmed = path.trim_end_matches(std::path::is_separator);
+    let stem = Path::new(trimmed)
+        .extension()
+        .and_then(|ext| trimmed.strip_suffix(ext.to_str()?)?.strip_suffix('.'))
+        .unwrap_or(trimmed);
+    path.split_at(stem.len())
 }
 
 #[cfg(test)]
@@ -189,7 +193,8 @@ mod tests {
     use super::split_extension;
 
     /// The epoch goes before the file name's extension, never into a
-    /// directory, and after a file name with none.
+    /// directory, and after a file name with none. Separators that end the
+    /// path stay after it.
     #[rstest]
     #[case::extension("R.csv", ("R", ".csv"))]
     #[case::no_extension("R", ("R", ""))]
@@ -197,6 +202,8 @@ mod tests {
     #[case::dotted_directory("v1.2/R", ("v1.2/R", ""))]
     #[case::dotted_directory_and_extension("v1.2/R.csv", ("v1.2/R", ".csv"))]
     #[case::hidden_in_a_directory("out/.R", ("out/.R", ""))]
+    #[case::directory("R.csv/", ("R", ".csv/"))]
+    #[case::directory_without_extension("out/R//", ("out/R", "//"))]
     fn an_epoch_goes_before_the_file_names_extension(
         #[case] path: &str,
         #[case] split: (&str, &str),
