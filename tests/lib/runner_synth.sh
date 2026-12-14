@@ -523,19 +523,47 @@ fn main() {
     });
     write_warnings(&results.warnings);
 
-    // Writes each output to the file its .output names, a line a row, as
-    // the binary does. An output to a database has no file.
+    // Writes each output to the file its .output names, a line a row, and
+    // fails as the binary does if it cannot. An output to a database has
+    // no file.
     for output in prog::OUTPUTS {
         let Some(file) = output.file else { continue };
-        let path = std::path::Path::new("output").join(file);
-        let mut out = std::io::BufWriter::new(
-            std::fs::File::create(path).expect("create an output file"),
-        );
-        for line in results.text(output.name).expect("the text of an output") {
-            writeln!(out, "{line}").expect("write a line");
+        let path = output_path(file);
+        let lines = results.text(output.name).expect("the text of an output");
+        if let Err(error) = write_lines(&path, lines) {
+            eprintln!("failed to write output '{}': {error}", path.display());
+            std::process::exit(1);
         }
-        out.flush().expect("flush an output file");
     }
+}
+
+/// Resolves an output's file against output/, as the binary's -D output
+/// does. The harness compares only the files in output/, and writes
+/// errors, printsize, and warnings there itself, so it refuses a file
+/// outside output/ or one of those three.
+fn output_path(file: &str) -> std::path::PathBuf {
+    use std::path::Component;
+    use std::path::Path;
+    let path = Path::new("output").join(file);
+    let inside =
+        path.starts_with("output") && !path.components().any(|part| part == Component::ParentDir);
+    let reserved = ["errors", "printsize", "warnings"]
+        .iter()
+        .any(|name| path == Path::new("output").join(name));
+    assert!(
+        inside && !reserved,
+        "{file:?}: an .output must write a file in output/ other than errors, printsize, and warnings",
+    );
+    path
+}
+
+/// Writes each line to a new file at path.
+fn write_lines(path: &std::path::Path, lines: impl Iterator<Item = String>) -> std::io::Result<()> {
+    let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+    for line in lines {
+        writeln!(out, "{line}")?;
+    }
+    out.flush()
 }
 
 ${runtime_fns}

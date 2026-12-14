@@ -1,0 +1,12 @@
+// ============================================================================
+// Suite   : output_missing_dir
+// Feature : a text `.output` whose file cannot be written
+// Covers  : the run fails, naming the file, as its directory is missing
+// ============================================================================
+
+.decl Edge(src: int32, dst: int32)
+Edge(1, 2).
+
+.decl Hop(src: int32, dst: int32)
+Hop(x, y) :- Edge(x, y).
+.output Hop(filename="missing/hop.csv")

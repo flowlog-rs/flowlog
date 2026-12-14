@@ -43,9 +43,12 @@ at its recursion limit does, exits 1; its fixture passes only if
 (`recursion_limit_error`, `append_recursion_limit_error`, and
 `append_preload_recursion_limit_error` pin theirs). Library mode reads on
 past a commit that fails, the preload included: each later commit must
-fail with the same error, and the engine must then drop. The runners write
-`output/errors`, `output/printsize`, and `output/warnings` themselves, so
-they refuse a fixture whose `.output` writes a file so named.
+fail with the same error, and the engine must then drop. The runners
+compare only files in `output/`, and write `output/errors`,
+`output/printsize`, and `output/warnings` themselves, so library mode
+refuses a static fixture whose `.output` writes outside `output/` or to one
+of those three. An `.output` whose file cannot be written fails the run
+(`output_missing_dir` pins one).
 
 SQLite I/O fixtures (`sqlite_*`) follow the same layout, with and without
 `ord`. Their `sqlite_setup.sql` creates the input database. Each `expected/<table>`

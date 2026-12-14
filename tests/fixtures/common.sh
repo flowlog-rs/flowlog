@@ -34,23 +34,14 @@ all_test_dirs() {
 # Three things say a fixture is incremental, and they must agree: its
 # program declares an `append` or `mutable` input, it ships a `commands.txt`
 # transcript, and its name is `txn_*`, `mixed_*`, `append_*`, or `*_delta`.
-# Nor may an `.output` write `errors`, `printsize`, or `warnings`: the
-# runners write those beside the outputs, and `expected/` pins each by its
-# name. Echoes what is wrong and returns 1.
+# Echoes what disagrees and returns 1.
 check_fixture_layout() {
     local test_dir="$1"
     local name
     name="$(basename "$test_dir")"
-    # `//` comments may mention a keyword or a file without declaring it.
-    local program
-    program=$(find "$test_dir" -name '*.dl' -exec sed 's|//.*||' {} +)
-    local reserved='filename[[:space:]]*=[[:space:]]*"(errors|printsize|warnings)"'
-    if grep -qE "^[[:space:]]*\.output.*${reserved}" <<<"$program"; then
-        echo "      an .output writes errors, printsize, or warnings, which the runners write"
-        return 1
-    fi
     local has_dynamic=0 has_commands=0 has_name=0
-    if grep -qwE 'append|mutable' <<<"$program"; then
+    # `//` comments may mention the keyword without declaring anything.
+    if find "$test_dir" -name '*.dl' -exec sed 's|//.*||' {} + | grep -qwE 'append|mutable'; then
         has_dynamic=1
     fi
     [[ -f "$test_dir/commands.txt" ]] && has_commands=1
