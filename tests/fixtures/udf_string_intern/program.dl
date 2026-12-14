@@ -12,6 +12,8 @@
 .extern fn starts_with(s: string, prefix: string) -> int32
 .extern fn replace_str(s: string, from: string, to: string) -> string
 
+// Person 9's name has 4 characters in 5 bytes, so the rules below tell the
+// UDF `byte_len` from the built-in `strlen`, which counts characters.
 .decl Person(id: int32, name: string, dept: string, level: string)
 .input Person(IO="file", filename="Person.csv", delimiter=",")
 
