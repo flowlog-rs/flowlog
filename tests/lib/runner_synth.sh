@@ -3,9 +3,11 @@
 # Lib-mode runner crate synthesis; shared between fixture (L1) and oracle
 # (L2) test runners. Each test driver synthesizes a small Rust crate that
 # uses `flowlog-build` to compile the .dl into a typed engine, drives the
-# engine over the inputs under `data/`, and writes outputs. A batch engine
-# reads them itself, as the binary reads its fact directory; the
-# incremental driver parses each file a command names.
+# engine over the fixture's input files, and writes outputs. A batch
+# engine reads them from `data/` itself, as the binary reads its fact
+# directory. The incremental driver parses each one relative to the crate
+# root: the `IO="file"` inputs its preload loads, and each file a command
+# names.
 #
 # Caller contract:
 #
