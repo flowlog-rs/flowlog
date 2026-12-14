@@ -10,8 +10,6 @@
 //! - every variable of a negated atom or a comparison is bound (range
 //!   restriction);
 //! - only an EDB declares a mutability;
-//! - no two outputs write one file, unless both are SQLite outputs, each a
-//!   table of the database;
 //! - no two SQLite outputs of one database are named `X` and `_X`, and
 //!   none is named `_SymbolTable`.
 //!
@@ -53,7 +51,6 @@ pub(crate) fn validate(program: &Program) -> Result<(), ParseError> {
         check_body_vars_bound(rule, &body_bound)?;
     }
     check_mutability_on_edbs_only(program)?;
-    check_output_files_distinct(program)?;
     check_sqlite_outputs_distinct(program)?;
     Ok(())
 }
@@ -232,34 +229,6 @@ fn check_mutability_on_edbs_only(program: &Program) -> Result<(), ParseError> {
     Ok(())
 }
 
-/// Rejects two outputs that write one file, unless both are SQLite outputs.
-/// Paths compare as written, apart from repeated separators and `.`
-/// segments, so `./out//R.csv` is `out/R.csv`; links are not followed.
-fn check_output_files_distinct(program: &Program) -> Result<(), ParseError> {
-    let is_sqlite = |rel: &Relation| matches!(rel.output_sink(), Some(OutputSink::Sqlite { .. }));
-    let mut writers: BTreeMap<&Path, &Relation> = BTreeMap::new();
-    for rel in program.relations() {
-        let Some(sink) = rel.output_sink() else {
-            continue;
-        };
-        // `Path` equality ignores every `.` segment but a leading one.
-        let path = Path::new(sink.filename());
-        let path = path.strip_prefix(".").unwrap_or(path);
-        if let Some(prior) = writers.insert(path, rel)
-            && !(is_sqlite(prior) && is_sqlite(rel))
-        {
-            return Err(ParseError::SharedOutputFile {
-                span: rel.span(),
-                prior: prior.span(),
-                first: prior.raw_name().to_owned(),
-                second: rel.raw_name().to_owned(),
-                filename: sink.filename().to_owned(),
-            });
-        }
-    }
-    Ok(())
-}
-
 /// Rejects SQLite outputs whose dictionary-layout table would replace
 /// another object: `X` and `_X` to one database, as `X` is stored in a table
 /// named `_X`, which `_X`'s view would replace; and `_SymbolTable`, stored
@@ -267,14 +236,15 @@ fn check_output_files_distinct(program: &Program) -> Result<(), ParseError> {
 fn check_sqlite_outputs_distinct(program: &Program) -> Result<(), ParseError> {
     // Keyed by database and canonical name, as SQLite compares table names
     // without case, and ordered so that the first collision reported is the
-    // same whatever the declaration order.
-    let mut outputs: BTreeMap<(&str, &str), &Relation> = BTreeMap::new();
+    // same whatever the declaration order. A database is keyed by its
+    // `OutputSink::path`, so `./one.db` and `one.db` are one database.
+    let mut outputs: BTreeMap<(&Path, &str), &Relation> = BTreeMap::new();
     for rel in program.relations() {
-        if let Some(OutputSink::Sqlite { filename, .. }) = rel.output_sink() {
-            outputs.insert((filename, rel.name()), rel);
+        if let Some(sink @ OutputSink::Sqlite { .. }) = rel.output_sink() {
+            outputs.insert((sink.path(), rel.name()), rel);
         }
     }
-    for (&(filename, shadow), rel) in &outputs {
+    for (&(database, shadow), rel) in &outputs {
         // The runtime's `intern::dictionary::TABLE`, in canonical case; the
         // grammar admits one leading underscore, so this is the only
         // relation name whose table is the symbol table's.
@@ -282,18 +252,18 @@ fn check_sqlite_outputs_distinct(program: &Program) -> Result<(), ParseError> {
             return Err(ParseError::SqliteOutputReserved {
                 span: rel.span(),
                 name: rel.raw_name().to_owned(),
-                filename: filename.to_owned(),
+                filename: database.display().to_string(),
             });
         }
         if let Some(name) = shadow.strip_prefix('_')
-            && let Some(prior) = outputs.get(&(filename, name))
+            && let Some(prior) = outputs.get(&(database, name))
         {
             return Err(ParseError::SqliteOutputCollision {
                 span: rel.span(),
                 prior: prior.span(),
                 name: prior.raw_name().to_owned(),
                 shadow: rel.raw_name().to_owned(),
-                filename: filename.to_owned(),
+                filename: database.display().to_string(),
             });
         }
     }
@@ -572,44 +542,6 @@ mod tests {
         );
     }
 
-    // --- Output files ---
-
-    /// Returns a program deriving `A` and `B`, written as `outputs` gives.
-    fn with_outputs(outputs: &str) -> String {
-        format!(
-            ".decl In(x: int32) .input In .decl A(x: int32) .decl B(x: int32) \
-             A(x) :- In(x). B(x) :- In(x). {outputs}"
-        )
-    }
-
-    /// The relation declared later is reported against the earlier.
-    #[rstest]
-    #[case::the_same_filename(r#".output A(filename="r.csv") .output B(filename="r.csv")"#)]
-    #[case::a_default_filename(r#".output A .output B(filename="A.csv")"#)]
-    #[case::a_redundant_spelling(
-        r#".output A(filename="./out/r.csv") .output B(filename="out//r.csv")"#
-    )]
-    #[case::a_database_then_text(
-        r#".output A(IO="sqlite", filename="r.db") .output B(filename="r.db")"#
-    )]
-    #[case::text_then_a_database(
-        r#".output A(filename="r.db") .output B(IO="sqlite", filename="r.db")"#
-    )]
-    fn two_outputs_writing_one_file_are_rejected(#[case] outputs: &str) {
-        assert_err!(
-            validated(&with_outputs(outputs)),
-            ParseError::SharedOutputFile { first, second, .. } if first == "A" && second == "B"
-        );
-    }
-
-    #[test]
-    fn sqlite_outputs_may_share_a_database() {
-        validated(&with_outputs(
-            r#".output A(IO="sqlite", filename="r.db") .output B(IO="sqlite", filename="r.db")"#,
-        ))
-        .expect("each output is a table of the database");
-    }
-
     // --- SQLite output names ---
 
     const SHADOWED_OUTPUTS: &str = "\
@@ -617,9 +549,13 @@ mod tests {
         .decl _X(a: string) _X(a) :- X(a). \
         .output X(IO=\"sqlite\", filename=\"one.sqlite\")";
 
-    #[test]
-    fn sqlite_outputs_x_and_underscore_x_to_one_database_are_rejected() {
-        let src = format!("{SHADOWED_OUTPUTS} .output _X(IO=\"sqlite\", filename=\"one.sqlite\")");
+    /// `./one.sqlite` spells `one.sqlite` another way, and the runtime
+    /// writes both to one database.
+    #[rstest]
+    #[case::the_same_filename("one.sqlite")]
+    #[case::a_redundant_spelling("./one.sqlite")]
+    fn sqlite_outputs_x_and_underscore_x_to_one_database_are_rejected(#[case] database: &str) {
+        let src = format!("{SHADOWED_OUTPUTS} .output _X(IO=\"sqlite\", filename=\"{database}\")");
         assert_err!(
             validated(&src),
             ParseError::SqliteOutputCollision { name, shadow, filename, .. }

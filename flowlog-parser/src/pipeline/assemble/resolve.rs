@@ -2,12 +2,14 @@
 //! declared twice, a malformed lattice declaration, or a lattice column
 //! beside a choice domain, attaches each directive to the relation it
 //! names, and rejects a rule, fact, or directive naming an undeclared
-//! relation. Also resolves each `as()` target type name and each variant
-//! constant against the type registry, and replaces the `.` in an
-//! instance-qualified relation name.
+//! relation, or two outputs writing one file. Also resolves each `as()`
+//! target type name and each variant constant against the type registry,
+//! and replaces the `.` in an instance-qualified relation name.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::path::PathBuf;
 
 use flowlog_common::Span;
 
@@ -22,6 +24,7 @@ use crate::ast::CastTarget;
 use crate::ast::FlowLogRule;
 use crate::declaration::InputDirective;
 use crate::declaration::OutputDirective;
+use crate::declaration::OutputSink;
 use crate::declaration::PrintSizeDirective;
 use crate::declaration::Relation;
 use crate::error::DirectiveKind;
@@ -90,9 +93,11 @@ fn check_choice(relation: &Relation) -> Result<(), ParseError> {
 
 /// Applies `.input`, `.output`, and `.printsize` directives to `relations`.
 ///
-/// Errors if a directive names a relation with no corresponding `.decl`, or if
-/// two directives of the same kind name the same relation: the later one in
-/// the source is reported against the earlier.
+/// Errors if a directive names a relation with no corresponding `.decl`, if
+/// two directives of the same kind name the same relation, or if two
+/// outputs write one file, unless both are SQLite outputs, a table each of
+/// one database. The later directive in the source is reported against the
+/// earlier.
 pub(super) fn apply_directives(
     relations: &mut [Relation],
     mut input_directives: Vec<InputDirective>,
@@ -145,9 +150,10 @@ pub(super) fn apply_directives(
             }
         }
     }
-    for d in output_directives {
+    let mut files = HashMap::new();
+    for d in &output_directives {
         match relations.iter_mut().find(|r| r.name() == d.relation_name()) {
-            Some(rel) => rel.set_output(d.parameters(), d.span())?,
+            Some(rel) => apply_output(&mut files, d, rel)?,
             None => {
                 return Err(ParseError::UndeclaredInDirective {
                     span: d.span(),
@@ -170,6 +176,40 @@ pub(super) fn apply_directives(
         }
     }
     Ok(())
+}
+
+/// Applies output directive `d` to `rel` and claims the file it writes in
+/// `files`, which maps each file claimed so far, by [`OutputSink::path`], to
+/// the first output that writes it: its directive's span, its relation's
+/// name, and whether it is a SQLite output. Rejects a file an earlier
+/// output claimed, unless both are SQLite outputs, which share a database a
+/// table each.
+fn apply_output(
+    files: &mut HashMap<PathBuf, (Span, String, bool)>,
+    d: &OutputDirective,
+    rel: &mut Relation,
+) -> Result<(), ParseError> {
+    let sink = rel.set_output(d.parameters(), d.span())?;
+    let sqlite = matches!(sink, OutputSink::Sqlite { .. });
+    match files.entry(sink.path().to_path_buf()) {
+        Entry::Vacant(file) => {
+            file.insert((d.span(), rel.raw_name().to_string(), sqlite));
+            Ok(())
+        }
+        Entry::Occupied(file) => {
+            let (prior, first, first_sqlite) = file.get();
+            if sqlite && *first_sqlite {
+                return Ok(());
+            }
+            Err(ParseError::SharedOutputFile {
+                span: d.span(),
+                prior: *prior,
+                first: first.clone(),
+                second: rel.raw_name().to_string(),
+                filename: file.key().display().to_string(),
+            })
+        }
+    }
 }
 
 /// Rejects a relation name repeated within one directive kind, reporting the
@@ -516,6 +556,71 @@ mod tests {
             .output Out\n\
             Out(p) :- In(p).\n";
         assert_err!(assembled(src), ParseError::TupleInInput { .. });
+    }
+
+    // --- Output files ---
+
+    /// Returns a program declaring `A` and `B`, written as `outputs` gives.
+    fn with_outputs(outputs: &str) -> String {
+        format!(".decl In(x: int32) .input In .decl A(x: int32) .decl B(x: int32) {outputs}")
+    }
+
+    /// The later output in the source is reported against the earlier.
+    // Cases: outputs, (first, second).
+    #[rstest]
+    #[case::the_same_filename(
+        r#".output A(filename="r.csv") .output B(filename="r.csv")"#,
+        ("A", "B")
+    )]
+    #[case::a_default_filename(r#".output A .output B(filename="A.csv")"#, ("A", "B"))]
+    #[case::a_redundant_spelling(
+        r#".output A(filename="./out/r.csv") .output B(filename="out//r.csv")"#,
+        ("A", "B")
+    )]
+    #[case::a_database_then_text(
+        r#".output A(IO="sqlite", filename="r.db") .output B(filename="r.db")"#,
+        ("A", "B")
+    )]
+    #[case::text_then_a_database(
+        r#".output A(filename="r.db") .output B(IO="sqlite", filename="r.db")"#,
+        ("A", "B")
+    )]
+    #[case::out_of_declaration_order(
+        r#".output B(filename="r.csv") .output A(filename="r.csv")"#,
+        ("B", "A")
+    )]
+    #[case::by_two_instances(
+        r#".comp W { .decl R(x: int32) .output R(filename="r.csv") } .init a = W .init b = W"#,
+        ("a.R", "b.R")
+    )]
+    fn two_outputs_writing_one_file_are_rejected(
+        #[case] outputs: &str,
+        #[case] expected: (&str, &str),
+    ) {
+        assert_err!(
+            assembled(&with_outputs(outputs)),
+            ParseError::SharedOutputFile { first, second, .. }
+                if (first.as_str(), second.as_str()) == expected
+        );
+    }
+
+    #[test]
+    fn sqlite_outputs_may_share_a_database() {
+        assembled(&with_outputs(
+            r#".output A(IO="sqlite", filename="r.db") .output B(IO="sqlite", filename="r.db")"#,
+        ))
+        .expect("each output is a table of the database");
+    }
+
+    #[test]
+    fn a_shared_output_file_is_reported_at_its_directives() {
+        let src = ".decl A(x: int32) .decl B(x: int32) \
+                   .output A(filename=\"r.csv\") .output B(filename=\"r.csv\")";
+        let Err(ParseError::SharedOutputFile { span, prior, .. }) = assembled(src) else {
+            panic!("`A` and `B` both write `r.csv`");
+        };
+        // Byte offsets of `A` and `B` in the two `.output` directives.
+        assert_eq!((prior.start(), span.start()), (44, 72));
     }
 
     // --- References ---

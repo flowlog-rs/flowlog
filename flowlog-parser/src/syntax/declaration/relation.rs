@@ -397,7 +397,7 @@ impl Relation {
     }
 
     /// Adopt a `.output` directive's parameters, resolving them against this
-    /// relation's name and attributes.
+    /// relation's name and attributes, and return the sink they resolve to.
     ///
     /// `span` labels the directive, which is where a parameter this relation
     /// cannot be written with is reported.
@@ -405,10 +405,9 @@ impl Relation {
         &mut self,
         params: &HashMap<String, String>,
         span: Span,
-    ) -> Result<(), ParseError> {
+    ) -> Result<&OutputSink, ParseError> {
         let sink = OutputSink::from_params(params, &self.raw_name, &self.attributes, span)?;
-        self.output = Some(sink);
-        Ok(())
+        Ok(self.output.insert(sink))
     }
 
     /// Whether this `.output` relation takes the parallel file-drain path
