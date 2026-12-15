@@ -84,7 +84,7 @@ impl Codegen {
             literal,
             arrange,
             loop_time,
-            si,
+            strings,
             ..
         } = operator;
 
@@ -126,19 +126,19 @@ impl Codegen {
         let aggregate = entry_point(matches_mutability, answers);
         let target = target_tokens(column);
         let answer_row: KvTypes = (matches_type.0.clone(), vec![ty.clone()]);
-        let answer_ty = internal_column_tokens(ty, si);
+        let answer_ty = internal_column_tokens(ty, strings);
         let (k, v) = kv_params(key, value, compares, None);
-        let value_expr = self.kv_projection(value, si, &answer_row)?;
+        let value_expr = self.kv_projection(value, strings, &answer_row)?;
         let out_expr = if arrange.is_some() {
             keyed_output(
                 output,
-                self.kv_projection(key, si, &answer_row)?,
+                self.kv_projection(key, strings, &answer_row)?,
                 value_expr,
             )
         } else {
             value_expr
         };
-        let pred = self.kv_compare_predicate(compares, si, &answer_row)?;
+        let pred = self.kv_compare_predicate(compares, strings, &answer_row)?;
 
         with_plan_graph(plan_graph, |plan_graph| {
             let inputs = std::iter::once(&rows)

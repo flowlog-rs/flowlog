@@ -7,6 +7,7 @@ use rusqlite::ToSql;
 use crate::adt::Adt;
 use crate::error::RuntimeError;
 use crate::intern::Symbol;
+use crate::lite::Text;
 use crate::row::for_each_row;
 use crate::row::row_type;
 
@@ -114,6 +115,15 @@ impl EncodeField for bool {
 }
 
 impl EncodeField for String {
+    fn columns(name: &str, columns: &mut Vec<(String, Column)>) {
+        columns.push((name.to_owned(), Column::Text));
+    }
+    fn write(&self, encoder: &mut SqliteEncoder<'_, '_>) -> Result<(), RuntimeError> {
+        encoder.bind(self.as_str())
+    }
+}
+
+impl EncodeField for Text {
     fn columns(name: &str, columns: &mut Vec<(String, Column)>) {
         columns.push((name.to_owned(), Column::Text));
     }

@@ -17,6 +17,7 @@ use crate::CodegenError;
 use crate::expr::term::as_str;
 use crate::expr::term::constant::bool_value;
 use crate::ty::data::KvTypes;
+use crate::ty::data::Strings;
 
 impl Codegen {
     /// Returns a row closure's comparison predicate, or `None` when there is
@@ -25,11 +26,11 @@ impl Codegen {
         &mut self,
         comps: &[ComparisonExprArgument],
         fields: &[Ident],
-        string_intern: bool,
+        strings: Strings,
         input_type: &KvTypes,
     ) -> Result<Option<TokenStream>, CodegenError> {
-        self.compare_predicate(comps, string_intern, (input_type, None), |cg, arg| {
-            cg.row_arithmetic(arg, fields, string_intern, input_type)
+        self.compare_predicate(comps, strings, (input_type, None), |cg, arg| {
+            cg.row_arithmetic(arg, fields, strings, input_type)
         })
     }
 
@@ -39,11 +40,11 @@ impl Codegen {
     pub(crate) fn kv_compare_predicate(
         &mut self,
         comps: &[ComparisonExprArgument],
-        string_intern: bool,
+        strings: Strings,
         input_type: &KvTypes,
     ) -> Result<Option<TokenStream>, CodegenError> {
-        self.compare_predicate(comps, string_intern, (input_type, None), |cg, arg| {
-            cg.kv_arithmetic(arg, string_intern, input_type)
+        self.compare_predicate(comps, strings, (input_type, None), |cg, arg| {
+            cg.kv_arithmetic(arg, strings, input_type)
         })
     }
 
@@ -53,16 +54,13 @@ impl Codegen {
     pub(crate) fn join_compare_predicate(
         &mut self,
         comps: &[ComparisonExprArgument],
-        string_intern: bool,
+        strings: Strings,
         left_type: &KvTypes,
         right_type: &KvTypes,
     ) -> Result<Option<TokenStream>, CodegenError> {
-        self.compare_predicate(
-            comps,
-            string_intern,
-            (left_type, Some(right_type)),
-            |cg, arg| cg.join_arithmetic(arg, string_intern, left_type, right_type),
-        )
+        self.compare_predicate(comps, strings, (left_type, Some(right_type)), |cg, arg| {
+            cg.join_arithmetic(arg, strings, left_type, right_type)
+        })
     }
 
     /// Returns every comparison joined with `&&`, or `None` when there is
@@ -70,22 +68,13 @@ impl Codegen {
     fn compare_predicate(
         &mut self,
         comps: &[ComparisonExprArgument],
-        string_intern: bool,
+        strings: Strings,
         types: (&KvTypes, Option<&KvTypes>),
         operand: impl Fn(&mut Self, &ArithmeticArgument) -> Result<TokenStream, CodegenError>,
     ) -> Result<Option<TokenStream>, CodegenError> {
         let parts = comps
             .iter()
-            .map(|c| {
-                self.comparison(
-                    c.operator(),
-                    c.left(),
-                    c.right(),
-                    string_intern,
-                    types,
-                    &operand,
-                )
-            })
+            .map(|c| self.comparison(c.operator(), c.left(), c.right(), strings, types, &operand))
             .collect::<Result<Vec<_>, CodegenError>>()?;
         Ok((!parts.is_empty()).then(|| quote! { #( #parts )&&* }))
     }
@@ -98,7 +87,7 @@ impl Codegen {
         op: &ComparisonOperator,
         left: &ArithmeticArgument,
         right: &ArithmeticArgument,
-        string_intern: bool,
+        strings: Strings,
         (left_type, right_type): (&KvTypes, Option<&KvTypes>),
         operand: &impl Fn(&mut Self, &ArithmeticArgument) -> Result<TokenStream, CodegenError>,
     ) -> Result<TokenStream, CodegenError> {
@@ -126,17 +115,17 @@ impl Codegen {
             ComparisonOperator::LessThan => quote! { < },
             ComparisonOperator::LessEqualThan => quote! { <= },
             ComparisonOperator::Contains { negated } => {
-                return Ok(contains_predicate(*negated, &l, &r, string_intern));
+                return Ok(contains_predicate(*negated, &l, &r, strings));
             }
             ComparisonOperator::Match { negated } => {
-                return Ok(match_predicate(*negated, left, &l, &r, string_intern));
+                return Ok(match_predicate(*negated, left, &l, &r, strings));
             }
         };
         // An interned string's key orders by insertion, not by text, so an
         // ordering between two strings compares their resolved text.
         // Equality on keys is exact and stays on the keys. Typecheck gives
         // both sides one type, so the left side's type is the comparison's.
-        let resolve = string_intern
+        let resolve = strings.interned()
             && op.is_ordering()
             && self.infer_expr_type(left, left_type, right_type)? == DataType::String;
         Ok(if resolve {
@@ -186,11 +175,11 @@ fn contains_predicate(
     negated: bool,
     needle: &TokenStream,
     haystack: &TokenStream,
-    string_intern: bool,
+    strings: Strings,
 ) -> TokenStream {
     let neg = negation(negated);
-    let needle = as_str(needle, string_intern);
-    let haystack = as_str(haystack, string_intern);
+    let needle = as_str(needle, strings);
+    let haystack = as_str(haystack, strings);
     quote! { #neg #haystack.contains(#needle) }
 }
 
@@ -203,10 +192,10 @@ fn match_predicate(
     pattern_arg: &ArithmeticArgument,
     pattern: &TokenStream,
     haystack: &TokenStream,
-    string_intern: bool,
+    strings: Strings,
 ) -> TokenStream {
     let neg = negation(negated);
-    let haystack = as_str(haystack, string_intern);
+    let haystack = as_str(haystack, strings);
     // FlowLog requires a full match, while regex searches by default.
     // Anchoring gives both literal and computed patterns the same
     // full-match semantics.
@@ -224,7 +213,7 @@ fn match_predicate(
             #neg RE.as_ref().is_some_and(|re| re.is_match(#haystack))
         }}
     } else {
-        let pattern = as_str(pattern, string_intern);
+        let pattern = as_str(pattern, strings);
         quote! {
             #neg ::flowlog_runtime::regex::Regex::new(&format!("^(?:{})$", #pattern))
                 .map_or(false, |re| re.is_match(#haystack))
@@ -269,7 +258,7 @@ mod tests {
         op: ComparisonOperator,
         right: ArithmeticArgument,
         ty: DataType,
-        string_intern: bool,
+        strings: Strings,
     ) -> String {
         let input_type: KvTypes = (Vec::new(), vec![ty.clone(), ty]);
         codegen("")
@@ -277,9 +266,9 @@ mod tests {
                 &op,
                 &arg(FactorArgument::Var(KV((false, 0)))),
                 &right,
-                string_intern,
+                strings,
                 (&input_type, None),
-                &|cg, arg| cg.kv_arithmetic(arg, string_intern, &input_type),
+                &|cg, arg| cg.kv_arithmetic(arg, strings, &input_type),
             )
             .expect("kv comparison")
             .to_string()
@@ -303,7 +292,7 @@ mod tests {
             literal,
         )));
         assert_eq!(
-            kv_comparison(op, right, DataType::Bool, false),
+            kv_comparison(op, right, DataType::Bool, Strings::Owned),
             expected.to_string()
         );
     }
@@ -319,9 +308,9 @@ mod tests {
                     "False",
                 ))),
                 &arg(FactorArgument::Var(KV((false, 1)))),
-                false,
+                Strings::Owned,
                 (&input_type, None),
-                &|cg, arg| cg.kv_arithmetic(arg, false, &input_type),
+                &|cg, arg| cg.kv_arithmetic(arg, Strings::Owned, &input_type),
             )
             .expect("kv comparison");
         assert_eq!(predicate.to_string(), quote! { !v.1 }.to_string());
@@ -331,7 +320,7 @@ mod tests {
     fn no_comparison_is_no_predicate() {
         let input_type: KvTypes = (Vec::new(), Vec::new());
         let pred = codegen("")
-            .kv_compare_predicate(&[], false, &input_type)
+            .kv_compare_predicate(&[], Strings::Owned, &input_type)
             .expect("nothing to lower");
         assert!(pred.is_none());
     }
@@ -353,7 +342,7 @@ mod tests {
                 op,
                 arg(FactorArgument::Var(KV((false, 1)))),
                 DataType::Int32,
-                false
+                Strings::Owned
             ),
             quote! { v.0 #infix v.1 }.to_string()
         );
@@ -379,7 +368,7 @@ mod tests {
                 op,
                 arg(FactorArgument::Var(KV((false, 1)))),
                 DataType::String,
-                true
+                Strings::Interned
             ),
             expected.to_string()
         );
@@ -392,7 +381,7 @@ mod tests {
                 ComparisonOperator::Contains { negated: true },
                 arg(FactorArgument::Var(KV((false, 1)))),
                 DataType::String,
-                false
+                Strings::Owned
             ),
             quote! {
                 ! v.1.clone().as_str().contains(v.0.clone().as_str())
@@ -414,9 +403,9 @@ mod tests {
                 &ComparisonOperator::Match { negated: false },
                 &pattern,
                 &arg(FactorArgument::Var(KV((false, 0)))),
-                false,
+                Strings::Owned,
                 (&input_type, None),
-                &|cg, arg| cg.kv_arithmetic(arg, false, &input_type),
+                &|cg, arg| cg.kv_arithmetic(arg, Strings::Owned, &input_type),
             )
             .expect("match comparison");
         assert_eq!(
@@ -441,7 +430,7 @@ mod tests {
                 ComparisonOperator::Match { negated: false },
                 arg(FactorArgument::Var(KV((false, 1)))),
                 DataType::String,
-                false
+                Strings::Owned
             ),
             quote! {
                 ::flowlog_runtime::regex::Regex::new(&format!("^(?:{})$", v.0.clone().as_str()))

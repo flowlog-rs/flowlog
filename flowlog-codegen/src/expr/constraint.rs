@@ -11,15 +11,16 @@ use syn::Index;
 use crate::CodegenError;
 use crate::expr::term::constant::bool_value;
 use crate::expr::term::constant::const_to_token;
+use crate::ty::data::Strings;
 
 /// Returns a row closure's constraint predicate, or `None` when there is no
 /// constraint. Each variable reads from the row pattern's `fields`.
 pub(crate) fn row_constraint_predicate(
     constraints: &Constraints,
     fields: &[Ident],
-    string_intern: bool,
+    strings: Strings,
 ) -> Result<Option<TokenStream>, CodegenError> {
-    constraint_predicate(constraints, string_intern, |arg| match arg {
+    constraint_predicate(constraints, strings, |arg| match arg {
         TransformationArgument::KV((_, idx)) => {
             let ident = fields.get(*idx).ok_or_else(|| {
                 CodegenError::internal(format!(
@@ -39,9 +40,9 @@ pub(crate) fn row_constraint_predicate(
 /// is no constraint. Each variable reads from the `(k, v)` parameters.
 pub(crate) fn kv_constraint_predicate(
     constraints: &Constraints,
-    string_intern: bool,
+    strings: Strings,
 ) -> Result<Option<TokenStream>, CodegenError> {
-    constraint_predicate(constraints, string_intern, |arg| match arg {
+    constraint_predicate(constraints, strings, |arg| match arg {
         TransformationArgument::KV((is_key, idx)) => {
             let i = Index::from(*idx);
             Ok(if *is_key {
@@ -61,7 +62,7 @@ pub(crate) fn kv_constraint_predicate(
 /// variable.
 fn constraint_predicate(
     constraints: &Constraints,
-    string_intern: bool,
+    strings: Strings,
     operand: impl Fn(&TransformationArgument) -> Result<TokenStream, CodegenError>,
 ) -> Result<Option<TokenStream>, CodegenError> {
     // An operand is the binding itself, not the `.clone()` the arithmetic
@@ -79,7 +80,7 @@ fn constraint_predicate(
                 Some(true) => lhs,
                 Some(false) => quote! { !#lhs },
                 None => {
-                    let rhs = const_to_token(c, string_intern)?;
+                    let rhs = const_to_token(c, strings)?;
                     quote! { #lhs == #rhs }
                 }
             })
@@ -112,12 +113,12 @@ mod tests {
     fn no_constraint_is_no_predicate() {
         let constraints = Constraints::new(Vec::new(), Vec::new());
         assert!(
-            kv_constraint_predicate(&constraints, false)
+            kv_constraint_predicate(&constraints, Strings::Owned)
                 .expect("nothing to lower")
                 .is_none()
         );
         assert!(
-            row_constraint_predicate(&constraints, &[], false)
+            row_constraint_predicate(&constraints, &[], Strings::Owned)
                 .expect("nothing to lower")
                 .is_none()
         );
@@ -131,7 +132,7 @@ mod tests {
             vec![(KV((false, 1)), Constant::new(DataType::Int32, "7"))],
             vec![(KV((true, 0)), KV((false, 0)))],
         );
-        let pred = kv_constraint_predicate(&constraints, false)
+        let pred = kv_constraint_predicate(&constraints, Strings::Owned)
             .expect("kv arguments")
             .expect("two equalities");
         assert_eq!(
@@ -154,7 +155,7 @@ mod tests {
             vec![(KV((false, 1)), Constant::new(DataType::Bool, text))],
             Vec::new(),
         );
-        let pred = kv_constraint_predicate(&constraints, false)
+        let pred = kv_constraint_predicate(&constraints, Strings::Owned)
             .expect("kv arguments")
             .expect("one equality");
         assert_eq!(pred.to_string(), expected.to_string());
@@ -171,7 +172,7 @@ mod tests {
             format_ident!("_x1"),
             format_ident!("x2"),
         ];
-        let pred = row_constraint_predicate(&constraints, &fields, false)
+        let pred = row_constraint_predicate(&constraints, &fields, Strings::Owned)
             .expect("row arguments")
             .expect("two equalities");
         assert_eq!(

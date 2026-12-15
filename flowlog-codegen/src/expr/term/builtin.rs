@@ -11,17 +11,19 @@ use quote::quote;
 use crate::Codegen;
 use crate::CodegenError;
 use crate::expr::term::as_str;
+use crate::expr::term::emit_string;
+use crate::ty::data::Strings;
 
 impl Codegen {
     /// Returns a built-in call's expression, each operator lowered to its own
     /// inline Rust template rather than a call into `udf::`. A string result
-    /// is interned when `string_intern` is set. A built-in that
+    /// is held as `strings` holds it. A built-in that
     /// [`lowers_to_cast`] is returned without parentheses.
     pub(super) fn builtin_to_token<F>(
         &mut self,
         op: BuiltinOperator,
         args: &[ArithmeticArgument],
-        string_intern: bool,
+        strings: Strings,
         resolve_var: &F,
     ) -> Result<TokenStream, CodegenError>
     where
@@ -30,23 +32,23 @@ impl Codegen {
         match op {
             BuiltinOperator::Strlen => {
                 // Char count, not byte count: Souffle semantics.
-                let [s] = self.value_operands(op, args, string_intern, resolve_var)?;
-                let s = as_str(&s, string_intern);
+                let [s] = self.value_operands(op, args, strings, resolve_var)?;
+                let s = as_str(&s, strings);
                 Ok(quote! { #s.chars().count() as i32 })
             }
             BuiltinOperator::Substr => {
                 let [s, start, len] = operands(op, args)?;
-                let s = self.arithmetic_to_token(s, string_intern, resolve_var)?;
-                let s = as_str(&s, string_intern);
+                let s = self.arithmetic_to_token(s, strings, resolve_var)?;
+                let s = as_str(&s, strings);
                 // `skip(0)` is a no-op clippy denies.
                 let skip = (index_literal(start) != Some(0))
-                    .then(|| self.index_operand(start, string_intern, resolve_var))
+                    .then(|| self.index_operand(start, strings, resolve_var))
                     .transpose()?
                     .map(|start| quote! { .skip(#start) });
-                let len = self.index_operand(len, string_intern, resolve_var)?;
+                let len = self.index_operand(len, strings, resolve_var)?;
                 Ok(emit_string(
                     quote! { #s.chars() #skip .take(#len).collect::<String>() },
-                    string_intern,
+                    strings,
                 ))
             }
             BuiltinOperator::Ord => {
@@ -54,13 +56,13 @@ impl Codegen {
                 // is an interned symbol or a tuple of interned leaves. The
                 // runtime's `ord` tells them apart by Rust type, which codegen
                 // does not track for an operand.
-                debug_assert!(string_intern);
-                let [value] = self.value_operands(op, args, string_intern, resolve_var)?;
+                debug_assert!(strings.interned());
+                let [value] = self.value_operands(op, args, strings, resolve_var)?;
                 Ok(quote! { ::flowlog_runtime::intern::ord(#value) })
             }
             BuiltinOperator::ToString => {
                 let [n] = operands(op, args)?;
-                let value = self.arithmetic_to_token(n, string_intern, resolve_var)?;
+                let value = self.arithmetic_to_token(n, strings, resolve_var)?;
                 // `.to_string()` would bind to an expression's last factor,
                 // and does not lex after an integer literal; any other
                 // factor is one term.
@@ -71,13 +73,13 @@ impl Codegen {
                 } else {
                     value
                 };
-                Ok(emit_string(quote! { #receiver.to_string() }, string_intern))
+                Ok(emit_string(quote! { #receiver.to_string() }, strings))
             }
             BuiltinOperator::ToNumber => {
                 // 0 on parse failure keeps the function total; Souffle
                 // leaves that case unspecified.
-                let [s] = self.value_operands(op, args, string_intern, resolve_var)?;
-                let s = as_str(&s, string_intern);
+                let [s] = self.value_operands(op, args, strings, resolve_var)?;
+                let s = as_str(&s, strings);
                 Ok(quote! { #s.parse::<i32>().unwrap_or(0) })
             }
             BuiltinOperator::Cat => {
@@ -86,12 +88,12 @@ impl Codegen {
                 // parts to the same `format!`.
                 let mut parts = Vec::new();
                 for arg in operands::<2>(op, args)? {
-                    self.cat_parts(arg, string_intern, resolve_var, &mut parts)?;
+                    self.cat_parts(arg, strings, resolve_var, &mut parts)?;
                 }
                 let template = "{}".repeat(parts.len());
                 Ok(emit_string(
                     quote! { format!(#template, #(#parts),*) },
-                    string_intern,
+                    strings,
                 ))
             }
         }
@@ -102,7 +104,7 @@ impl Codegen {
     fn cat_parts<F>(
         &mut self,
         arg: &ArithmeticArgument,
-        string_intern: bool,
+        strings: Strings,
         resolve_var: &F,
         parts: &mut Vec<TokenStream>,
     ) -> Result<(), CodegenError>
@@ -121,12 +123,10 @@ impl Codegen {
                 args,
             } => {
                 for inner in args {
-                    self.cat_parts(inner, string_intern, resolve_var, parts)?;
+                    self.cat_parts(inner, strings, resolve_var, parts)?;
                 }
             }
-            factor => {
-                parts.push(self.factor_to_display_token(factor, string_intern, resolve_var)?)
-            }
+            factor => parts.push(self.factor_to_display_token(factor, strings, resolve_var)?),
         }
         Ok(())
     }
@@ -137,7 +137,7 @@ impl Codegen {
     fn index_operand<F>(
         &mut self,
         arg: &ArithmeticArgument,
-        string_intern: bool,
+        strings: Strings,
         resolve_var: &F,
     ) -> Result<TokenStream, CodegenError>
     where
@@ -151,7 +151,7 @@ impl Codegen {
         // parentheses it carries as an operand, so the pair around the
         // `as usize` is the only one: two trip clippy's `double_parens` in a
         // library crate.
-        let value = self.arithmetic_to_argument(arg, string_intern, resolve_var)?;
+        let value = self.arithmetic_to_argument(arg, strings, resolve_var)?;
         Ok(quote! { (#value) as usize })
     }
 
@@ -160,7 +160,7 @@ impl Codegen {
         &mut self,
         op: BuiltinOperator,
         args: &[ArithmeticArgument],
-        string_intern: bool,
+        strings: Strings,
         resolve_var: &F,
     ) -> Result<[TokenStream; N], CodegenError>
     where
@@ -169,7 +169,7 @@ impl Codegen {
         let args: &[ArithmeticArgument; N] = operands(op, args)?;
         let mut values: [TokenStream; N] = std::array::from_fn(|_| TokenStream::new());
         for (value, arg) in values.iter_mut().zip(args) {
-            *value = self.arithmetic_to_token(arg, string_intern, resolve_var)?;
+            *value = self.arithmetic_to_token(arg, strings, resolve_var)?;
         }
         Ok(values)
     }
@@ -208,16 +208,6 @@ fn operands<const N: usize>(
     })
 }
 
-/// Returns an owned `String` expression as a string value: interned when
-/// `string_intern` is set, otherwise unchanged.
-fn emit_string(owned: TokenStream, string_intern: bool) -> TokenStream {
-    if string_intern {
-        quote! { ::flowlog_runtime::intern::intern(&#owned) }
-    } else {
-        owned
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use flowlog_parser::ArithmeticOperator;
@@ -239,9 +229,9 @@ mod tests {
         }
     }
 
-    fn lower(op: BuiltinOperator, args: &[ArithmeticArgument], string_intern: bool) -> String {
+    fn lower(op: BuiltinOperator, args: &[ArithmeticArgument], strings: Strings) -> String {
         codegen("")
-            .builtin_to_token(op, args, string_intern, &|arg| match arg {
+            .builtin_to_token(op, args, strings, &|arg| match arg {
                 KV((false, idx)) => {
                     let i = Index::from(*idx);
                     Ok(quote! { v.#i.clone() })
@@ -252,40 +242,45 @@ mod tests {
             .to_string()
     }
 
-    // Cases: built-in, string_intern, expression.
+    // Cases: built-in, strings, expression.
     #[rstest]
     #[case::strlen(
         BuiltinOperator::Strlen,
-        false,
+        Strings::Owned,
         quote! { v.0.clone().as_str().chars().count() as i32 }
     )]
     #[case::interned_strlen(
         BuiltinOperator::Strlen,
-        true,
+        Strings::Interned,
         quote! { ::flowlog_runtime::intern::resolve(v.0.clone()).chars().count() as i32 }
     )]
     #[case::ord(
         BuiltinOperator::Ord,
-        true,
+        Strings::Interned,
         quote! { ::flowlog_runtime::intern::ord(v.0.clone()) }
     )]
-    #[case::to_string(BuiltinOperator::ToString, false, quote! { v.0.clone().to_string() })]
+    #[case::to_string(BuiltinOperator::ToString, Strings::Owned, quote! { v.0.clone().to_string() })]
     #[case::interned_to_string(
         BuiltinOperator::ToString,
-        true,
+        Strings::Interned,
         quote! { ::flowlog_runtime::intern::intern(&v.0.clone().to_string()) }
+    )]
+    #[case::shared_to_string(
+        BuiltinOperator::ToString,
+        Strings::Shared,
+        quote! { ::flowlog_runtime::lite::Text::from(v.0.clone().to_string()) }
     )]
     #[case::to_number(
         BuiltinOperator::ToNumber,
-        false,
+        Strings::Owned,
         quote! { v.0.clone().as_str().parse::<i32>().unwrap_or(0) }
     )]
     fn a_unary_built_in_lowers_to_its_template(
         #[case] op: BuiltinOperator,
-        #[case] string_intern: bool,
+        #[case] strings: Strings,
         #[case] expected: TokenStream,
     ) {
-        assert_eq!(lower(op, &[value(0)], string_intern), expected.to_string());
+        assert_eq!(lower(op, &[value(0)], strings), expected.to_string());
     }
 
     #[test]
@@ -294,7 +289,7 @@ mod tests {
             lower(
                 BuiltinOperator::Substr,
                 &[value(0), value(1), value(2)],
-                false
+                Strings::Owned
             ),
             quote! {
                 v.0.clone().as_str()
@@ -328,7 +323,7 @@ mod tests {
             lower(
                 BuiltinOperator::Substr,
                 &[value(0), literal(start), literal("2")],
-                false
+                Strings::Owned
             ),
             expected.to_string()
         );
@@ -362,7 +357,11 @@ mod tests {
         #[case] start: ArithmeticArgument,
         #[case] skip: TokenStream,
     ) {
-        let lowered = lower(BuiltinOperator::Substr, &[value(0), start, value(2)], false);
+        let lowered = lower(
+            BuiltinOperator::Substr,
+            &[value(0), start, value(2)],
+            Strings::Owned,
+        );
         assert!(lowered.contains(&skip.to_string()), "{lowered}");
     }
 
@@ -382,7 +381,7 @@ mod tests {
             rest: Vec::new(),
         };
         assert_eq!(
-            lower(BuiltinOperator::Cat, &[value(0), inner], false),
+            lower(BuiltinOperator::Cat, &[value(0), inner], Strings::Owned),
             quote! { format!("{}{}{}", v.0.clone(), " ", v.1.clone()) }.to_string()
         );
     }
@@ -396,7 +395,11 @@ mod tests {
             rest: Vec::new(),
         };
         assert_eq!(
-            lower(BuiltinOperator::Cat, &[value(0), literal], true),
+            lower(
+                BuiltinOperator::Cat,
+                &[value(0), literal],
+                Strings::Interned
+            ),
             quote! {
                 ::flowlog_runtime::intern::intern(&format!(
                     "{}{}",

@@ -17,6 +17,7 @@ use crate::adt::Adt;
 use crate::intern::Symbol;
 use crate::intern::resolve;
 use crate::io::output::encode::Encode;
+use crate::lite::Text;
 use crate::row::for_each_row;
 use crate::row::row_type;
 
@@ -126,6 +127,17 @@ impl EncodeField for str {
 }
 
 impl EncodeField for String {
+    #[inline]
+    fn encode_field<const DEBUG: bool, W: Write>(
+        &self,
+        out: &mut W,
+        integers: &mut itoa::Buffer,
+    ) -> io::Result<()> {
+        self.as_str().encode_field::<DEBUG, _>(out, integers)
+    }
+}
+
+impl EncodeField for Text {
     #[inline]
     fn encode_field<const DEBUG: bool, W: Write>(
         &self,

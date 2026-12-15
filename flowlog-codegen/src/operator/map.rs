@@ -30,6 +30,7 @@ use crate::ident::find_local_ident;
 use crate::internal_tuple_tokens;
 use crate::row_is_copy;
 use crate::ty::data::KvTypes;
+use crate::ty::data::Strings;
 
 impl Codegen {
     /// Returns the operator filtering and projecting the rows of `input` into
@@ -46,13 +47,16 @@ impl Codegen {
         let inp = find_local_ident(operator.local_fp_to_ident, input.fingerprint());
         let out = find_local_ident(operator.local_fp_to_ident, output.fingerprint());
         let Operator {
-            name, literal, si, ..
+            name,
+            literal,
+            strings,
+            ..
         } = operator;
 
         let input_arity = input.arity().1;
         let input_type = self.find_global_type(input.fingerprint())?.clone();
         let row_types = &input_type.1;
-        let row_ty = internal_tuple_tokens(row_types, si);
+        let row_ty = internal_tuple_tokens(row_types, strings);
 
         // The cheapest operator that fits, in-place forms first: an
         // identity projection with no predicate aliases the input
@@ -65,7 +69,7 @@ impl Codegen {
         // `*row = <projection>` typechecks.
         let identity_projection = is_identity_row_projection(flow.value(), input_arity);
         let has_predicate = !flow.compares().is_empty() || !flow.constraints().is_empty();
-        let row_copy = row_is_copy(row_types, si);
+        let row_copy = row_is_copy(row_types, strings);
         let is_alias = identity_projection && !has_predicate;
         let is_filter = identity_projection && has_predicate && row_copy;
         let type_preserving = !identity_projection
@@ -86,8 +90,8 @@ impl Codegen {
             flow.compares(),
             flow.constraints(),
         );
-        let out_val = self.row_projection(flow.value(), &row_fields, si, &input_type)?;
-        let pred = self.row_predicate(flow, &row_fields, si, &input_type)?;
+        let out_val = self.row_projection(flow.value(), &row_fields, strings, &input_type)?;
+        let pred = self.row_predicate(flow, &row_fields, strings, &input_type)?;
 
         with_plan_graph(plan_graph, |plan_graph| {
             if is_alias {
@@ -162,7 +166,7 @@ impl Codegen {
             name,
             literal,
             arrange,
-            si,
+            strings,
             ..
         } = operator;
 
@@ -175,15 +179,15 @@ impl Codegen {
             flow.constraints(),
         );
         let input_type = self.find_global_type(input.fingerprint())?.clone();
-        let row_ty = internal_tuple_tokens(&input_type.1, si);
-        let key = self.row_projection(flow.key(), &row_fields, si, &input_type)?;
-        let value = self.row_projection(flow.value(), &row_fields, si, &input_type)?;
+        let row_ty = internal_tuple_tokens(&input_type.1, strings);
+        let key = self.row_projection(flow.key(), &row_fields, strings, &input_type)?;
+        let value = self.row_projection(flow.value(), &row_fields, strings, &input_type)?;
         let out_expr = if arrange.is_some() {
             keyed_output(output, key, value)
         } else {
             quote! { ( #key, #value ) }
         };
-        let pred = self.row_predicate(flow, &row_fields, si, &input_type)?;
+        let pred = self.row_predicate(flow, &row_fields, strings, &input_type)?;
 
         // An identity projection into a key-only arrangement aliases
         // the input, which the arrangement then reads directly.
@@ -243,22 +247,22 @@ impl Codegen {
             name,
             literal,
             arrange,
-            si,
+            strings,
             ..
         } = operator;
 
         let input_type = self.find_global_type(input.fingerprint())?.clone();
-        let value = self.kv_projection(flow.value(), si, &input_type)?;
+        let value = self.kv_projection(flow.value(), strings, &input_type)?;
         let out_expr = if arrange.is_some() {
             keyed_output(
                 output,
-                self.kv_projection(flow.key(), si, &input_type)?,
+                self.kv_projection(flow.key(), strings, &input_type)?,
                 value,
             )
         } else {
             value
         };
-        let pred = self.kv_predicate(flow, si, &input_type)?;
+        let pred = self.kv_predicate(flow, strings, &input_type)?;
 
         with_plan_graph(plan_graph, |plan_graph| {
             let inputs = vec![inp.to_string()];
@@ -291,11 +295,11 @@ impl Codegen {
         &mut self,
         flow: &TransformationFlow,
         fields: &[Ident],
-        si: bool,
+        strings: Strings,
         input_type: &KvTypes,
     ) -> Result<Option<TokenStream>, CodegenError> {
-        let constraint = row_constraint_predicate(flow.constraints(), fields, si)?;
-        let compare = self.row_compare_predicate(flow.compares(), fields, si, input_type)?;
+        let constraint = row_constraint_predicate(flow.constraints(), fields, strings)?;
+        let compare = self.row_compare_predicate(flow.compares(), fields, strings, input_type)?;
         Ok(combine_predicates(constraint, compare))
     }
 
@@ -304,11 +308,11 @@ impl Codegen {
     fn kv_predicate(
         &mut self,
         flow: &TransformationFlow,
-        si: bool,
+        strings: Strings,
         input_type: &KvTypes,
     ) -> Result<Option<TokenStream>, CodegenError> {
-        let constraint = kv_constraint_predicate(flow.constraints(), si)?;
-        let compare = self.kv_compare_predicate(flow.compares(), si, input_type)?;
+        let constraint = kv_constraint_predicate(flow.constraints(), strings)?;
+        let compare = self.kv_compare_predicate(flow.compares(), strings, input_type)?;
         Ok(combine_predicates(constraint, compare))
     }
 }

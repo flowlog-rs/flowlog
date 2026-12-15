@@ -35,6 +35,7 @@ use crate::expr::param::kv_params;
 use crate::ident::arrangement_ident;
 use crate::ident::find_local_ident;
 use crate::ty::data::KvTypes;
+use crate::ty::data::Strings;
 use crate::ty::data::least_column_tokens;
 use crate::ty::data::row_is_copy;
 use crate::ty::data::row_tokens;
@@ -86,21 +87,22 @@ impl Codegen {
             literal,
             arrange,
             settled,
-            si,
+            strings,
             ..
         } = operator;
 
         let (jn_k, jn_lv, jn_rv) = join_params(flow.key(), flow.value(), flow.compares());
         let left_type = self.find_global_type(left.fingerprint())?.clone();
         let right_type = self.find_global_type(right.fingerprint())?.clone();
-        let value = self.join_projection(flow.value(), si, &left_type, &right_type)?;
+        let value = self.join_projection(flow.value(), strings, &left_type, &right_type)?;
         let out_expr = if arrange.is_some() {
-            let key = self.join_projection(flow.key(), si, &left_type, &right_type)?;
+            let key = self.join_projection(flow.key(), strings, &left_type, &right_type)?;
             keyed_output(output, key, value)
         } else {
             value
         };
-        let pred = self.join_compare_predicate(flow.compares(), si, &left_type, &right_type)?;
+        let pred =
+            self.join_compare_predicate(flow.compares(), strings, &left_type, &right_type)?;
         let body = join_body_tokens(pred, out_expr);
 
         // Every update of a settled input is visible to every pair of the
@@ -118,7 +120,13 @@ impl Codegen {
         };
         let (key_arity, _) = left.arity();
         let range = if key_arity == 0 {
-            self.join_range(flow.compares(), is_settled, si, &left_type, &right_type)?
+            self.join_range(
+                flow.compares(),
+                is_settled,
+                strings,
+                &left_type,
+                &right_type,
+            )?
         } else {
             None
         };
@@ -162,7 +170,7 @@ impl Codegen {
                 },
                 streamed,
             )) => {
-                let rows = range_rows(&l, streamed, &left_type.1, si);
+                let rows = range_rows(&l, streamed, &left_type.1, strings);
                 quote! {
                     ::flowlog_runtime::operators::lookup_range(
                         #rows,
@@ -181,7 +189,7 @@ impl Codegen {
                 },
                 streamed,
             )) => {
-                let rows = range_rows(&r, streamed, &right_type.1, si);
+                let rows = range_rows(&r, streamed, &right_type.1, strings);
                 quote! {
                     ::flowlog_runtime::operators::lookup_range(
                         #rows,
@@ -268,7 +276,7 @@ impl Codegen {
         &mut self,
         compares: &[ComparisonExprArgument],
         is_settled: impl Fn(Side) -> bool,
-        string_intern: bool,
+        strings: Strings,
         left_type: &KvTypes,
         right_type: &KvTypes,
     ) -> Result<Option<RangeLookup>, CodegenError> {
@@ -285,7 +293,7 @@ impl Codegen {
             }
             let beside: Option<Vec<TokenStream>> = rest
                 .iter()
-                .map(|column| least_column_tokens(column, string_intern))
+                .map(|column| least_column_tokens(column, strings))
                 .collect();
             Some((point_type, beside?))
         };
@@ -306,7 +314,7 @@ impl Codegen {
         // Each expression lands as a call's argument or a row's field,
         // which delimits it, so a group keeps no parentheses there.
         let mut end_tokens = |end: End<'_>| {
-            self.join_arithmetic(ungrouped(end.expr), string_intern, left_type, right_type)
+            self.join_arithmetic(ungrouped(end.expr), strings, left_type, right_type)
         };
         // A point after an excluded lower end is at least the next one,
         // and the greatest integer, which has none, bounds itself: no
@@ -370,7 +378,7 @@ impl Codegen {
             literal,
             arrange,
             loop_time,
-            si,
+            strings,
             ..
         } = operator;
         let order = time_order(loop_time);
@@ -392,11 +400,11 @@ impl Codegen {
         // side only filters by key.
         let (anti_k, anti_v) = kv_params(flow.key(), flow.value(), flow.compares(), None);
         let input_type = self.find_global_type(right.fingerprint())?.clone();
-        let value = self.kv_projection(flow.value(), si, &input_type)?;
+        let value = self.kv_projection(flow.value(), strings, &input_type)?;
         let out_expr = if arrange.is_some() {
             keyed_output(
                 output,
-                self.kv_projection(flow.key(), si, &input_type)?,
+                self.kv_projection(flow.key(), strings, &input_type)?,
                 value,
             )
         } else {
@@ -429,16 +437,11 @@ struct RangeLookup {
 /// collection when `streamed`, else an arrangement on no key, whose
 /// pairs are copied out, their values of the types `values`.
 #[must_use]
-fn range_rows(
-    input: &Ident,
-    streamed: bool,
-    values: &[DataType],
-    string_intern: bool,
-) -> TokenStream {
+fn range_rows(input: &Ident, streamed: bool, values: &[DataType], strings: Strings) -> TokenStream {
     if streamed {
         return quote! { #input.clone() };
     }
-    let value = if row_is_copy(values, string_intern) {
+    let value = if row_is_copy(values, strings) {
         quote! { *value }
     } else {
         quote! { value.clone() }

@@ -17,6 +17,7 @@ use crate::CodegenError;
 use crate::io::input::gen_inputs_container;
 use crate::io::relation::RelationLayouts;
 use crate::io::relation::gen_relation_declaration;
+use crate::ty::data::Strings;
 
 /// Returns the relation module a frontend includes: a `Relation`
 /// declaration for every input and output, each input loaded and each
@@ -37,6 +38,7 @@ pub fn gen_relations(
     string_intern: bool,
     lite: bool,
 ) -> Result<TokenStream, CodegenError> {
+    let strings = Strings::new(string_intern, lite);
     let edbs = program.edbs();
     let outputs = program.idbs();
     let declared = edbs
@@ -59,7 +61,7 @@ pub fn gen_relations(
                 loaded: program_planner.input_layout(relation.fingerprint()),
                 stored: program_planner.output_layout(relation.fingerprint()),
             };
-            gen_relation_declaration(program, relation, layouts, string_intern)
+            gen_relation_declaration(program, relation, layouts, strings)
         })
         .collect::<Result<Vec<_>, _>>()?;
     let inputs = (!lite).then(|| gen_inputs_container(program));

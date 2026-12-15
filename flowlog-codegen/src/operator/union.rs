@@ -187,7 +187,7 @@ impl Codegen {
             name: label,
             loop_time: None,
             settled: None,
-            si: self.config.str_intern_enabled(),
+            strings: self.strings(),
             local_fp_to_ident: &local_fp_to_ident,
         };
         let stmts = if keys > 0 {

@@ -11,6 +11,7 @@ use crate::error::RuntimeError;
 use crate::intern::Symbol;
 use crate::intern::intern;
 use crate::io::input::decode::Decode;
+use crate::lite::Text;
 use crate::row::for_each_row;
 use crate::row::row_type;
 use crate::row::row_value;
@@ -58,6 +59,13 @@ impl DecodeField<String> for Symbol {
     #[inline]
     fn decode_field(field: &String) -> Self {
         intern(field)
+    }
+}
+
+impl DecodeField<String> for Text {
+    #[inline]
+    fn decode_field(field: &String) -> Self {
+        Self::from(field.clone())
     }
 }
 

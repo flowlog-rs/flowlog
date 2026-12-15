@@ -278,11 +278,11 @@ pub(crate) fn slot_type(
 /// # Panics
 ///
 /// Panics on an unpinned literal type; see `user_column_tokens`.
-pub(crate) fn internal_tuple_tokens(input_types: &[DataType], string_intern: bool) -> TokenStream {
+pub(crate) fn internal_tuple_tokens(input_types: &[DataType], strings: Strings) -> TokenStream {
     row_type_tokens(
         input_types
             .iter()
-            .map(|dt| internal_column_tokens(dt, string_intern)),
+            .map(|dt| internal_column_tokens(dt, strings)),
     )
 }
 
@@ -290,14 +290,14 @@ pub(crate) fn internal_tuple_tokens(input_types: &[DataType], string_intern: boo
 /// the shape the dataflow carries it: the values' tuple when it has no
 /// key, the keys' tuple when it has no value, and otherwise
 /// `(keys, values)`.
-pub(crate) fn internal_kv_tokens(types: &KvTypes, string_intern: bool) -> TokenStream {
+pub(crate) fn internal_kv_tokens(types: &KvTypes, strings: Strings) -> TokenStream {
     let (keys, values) = types;
     match (keys.is_empty(), values.is_empty()) {
-        (true, _) => internal_tuple_tokens(values, string_intern),
-        (false, true) => internal_tuple_tokens(keys, string_intern),
+        (true, _) => internal_tuple_tokens(values, strings),
+        (false, true) => internal_tuple_tokens(keys, strings),
         (false, false) => {
-            let keys = internal_tuple_tokens(keys, string_intern);
-            let values = internal_tuple_tokens(values, string_intern);
+            let keys = internal_tuple_tokens(keys, strings);
+            let values = internal_tuple_tokens(values, strings);
             quote! { (#keys, #values) }
         }
     }
@@ -342,33 +342,68 @@ pub(crate) fn user_column_tokens(dt: &DataType) -> TokenStream {
     }
 }
 
+/// How an engine holds a string column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Strings {
+    /// As a `String`, whose every copy copies its text.
+    Owned,
+    /// As a `Symbol`: the string's key in the runtime's string pool.
+    Interned,
+    /// As a `lite::Text`, whose copies share its text. Only a lite engine
+    /// shares strings: a dataflow moves rows between workers by
+    /// serializing them, which a `Text` does not support.
+    Shared,
+}
+
+impl Strings {
+    /// Returns how an engine holds its strings: interned if `intern` is
+    /// set, and otherwise shared in a lite engine and owned in a dataflow.
+    #[must_use]
+    pub(crate) fn new(intern: bool, lite: bool) -> Self {
+        match (intern, lite) {
+            (true, _) => Self::Interned,
+            (false, true) => Self::Shared,
+            (false, false) => Self::Owned,
+        }
+    }
+
+    /// Returns `true` if a string column holds the string's interned key.
+    #[must_use]
+    pub(crate) fn interned(self) -> bool {
+        self == Self::Interned
+    }
+}
+
 /// Returns `true` if a column of `data_type` lowers to a `Copy` Rust type
-/// (see [`internal_column_tokens`]): a raw `String` leaf is the only
-/// non-`Copy` lowering, and interning replaces those with `Symbol` keys.
-pub(crate) fn column_is_copy(data_type: &DataType, string_intern: bool) -> bool {
-    string_intern || !data_type.any_scalar(&|l| matches!(l, DataType::String))
+/// (see [`internal_column_tokens`]): a string is the only non-`Copy`
+/// lowering, unless it is interned into a `Symbol` key.
+pub(crate) fn column_is_copy(data_type: &DataType, strings: Strings) -> bool {
+    strings.interned() || !data_type.any_scalar(&|l| matches!(l, DataType::String))
 }
 
 /// Returns `true` if every column of `types` is `Copy` ([`column_is_copy`]).
-pub(crate) fn row_is_copy(types: &[DataType], string_intern: bool) -> bool {
-    types.iter().all(|dt| column_is_copy(dt, string_intern))
+pub(crate) fn row_is_copy(types: &[DataType], strings: Strings) -> bool {
+    types.iter().all(|dt| column_is_copy(dt, strings))
 }
 
 /// Returns a column's internal Rust type: a float wrapped in `OrderedFloat`
-/// so it orders totally, a string as its `Symbol` key under interning, and
-/// every other scalar as its user-facing type.
+/// so it orders totally, a string as `strings` holds it, and every other
+/// scalar as its user-facing type.
 ///
 /// # Panics
 ///
 /// Panics on an unpinned literal type; see [`user_column_tokens`].
-pub(crate) fn internal_column_tokens(dt: &DataType, string_intern: bool) -> TokenStream {
+pub(crate) fn internal_column_tokens(dt: &DataType, strings: Strings) -> TokenStream {
     match dt {
         DataType::Float32 => quote! { ::flowlog_runtime::ordered_float::OrderedFloat<f32> },
         DataType::Float64 => quote! { ::flowlog_runtime::ordered_float::OrderedFloat<f64> },
-        DataType::String if string_intern => quote! { ::flowlog_runtime::intern::Symbol },
-        DataType::FixedTuple(fields) => internal_tuple_tokens(fields, string_intern),
-        DataType::String
-        | DataType::Int8
+        DataType::String => match strings {
+            Strings::Owned => quote! { String },
+            Strings::Interned => quote! { ::flowlog_runtime::intern::Symbol },
+            Strings::Shared => quote! { ::flowlog_runtime::lite::Text },
+        },
+        DataType::FixedTuple(fields) => internal_tuple_tokens(fields, strings),
+        DataType::Int8
         | DataType::Int16
         | DataType::Int32
         | DataType::Int64
@@ -399,7 +434,7 @@ pub(crate) fn internal_column_tokens(dt: &DataType, string_intern: bool) -> Toke
 // declares, each field at its own least. Until then a join on no key
 // that bounds a column beside one is not looked up by range.
 #[must_use]
-pub(crate) fn least_column_tokens(dt: &DataType, string_intern: bool) -> Option<TokenStream> {
+pub(crate) fn least_column_tokens(dt: &DataType, strings: Strings) -> Option<TokenStream> {
     let least = match dt {
         // `OrderedFloat` orders every number after negative infinity, and
         // NaN last.
@@ -409,13 +444,16 @@ pub(crate) fn least_column_tokens(dt: &DataType, string_intern: bool) -> Option<
         DataType::Float64 => {
             quote! { ::flowlog_runtime::ordered_float::OrderedFloat(f64::NEG_INFINITY) }
         }
-        DataType::String if string_intern => quote! { ::flowlog_runtime::intern::Symbol::MIN },
-        DataType::String => quote! { String::new() },
+        DataType::String => match strings {
+            Strings::Owned => quote! { String::new() },
+            Strings::Interned => quote! { ::flowlog_runtime::intern::Symbol::MIN },
+            Strings::Shared => quote! { ::flowlog_runtime::lite::Text::default() },
+        },
         DataType::Bool => quote! { false },
         DataType::FixedTuple(fields) => {
             let fields: Option<Vec<TokenStream>> = fields
                 .iter()
-                .map(|field| least_column_tokens(field, string_intern))
+                .map(|field| least_column_tokens(field, strings))
                 .collect();
             row_tokens(fields?)
         }
@@ -709,32 +747,38 @@ mod tests {
 
     // --- Rust type tokens ---
 
-    // Cases: column, string_intern, internal type, user type.
+    // Cases: column, strings, internal type, user type.
     #[rstest]
-    #[case::int(DataType::Int32, false, quote! { i32 }, quote! { i32 })]
-    #[case::float(DataType::Float64, false, quote! { ::flowlog_runtime::ordered_float::OrderedFloat<f64> }, quote! { f64 })]
-    #[case::string(DataType::String, false, quote! { String }, quote! { String })]
+    #[case::int(DataType::Int32, Strings::Owned, quote! { i32 }, quote! { i32 })]
+    #[case::float(DataType::Float64, Strings::Owned, quote! { ::flowlog_runtime::ordered_float::OrderedFloat<f64> }, quote! { f64 })]
+    #[case::string(DataType::String, Strings::Owned, quote! { String }, quote! { String })]
     #[case::interned_string(
         DataType::String,
-        true,
+        Strings::Interned,
         quote! { ::flowlog_runtime::intern::Symbol },
+        quote! { String }
+    )]
+    #[case::shared_string(
+        DataType::String,
+        Strings::Shared,
+        quote! { ::flowlog_runtime::lite::Text },
         quote! { String }
     )]
     #[case::tuple(
         DataType::FixedTuple(vec![DataType::Float32, DataType::String]),
-        true,
+        Strings::Interned,
         quote! { (::flowlog_runtime::ordered_float::OrderedFloat<f32>, ::flowlog_runtime::intern::Symbol) },
         quote! { (f32, String) }
     )]
     fn a_column_lowers_to_its_internal_and_user_types(
         #[case] column: DataType,
-        #[case] string_intern: bool,
+        #[case] strings: Strings,
         #[case] internal: TokenStream,
         #[case] user: TokenStream,
     ) {
         assert_eq!(
             (
-                internal_column_tokens(&column, string_intern).to_string(),
+                internal_column_tokens(&column, strings).to_string(),
                 user_column_tokens(&column).to_string()
             ),
             (internal.to_string(), user.to_string())
@@ -759,34 +803,42 @@ mod tests {
     fn an_adt_column_lowers_to_its_enum_in_the_adt_module() {
         let columns = adt_columns();
         let expected = quote! { (adt::Sign, (adt::Sign, i32)) }.to_string();
-        assert_eq!(internal_tuple_tokens(&columns, true).to_string(), expected);
+        assert_eq!(
+            internal_tuple_tokens(&columns, Strings::Interned).to_string(),
+            expected
+        );
         assert_eq!(user_tuple_tokens(&columns).to_string(), expected);
     }
 
-    // Cases: column, string_intern, least value.
+    // Cases: column, strings, least value.
     #[rstest]
-    #[case::signed(DataType::Int8, false, quote! { i8::MIN })]
-    #[case::unsigned(DataType::UInt64, false, quote! { u64::MIN })]
+    #[case::signed(DataType::Int8, Strings::Owned, quote! { i8::MIN })]
+    #[case::unsigned(DataType::UInt64, Strings::Owned, quote! { u64::MIN })]
     #[case::float(
         DataType::Float32,
-        false,
+        Strings::Owned,
         quote! { ::flowlog_runtime::ordered_float::OrderedFloat(f32::NEG_INFINITY) }
     )]
-    #[case::bool(DataType::Bool, false, quote! { false })]
-    #[case::string(DataType::String, false, quote! { String::new() })]
+    #[case::bool(DataType::Bool, Strings::Owned, quote! { false })]
+    #[case::string(DataType::String, Strings::Owned, quote! { String::new() })]
     #[case::interned_string(
         DataType::String,
-        true,
+        Strings::Interned,
         quote! { ::flowlog_runtime::intern::Symbol::MIN }
+    )]
+    #[case::shared_string(
+        DataType::String,
+        Strings::Shared,
+        quote! { ::flowlog_runtime::lite::Text::default() }
     )]
     #[case::tuple(
         DataType::FixedTuple(vec![DataType::Bool, DataType::String]),
-        true,
+        Strings::Interned,
         quote! { (false, ::flowlog_runtime::intern::Symbol::MIN) }
     )]
     #[case::tuple_past_the_widest(
         DataType::FixedTuple(vec![DataType::Bool; 13]),
-        false,
+        Strings::Owned,
         quote! {
             ::flowlog_runtime::row::Row13(
                 false, false, false, false, false, false, false, false, false, false, false,
@@ -796,10 +848,10 @@ mod tests {
     )]
     fn a_column_has_the_least_value_of_its_internal_type(
         #[case] column: DataType,
-        #[case] string_intern: bool,
+        #[case] strings: Strings,
         #[case] expected: TokenStream,
     ) {
-        let least = least_column_tokens(&column, string_intern);
+        let least = least_column_tokens(&column, strings);
         assert_eq!(
             least.map(|least| least.to_string()),
             Some(expected.to_string())
@@ -812,23 +864,24 @@ mod tests {
         let columns = adt_columns();
         let written: Vec<bool> = columns
             .iter()
-            .map(|column| least_column_tokens(column, true).is_some())
+            .map(|column| least_column_tokens(column, Strings::Interned).is_some())
             .collect();
         assert_eq!(written, [false, false]);
     }
 
-    // Cases: columns, string_intern, copy.
+    // Cases: columns, strings, copy.
     #[rstest]
-    #[case::numbers(vec![DataType::Int32, DataType::Float64], false, true)]
-    #[case::raw_string(vec![DataType::Int32, DataType::String], false, false)]
-    #[case::nested_raw_string(vec![DataType::FixedTuple(vec![DataType::String])], false, false)]
-    #[case::interned_string(vec![DataType::String], true, true)]
-    fn only_a_raw_string_makes_a_row_not_copy(
+    #[case::numbers(vec![DataType::Int32, DataType::Float64], Strings::Owned, true)]
+    #[case::raw_string(vec![DataType::Int32, DataType::String], Strings::Owned, false)]
+    #[case::nested_raw_string(vec![DataType::FixedTuple(vec![DataType::String])], Strings::Owned, false)]
+    #[case::interned_string(vec![DataType::String], Strings::Interned, true)]
+    #[case::shared_string(vec![DataType::String], Strings::Shared, false)]
+    fn a_string_makes_a_row_not_copy_unless_interned(
         #[case] columns: Vec<DataType>,
-        #[case] string_intern: bool,
+        #[case] strings: Strings,
         #[case] expected: bool,
     ) {
-        assert_eq!(row_is_copy(&columns, string_intern), expected);
+        assert_eq!(row_is_copy(&columns, strings), expected);
     }
 
     // Cases: columns, tuple.
@@ -891,7 +944,7 @@ mod tests {
         #[case] values: Vec<DataType>,
         #[case] expected: TokenStream,
     ) {
-        let rows = internal_kv_tokens(&(keys, values), false);
+        let rows = internal_kv_tokens(&(keys, values), Strings::Owned);
         assert_eq!(rows.to_string(), expected.to_string());
     }
 }

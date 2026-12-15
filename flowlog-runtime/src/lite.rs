@@ -24,6 +24,10 @@
 //! A loop iterates naively: each iteration runs its rules over every row
 //! its variables hold, not only over those the iteration before added.
 //!
+//! A string column holds a [`Text`] unless the program interns its
+//! strings: copying a row then shares its strings' text rather than
+//! copying it.
+//!
 //! A large program's statements run in parts, each in a function of its
 //! own ([`outline`]), which the compiler optimizes apart from the others.
 //!
@@ -34,6 +38,7 @@ mod collection;
 mod input;
 mod iteration;
 mod operators;
+mod text;
 
 pub use arrangement::Arranged;
 pub use arrangement::Arrangement;
@@ -57,6 +62,7 @@ pub use operators::lookup_range;
 pub use operators::map;
 pub use operators::map_in_place;
 pub use operators::unit;
+pub use text::Text;
 
 /// Returns `f()`, run in a function of its own, which is never inlined.
 ///

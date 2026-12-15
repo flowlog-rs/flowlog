@@ -293,14 +293,14 @@ impl Codegen {
         // fields and arrangements dispatch on its weight. Both types must
         // be known at those uses.
         let weight = weight_tokens(recursion.mutability);
-        let string_intern = self.config.str_intern_enabled();
+        let strings = self.strings();
         let variables = stratum.recursion_feedback_collections().len();
         let mut stmts = vec![quote! {
             let last_iteration = loops.last_iteration(#variables);
         }];
         for collection in stratum.recursion_feedback_collections() {
             let fp = collection.fingerprint();
-            let kv_type = internal_kv_tokens(self.find_global_type(fp)?, string_intern);
+            let kv_type = internal_kv_tokens(self.find_global_type(fp)?, strings);
             let relation = self.display_name(fp);
             let name = format_ident!("recursive_{}", self.find_global_ident(fp));
             with_plan_graph(plan_graph, |plan_graph| {
@@ -756,7 +756,7 @@ mod tests {
     }
 
     /// Each feedback variable holds its collection's rows: a dataflow's at
-    /// the loop's weight, a lite one's alone.
+    /// the loop's weight, a lite one's alone and with its strings shared.
     // Cases: whether the pass is lite, the variable it declares.
     #[rstest]
     #[case::dataflow(
@@ -769,7 +769,11 @@ mod tests {
     )]
     #[case::lite(
         true,
-        quote! { Variable::<(i32, String, i64)>::new(inner, "R", last_iteration, &loops) }
+        quote! {
+            Variable::<(i32, ::flowlog_runtime::lite::Text, i64)>::new(
+                inner, "R", last_iteration, &loops
+            )
+        }
     )]
     fn feedback_variables_hold_their_collections_type(
         #[case] lite: bool,

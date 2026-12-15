@@ -58,6 +58,7 @@ pub use ident::relation_marker_ident;
 pub use io::gen_relations;
 use proc_macro2::Ident;
 pub use skeleton::Skeleton;
+use ty::data::Strings;
 pub(crate) use ty::data::internal_tuple_tokens;
 pub(crate) use ty::data::row_is_copy;
 pub(crate) use ty::data::row_tokens;
@@ -193,5 +194,10 @@ impl Codegen {
             })
             .collect();
         self.gen_skeleton(program_planner.strata(), plan_graph)
+    }
+
+    /// How the engine being generated holds its strings.
+    pub(crate) fn strings(&self) -> Strings {
+        Strings::new(self.config.str_intern_enabled(), self.lite)
     }
 }

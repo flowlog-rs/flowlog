@@ -13,12 +13,13 @@ use quote::quote;
 
 use crate::CodegenError;
 use crate::adt::adt_variant_tokens;
+use crate::ty::data::Strings;
 
 /// Returns the Rust expression for one constant, parsed from its spelling
 /// at its pinned type. A number carries its type's suffix, so it keeps its
 /// width where nothing else fixes it (an unsuffixed `bshl(1, 31)` computes
-/// in `i32`); a float is wrapped in `OrderedFloat`; a string is interned
-/// when `string_intern` is set.
+/// in `i32`); a float is wrapped in `OrderedFloat`; a string is held as
+/// `strings` holds it, a shared one borrowing the literal's text.
 ///
 /// A variant constant is its type's enum value in the generated `adt`
 /// module.
@@ -29,7 +30,7 @@ use crate::adt::adt_variant_tokens;
 /// variant constant its type.
 pub(crate) fn const_to_token(
     constant: &Constant,
-    string_intern: bool,
+    strings: Strings,
 ) -> Result<TokenStream, CodegenError> {
     let text = constant.text();
     Ok(match constant.ty() {
@@ -49,13 +50,11 @@ pub(crate) fn const_to_token(
             let lit = Literal::f64_suffixed(parse(constant)?);
             quote! { ::flowlog_runtime::ordered_float::OrderedFloat(#lit) }
         }
-        DataType::String => {
-            if string_intern {
-                quote! { ::flowlog_runtime::intern::intern(#text) }
-            } else {
-                quote! { #text.to_string() }
-            }
-        }
+        DataType::String => match strings {
+            Strings::Owned => quote! { #text.to_string() },
+            Strings::Interned => quote! { ::flowlog_runtime::intern::intern(#text) },
+            Strings::Shared => quote! { ::flowlog_runtime::lite::Text::from(#text) },
+        },
         DataType::Bool => {
             let b = bool_value(constant).ok_or_else(|| {
                 CodegenError::internal(format!(
@@ -113,29 +112,35 @@ mod tests {
     use super::*;
     use crate::test_harness::codegen;
 
-    // Cases: type, spelling, string_intern, expression.
+    // Cases: type, spelling, strings, expression.
     #[rstest]
-    #[case::int(DataType::Int32, "7", false, quote! { 7i32 })]
-    #[case::negative_int(DataType::Int64, "-7", false, quote! { -7i64 })]
-    #[case::unsigned(DataType::UInt8, "255", false, quote! { 255u8 })]
-    #[case::float(DataType::Float64, "1.5", false, quote! { ::flowlog_runtime::ordered_float::OrderedFloat(1.5f64) })]
-    #[case::whole_float(DataType::Float32, "2", false, quote! { ::flowlog_runtime::ordered_float::OrderedFloat(2f32) })]
-    #[case::string(DataType::String, "a", false, quote! { "a".to_string() })]
+    #[case::int(DataType::Int32, "7", Strings::Owned, quote! { 7i32 })]
+    #[case::negative_int(DataType::Int64, "-7", Strings::Owned, quote! { -7i64 })]
+    #[case::unsigned(DataType::UInt8, "255", Strings::Owned, quote! { 255u8 })]
+    #[case::float(DataType::Float64, "1.5", Strings::Owned, quote! { ::flowlog_runtime::ordered_float::OrderedFloat(1.5f64) })]
+    #[case::whole_float(DataType::Float32, "2", Strings::Owned, quote! { ::flowlog_runtime::ordered_float::OrderedFloat(2f32) })]
+    #[case::string(DataType::String, "a", Strings::Owned, quote! { "a".to_string() })]
     #[case::interned_string(
         DataType::String,
         "a",
-        true,
+        Strings::Interned,
         quote! { ::flowlog_runtime::intern::intern("a") }
     )]
-    #[case::true_bool(DataType::Bool, "True", false, quote! { true })]
-    #[case::false_bool(DataType::Bool, "False", false, quote! { false })]
+    #[case::shared_string(
+        DataType::String,
+        "a",
+        Strings::Shared,
+        quote! { ::flowlog_runtime::lite::Text::from("a") }
+    )]
+    #[case::true_bool(DataType::Bool, "True", Strings::Owned, quote! { true })]
+    #[case::false_bool(DataType::Bool, "False", Strings::Owned, quote! { false })]
     fn a_constant_lowers_to_its_typed_literal(
         #[case] ty: DataType,
         #[case] text: &str,
-        #[case] string_intern: bool,
+        #[case] strings: Strings,
         #[case] expected: TokenStream,
     ) {
-        let token = const_to_token(&Constant::new(ty, text), string_intern).expect("pinned");
+        let token = const_to_token(&Constant::new(ty, text), strings).expect("pinned");
         assert_eq!(token.to_string(), expected.to_string());
     }
 
@@ -143,7 +148,7 @@ mod tests {
     fn a_variant_constant_lowers_to_its_enum_value() {
         let source = ".type Sign = Neg {} | Pos {}\n.decl R(s: Sign)\nR($Pos()).\n.output R\n";
         let sign = codegen(source).program.relations()[0].data_type().remove(0);
-        let token = const_to_token(&Constant::new(sign, "Pos"), false).expect("typed");
+        let token = const_to_token(&Constant::new(sign, "Pos"), Strings::Owned).expect("typed");
         assert_eq!(token.to_string(), quote! { adt::Sign::Pos }.to_string());
     }
 }

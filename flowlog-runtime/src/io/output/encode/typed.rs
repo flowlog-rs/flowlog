@@ -1,7 +1,8 @@
 //! Converting owned dataflow tuples into ordinary Rust values.
 //!
 //! [`TypedEncoder`] converts both rows and nested fields. Owned strings move
-//! unchanged; interned strings become owned and floats lose their wrappers.
+//! unchanged; interned and shared strings become owned, and floats lose
+//! their wrappers.
 
 use ordered_float::FloatCore;
 use ordered_float::OrderedFloat;
@@ -10,6 +11,7 @@ use crate::adt::Adt;
 use crate::intern::Symbol;
 use crate::intern::resolve;
 use crate::io::output::encode::Encode;
+use crate::lite::Text;
 use crate::row::for_each_row;
 use crate::row::row_type;
 use crate::row::row_value;
@@ -20,7 +22,7 @@ use crate::row::row_value;
 
 /// Converts an owned value without cloning its owned fields.
 ///
-/// Only interned strings require a new allocation. Tuple conversions
+/// Only interned and shared strings require a new allocation. Tuple conversions
 /// preserve nesting and field order. Interned keys must belong to the runtime
 /// interner.
 #[derive(Debug)]
@@ -56,6 +58,15 @@ impl Encode<Symbol> for TypedEncoder {
     #[inline]
     fn encode(&mut self, src: Symbol) -> Self::Output {
         resolve(src).to_owned()
+    }
+}
+
+impl Encode<Text> for TypedEncoder {
+    type Output = String;
+
+    #[inline]
+    fn encode(&mut self, src: Text) -> Self::Output {
+        String::from(src)
     }
 }
 
