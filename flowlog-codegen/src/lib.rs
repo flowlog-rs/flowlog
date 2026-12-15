@@ -18,14 +18,17 @@
 //! - `ty`: the `(Data, Diff, Time)` types every collection carries.
 //! - `adt`: the enum of each algebraic data type the program declares,
 //!   which a frontend includes as its `adt` module.
-//! - `ident`, `error`, `profiling`: binding idents, internal errors, and the
+//! - `ident`, `error`, `profiling`: binding idents, codegen errors, and the
 //!   profiler's side of the engine.
+//! - `lite`: a batch program's dataflow rewritten for a lite engine, onto
+//!   the runtime's lite operators.
 
 mod adt;
 mod error;
 mod expr;
 mod ident;
 mod io;
+mod lite;
 mod operator;
 mod profiling;
 mod scope;
@@ -41,6 +44,7 @@ pub use adt::gen_adt_types;
 pub use error::CodegenError;
 pub(crate) use expr::term::constant::const_to_token;
 use flowlog_common::Config;
+use flowlog_common::Lite;
 use flowlog_parser::DataType;
 use flowlog_parser::Mutability;
 use flowlog_parser::Program;
@@ -92,6 +96,13 @@ pub struct Codegen {
     /// Relation -> fingerprint of the incomplete binding it is loaded as, for
     /// each input that rules add to. Seeded from the plan in `generate`.
     pub(crate) incomplete_inputs: HashMap<u64, u64>,
+
+    /// Whether the pass running generates for a lite engine, and so
+    /// [`Skeleton::lite`]: the dataflow's own scope binds
+    /// `flowlog_runtime::lite::Scope` and its collections, and the
+    /// frontend computes them where it splices the dataflow, with no timely
+    /// worker.
+    pub(crate) lite: bool,
 }
 
 impl Codegen {
@@ -105,6 +116,7 @@ impl Codegen {
             global_fp_to_mutability: HashMap::new(),
             incomplete_fp_to_relation: HashMap::new(),
             incomplete_inputs: HashMap::new(),
+            lite: false,
         }
     }
 
@@ -113,11 +125,59 @@ impl Codegen {
     /// Every table is reseeded from the program and `program_planner`
     /// first, so running twice over the same planner yields the same
     /// skeleton.
+    ///
+    /// The config's [`Lite`] picks the engine, and [`Skeleton::lite`] tells
+    /// which it is: a dataflow, unless a lite engine is preferred and can
+    /// run the program, or is required. A lite engine required of a program
+    /// it cannot run is a [`CodegenError::LiteUnsupported`].
     pub fn generate(
         &mut self,
         program_planner: &ProgramPlanner,
         plan_graph: &mut Option<PlanGraph>,
     ) -> Result<Skeleton, CodegenError> {
+        match self.config.lite() {
+            Lite::Off => self.generate_pass(false, program_planner, plan_graph),
+            Lite::Required => self.generate_lite(program_planner, plan_graph),
+            Lite::Preferred => match self.generate_lite(program_planner, plan_graph) {
+                Err(CodegenError::LiteUnsupported(_)) => {
+                    self.generate_pass(false, program_planner, plan_graph)
+                }
+                generated => generated,
+            },
+        }
+    }
+
+    /// Returns the skeleton of the program's lite engine, or why a lite
+    /// engine cannot run it: its inputs change across epochs, it is
+    /// profiled, or its dataflow uses an operator the lite runtime lacks.
+    fn generate_lite(
+        &mut self,
+        program_planner: &ProgramPlanner,
+        plan_graph: &mut Option<PlanGraph>,
+    ) -> Result<Skeleton, CodegenError> {
+        if self.program.is_incremental() {
+            let reason = "an input is `append` or `mutable`".to_string();
+            return Err(CodegenError::LiteUnsupported(reason));
+        }
+        if self.config.profiling_enabled() || plan_graph.is_some() {
+            return Err(CodegenError::LiteUnsupported("it is profiled".to_string()));
+        }
+        let skeleton = self.generate_pass(true, program_planner, plan_graph)?;
+        Ok(Skeleton {
+            dataflow: lite::rewrite(&skeleton.dataflow)?,
+            ..skeleton
+        })
+    }
+
+    /// One pass of [`Self::generate`], for a lite engine if `lite` holds
+    /// and a dataflow otherwise.
+    fn generate_pass(
+        &mut self,
+        lite: bool,
+        program_planner: &ProgramPlanner,
+        plan_graph: &mut Option<PlanGraph>,
+    ) -> Result<Skeleton, CodegenError> {
+        self.lite = lite;
         self.seed_global_types();
         self.seed_global_idents();
         self.seed_incomplete_bindings(program_planner);

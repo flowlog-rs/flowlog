@@ -127,6 +127,40 @@ for warning in &results.warnings {
 - **Reserved.** The results name their warnings `warnings`, so no output
   relation can.
 
+## Lite Engines
+
+A batch program that is not profiled and uses no aggregate, choice, or
+lattice can build a lite engine: `run()` computes each rule on the calling
+thread, with no timely workers to start. It takes the same inputs and
+returns the same results, and it needs neither timely nor differential
+dataflow, so a host whose engines are all lite can turn off the runtime's
+default `dataflow` feature:
+
+```toml
+# Cargo.toml
+[dependencies]
+flowlog-runtime = { version = "0.7", default-features = false }
+```
+
+```rust,no_run
+// build.rs
+use flowlog_build::Builder;
+use flowlog_build::Lite;
+
+fn main() {
+    Builder::default()
+        .lite(Lite::Required)
+        .compile(&["policy.dl"], &[] as &[&std::path::Path])
+        .expect("policy.dl builds a lite engine");
+}
+```
+
+| `Lite` | Builds |
+| --- | --- |
+| `Off` (default) | a timely dataflow |
+| `Preferred` | a lite engine if one can run the program, a dataflow otherwise |
+| `Required` | a lite engine, or a compile error naming why one cannot |
+
 ## Profiling limitations
 
 Enable profiling with `Builder::profile(true)`. Heap measurements require

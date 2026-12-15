@@ -3,6 +3,7 @@
 
 use clap::Parser;
 use flowlog_common::Config;
+use flowlog_common::Lite;
 
 use crate::CompileOptions;
 
@@ -93,6 +94,7 @@ impl Cli {
             output_to_stdout: self.output_dir.as_deref() == Some("-"),
             serialize_load: false,
             metrics_flush_interval_ms: self.metrics_flush_interval_ms,
+            lite: Lite::Off,
         }
     }
 

@@ -29,10 +29,15 @@
 //! | [`intern`] | Thread-safe string interning pool |
 //! | [`profile`] | Operator metrics, heap accounting, and profiling tables |
 //! | [`operators`] | Named dataflow operators used by generated rules |
+//! | [`lite`] | The same operators, computed on the calling thread for a lite engine |
 //! | [`arith`] | Arithmetic operators whose semantics FlowLog defines itself |
 //! | [`time`] | Engine and loop timestamps |
 //! | [`txn`] | Transactions, and their broadcast to incremental workers |
 //! | `shell` | Interactive shell of incremental executables (`shell` feature) |
+//!
+//! The `dataflow` feature, on by default, provides `operators`, `profile`,
+//! and the timely and differential dataflow they run on. A lite engine
+//! needs none of it, so its crate may turn the default features off.
 //!
 //! The re-exported crates (`timely`, `differential_dataflow`, etc.) are
 //! used internally by the generated code; you should not need to
@@ -48,7 +53,10 @@ mod failure;
 mod init;
 pub mod intern;
 pub mod io;
+pub mod lite;
+#[cfg(feature = "dataflow")]
 pub mod operators;
+#[cfg(feature = "dataflow")]
 pub mod profile;
 mod recursion;
 pub mod row;
@@ -60,6 +68,7 @@ pub mod txn;
 // Re-exports for generated code, which names these crates only through
 // them (`::flowlog_runtime::timely::*` and so on) and so always builds
 // against this crate's versions. Users should not need them directly.
+#[cfg(feature = "dataflow")]
 #[doc(hidden)]
 pub use differential_dataflow;
 pub use error::Origin;
@@ -75,6 +84,7 @@ pub use recursion::RecursionLimit;
 pub use regex;
 #[doc(hidden)]
 pub use serde;
+#[cfg(feature = "dataflow")]
 #[doc(hidden)]
 pub use timely;
 

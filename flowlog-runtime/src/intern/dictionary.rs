@@ -278,10 +278,15 @@ fn sqlite_path(path: &Path, source: RuntimeError) -> RuntimeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "dataflow")]
     use crate::io::Relation;
+    #[cfg(feature = "dataflow")]
     use crate::io::SqliteLayout;
+    #[cfg(feature = "dataflow")]
     use crate::io::input::reader::sqlite::read;
+    #[cfg(feature = "dataflow")]
     use crate::io::output::Emitter;
+    #[cfg(feature = "dataflow")]
     use crate::io::output::SqliteWriter;
 
     /// `load` interns into the process-wide interner, so a test's table
@@ -412,7 +417,9 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "dataflow")]
     struct Named;
+    #[cfg(feature = "dataflow")]
     impl Relation for Named {
         const NAME: &'static str = "Named";
         const ARITY: usize = 2;
@@ -435,6 +442,7 @@ mod tests {
     /// read back once committed, and a file put at the path not the loaded
     /// one.
     #[test]
+    #[cfg(feature = "dataflow")]
     fn the_loaded_database_reads_ids_as_symbols_and_appends() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("loaded.sqlite");

@@ -24,13 +24,19 @@
 //! `Append`, insertions and deletions at `Mutable`, so a collection's
 //! history stays valid at any larger weight. A weight `R1` is at most
 //! `R2` exactly when `R1: Multiply<R2, Output = R2>`.
+//!
+//! The weights themselves are plain values. Their arithmetic, [`Weight`],
+//! [`Presence`] and the products above, is the dataflow's and needs the
+//! `dataflow` feature.
 
 mod append;
 mod mutable;
 mod r#static;
 
 pub use append::Append;
+#[cfg(feature = "dataflow")]
 use differential_dataflow::ExchangeData;
+#[cfg(feature = "dataflow")]
 use differential_dataflow::difference::Semigroup;
 pub use mutable::Mutable;
 pub use r#static::Static;
@@ -42,6 +48,7 @@ pub use r#static::Static;
 /// presences add to one presence, which still counts one. A presence
 /// count is thus exact only where its collection holds each datum once,
 /// as each presence weight's impl states.
+#[cfg(feature = "dataflow")]
 pub trait Weight: Semigroup + ExchangeData + Copy + sealed::Weight {
     /// The weight of one insertion, which multiplies as one.
     #[must_use]
@@ -55,10 +62,13 @@ pub trait Weight: Semigroup + ExchangeData + Copy + sealed::Weight {
 /// A presence weight: a datum is present or absent, addition is
 /// idempotent, and there is no negation. Sealed to [`Static`] and
 /// [`Append`], which differ only in whether rows may still arrive.
+#[cfg(feature = "dataflow")]
 pub trait Presence: Weight + sealed::Presence {}
 
+#[cfg(feature = "dataflow")]
 impl<R> Presence for R where R: Weight + sealed::Presence {}
 
+#[cfg(feature = "dataflow")]
 mod sealed {
     pub trait Weight {}
     pub trait Presence {}
@@ -71,7 +81,7 @@ mod sealed {
     impl Presence for super::Append {}
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "dataflow"))]
 mod tests {
     use differential_dataflow::difference::Multiply;
     use rstest::rstest;

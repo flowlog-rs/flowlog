@@ -12,6 +12,7 @@ pub mod output;
 mod relation;
 
 pub use output::atomic::write_atomic;
+pub use relation::Data;
 pub use relation::Relation;
 
 /// SQLite relation storage format.

@@ -1,12 +1,18 @@
 //! Relation declarations for runtime I/O.
 //!
 //! [`Relation`] supplies the name, tuple type, and inline facts independently
-//! of the state used to read or write rows.
+//! of the state used to read or write rows, each a [`Data`].
 
 use std::cmp::Ordering;
+use std::fmt::Debug;
 use std::iter;
 
-use differential_dataflow::Data;
+/// A row of a relation: ordered, so rows sort and deduplicate, and
+/// printable, for diagnostics. These are the bounds of differential
+/// dataflow's `Data`, so every row is a dataflow datum as well.
+pub trait Data: Ord + Debug + Clone + 'static {}
+
+impl<T: Ord + Debug + Clone + 'static> Data for T {}
 
 /// Declares one relation independently of how its rows are read or written.
 pub trait Relation {

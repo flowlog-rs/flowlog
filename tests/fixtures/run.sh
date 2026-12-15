@@ -12,7 +12,8 @@ set -euo pipefail
 #
 # Both modes diff `output/` against `expected/`, and both must pass.
 # `--profile` also compiles each compiler-mode binary with `-P` and checks
-# its profile against the plan the compiler predicted.
+# its profile against the plan the compiler predicted. `--lite` builds each
+# library-mode engine lite where a lite engine can run its program.
 # common.sh holds discovery, the scheduler, and the comparison; the runners
 # in tests/oracle/ stay separate.
 #
@@ -47,7 +48,7 @@ usage() {
     cat <<EOF
 Usage:
   $(basename "$0") [-m MODE] [-j N] [--shard I/N] [--profile] [--optimize-layouts]
-      [test_name ...]
+      [--lite] [test_name ...]
 
 Run the FlowLog fixtures under tests/fixtures/<name>/ through the compiler
 and library lowering paths, and diff their outputs against expected/.
@@ -67,6 +68,9 @@ Options:
                   Compile every fixture with layout optimization on. Rows
                   then arrive in another order, so only an output that
                   declares order_by is compared in order.
+  --lite          Library mode only: build a lite engine, which runs on the
+                  calling thread without timely, for each fixture whose
+                  program a lite engine can run, and a dataflow for the rest.
 
 Examples:
   $(basename "$0")                     # everything, one task at a time
@@ -75,6 +79,7 @@ Examples:
   $(basename "$0") --shard 1/8         # first of 8 shards, both modes
   $(basename "$0") -m compiler --profile -j 8   # profiler drift check
   $(basename "$0") --optimize-layouts -j 8      # with optimized layouts
+  $(basename "$0") -m lib --lite -j 8           # with lite engines
 EOF
 }
 

@@ -234,9 +234,15 @@ impl Codegen {
                 #leave_expr
             }
         };
-        let inner_time = time.time_tokens();
+        // A lite loop has no timestamp of its own to name.
+        let scoped = if self.lite {
+            quote! { scope.scoped("Iterative", #body) }
+        } else {
+            let inner_time = time.time_tokens();
+            quote! { scope.scoped::<#inner_time, _, _>("Iterative", #body) }
+        };
         Ok(quote! {
-            let #leave_pattern = scope.scoped::<#inner_time, _, _>("Iterative", #body);
+            let #leave_pattern = #scoped;
             #(#export_stmts)*
         })
     }
@@ -305,11 +311,16 @@ impl Codegen {
                 );
             });
             let var_name = format_ident!("{}_var", name);
+            // A lite variable holds rows alone, with no scope or weight to
+            // name.
+            let variable = if self.lite {
+                quote! { Variable::<#kv_type>::new }
+            } else {
+                quote! { Variable::<_, #kv_type, #weight>::new }
+            };
             stmts.push(quote! {
                 let (#var_name, #name) =
-                    Variable::<_, #kv_type, #weight>::new(
-                        inner, #relation, last_iteration, &loops,
-                    );
+                    #variable(inner, #relation, last_iteration, &loops);
             });
             recursion.variables.insert(fp, name);
         }
@@ -744,13 +755,32 @@ mod tests {
         );
     }
 
-    #[test]
-    fn feedback_variables_hold_their_collections_type() {
+    /// Each feedback variable holds its collection's rows: a dataflow's at
+    /// the loop's weight, a lite one's alone.
+    // Cases: whether the pass is lite, the variable it declares.
+    #[rstest]
+    #[case::dataflow(
+        false,
+        quote! {
+            Variable::<_, (i32, String, i64), ::flowlog_runtime::diff::Static>::new(
+                inner, "R", last_iteration, &loops
+            )
+        }
+    )]
+    #[case::lite(
+        true,
+        quote! { Variable::<(i32, String, i64)>::new(inner, "R", last_iteration, &loops) }
+    )]
+    fn feedback_variables_hold_their_collections_type(
+        #[case] lite: bool,
+        #[case] variable: TokenStream,
+    ) {
         let mut codegen = codegen(
             ".decl R(a:int32,b:symbol,c:int64)\n.input R\n.output R\n\
              R(a+1,b,c) :- R(a,b,c), a < 2.\n",
         );
         codegen.config.str_intern = false;
+        codegen.lite = lite;
         let plan = ProgramPlanner::from_program(&codegen.program, &mut None).unwrap();
         let stratum = plan
             .strata()
@@ -763,13 +793,34 @@ mod tests {
             .unwrap();
         let expected = quote! {
             let last_iteration = loops.last_iteration(1usize);
-            let (recursive_rel_0_r_var, recursive_rel_0_r) =
-                Variable::<_, (i32, String, i64), ::flowlog_runtime::diff::Static>::new(
-                    inner, "R", last_iteration, &loops,
-                );
+            let (recursive_rel_0_r_var, recursive_rel_0_r) = #variable;
         };
         let statements: TokenStream = statements.into_iter().collect();
         assert_eq!(statements.to_string(), expected.to_string());
+    }
+
+    /// A dataflow's loop names the timestamp its scope steps through; a
+    /// lite loop has none to name.
+    // Cases: whether the pass is lite.
+    #[rstest]
+    #[case::dataflow(false)]
+    #[case::lite(true)]
+    fn a_loop_names_its_timestamp_only_in_a_dataflow(#[case] lite: bool) {
+        let mut codegen =
+            codegen(".decl R(a:int32)\n.input R\n.output R\nR(a+1) :- R(a), a < 2.\n");
+        codegen.lite = lite;
+        let plan = ProgramPlanner::from_program(&codegen.program, &mut None).unwrap();
+        let stratum = plan
+            .strata()
+            .iter()
+            .find(|stratum| stratum.is_recursive())
+            .unwrap();
+        let generated = codegen
+            .gen_recursion(stratum, &mut None)
+            .unwrap()
+            .to_string();
+        let timed = quote! { scope.scoped::< }.to_string();
+        assert_eq!(generated.contains(&timed), !lite, "{generated}");
     }
 
     #[test]

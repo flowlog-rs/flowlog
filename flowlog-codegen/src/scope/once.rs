@@ -6,6 +6,7 @@ use flowlog_planner::planner::StratumPlanner;
 use flowlog_profiler::PlanGraph;
 use flowlog_profiler::with_plan_graph;
 use proc_macro2::TokenStream;
+use proc_macro2::TokenTree;
 use quote::format_ident;
 use quote::quote;
 
@@ -26,6 +27,10 @@ impl Codegen {
     ///
     /// Returns nothing for a program whose every output was pruned: its
     /// dataflow would never read `scope`.
+    ///
+    /// For a lite engine, returns the scope's statements alone, which
+    /// compute each collection where they stand, with no worker to build
+    /// them on and so no handles or probes.
     pub(crate) fn gen_once_scope(
         &mut self,
         strata: &[StratumPlanner],
@@ -57,6 +62,21 @@ impl Codegen {
         let inspectors = self.gen_inspectors(OuterTime::Once, plan_graph)?;
         if self.program.is_empty() {
             return Ok(TokenStream::new());
+        }
+        if self.lite {
+            // The statements compute each collection where they stand; a
+            // loop runs as `scope.scoped` is called, and an output records
+            // its rows once its collection is computed. Only the unit and
+            // the loops read `scope`.
+            let statements = quote! {
+                #inputs
+                #unit
+                #(#strata_flows)*
+                #(#inspectors)*
+            };
+            let scope = holds_ident(&statements, "scope")
+                .then(|| quote! { let scope = ::flowlog_runtime::lite::Scope; });
+            return Ok(quote! { #scope #statements });
         }
 
         // The probe names its time, as the scope may have no output to
@@ -94,6 +114,15 @@ impl Codegen {
                 });
         })
     }
+}
+
+/// Returns `true` if `tokens` hold the ident `name`, in nested groups too.
+fn holds_ident(tokens: &TokenStream, name: &str) -> bool {
+    tokens.clone().into_iter().any(|token| match token {
+        TokenTree::Ident(ident) => ident == name,
+        TokenTree::Group(group) => holds_ident(&group.stream(), name),
+        TokenTree::Punct(_) | TokenTree::Literal(_) => false,
+    })
 }
 
 #[cfg(test)]

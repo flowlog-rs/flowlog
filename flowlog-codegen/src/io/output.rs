@@ -137,6 +137,13 @@ impl Codegen {
         // its membership. A batch thus changes the count by its length, or
         // by its weights' sum for a mutable relation. A batch is one
         // message, far below `i32::MAX` updates, so its length fits.
+        if self.lite {
+            // A lite collection holds each row it computed; one may sit in
+            // it more than once until a dedup drops the copies.
+            return quote! {
+                #emitter.record_size(#collection.distinct_len() as i32);
+            };
+        }
         let count = match mutability {
             Mutability::Static | Mutability::Append => quote! { updates.len() as i32 },
             Mutability::Mutable => quote! { updates.iter().map(|(_, _, diff)| diff).sum() },
@@ -168,6 +175,15 @@ impl Codegen {
         local: &Ident,
         mutability: Mutability,
     ) -> TokenStream {
+        if self.lite {
+            // A lite engine runs a batch program, whose every relation is
+            // static: its rows record once each, at the engine's only time.
+            return quote! {
+                #collection.for_each_distinct(|data| {
+                    #local.record(data, &(), 1_i32);
+                });
+            };
+        }
         // A presence relation's dedup announces each row once, so a row
         // arrives as one presence and needs no consolidation. A static row
         // is inspected where it is computed, at `()`, and records at the

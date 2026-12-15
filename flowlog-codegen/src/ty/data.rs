@@ -547,7 +547,8 @@ mod tests {
             flow: binding.flow().clone(),
             output: Arc::clone(binding.output()),
         };
-        let CodegenError::Internal(error) = cg.record_collapse_type(&binding).unwrap_err();
+        let error = cg.record_collapse_type(&binding).unwrap_err();
+        assert!(matches!(error, CodegenError::Internal(_)));
         let fingerprint = collapse.fingerprint();
         assert_eq!(
             error.to_string(),
@@ -589,7 +590,8 @@ mod tests {
         let binding = &plan.strata()[0].relation_bindings()[&compute_fp("r")];
         cg.incomplete_fp_to_relation.clear();
 
-        let CodegenError::Internal(error) = cg.record_collapse_type(binding).unwrap_err();
+        let error = cg.record_collapse_type(binding).unwrap_err();
+        assert!(matches!(error, CodegenError::Internal(_)));
 
         let fingerprint = binding.output().fingerprint();
         assert_eq!(

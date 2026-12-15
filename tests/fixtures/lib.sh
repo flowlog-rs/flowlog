@@ -110,12 +110,13 @@ run_lib_task() {
     local incremental=0
     [[ -f "$test_dir/commands.txt" ]] && incremental=1
 
-    # Per-fixture `compile_flags` become Builder knobs in the synthesized
-    # build.rs.
+    # Per-fixture `compile_flags`, `--optimize-layouts` and `--lite` become
+    # Builder knobs in the synthesized build.rs.
     LIB_RUNNER_STR_INTERN=0
     fixture_has_compile_flag "$test_dir" --str-intern && LIB_RUNNER_STR_INTERN=1
     LIB_RUNNER_OPTIMIZE_LAYOUTS=0
     optimizes_layouts "$test_dir" && LIB_RUNNER_OPTIMIZE_LAYOUTS=1
+    LIB_RUNNER_LITE="$PARSED_LITE"
     local env_lines
     if ! env_lines=$(lib_env_for "$test_dir"); then
         fail_task "unsupported runtime_flags (library mode takes -w N and a recursion limit)" \

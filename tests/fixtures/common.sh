@@ -62,15 +62,17 @@ check_fixture_layout() {
 # Command line
 ###############################################################################
 
-# Parse `[-m MODE] [-j N] [--shard I/N] [--profile] [--optimize-layouts] [-h]
-# [--] [name…]` into `PARSED_MODE`, `PARSED_JOBS`, `PARSED_SHARD` ("I/N" or
-# empty), `PARSED_PROFILE` and `PARSED_OPTIMIZE_LAYOUTS` (0 or 1), and
+# Parse `[-m MODE] [-j N] [--shard I/N] [--profile] [--optimize-layouts]
+# [--lite] [-h] [--] [name…]` into `PARSED_MODE`, `PARSED_JOBS`,
+# `PARSED_SHARD` ("I/N" or empty), `PARSED_PROFILE`,
+# `PARSED_OPTIMIZE_LAYOUTS` and `PARSED_LITE` (0 or 1), and
 # `PARSED_POSITIONAL`. `-h` prints `usage` and exits 0.
 PARSED_MODE=both
 PARSED_JOBS=1
 PARSED_SHARD=""
 PARSED_PROFILE=0
 PARSED_OPTIMIZE_LAYOUTS=0
+PARSED_LITE=0
 PARSED_POSITIONAL=()
 parse_args() {
     while [[ $# -gt 0 ]]; do
@@ -85,6 +87,7 @@ parse_args() {
             --shard=*) PARSED_SHARD="${1#--shard=}"; shift ;;
             --profile) PARSED_PROFILE=1; shift ;;
             --optimize-layouts) PARSED_OPTIMIZE_LAYOUTS=1; shift ;;
+            --lite) PARSED_LITE=1; shift ;;
             --) shift; PARSED_POSITIONAL+=("$@"); break ;;
             -*) die "Unknown option: $1 (see -h)" ;;
             *) PARSED_POSITIONAL+=("$1"); shift ;;
@@ -98,6 +101,9 @@ parse_args() {
         || die "Invalid --shard value: $PARSED_SHARD (expected I/N)"
     if (( PARSED_PROFILE )) && [[ "$PARSED_MODE" == lib ]]; then
         die "--profile checks compiler mode, which -m lib does not run"
+    fi
+    if (( PARSED_LITE )) && [[ "$PARSED_MODE" == compiler ]]; then
+        die "--lite builds library engines, which -m compiler does not run"
     fi
 }
 

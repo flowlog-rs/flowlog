@@ -14,6 +14,7 @@
 #   # Optional Builder knobs; unset = default (off). Set to 1 to enable.
 #   LIB_RUNNER_STR_INTERN=1
 #   LIB_RUNNER_OPTIMIZE_LAYOUTS=1
+#   LIB_RUNNER_LITE=1
 #
 #   source "${ROOT_DIR}/tests/lib/runner_synth.sh"
 #
@@ -385,6 +386,7 @@ EOF
 # Honors optional globals:
 #   LIB_RUNNER_STR_INTERN=1        -> Builder::string_intern(true)
 #   LIB_RUNNER_OPTIMIZE_LAYOUTS=1  -> Builder::optimize_layouts(true)
+#   LIB_RUNNER_LITE=1              -> Builder::lite(Lite::Preferred)
 #
 # `test_dir` may be empty when called for a warm-up build.
 write_build_rs() {
@@ -405,6 +407,7 @@ write_build_rs() {
     local knob_setters=""
     (( ${LIB_RUNNER_STR_INTERN:-0} )) && knob_setters+=$'        .string_intern(true)\n'
     (( ${LIB_RUNNER_OPTIMIZE_LAYOUTS:-0} )) && knob_setters+=$'        .optimize_layouts(true)\n'
+    (( ${LIB_RUNNER_LITE:-0} )) && knob_setters+=$'        .lite(flowlog_build::Lite::Preferred)\n'
 
     local udf_setter=""
     (( has_udf )) && udf_setter=$'        .udf_file("udf.rs")\n'
