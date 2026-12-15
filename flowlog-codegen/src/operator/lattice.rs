@@ -131,12 +131,7 @@ impl Codegen {
         Ok(MergeArgs {
             kind: aggregation_kind(lattice.aggregation()),
             split: aggregation_split(row.len(), *merge_index),
-            merge: aggregation_merge(
-                row.len(),
-                *merge_index,
-                merged,
-                self.config.str_intern_enabled(),
-            ),
+            merge: aggregation_merge(row.len(), *merge_index, merged, self.strings()),
         })
     }
 }

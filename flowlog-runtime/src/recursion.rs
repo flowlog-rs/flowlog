@@ -6,9 +6,9 @@
 //! Under a [`RecursionLimit`] of `N`, it runs iterations `0` to `N - 1`,
 //! the first of which applies the base rules, so it returns what `N`
 //! iterations derive. A loop still changing in its last iteration cannot
-//! go on: its [`Variable`](crate::operators::Variable) drops the changes it
-//! cannot feed back, and reports the relation to the dataflow's [`Loops`],
-//! which fail the run by default, or warn.
+//! go on: its `Variable` drops the changes it cannot feed back, and
+//! reports the relation to the run's [`Loops`], which fail the run by
+//! default, or warn.
 //!
 //! The report is conservative. A loop that changed in its last iteration
 //! may have reached its fixpoint all the same, as only the next iteration

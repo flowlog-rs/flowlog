@@ -10,14 +10,16 @@ use quote::quote;
 
 use crate::Codegen;
 use crate::CodegenError;
+use crate::expr::term::emit_string;
+use crate::ty::data::Strings;
 
 impl Codegen {
     /// Returns a call to `udf::<name>`, each argument passed as an owned
     /// value of its declared parameter type.
     ///
-    /// With `string_intern` set, a string argument resolves from its interned
-    /// key to an owned `String`, and a string result is interned back, so the
-    /// user's function sees and returns plain strings either way.
+    /// A string argument becomes an owned `String`, and a string result is
+    /// held as `strings` holds it again, so the user's function sees and
+    /// returns plain strings either way.
     ///
     /// Returns an internal error when no `.extern fn` declares `name` or the
     /// call's argument count differs from the declaration's: the typechecker
@@ -26,7 +28,7 @@ impl Codegen {
         &mut self,
         name: &str,
         args: &[ArithmeticArgument],
-        string_intern: bool,
+        strings: Strings,
         resolve_var: &F,
     ) -> Result<TokenStream, CodegenError>
     where
@@ -53,21 +55,23 @@ impl Codegen {
             .iter()
             .zip(&param_types)
             .map(|(arg, ty)| {
-                let token = self.arithmetic_to_argument(arg, string_intern, resolve_var)?;
+                let token = self.arithmetic_to_argument(arg, strings, resolve_var)?;
                 // `token` is already an owned value: a variable read copies
                 // or clones its column.
-                Ok(if string_intern && *ty == DataType::String {
-                    quote! { ::flowlog_runtime::intern::resolve(#token).to_string() }
-                } else {
-                    token
+                Ok(match (strings, ty) {
+                    (Strings::Interned, DataType::String) => {
+                        quote! { ::flowlog_runtime::intern::resolve(#token).to_string() }
+                    }
+                    (Strings::Shared, DataType::String) => quote! { String::from(#token) },
+                    _ => token,
                 })
             })
             .collect::<Result<Vec<_>, CodegenError>>()?;
 
         let fn_ident = format_ident!("{}", name);
         let call = quote! { udf::#fn_ident(#(#arg_tokens),*) };
-        Ok(if string_intern && returns_string {
-            quote! { ::flowlog_runtime::intern::intern(&#call) }
+        Ok(if returns_string {
+            emit_string(call, strings)
         } else {
             call
         })
@@ -93,21 +97,21 @@ mod tests {
         }
     }
 
-    // Cases: declaration, string_intern, call.
+    // Cases: declaration, strings, call.
     #[rstest]
     #[case::numbers(
         ".extern fn f(a: int32, b: int32) -> int32",
-        false,
+        Strings::Owned,
         quote! { udf::f(v.0.clone(), v.1.clone()) }
     )]
     #[case::strings(
         ".extern fn f(a: string, b: int32) -> string",
-        false,
+        Strings::Owned,
         quote! { udf::f(v.0.clone(), v.1.clone()) }
     )]
     #[case::interned_strings(
         ".extern fn f(a: string, b: int32) -> string",
-        true,
+        Strings::Interned,
         quote! {
             ::flowlog_runtime::intern::intern(&udf::f(
                 ::flowlog_runtime::intern::resolve(v.0.clone()).to_string(),
@@ -115,9 +119,16 @@ mod tests {
             ))
         }
     )]
+    #[case::shared_strings(
+        ".extern fn f(a: string, b: int32) -> string",
+        Strings::Shared,
+        quote! {
+            ::flowlog_runtime::lite::Text::from(udf::f(String::from(v.0.clone()), v.1.clone()))
+        }
+    )]
     #[case::interned_number_result(
         ".extern fn f(a: string, b: int32) -> int32",
-        true,
+        Strings::Interned,
         quote! {
             udf::f(
                 ::flowlog_runtime::intern::resolve(v.0.clone()).to_string(),
@@ -127,24 +138,19 @@ mod tests {
     )]
     fn a_udf_call_passes_and_returns_plain_values(
         #[case] declaration: &str,
-        #[case] string_intern: bool,
+        #[case] strings: Strings,
         #[case] expected: TokenStream,
     ) {
         let call = codegen(&format!(
             "{declaration}\n.decl R(x: int32)\n.input R\n.output R"
         ))
-        .fncall_to_token(
-            "f",
-            &[value(0), value(1)],
-            string_intern,
-            &|arg| match arg {
-                KV((false, idx)) => {
-                    let i = Index::from(*idx);
-                    Ok(quote! { v.#i.clone() })
-                }
-                other => Err(CodegenError::internal(format!("unexpected {other:?}"))),
-            },
-        )
+        .fncall_to_token("f", &[value(0), value(1)], strings, &|arg| match arg {
+            KV((false, idx)) => {
+                let i = Index::from(*idx);
+                Ok(quote! { v.#i.clone() })
+            }
+            other => Err(CodegenError::internal(format!("unexpected {other:?}"))),
+        })
         .expect("declared UDF");
         assert_eq!(call.to_string(), expected.to_string());
     }
@@ -163,7 +169,7 @@ mod tests {
         let call = codegen(
             ".extern fn f(a: int32, b: int32) -> int32\n.decl R(x: int32)\n.input R\n.output R",
         )
-        .fncall_to_token("f", &[strlen, value(1)], false, &|arg| match arg {
+        .fncall_to_token("f", &[strlen, value(1)], Strings::Owned, &|arg| match arg {
             KV((false, idx)) => {
                 let i = Index::from(*idx);
                 Ok(quote! { v.#i.clone() })

@@ -32,6 +32,7 @@ impl Compiler {
             &self.program,
             program_planner,
             self.config.str_intern_enabled(),
+            skeleton.lite,
         )?;
         let dispatch = if self.program.is_incremental() {
             dispatch::gen_dispatch(&self.program)

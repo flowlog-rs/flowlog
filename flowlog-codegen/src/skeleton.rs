@@ -51,6 +51,16 @@ pub struct Skeleton {
     pub dataflow: TokenStream,
     /// Whether `dataflow` has a loop, and so names `loops`.
     pub has_loops: bool,
+    /// Whether the engine is lite: instead of a `worker.dataflow(...)`
+    /// statement, `dataflow` is the statements that compute every
+    /// collection where they stand, on the calling thread, with the
+    /// operators of `flowlog_runtime::lite`, so the engine needs neither
+    /// timely nor differential dataflow. Each input loads from the staged
+    /// rows bound to its handle ident, as `flowlog_runtime::lite::input`
+    /// takes them. `worker_init` names no `worker`, and `step_and_publish`
+    /// only publishes. Which engines can be lite is for
+    /// [`flowlog_common::Lite`] to say.
+    pub lite: bool,
     /// Once the inputs of an epoch, or of the run, are in: steps the worker
     /// until the work is done, then publishes each worker-local emitter's
     /// buffered rows to its emitter, even for a failed run, whose results
@@ -90,7 +100,10 @@ impl Codegen {
         // complete: `probe` tells for the `Epoch` scope's, and `once_probe`
         // for the `Once` scope's, which the first epoch completes. A batch
         // engine runs to completion instead.
-        let steps = if self.program.is_incremental() {
+        let steps = if self.lite {
+            // A lite engine is done once the dataflow's statements are.
+            TokenStream::new()
+        } else if self.program.is_incremental() {
             quote! {
                 while probe.less_than(&time_stamp) || !once_probe.done() {
                     worker.step();
@@ -116,6 +129,7 @@ impl Codegen {
             },
             dataflow,
             has_loops: strata.iter().any(StratumPlanner::is_recursive),
+            lite: self.lite,
             step_and_publish: quote! {
                 #steps
                 #metrics_write
@@ -127,12 +141,14 @@ impl Codegen {
 
 #[cfg(test)]
 mod tests {
+    use flowlog_common::Lite;
     use flowlog_planner::planner::ProgramPlanner;
     use flowlog_profiler::PlanGraph;
     use proc_macro2::TokenStream;
     use quote::quote;
     use rstest::rstest;
 
+    use crate::CodegenError;
     use crate::test_harness::codegen;
 
     /// Append edges, their closure, and a negation under an append filter.
@@ -251,6 +267,44 @@ mod tests {
         assert_eq!(skeleton.has_loops, has_loops);
         let dataflow = skeleton.dataflow.to_string();
         assert_eq!(dataflow.contains("& loops"), has_loops, "{dataflow}");
+    }
+
+    /// A copy of its input, which a lite engine can run.
+    const COPY_PROGRAM: &str =
+        ".decl E(x: int32)\n.input E\n.decl P(x: int32)\nP(x) :- E(x).\n.output P\n";
+
+    /// A count, which a lite engine cannot run.
+    const COUNT_PROGRAM: &str =
+        ".decl E(x: int32)\n.input E\n.decl C(n: int32)\nC(n) :- n = count : E(x).\n.output C\n";
+
+    /// The config's `Lite` picks the engine: a dataflow when off, and a lite
+    /// engine when required, or when preferred and it can run the program.
+    /// Required of a program it cannot run, one with an aggregate or an
+    /// input that changes, a lite engine is an error.
+    // Cases: the config's `Lite`, program, whether the skeleton is lite, or
+    // `None` for the error.
+    #[rstest]
+    #[case::off(Lite::Off, COPY_PROGRAM, Some(false))]
+    #[case::preferred(Lite::Preferred, COPY_PROGRAM, Some(true))]
+    #[case::required(Lite::Required, COPY_PROGRAM, Some(true))]
+    #[case::preferred_count(Lite::Preferred, COUNT_PROGRAM, Some(false))]
+    #[case::required_count(Lite::Required, COUNT_PROGRAM, None)]
+    #[case::preferred_append(Lite::Preferred, APPEND_PROGRAM, Some(false))]
+    #[case::required_append(Lite::Required, APPEND_PROGRAM, None)]
+    fn the_config_picks_the_engine(
+        #[case] lite: Lite,
+        #[case] source: &str,
+        #[case] expected: Option<bool>,
+    ) {
+        let mut codegen = codegen(source);
+        codegen.config.lite = lite;
+        let planner = ProgramPlanner::from_program(&codegen.program, &mut None).expect("plans");
+        let generated_lite = match codegen.generate(&planner, &mut None) {
+            Ok(skeleton) => Some(skeleton.lite),
+            Err(CodegenError::LiteUnsupported(_)) => None,
+            Err(error) => panic!("{error}"),
+        };
+        assert_eq!(generated_lite, expected);
     }
 
     /// Once its work is done, a worker writes its profile, when profiled,

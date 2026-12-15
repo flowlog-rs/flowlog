@@ -26,6 +26,7 @@ use crate::Codegen;
 use crate::CodegenError;
 use crate::ident::arrangement_ident;
 use crate::ident::find_local_ident;
+use crate::ty::data::Strings;
 use crate::ty::time::LoopTime;
 
 mod aggregate;
@@ -57,8 +58,8 @@ struct Operator<'a> {
     /// The settled arrangements of the loop the step runs in, or `None`
     /// outside any loop, where every static collection is settled.
     settled: Option<&'a HashSet<u64>>,
-    /// Whether string columns are interned.
-    si: bool,
+    /// How the engine holds its strings.
+    strings: Strings,
     /// The binding of every collection in scope: the global ones outside
     /// a loop, the loop's own inside one.
     local_fp_to_ident: &'a HashMap<u64, Ident>,
@@ -149,7 +150,7 @@ impl Codegen {
             name,
             loop_time: in_loop.map(|in_loop| in_loop.time),
             settled: in_loop.map(|in_loop| &in_loop.settled),
-            si: self.config.str_intern_enabled(),
+            strings: self.strings(),
             local_fp_to_ident,
         };
 

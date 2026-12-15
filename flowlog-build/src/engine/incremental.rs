@@ -821,6 +821,7 @@ mod tests {
             worker_init: TokenStream::new(),
             dataflow: TokenStream::new(),
             has_loops: false,
+            lite: false,
             step_and_publish: quote! { skeleton_step_and_publish(); },
         };
         let engine =

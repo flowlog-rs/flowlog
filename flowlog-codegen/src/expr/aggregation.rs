@@ -14,6 +14,7 @@ use quote::format_ident;
 use quote::quote;
 
 use crate::row_tokens;
+use crate::ty::data::Strings;
 use crate::ty::data::internal_column_tokens;
 
 /// Returns the runtime type that implements `op`.
@@ -49,18 +50,18 @@ pub(crate) fn aggregation_split(arity: usize, agg_pos: usize) -> TokenStream {
 /// number unrelated to the column it read, so nothing else in the call fixes
 /// it. Writing it for every operator keeps one closure shape.
 ///
-/// Under `string_intern` a string column holds its interned key, so the
-/// key's type is the one written.
+/// The type written is the column's internal one, so an interned string's
+/// is its key's.
 #[must_use]
 pub(crate) fn aggregation_merge(
     arity: usize,
     agg_pos: usize,
     agg_type: &DataType,
-    string_intern: bool,
+    strings: Strings,
 ) -> TokenStream {
     let pattern = indexed("k", 0..arity - 1);
     let row = row_with_agg_at(arity, agg_pos);
-    let reported = internal_column_tokens(agg_type, string_intern);
+    let reported = internal_column_tokens(agg_type, strings);
     quote! { |#pattern, v: #reported| #row }
 }
 
@@ -245,33 +246,33 @@ mod tests {
         #[case] agg_pos: usize,
         #[case] expected: &str,
     ) {
-        let string_intern = false;
-        let merge = aggregation_merge(arity, agg_pos, &DataType::Int64, string_intern);
+        let strings = Strings::Owned;
+        let merge = aggregation_merge(arity, agg_pos, &DataType::Int64, strings);
         assert_eq!(normalized(merge), expected);
     }
 
     /// A float column reports a wrapped float and an interned string its
     /// key, so the ascription is the internal lowering rather than the
     /// surface type.
-    // Cases: column, string_intern, merge closure.
+    // Cases: column, strings, merge closure.
     #[rstest]
     #[case::float(
         DataType::Float32,
-        false,
+        Strings::Owned,
         "|(k0,),v:::flowlog_runtime::ordered_float::OrderedFloat<f32>|(k0,v)"
     )]
     #[case::interned_string(
         DataType::String,
-        true,
+        Strings::Interned,
         "|(k0,),v:::flowlog_runtime::intern::Symbol|(k0,v)"
     )]
     fn merge_ascribes_the_internal_column_type(
         #[case] column: DataType,
-        #[case] string_intern: bool,
+        #[case] strings: Strings,
         #[case] expected: &str,
     ) {
         assert_eq!(
-            normalized(aggregation_merge(2, 1, &column, string_intern)),
+            normalized(aggregation_merge(2, 1, &column, strings)),
             expected
         );
     }

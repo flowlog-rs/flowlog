@@ -2,12 +2,16 @@
 //!
 //! The generated engine is a host-side buffer with a terminal `run()`
 //! method. Users stage typed tuples via `insert_<rel>(Vec<rel::Foo>)` (or
-//! `set_<rel>()` for nullary presence facts); `run()` spins up timely
-//! workers, builds the dataflow, steps to fixpoint, and drains the shared
-//! output buffers into `BatchResults`, beside the warnings of any loop that
-//! returned at the recursion limit.
+//! `set_<rel>()` for nullary presence facts); `run()` computes every output
+//! and drains the shared output buffers into `BatchResults`, beside the
+//! warnings of any loop that returned at the recursion limit.
 //!
-//! Runtime loaders partition and convert the staged rows on each worker.
+//! A dataflow engine's `run()` spins up timely workers, builds the
+//! dataflow, and steps it to fixpoint; runtime loaders partition and
+//! convert the staged rows on each worker. A lite engine's `run()` computes
+//! each collection on the calling thread, straight from the staged rows
+//! ([`Skeleton::lite`]).
+//!
 //! Library mode has no file I/O; users load their own data. See the
 //! top-level crate docs for the typical `build.rs` + `include!()` pattern.
 
@@ -35,36 +39,24 @@ pub(crate) fn gen_lib_engine(
 ) -> TokenStream {
     let edbs = program.edbs();
 
-    let struct_def = gen_engine_struct(&edbs);
-    let new_body = gen_new_body(&edbs);
+    let struct_def = gen_engine_struct(&edbs, skeleton.lite);
+    let constructors = gen_constructors(&edbs, skeleton.lite);
     let method_blocks = edbs.iter().map(|rel| gen_one_rel_methods(rel));
-    let run_body = gen_run_body(program, &edbs, skeleton, uses_ord);
+    let run_body = if skeleton.lite {
+        gen_lite_run_body(program, &edbs, skeleton)
+    } else {
+        gen_run_body(program, &edbs, skeleton, uses_ord)
+    };
 
     quote! {
         #struct_def
 
         impl BatchEngine {
-            /// Stages inputs for a run with `workers` timely workers, whose
-            /// loops fail at `RecursionLimit::MAX`. A zero worker count is
-            /// treated as one.
-            pub fn new(workers: usize) -> Self {
-                Self::with_recursion_limit(workers, ::flowlog_runtime::RecursionLimit::MAX)
-            }
-
-            /// Stages inputs for a run with `workers` timely workers, whose
-            /// loops stop at `recursion_limit`. A zero worker count is
-            /// treated as one.
-            pub fn with_recursion_limit(
-                workers: usize,
-                recursion_limit: ::flowlog_runtime::RecursionLimit,
-            ) -> Self {
-                let workers = workers.max(1);
-                #new_body
-            }
+            #constructors
 
             #(#method_blocks)*
 
-            /// Runs the dataflow over the staged inputs, each loop to its
+            /// Runs the program over the staged inputs, each loop to its
             /// fixpoint or its recursion limit, and returns every output.
             ///
             /// # Panics
@@ -84,7 +76,9 @@ pub(crate) fn gen_lib_engine(
 // Staged inputs
 // =============================================================================
 
-fn gen_engine_struct(edbs: &[&Relation]) -> TokenStream {
+/// The engine's struct: each input's staged rows, the recursion limit, and,
+/// for a dataflow engine, the number of workers its run starts.
+fn gen_engine_struct(edbs: &[&Relation], lite: bool) -> TokenStream {
     let fields: Vec<TokenStream> = edbs
         .iter()
         .map(|rel| {
@@ -93,29 +87,57 @@ fn gen_engine_struct(edbs: &[&Relation]) -> TokenStream {
             quote! { #field: Vec<#tuple_ty> }
         })
         .collect();
+    let workers = (!lite).then(|| quote! { workers: usize, });
 
     quote! {
         pub struct BatchEngine {
             #(#fields,)*
-            workers: usize,
+            #workers
             recursion_limit: ::flowlog_runtime::RecursionLimit,
         }
     }
 }
 
-fn gen_new_body(edbs: &[&Relation]) -> TokenStream {
-    let inits: Vec<TokenStream> = edbs
-        .iter()
-        .map(|rel| {
-            let f = data_field_ident(rel);
-            quote! { #f: Vec::new() }
-        })
-        .collect();
+/// The engine's constructors, `new` and `with_recursion_limit`. A lite
+/// engine's take a worker count too, so a host calls either engine's the
+/// same way, and ignore it.
+fn gen_constructors(edbs: &[&Relation], lite: bool) -> TokenStream {
+    let inits = edbs.iter().map(|rel| {
+        let field = data_field_ident(rel);
+        quote! { #field: Vec::new(), }
+    });
+    let (workers_doc, workers, workers_init) = if lite {
+        (
+            " A lite engine runs on the calling thread and ignores `workers`.",
+            format_ident!("_workers"),
+            TokenStream::new(),
+        )
+    } else {
+        (
+            " It runs on `workers` timely workers, or one if `workers` is zero.",
+            format_ident!("workers"),
+            quote! { workers: workers.max(1), },
+        )
+    };
     quote! {
-        Self {
-            #(#inits,)*
-            workers,
-            recursion_limit,
+        /// Stages inputs for a run whose loops fail at
+        /// `RecursionLimit::MAX`.
+        #[doc = #workers_doc]
+        pub fn new(workers: usize) -> Self {
+            Self::with_recursion_limit(workers, ::flowlog_runtime::RecursionLimit::MAX)
+        }
+
+        /// Stages inputs for a run whose loops stop at `recursion_limit`.
+        #[doc = #workers_doc]
+        pub fn with_recursion_limit(
+            #workers: usize,
+            recursion_limit: ::flowlog_runtime::RecursionLimit,
+        ) -> Self {
+            Self {
+                #(#inits)*
+                #workers_init
+                recursion_limit,
+            }
         }
     }
 }
@@ -131,8 +153,8 @@ fn gen_one_rel_methods(rel: &Relation) -> TokenStream {
     if rel.arity() == 0 {
         let set = format_ident!("set_{}", name);
         return quote! {
-            /// Stages the nullary fact to assert when `run()` starts the
-            /// workers. A fact never staged does not hold.
+            /// Stages the nullary fact for `run()` to assert. A fact never
+            /// staged does not hold.
             pub fn #set(&mut self) {
                 self.#data.push(());
             }
@@ -142,8 +164,8 @@ fn gen_one_rel_methods(rel: &Relation) -> TokenStream {
     let struct_ident = user_tuple_ident(rel);
     let insert = format_ident!("insert_{}", name);
     quote! {
-        /// Appends typed rows to this relation's staged input.
-        /// Rows are loaded when `run()` starts the workers.
+        /// Appends typed rows to this relation's staged input, which
+        /// `run()` loads.
         pub fn #insert(&mut self, items: Vec<rel::#struct_ident>) {
             self.#data.extend(items);
         }
@@ -227,6 +249,57 @@ fn gen_run_body(
     }
 }
 
+/// A lite engine's `run()`: the dataflow's statements compute every
+/// collection on the calling thread, straight from the staged rows, with no
+/// timely worker to start, schedule, or track progress for.
+fn gen_lite_run_body(program: &Program, edbs: &[&Relation], skeleton: &Skeleton) -> TokenStream {
+    let Skeleton {
+        emitters,
+        worker_init,
+        dataflow,
+        step_and_publish,
+        ..
+    } = skeleton;
+    // The rows each input loads, under its handle's name.
+    let staged_rows = edbs.iter().map(|rel| {
+        let handle = input_handle_ident(rel.name());
+        let data = data_field_ident(rel);
+        quote! { let #handle = self.#data.as_slice(); }
+    });
+    let drain_locals = gen_drain_blocks(program);
+    let result_fields = gen_result_fields(program);
+    let warnings = warnings_field_ident();
+
+    quote! {
+        let failure = ::flowlog_runtime::Failure::new();
+        let loops = ::flowlog_runtime::Loops::new(self.recursion_limit, &failure);
+
+        #emitters
+
+        // As a worker's closure does, the block frees the run's collections
+        // before the outputs drain.
+        {
+            #worker_init
+            #(#staged_rows)*
+
+            #dataflow
+
+            #step_and_publish
+        }
+
+        let messages = failure.messages();
+        assert!(messages.is_empty(), "{}", messages.join("\n"));
+
+        // Before the outputs' locals, one of which may be named `loops`.
+        let #warnings = loops.warnings();
+        #(#drain_locals)*
+        BatchResults {
+            #(#result_fields,)*
+            #warnings,
+        }
+    }
+}
+
 /// Shares each relation's staged rows without assigning worker partitions.
 fn gen_staged_inputs(edbs: &[&Relation]) -> Vec<TokenStream> {
     // Loaders borrow the same source and select their own partitions. Sharing
@@ -255,8 +328,8 @@ fn gen_typed_ingest(edbs: &[&Relation]) -> Vec<TokenStream> {
 }
 
 // =========================================================================
-// Result assembly: post-`timely::execute`, drain shared buffers into typed
-// locals on the host thread, then fold them into `BatchResults`.
+// Result assembly: after the run, drain shared buffers into typed locals on
+// the host thread, then fold them into `BatchResults`.
 // =========================================================================
 
 fn gen_result_fields(program: &Program) -> Vec<TokenStream> {

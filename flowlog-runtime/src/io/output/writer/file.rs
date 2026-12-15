@@ -192,7 +192,7 @@ mod tests {
     #[derive(Debug)]
     struct TestRelation<T, const ARITY: usize>(T);
 
-    impl<T: differential_dataflow::Data, const ARITY: usize> Relation for TestRelation<T, ARITY> {
+    impl<T: crate::io::Data, const ARITY: usize> Relation for TestRelation<T, ARITY> {
         const NAME: &'static str = "Out";
         const ARITY: usize = ARITY;
         type Tuple = T;

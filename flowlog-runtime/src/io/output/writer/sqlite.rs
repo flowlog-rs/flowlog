@@ -390,7 +390,9 @@ fn columns<R: EncodeRow>(names: &[&str]) -> Result<Vec<(String, Column)>, Runtim
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "dataflow")]
     use std::cell::RefCell;
+    #[cfg(feature = "dataflow")]
     use std::rc::Rc;
 
     use ordered_float::OrderedFloat;
@@ -399,11 +401,13 @@ mod tests {
 
     use super::SqliteWriter;
     use super::view_sql;
+    #[cfg(feature = "dataflow")]
     use crate::differential_dataflow::input::InputSession;
     use crate::error::RuntimeError as Error;
     use crate::intern::Symbol;
     use crate::io::Relation;
     use crate::io::SqliteLayout;
+    #[cfg(feature = "dataflow")]
     use crate::io::input::Loader;
     use crate::io::input::decode::Decode;
     use crate::io::input::decode::sqlite::SqliteRow;
@@ -411,6 +415,7 @@ mod tests {
     use crate::io::output::encode::sqlite::Column;
     use crate::io::output::encode::sqlite::EncodeField;
     use crate::io::output::encode::sqlite::SqliteEncoder;
+    #[cfg(feature = "dataflow")]
     use crate::timely;
 
     struct Rows;
@@ -487,6 +492,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "dataflow")]
     fn batch_output_limits_rows_and_loader_reads_only_once_across_workers() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rows.sqlite");

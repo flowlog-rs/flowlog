@@ -31,6 +31,8 @@ pub struct Config {
     /// after the run drains; incremental: after each transaction commits). A
     /// non-zero interval additionally re-dumps the in-flight tables mid-run.
     pub metrics_flush_interval_ms: u64,
+    /// Whether a batch engine is to be lite; see [`Lite`].
+    pub lite: Lite,
 }
 
 impl Config {
@@ -84,10 +86,32 @@ impl Config {
         self.serialize_load
     }
 
+    /// Whether a batch engine is to be lite; see [`Lite`].
+    pub fn lite(&self) -> Lite {
+        self.lite
+    }
+
     /// Milliseconds between periodic metric flushes; `0` disables them.
     pub fn metrics_flush_interval_ms(&self) -> u64 {
         self.metrics_flush_interval_ms
     }
+}
+
+/// Whether a batch engine is to be lite: each operator computed where it
+/// is called, over rows in memory, on the calling thread, rather than
+/// built into a timely dataflow. A lite engine runs a batch program that
+/// is not profiled and uses no aggregate, choice, or lattice.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Lite {
+    /// Build a timely dataflow.
+    #[default]
+    Off,
+    /// Build a lite engine when one can run the program, and a timely
+    /// dataflow otherwise.
+    Preferred,
+    /// Build a lite engine, which needs neither timely nor differential
+    /// dataflow; codegen rejects a program a lite engine cannot run.
+    Required,
 }
 
 /// File stem of a program path (e.g. `galen` for `path/to/galen.dl`), or

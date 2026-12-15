@@ -13,6 +13,7 @@ use crate::Codegen;
 use crate::CodegenError;
 use crate::row_tokens;
 use crate::ty::data::KvTypes;
+use crate::ty::data::Strings;
 
 impl Codegen {
     /// Returns the row a row closure emits, reading each variable from
@@ -21,12 +22,12 @@ impl Codegen {
         &mut self,
         args: &[ArithmeticArgument],
         fields: &[Ident],
-        string_intern: bool,
+        strings: Strings,
         input_type: &KvTypes,
     ) -> Result<TokenStream, CodegenError> {
         let parts: Vec<TokenStream> = args
             .iter()
-            .map(|arg| self.row_arithmetic(arg, fields, string_intern, input_type))
+            .map(|arg| self.row_arithmetic(arg, fields, strings, input_type))
             .collect::<Result<_, _>>()?;
         Ok(row_tokens(parts))
     }
@@ -36,12 +37,12 @@ impl Codegen {
     pub(crate) fn kv_projection(
         &mut self,
         args: &[ArithmeticArgument],
-        string_intern: bool,
+        strings: Strings,
         input_type: &KvTypes,
     ) -> Result<TokenStream, CodegenError> {
         let parts: Vec<TokenStream> = args
             .iter()
-            .map(|arg| self.kv_arithmetic(arg, string_intern, input_type))
+            .map(|arg| self.kv_arithmetic(arg, strings, input_type))
             .collect::<Result<_, _>>()?;
         Ok(row_tokens(parts))
     }
@@ -51,13 +52,13 @@ impl Codegen {
     pub(crate) fn join_projection(
         &mut self,
         args: &[ArithmeticArgument],
-        string_intern: bool,
+        strings: Strings,
         left_type: &KvTypes,
         right_type: &KvTypes,
     ) -> Result<TokenStream, CodegenError> {
         let parts: Vec<TokenStream> = args
             .iter()
-            .map(|arg| self.join_arithmetic(arg, string_intern, left_type, right_type))
+            .map(|arg| self.join_arithmetic(arg, strings, left_type, right_type))
             .collect::<Result<_, _>>()?;
         Ok(row_tokens(parts))
     }

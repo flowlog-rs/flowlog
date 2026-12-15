@@ -14,6 +14,7 @@ use crate::error::RuntimeError;
 use crate::intern::Symbol;
 use crate::intern::intern;
 use crate::io::input::decode::Decode;
+use crate::lite::Text;
 use crate::row::for_each_row;
 use crate::row::row_type;
 use crate::row::row_value;
@@ -134,6 +135,15 @@ impl DecodeCell for Symbol {
     #[inline]
     fn decode_cell(cell: &str, _row: &TextRow<'_>, _column: usize) -> Result<Self, RuntimeError> {
         Ok(intern(cell))
+    }
+}
+
+/// A string column of a lite engine with interning off: the cell's text,
+/// which every copy of the fact then shares.
+impl DecodeCell for Text {
+    #[inline]
+    fn decode_cell(cell: &str, _row: &TextRow<'_>, _column: usize) -> Result<Self, RuntimeError> {
+        Ok(Self::from(cell.to_owned()))
     }
 }
 

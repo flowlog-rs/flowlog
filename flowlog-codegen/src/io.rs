@@ -17,11 +17,15 @@ use crate::CodegenError;
 use crate::io::input::gen_inputs_container;
 use crate::io::relation::RelationLayouts;
 use crate::io::relation::gen_relation_declaration;
+use crate::ty::data::Strings;
 
 /// Returns the relation module a frontend includes: a `Relation`
 /// declaration for every input and output, each input loaded and each
 /// output stored as `program_planner` lays it out, then the `Inputs`
-/// container of the inputs' loaders.
+/// container of the inputs' loaders, which feed a dataflow. When `lite`
+/// holds, as [`Skeleton::lite`](crate::Skeleton::lite) does for a lite
+/// engine, the inputs load without loaders and the module has no
+/// container.
 ///
 /// The generated code names one thing from its parent module, and only
 /// when a declared relation holds an algebraic data type: `adt`, the
@@ -32,7 +36,9 @@ pub fn gen_relations(
     program: &Program,
     program_planner: &ProgramPlanner,
     string_intern: bool,
+    lite: bool,
 ) -> Result<TokenStream, CodegenError> {
+    let strings = Strings::new(string_intern, lite);
     let edbs = program.edbs();
     let outputs = program.idbs();
     let declared = edbs
@@ -55,10 +61,10 @@ pub fn gen_relations(
                 loaded: program_planner.input_layout(relation.fingerprint()),
                 stored: program_planner.output_layout(relation.fingerprint()),
             };
-            gen_relation_declaration(program, relation, layouts, string_intern)
+            gen_relation_declaration(program, relation, layouts, strings)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let inputs = gen_inputs_container(program);
+    let inputs = (!lite).then(|| gen_inputs_container(program));
     Ok(quote! {
         #adt_import
         #(#declarations)*
@@ -78,7 +84,7 @@ mod tests {
     fn generate(source: &str) -> String {
         let program = program(source);
         let plan = ProgramPlanner::from_program(&program, &mut None).expect("plans");
-        rendered(gen_relations(&program, &plan, false).expect("generate relations"))
+        rendered(gen_relations(&program, &plan, false, false).expect("generate relations"))
     }
 
     #[test]

@@ -37,6 +37,11 @@ jobs:
       - name: 📎 Clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
+      # A host whose engines are all lite builds the runtime without its
+      # default `dataflow` feature, and so without timely or differential.
+      - name: 📎 Clippy (runtime without dataflow)
+        run: cargo clippy -p flowlog-runtime --all-targets --no-default-features -- -D warnings
+
   test:
     name: 🧪 Unit + integration tests
     runs-on: ubuntu-latest
@@ -138,6 +143,12 @@ jobs:
       - name: 🧮 Layout-optimized fixtures
         run: |
           bash tests/fixtures/run.sh --optimize-layouts -j 4 --shard ${{ matrix.shard }}/${{ strategy.job-total }}
+
+      # Lite engines are off by default too; a program a lite engine cannot
+      # run builds a dataflow, as above.
+      - name: 🪶 Lite fixtures
+        run: |
+          bash tests/fixtures/run.sh -m lib --lite -j 4 --shard ${{ matrix.shard }}/${{ strategy.job-total }}
 
       # The workers' Cargo caches are built with the generated crates' flags,
       # so the workspace cache cannot reuse them; keep them out of it.

@@ -20,6 +20,7 @@ use crate::expr::term::builtin::lowers_to_cast;
 use crate::expr::term::constant::const_to_token;
 use crate::row_tokens;
 use crate::ty::data::KvTypes;
+use crate::ty::data::Strings;
 use crate::ty::data::column_is_copy;
 use crate::ty::data::slot_type;
 
@@ -50,10 +51,10 @@ fn read_slot(
     types: &KvTypes,
     is_key: bool,
     idx: usize,
-    string_intern: bool,
+    strings: Strings,
 ) -> Result<TokenStream, CodegenError> {
     let column = slot_type(types, is_key, idx)?;
-    Ok(if column_is_copy(column, string_intern) {
+    Ok(if column_is_copy(column, strings) {
         binding
     } else {
         quote! { #binding.clone() }
@@ -111,7 +112,7 @@ impl Codegen {
     pub(super) fn arithmetic_to_token<F>(
         &mut self,
         expr: &ArithmeticArgument,
-        string_intern: bool,
+        strings: Strings,
         resolve_var: &F,
     ) -> Result<TokenStream, CodegenError>
     where
@@ -124,15 +125,15 @@ impl Codegen {
         let rest = expr.rest();
         let infix_at = |i: usize| rest.get(i).is_some_and(|(op, _)| !is_call_form(op));
         let mut result = if rest.first().is_some_and(|(op, _)| is_call_form(op)) {
-            self.factor_to_argument(expr.init(), string_intern, resolve_var)?
+            self.factor_to_argument(expr.init(), strings, resolve_var)?
         } else {
-            self.factor_to_token(expr.init(), string_intern, resolve_var)?
+            self.factor_to_token(expr.init(), strings, resolve_var)?
         };
         for (i, (op, factor)) in rest.iter().enumerate() {
             let factor_token = if is_call_form(op) {
-                self.factor_to_argument(factor, string_intern, resolve_var)?
+                self.factor_to_argument(factor, strings, resolve_var)?
             } else {
-                self.factor_to_token(factor, string_intern, resolve_var)?
+                self.factor_to_token(factor, strings, resolve_var)?
             };
             let step = arithmetic_step(op, result, factor_token);
             result = if infix_at(i) && infix_at(i + 1) {
@@ -151,16 +152,16 @@ impl Codegen {
     pub(super) fn arithmetic_to_argument<F>(
         &mut self,
         expr: &ArithmeticArgument,
-        string_intern: bool,
+        strings: Strings,
         resolve_var: &F,
     ) -> Result<TokenStream, CodegenError>
     where
         F: Fn(&TransformationArgument) -> Result<TokenStream, CodegenError>,
     {
         if expr.rest().is_empty() {
-            self.factor_to_argument(expr.init(), string_intern, resolve_var)
+            self.factor_to_argument(expr.init(), strings, resolve_var)
         } else {
-            self.arithmetic_to_token(expr, string_intern, resolve_var)
+            self.arithmetic_to_token(expr, strings, resolve_var)
         }
     }
 
@@ -169,23 +170,23 @@ impl Codegen {
     fn factor_to_argument<F>(
         &mut self,
         factor: &FactorArgument,
-        string_intern: bool,
+        strings: Strings,
         resolve_var: &F,
     ) -> Result<TokenStream, CodegenError>
     where
         F: Fn(&TransformationArgument) -> Result<TokenStream, CodegenError>,
     {
         match factor {
-            FactorArgument::Group(a) => self.arithmetic_to_argument(a, string_intern, resolve_var),
+            FactorArgument::Group(a) => self.arithmetic_to_argument(a, strings, resolve_var),
             FactorArgument::Builtin { op, args } => {
-                self.builtin_to_token(*op, args, string_intern, resolve_var)
+                self.builtin_to_token(*op, args, strings, resolve_var)
             }
             FactorArgument::Var(_)
             | FactorArgument::Const(_)
             | FactorArgument::FnCall { .. }
             | FactorArgument::Tuple { .. }
             | FactorArgument::TupleProj { .. } => {
-                self.factor_to_token(factor, string_intern, resolve_var)
+                self.factor_to_token(factor, strings, resolve_var)
             }
         }
     }
@@ -194,7 +195,7 @@ impl Codegen {
     fn factor_to_token<F>(
         &mut self,
         factor: &FactorArgument,
-        string_intern: bool,
+        strings: Strings,
         resolve_var: &F,
     ) -> Result<TokenStream, CodegenError>
     where
@@ -202,12 +203,12 @@ impl Codegen {
     {
         match factor {
             FactorArgument::Var(arg) => resolve_var(arg),
-            FactorArgument::Const(c) => const_to_token(c, string_intern),
+            FactorArgument::Const(c) => const_to_token(c, strings),
             FactorArgument::FnCall { name, args } => {
-                self.fncall_to_token(name, args, string_intern, resolve_var)
+                self.fncall_to_token(name, args, strings, resolve_var)
             }
             FactorArgument::Builtin { op, args } => {
-                let call = self.builtin_to_token(*op, args, string_intern, resolve_var)?;
+                let call = self.builtin_to_token(*op, args, strings, resolve_var)?;
                 Ok(if lowers_to_cast(*op) {
                     quote! { (#call) }
                 } else {
@@ -215,18 +216,18 @@ impl Codegen {
                 })
             }
             FactorArgument::Group(a) => {
-                let inner = self.arithmetic_to_token(a, string_intern, resolve_var)?;
+                let inner = self.arithmetic_to_token(a, strings, resolve_var)?;
                 Ok(as_operand(a, inner))
             }
             FactorArgument::Tuple { fields } => {
                 let field_toks = fields
                     .iter()
-                    .map(|f| self.arithmetic_to_token(f, string_intern, resolve_var))
+                    .map(|f| self.arithmetic_to_token(f, strings, resolve_var))
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(row_tokens(field_toks))
             }
             FactorArgument::TupleProj { tuple, index } => {
-                let rec = self.arithmetic_to_token(tuple, string_intern, resolve_var)?;
+                let rec = self.arithmetic_to_token(tuple, strings, resolve_var)?;
                 Ok(tuple_field(tuple, rec, *index))
             }
         }
@@ -238,7 +239,7 @@ impl Codegen {
     pub(super) fn factor_to_display_token<F>(
         &mut self,
         factor: &FactorArgument,
-        string_intern: bool,
+        strings: Strings,
         resolve_var: &F,
     ) -> Result<TokenStream, CodegenError>
     where
@@ -247,7 +248,7 @@ impl Codegen {
         match factor {
             FactorArgument::Var(arg) => {
                 let var_token = resolve_var(arg)?;
-                Ok(if string_intern {
+                Ok(if strings.interned() {
                     quote! { ::flowlog_runtime::intern::resolve(#var_token) }
                 } else {
                     var_token
@@ -260,23 +261,23 @@ impl Codegen {
                     let s = c.text();
                     Ok(quote! { #s })
                 } else {
-                    const_to_token(c, string_intern)
+                    const_to_token(c, strings)
                 }
             }
             FactorArgument::FnCall { name, args } => {
                 // Formatting needs the string contents, not the interned key.
-                let call = self.fncall_to_token(name, args, string_intern, resolve_var)?;
-                Ok(if string_intern {
+                let call = self.fncall_to_token(name, args, strings, resolve_var)?;
+                Ok(if strings.interned() {
                     quote! { ::flowlog_runtime::intern::resolve(#call) }
                 } else {
                     call
                 })
             }
             FactorArgument::Builtin { op, args } => {
-                let call = self.builtin_to_token(*op, args, string_intern, resolve_var)?;
+                let call = self.builtin_to_token(*op, args, strings, resolve_var)?;
                 // A built-in inside a `cat` returns a string, which is an
                 // interned key in intern mode; resolve it to text.
-                Ok(if string_intern {
+                Ok(if strings.interned() {
                     quote! { ::flowlog_runtime::intern::resolve(#call) }
                 } else {
                     call
@@ -285,15 +286,15 @@ impl Codegen {
             FactorArgument::Group(a) => {
                 // Grammar guarantees a `Group` is multi-term, hence numeric
                 // (string concat is `cat`): no display resolution needed.
-                let inner = self.arithmetic_to_token(a, string_intern, resolve_var)?;
+                let inner = self.arithmetic_to_token(a, strings, resolve_var)?;
                 Ok(as_operand(a, inner))
             }
             // A projected field in a `cat` is a string; its interned key
             // resolves to text as the `Var` arm's does.
             FactorArgument::TupleProj { tuple, index } => {
-                let rec = self.arithmetic_to_token(tuple, string_intern, resolve_var)?;
+                let rec = self.arithmetic_to_token(tuple, strings, resolve_var)?;
                 let proj = tuple_field(tuple, rec, *index);
-                Ok(if string_intern {
+                Ok(if strings.interned() {
                     quote! { ::flowlog_runtime::intern::resolve(#proj) }
                 } else {
                     proj
@@ -301,9 +302,7 @@ impl Codegen {
             }
             // A whole tuple is not a string, so typecheck rejects it in a
             // `cat`; the value lowering keeps the match total (unreached).
-            FactorArgument::Tuple { .. } => {
-                self.factor_to_token(factor, string_intern, resolve_var)
-            }
+            FactorArgument::Tuple { .. } => self.factor_to_token(factor, strings, resolve_var),
         }
     }
 
@@ -314,10 +313,10 @@ impl Codegen {
         &mut self,
         expr: &ArithmeticArgument,
         fields: &[Ident],
-        string_intern: bool,
+        strings: Strings,
         input_type: &KvTypes,
     ) -> Result<TokenStream, CodegenError> {
-        self.arithmetic_to_token(expr, string_intern, &|arg| match arg {
+        self.arithmetic_to_token(expr, strings, &|arg| match arg {
             TransformationArgument::KV((_, idx)) => {
                 let ident = fields.get(*idx).ok_or_else(|| {
                     CodegenError::internal(format!(
@@ -325,7 +324,7 @@ impl Codegen {
                         fields.len()
                     ))
                 })?;
-                read_slot(quote! { #ident }, input_type, false, *idx, string_intern)
+                read_slot(quote! { #ident }, input_type, false, *idx, strings)
             }
             TransformationArgument::Jn(_) => Err(CodegenError::internal(format!(
                 "join argument {arg:?} in a row expression"
@@ -344,10 +343,10 @@ impl Codegen {
     pub(crate) fn kv_arithmetic(
         &mut self,
         expr: &ArithmeticArgument,
-        string_intern: bool,
+        strings: Strings,
         input_type: &KvTypes,
     ) -> Result<TokenStream, CodegenError> {
-        self.arithmetic_to_token(expr, string_intern, &|arg| match arg {
+        self.arithmetic_to_token(expr, strings, &|arg| match arg {
             TransformationArgument::KV((is_key, idx))
             | TransformationArgument::Jn((_, is_key, idx)) => {
                 let i = Index::from(*idx);
@@ -356,13 +355,7 @@ impl Codegen {
                 } else {
                     quote! { v }
                 };
-                read_slot(
-                    quote! { #side.#i },
-                    input_type,
-                    *is_key,
-                    *idx,
-                    string_intern,
-                )
+                read_slot(quote! { #side.#i }, input_type, *is_key, *idx, strings)
             }
         })
     }
@@ -373,11 +366,11 @@ impl Codegen {
     pub(crate) fn join_arithmetic(
         &mut self,
         expr: &ArithmeticArgument,
-        string_intern: bool,
+        strings: Strings,
         left_type: &KvTypes,
         right_type: &KvTypes,
     ) -> Result<TokenStream, CodegenError> {
-        self.arithmetic_to_token(expr, string_intern, &|arg| match arg {
+        self.arithmetic_to_token(expr, strings, &|arg| match arg {
             TransformationArgument::Jn((is_left, is_key, idx)) => {
                 let i = Index::from(*idx);
                 let (side, types) = match (is_left, is_key) {
@@ -387,7 +380,7 @@ impl Codegen {
                 };
                 // Join parameters are references; an expression yields an
                 // owned value, copied or cloned out.
-                read_slot(quote! { #side.#i }, types, *is_key, *idx, string_intern)
+                read_slot(quote! { #side.#i }, types, *is_key, *idx, strings)
             }
             TransformationArgument::KV(_) => Err(CodegenError::internal(format!(
                 "key-value argument {arg:?} in a join expression"
@@ -433,7 +426,7 @@ mod tests {
     fn kv_tokens(expr: &ArithmeticArgument) -> String {
         let input_type: KvTypes = (vec![DataType::Int32], vec![DataType::Int32; 3]);
         codegen("")
-            .kv_arithmetic(expr, false, &input_type)
+            .kv_arithmetic(expr, Strings::Owned, &input_type)
             .expect("kv expression")
             .to_string()
     }
@@ -452,29 +445,34 @@ mod tests {
             vec![DataType::Int32, DataType::Int32, DataType::String],
         );
         let tokens = codegen("")
-            .row_arithmetic(&expr(value(2), Vec::new()), &fields, false, &input_type)
+            .row_arithmetic(
+                &expr(value(2), Vec::new()),
+                &fields,
+                Strings::Owned,
+                &input_type,
+            )
             .expect("row variable");
         assert_eq!(tokens.to_string(), quote! { x2.clone() }.to_string());
     }
 
     // Cases: column type, string interning, expression.
     #[rstest]
-    #[case::integer(DataType::Int32, false, quote! { v.0 })]
-    #[case::string(DataType::String, false, quote! { v.0.clone() })]
-    #[case::interned_string(DataType::String, true, quote! { v.0 })]
+    #[case::integer(DataType::Int32, Strings::Owned, quote! { v.0 })]
+    #[case::string(DataType::String, Strings::Owned, quote! { v.0.clone() })]
+    #[case::interned_string(DataType::String, Strings::Interned, quote! { v.0 })]
     #[case::tuple_with_string(
         DataType::FixedTuple(vec![DataType::Int32, DataType::String]),
-        false,
+        Strings::Owned,
         quote! { v.0.clone() }
     )]
     fn a_variable_is_cloned_only_when_its_column_is_not_copy(
         #[case] column: DataType,
-        #[case] string_intern: bool,
+        #[case] strings: Strings,
         #[case] expected: TokenStream,
     ) {
         let input_type: KvTypes = (Vec::new(), vec![column]);
         let tokens = codegen("")
-            .kv_arithmetic(&expr(value(0), Vec::new()), string_intern, &input_type)
+            .kv_arithmetic(&expr(value(0), Vec::new()), strings, &input_type)
             .expect("kv variable");
         assert_eq!(tokens.to_string(), expected.to_string());
     }
@@ -508,7 +506,7 @@ mod tests {
         let tokens = codegen("")
             .join_arithmetic(
                 &expr(FactorArgument::Var(arg), Vec::new()),
-                false,
+                Strings::Owned,
                 &left_type,
                 &right_type,
             )
@@ -656,24 +654,24 @@ mod tests {
             ])],
         );
         let tokens = codegen("")
-            .kv_arithmetic(&expr(proj, Vec::new()), false, &input_type)
+            .kv_arithmetic(&expr(proj, Vec::new()), Strings::Owned, &input_type)
             .expect("tuple projection");
         assert_eq!(tokens.to_string(), quote! { v.0.clone().1 }.to_string());
     }
 
     // --- Display lowering for `cat` ---
 
-    // Cases: factor, string_intern, text.
+    // Cases: factor, strings, text.
     #[rstest]
-    #[case::variable(value(0), false, quote! { v.0.clone() })]
+    #[case::variable(value(0), Strings::Owned, quote! { v.0.clone() })]
     #[case::interned_variable(
         value(0),
-        true,
+        Strings::Interned,
         quote! { ::flowlog_runtime::intern::resolve(v.0.clone()) }
     )]
     #[case::interned_literal(
         FactorArgument::Const(Constant::new(DataType::String, "a")),
-        true,
+        Strings::Interned,
         quote! { "a" }
     )]
     #[case::interned_projection(
@@ -681,16 +679,16 @@ mod tests {
             tuple: Box::new(expr(value(0), Vec::new())),
             index: 1,
         },
-        true,
+        Strings::Interned,
         quote! { ::flowlog_runtime::intern::resolve(v.0.clone().1) }
     )]
     fn a_cat_factor_lowers_to_text(
         #[case] factor: FactorArgument,
-        #[case] string_intern: bool,
+        #[case] strings: Strings,
         #[case] expected: TokenStream,
     ) {
         let tokens = codegen("")
-            .factor_to_display_token(&factor, string_intern, &|arg| match arg {
+            .factor_to_display_token(&factor, strings, &|arg| match arg {
                 KV((false, idx)) => {
                     let i = Index::from(*idx);
                     Ok(quote! { v.#i.clone() })

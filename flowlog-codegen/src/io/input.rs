@@ -154,6 +154,10 @@ impl Codegen {
             plan_graph.update_input_block();
         });
 
+        if self.lite {
+            return self.gen_lite_input(&edbs);
+        }
+
         let mut handles = Vec::with_capacity(edbs.len());
         let declarations = edbs.iter().map(|rel| {
             let handle = input_handle_ident(rel.name());
@@ -185,6 +189,36 @@ impl Codegen {
         let declarations = quote! { #(#declarations)* };
         Input {
             declarations,
+            handles,
+        }
+    }
+
+    /// Returns the lite inputs of `edbs`: each one's collection, loaded
+    /// from the staged rows its handle ident names, and bound as the
+    /// dataflow's is. Every input's rows load before any input's inline
+    /// facts, as the dataflow's loaders load them, so strings intern in the
+    /// same order.
+    fn gen_lite_input(&self, edbs: &[&Relation]) -> Input {
+        let mut handles = Vec::with_capacity(edbs.len());
+        let mut rows = Vec::with_capacity(edbs.len());
+        let mut sets = Vec::with_capacity(edbs.len());
+        for rel in edbs {
+            let handle = input_handle_ident(rel.name());
+            let coll = self.find_global_ident(self.loaded_fingerprint(rel.fingerprint()));
+            let marker = relation_marker_ident(rel.name());
+            rows.push(quote! {
+                let #coll = ::flowlog_runtime::lite::input::<#marker, _>(#handle)
+                    .expect("failed to load staged rows");
+            });
+            sets.push(quote! {
+                let #coll = ::flowlog_runtime::lite::dedup(
+                    ::flowlog_runtime::lite::with_facts::<#marker>(#coll),
+                );
+            });
+            handles.push(handle);
+        }
+        Input {
+            declarations: quote! { #(#rows)* #(#sets)* },
             handles,
         }
     }
@@ -279,6 +313,37 @@ mod tests {
             let (hb, rel_1_b) = scope
                 .new_collection::<<Relb as ::flowlog_runtime::io::Relation>::Loaded, #weight>();
             let rel_1_b = ::flowlog_runtime::operators::input_dedup(rel_1_b);
+        };
+        assert_eq!(
+            codegen
+                .gen_input(OuterTime::Once, &mut None)
+                .declarations
+                .to_string(),
+            expected.to_string()
+        );
+    }
+
+    /// A lite input loads its handle's staged rows, then its inline facts,
+    /// as a set, under the dataflow's binding: `A`, which rules add to,
+    /// binds apart from it.
+    #[test]
+    fn a_lite_input_loads_its_staged_rows_under_its_binding() {
+        let mut codegen = codegen(
+            ".decl A(x: int32)\n.input A\n.output A\n\
+             .decl B(x: int32)\n.input B\nA(x) :- B(x).\n",
+        );
+        codegen.lite = true;
+        let expected = quote! {
+            let rel_0_a_input = ::flowlog_runtime::lite::input::<Rela, _>(ha)
+                .expect("failed to load staged rows");
+            let rel_1_b = ::flowlog_runtime::lite::input::<Relb, _>(hb)
+                .expect("failed to load staged rows");
+            let rel_0_a_input = ::flowlog_runtime::lite::dedup(
+                ::flowlog_runtime::lite::with_facts::<Rela>(rel_0_a_input),
+            );
+            let rel_1_b = ::flowlog_runtime::lite::dedup(
+                ::flowlog_runtime::lite::with_facts::<Relb>(rel_1_b),
+            );
         };
         assert_eq!(
             codegen

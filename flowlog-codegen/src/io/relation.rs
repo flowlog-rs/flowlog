@@ -18,6 +18,7 @@ use crate::const_to_token;
 use crate::internal_tuple_tokens;
 use crate::relation_marker_ident;
 use crate::row_tokens;
+use crate::ty::data::Strings;
 use crate::ty::data::column_is_copy;
 use crate::ty::data::internal_kv_tokens;
 use crate::ty::data::row_is_copy;
@@ -47,14 +48,14 @@ pub(super) fn gen_relation_declaration(
     program: &Program,
     relation: &Relation,
     layouts: RelationLayouts<'_>,
-    string_intern: bool,
+    strings: Strings,
 ) -> Result<TokenStream, CodegenError> {
     let marker = relation_marker_ident(relation.name());
     let name = relation.raw_name();
     let arity = relation.arity();
-    let tuple = internal_tuple_tokens(&relation.data_type(), string_intern);
-    let loading = gen_loading(relation, layouts.loaded, string_intern)?;
-    let storage = gen_storage(relation, layouts.stored, string_intern)?;
+    let tuple = internal_tuple_tokens(&relation.data_type(), strings);
+    let loading = gen_loading(relation, layouts.loaded, strings)?;
+    let storage = gen_storage(relation, layouts.stored, strings)?;
     let input_delimiter = relation
         .input()
         .and_then(|source| source.delim())
@@ -79,7 +80,7 @@ pub(super) fn gen_relation_declaration(
                     Ok(row_tokens(
                         row.columns
                             .iter()
-                            .map(|value| const_to_token(value, string_intern))
+                            .map(|value| const_to_token(value, strings))
                             .collect::<Result<Vec<_>, _>>()?,
                     ))
                 })
@@ -94,7 +95,7 @@ pub(super) fn gen_relation_declaration(
     };
     let ordering = relation.output_sink().and_then(|sink| {
         sink.order_by().map(|keys| {
-            let compare = gen_compare(keys, string_intern);
+            let compare = gen_compare(keys, strings);
             let limit = match sink.limit() {
                 Some(limit) => quote! { Some(#limit) },
                 None => quote! { None },
@@ -181,7 +182,7 @@ pub(crate) fn loaded_types(
 fn gen_loading(
     relation: &Relation,
     layout: Option<&[TransformationArgument]>,
-    string_intern: bool,
+    strings: Strings,
 ) -> Result<TokenStream, CodegenError> {
     let types = loaded_types(relation, layout)?;
     let Some(layout) = layout.filter(|layout| !keeps_declared_row(layout)) else {
@@ -205,7 +206,7 @@ fn gen_loading(
         let position = Index::from(column);
         quote! { row.#position }
     });
-    let loaded = internal_tuple_tokens(&types, string_intern);
+    let loaded = internal_tuple_tokens(&types, strings);
     let held = row_tokens(fields);
     Ok(quote! {
         type Loaded = #loaded;
@@ -237,7 +238,7 @@ fn keeps_declared_row(layout: &[TransformationArgument]) -> bool {
 fn gen_storage(
     relation: &Relation,
     layout: Option<&[TransformationArgument]>,
-    string_intern: bool,
+    strings: Strings,
 ) -> Result<TokenStream, CodegenError> {
     let types = relation.data_type();
     // A short layout is not the declared row: it falls through to the
@@ -245,7 +246,7 @@ fn gen_storage(
     let Some(layout) =
         layout.filter(|layout| layout.len() != types.len() || !keeps_declared_row(layout))
     else {
-        let copy = if row_is_copy(&types, string_intern) {
+        let copy = if row_is_copy(&types, strings) {
             quote! { *row }
         } else {
             quote! { row.clone() }
@@ -300,7 +301,7 @@ fn gen_storage(
                 quote! { row.#value_side.#position }
             }
         };
-        fields.push(if column_is_copy(data_type, string_intern) {
+        fields.push(if column_is_copy(data_type, strings) {
             access
         } else {
             quote! { #access.clone() }
@@ -311,7 +312,7 @@ fn gen_storage(
             .collect::<Option<Vec<_>>>()
             .expect("each column took a slot of its own, and the slots number the columns")
     };
-    let stored = internal_kv_tokens(&(filled(key), filled(value)), string_intern);
+    let stored = internal_kv_tokens(&(filled(key), filled(value)), strings);
     let declared = row_tokens(fields);
     Ok(quote! {
         type Stored = #stored;
@@ -324,12 +325,12 @@ fn gen_storage(
 /// Returns the `compare` function that orders tuples by each key of `spec`
 /// in turn, ascending or descending; an interned string compares by its
 /// text.
-fn gen_compare(spec: &[OrderKey], string_intern: bool) -> TokenStream {
+fn gen_compare(spec: &[OrderKey], strings: Strings) -> TokenStream {
     let comparisons = spec.iter().map(|(col_idx, data_type, ascending)| {
         let index = Index::from(*col_idx);
         let a = quote! { a.#index };
         let b = quote! { b.#index };
-        let (a_expr, b_expr) = if string_intern {
+        let (a_expr, b_expr) = if strings.interned() {
             (
                 resolve_string_leaves(&a, data_type),
                 resolve_string_leaves(&b, data_type),
@@ -399,18 +400,13 @@ mod tests {
     use crate::test_harness::rendered;
 
     /// Renders every relation's declaration in `source`'s program.
-    fn generate(source: &str, string_intern: bool) -> String {
+    fn generate(source: &str, strings: Strings) -> String {
         let program = program(source);
         let declarations = program
             .relations()
             .iter()
             .map(|relation| {
-                gen_relation_declaration(
-                    &program,
-                    relation,
-                    RelationLayouts::default(),
-                    string_intern,
-                )
+                gen_relation_declaration(&program, relation, RelationLayouts::default(), strings)
             })
             .collect::<Result<Vec<_>, _>>()
             .expect("generate declarations");
@@ -423,7 +419,7 @@ mod tests {
     fn a_declaration_names_the_relation_and_its_tuple() {
         let generated = generate(
             ".decl R(id: int32, name: string)\n.input R\n.printsize R\n",
-            true,
+            Strings::Interned,
         );
         let expected = quote! {
             #[allow(non_camel_case_types)]
@@ -453,7 +449,7 @@ mod tests {
             ".decl Edge(id: int32)\n\
              .input Edge(delimiter=\",\", header=\"true\")\n\
              .output Edge(delimiter=\"|\")\n",
-            false,
+            Strings::Owned,
         );
         for expected in [
             quote! { const INPUT_DELIMITER: u8 = 44u8; },
@@ -468,7 +464,7 @@ mod tests {
     fn inline_counted_relations_keep_default_text_settings() {
         let generated = generate(
             ".decl Counted(id: int32)\nCounted(1).\n.printsize Counted\n",
-            false,
+            Strings::Owned,
         );
         assert!(!generated.contains("INPUT_DELIMITER"), "{generated}");
         assert!(!generated.contains("INPUT_HAS_HEADER"), "{generated}");
@@ -477,7 +473,10 @@ mod tests {
 
     #[test]
     fn a_plain_relation_declares_no_facts_and_no_ordering() {
-        let generated = generate(".decl Edge(id: int32)\n.input Edge\n.output Edge\n", false);
+        let generated = generate(
+            ".decl Edge(id: int32)\n.input Edge\n.output Edge\n",
+            Strings::Owned,
+        );
         assert!(!generated.contains("fn facts"), "{generated}");
         assert!(!generated.contains("ORDERED"), "{generated}");
         assert!(!generated.contains("fn compare"), "{generated}");
@@ -485,7 +484,10 @@ mod tests {
 
     #[test]
     fn inline_facts_are_declared_in_source_order() {
-        let generated = generate(".decl R(x: int32)\nR(2).\nR(1).\n.output R\n", false);
+        let generated = generate(
+            ".decl R(x: int32)\nR(2).\nR(1).\n.output R\n",
+            Strings::Owned,
+        );
         let expected = quote! {
             fn facts() -> impl IntoIterator<Item = Self::Tuple> {
                 [(2i32,), (1i32,)]
@@ -496,7 +498,7 @@ mod tests {
 
     #[test]
     fn a_nullary_fact_declares_a_presence() {
-        let generated = generate(".decl Flag()\nFlag().\n.output Flag\n", false);
+        let generated = generate(".decl Flag()\nFlag().\n.output Flag\n", Strings::Owned);
         let expected = quote! {
             fn facts() -> impl IntoIterator<Item = Self::Tuple> {
                 [()]
@@ -521,7 +523,7 @@ mod tests {
                  R(1, \"a\").\n\
                  .output R(order_by=\"name DESC, id\"{limit})\n"
             ),
-            true,
+            Strings::Interned,
         );
         let expected = quote! {
             const ORDERED: bool = true;
@@ -548,7 +550,8 @@ mod tests {
     /// with strings held by value.
     fn loading(layout: Option<&[TransformationArgument]>) -> Result<String, CodegenError> {
         let program = program(".decl R(a: int32, b: string, c: int64)\n.input R\n.output R\n");
-        gen_loading(&program.relations()[0], layout, false).map(|tokens| tokens.to_string())
+        gen_loading(&program.relations()[0], layout, Strings::Owned)
+            .map(|tokens| tokens.to_string())
     }
 
     /// A relation that is not input, or is loaded as its declared row,
@@ -611,7 +614,8 @@ mod tests {
     /// with strings held by value.
     fn storage(layout: Option<&[TransformationArgument]>) -> Result<String, CodegenError> {
         let program = program(".decl R(a: int32, b: string, c: int64)\n.input R\n.output R\n");
-        gen_storage(&program.relations()[0], layout, false).map(|tokens| tokens.to_string())
+        gen_storage(&program.relations()[0], layout, Strings::Owned)
+            .map(|tokens| tokens.to_string())
     }
 
     /// A relation that is not output, or is output as its declared row,
@@ -634,7 +638,7 @@ mod tests {
     #[test]
     fn a_copy_declared_row_is_copied_out() {
         let program = program(".decl R(a: int32, b: string)\n.input R\n.output R\n");
-        let interned = gen_storage(&program.relations()[0], None, true).unwrap();
+        let interned = gen_storage(&program.relations()[0], None, Strings::Interned).unwrap();
         let expected = quote! {
             type Stored = Self::Tuple;
             fn restore(row: &Self::Stored) -> Self::Tuple {

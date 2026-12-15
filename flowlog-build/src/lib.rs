@@ -47,6 +47,30 @@
 //! it may be wrong. The results name their warnings `warnings`,
 //! so no output relation can.
 //!
+//! # Lite engines
+//!
+//! A batch program that is not profiled and uses no aggregate, choice, or
+//! lattice can build a lite engine ([`Builder::lite`]): `run()` computes
+//! each rule on the calling thread, with no timely workers to start. A lite
+//! engine needs neither timely nor differential dataflow, which the host
+//! leaves out by turning off the runtime's default `dataflow` feature:
+//!
+//! ```toml
+//! [dependencies]
+//! flowlog-runtime = { version = "0.7", default-features = false }
+//! ```
+//!
+//! ```no_run
+//! // build.rs
+//! use flowlog_build::Builder;
+//! use flowlog_build::Lite;
+//!
+//! Builder::default()
+//!     .lite(Lite::Required)
+//!     .compile(&["policy.dl"], &[] as &[&std::path::Path])
+//!     .expect("policy.dl builds a lite engine");
+//! ```
+//!
 //! # Structured errors
 //!
 //! [`Builder::compile`] returns a [`BoxError`] for callers that want to
@@ -85,6 +109,7 @@ use std::path::PathBuf;
 
 pub use error::BuildError;
 use flowlog_common::BoxError;
+pub use flowlog_common::Lite;
 use flowlog_common::SourceMap;
 use flowlog_common::emit;
 
@@ -116,6 +141,7 @@ pub struct Builder {
     pub(crate) include_dirs: Vec<PathBuf>,
     pub(crate) udf_file: Option<PathBuf>,
     pub(crate) metrics_flush_interval_ms: u64,
+    pub(crate) lite: Lite,
 }
 
 impl Builder {
@@ -154,6 +180,22 @@ impl Builder {
     /// [limits]: https://github.com/flowlog-rs/flowlog/tree/main/flowlog-build
     pub fn profile(mut self, enabled: bool) -> Self {
         self.profile = enabled;
+        self
+    }
+
+    /// Whether to build a lite engine; see [`Lite`]. Off by default.
+    ///
+    /// A lite engine's `run()` computes each operator where it is called,
+    /// over rows in memory, on the calling thread, with no timely workers,
+    /// so it skips the dataflow's construction, scheduling, and progress
+    /// tracking. It needs neither timely nor differential dataflow, so a
+    /// host whose engines are all lite can depend on `flowlog-runtime` with
+    /// `default-features = false`. A lite engine runs a batch program that
+    /// is not profiled and uses no aggregate, choice, or lattice:
+    /// [`Lite::Required`] fails to compile any other, naming why, and
+    /// [`Lite::Preferred`] builds a dataflow for it.
+    pub fn lite(mut self, lite: Lite) -> Self {
+        self.lite = lite;
         self
     }
 
