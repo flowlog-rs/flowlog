@@ -266,17 +266,8 @@ fixture_has_compile_flag() {
 compare_expected_outputs() {
     local test_dir="$1" output_dir="$2" use_sort="${3:-0}" skip_names="${4:-}"
 
-    # The planner selects the column orders rows are sorted in, so a fixture
-    # pins the row order only of an output that declares `order_by`. A
-    # transcript's `<rel>_t<N>.csv` snapshots follow `<rel>`.
-    # `printsize` and `warnings` are not rows, so they are compared as the
-    # caller asked, sorted or not.
-    local ordered_outputs
-    ordered_outputs=$(find "$test_dir" -name '*.dl' -exec sed -nE \
-        's/^[[:space:]]*\.output[[:space:]]+([A-Za-z_][A-Za-z0-9_.]*)[[:space:]]*\([^)]*order_by[[:space:]]*=.*/\1.csv/p' {} +)
-
     local all_match=1 diff_detail=""
-    local expected_file rel_name actual_file diff_out sorted declared_file
+    local expected_file rel_name actual_file diff_out
     for expected_file in "$test_dir"/expected/*; do
         rel_name="$(basename "$expected_file")"
         [[ " $skip_names " == *" $rel_name "* ]] && continue
@@ -288,16 +279,7 @@ compare_expected_outputs() {
             continue
         fi
 
-        sorted=$use_sort
-        if [[ "$rel_name" != printsize && "$rel_name" != warnings ]]; then
-            declared_file="$rel_name"
-            if [[ -f "$test_dir/commands.txt" && "$rel_name" =~ ^(.*)_t[0-9]+\.csv$ ]]; then
-                declared_file="${BASH_REMATCH[1]}.csv"
-            fi
-            grep -Fxq -- "$declared_file" <<< "$ordered_outputs" || sorted=1
-        fi
-
-        if (( sorted )); then
+        if (( use_sort )); then
             diff_out=$(diff \
                 --label "expected/${rel_name}" <(sort "$expected_file") \
                 --label "actual/${rel_name}"   <(sort "$actual_file") 2>&1) || true
