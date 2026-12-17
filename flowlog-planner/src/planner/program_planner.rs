@@ -42,8 +42,12 @@ impl ProgramPlanner {
     /// cost less sorting. An input or an output then need not hold its
     /// columns in declared order: see [`Self::input_layout`] and
     /// [`Self::output_layout`]. Rows are also visited in another order,
-    /// which can renumber the `ord` of a tuple or of a symbol a rule builds,
-    /// and can round a floating-point `sum` or `mean` another way.
+    /// which can:
+    ///
+    /// - renumber the `ord` of a tuple, of a symbol a rule builds, or of a
+    ///   symbol input loads after rules have run;
+    /// - round a floating-point `sum` or `mean` another way;
+    /// - change which of the rows that tie in `order_by` a `limit` keeps.
     ///
     /// A `.plan` still fixes which atoms each join of its rule adds, but not
     /// which input is the left one: the search can exchange them.
