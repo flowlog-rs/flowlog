@@ -42,7 +42,8 @@ impl ProgramPlanner {
     /// cost less sorting. An input or an output then need not hold its
     /// columns in declared order: see [`Self::input_layout`] and
     /// [`Self::output_layout`]. Rows are also visited in another order,
-    /// which can renumber the `ord` of a tuple or of a symbol a rule builds.
+    /// which can renumber the `ord` of a tuple or of a symbol a rule builds,
+    /// and can round a floating-point `sum` or `mean` another way.
     ///
     /// The orders are selected by a heuristic search over a score that
     /// knows no row counts: it does not promise a faster program.
