@@ -183,11 +183,12 @@ answers: one row per group, (key..., value); one row without groups
 
   Floating-point `sum` and `mean` use the same append path as integer
   aggregates. Their additions round, so changing batch boundaries,
-  compaction, worker scheduling, or execution strategy may change the
-  result. Bitwise reproducibility across runs or agreement with a batch
-  recomputation is not guaranteed. This trades a fixed summation order
-  for incremental work proportional to the new contributions rather than
-  the group's history. It does not use compensated summation.
+  compaction, worker scheduling, execution strategy, or the column orders
+  the planner selects may change the result. Bitwise reproducibility
+  across runs or agreement with a batch recomputation is not guaranteed.
+  This trades a fixed summation order for incremental work proportional to
+  the new contributions rather than the group's history. It does not use
+  compensated summation.
 
   The aggregated column is read out of a match's value by its own
   closure, so two matches with equal targets both count. A `count` or

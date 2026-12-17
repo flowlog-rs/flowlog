@@ -62,7 +62,10 @@ Batch output replaces each declared output table with its current result,
 including creating empty tables. Unrelated tables are preserved. Tables use
 the declared column names and the types above, with NOT NULL constraints.
 `order_by` and `limit` select and order emitted rows; SQL consumers must still
-use `ORDER BY` in their queries to request a particular order.
+use `ORDER BY` in their queries to request a particular order. Rows that tie
+in every `order_by` column come in no promised order, in a file as in a table,
+so which of them `limit` keeps can change with the compiler version. Add
+columns to `order_by` until no two rows tie to get the same rows every time.
 
 ## Incremental output
 

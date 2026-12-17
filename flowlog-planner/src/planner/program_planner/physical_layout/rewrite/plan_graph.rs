@@ -234,7 +234,7 @@ mod tests {
              B(k,l,a,b) :- A(k,l,_,_), E(k,l,a,b).",
         );
         let mut graph = Some(PlanGraph::new(/* incremental */ false));
-        let mut plan = crate::planner::ProgramPlanner::from_program(&program, &mut graph)
+        let mut plan = crate::planner::ProgramPlanner::before_layout_search(&program, &mut graph)
             .unwrap()
             .into_strata();
         let [first, second] = plan.as_mut_slice() else {

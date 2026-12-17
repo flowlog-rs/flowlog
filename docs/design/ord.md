@@ -9,13 +9,23 @@ takes a symbol or a tuple of any shape, and needs `--str-intern`.
   they are equal. Ordinals start at 1.
 - Values of different types may share an ordinal: a symbol and a tuple, or
   two tuple types. Souffle's records and symbols overlap the same way.
-- An ordinal is deterministic only for a symbol loaded from input. With
-  `ord` in the program, input is interned serially on worker 0, so every
-  loaded symbol has the same ordinal at any worker count. A symbol a rule
-  builds (`cat`, `substr`, `to_string`) and every tuple are numbered when a
-  worker first asks for them, so with several workers their ordinals can
-  change from run to run. Tuples cannot be loaded (a tuple-valued `.input`
-  column is refused), so no tuple ordinal is fixed by input.
+- The repeatability claims below assume the same input order and initial
+  symbol and tuple tables, with no concurrent numbering elsewhere. All
+  FlowLog engines in a process share these tables.
+- An ordinal is deterministic only for a symbol loaded from input before any
+  rule runs: from every input of a batch program, or in the first epoch of
+  an incremental one. With `ord` in the program, input is interned serially
+  on worker 0, so each such symbol has the same ordinal at any worker count.
+- A symbol a rule builds (`cat`, `substr`, `to_string`) and every tuple are
+  numbered when a worker first asks for them, so with several workers their
+  ordinals can change from run to run. So can the ordinal of a symbol that a
+  later epoch loads: it keeps the one a rule gave the same text, or takes
+  the next one free. With one worker they all repeat, but they follow the
+  column orders and join sides the planner selects, so another version of
+  the compiler can number them differently, which changes what is computed
+  from them, such as a bucket `ord(v) % n`. Tuples cannot be loaded (a
+  tuple-valued `.input` column is refused), so no tuple ordinal is fixed by
+  input.
 
 ### A literal needs a width
 

@@ -52,7 +52,7 @@ pub(crate) fn recursive_rule_planner(source: &str, recursive: &[&str]) -> (RuleP
 ///
 /// Panics when the program is rejected or fails to plan.
 pub(crate) fn program_planner(source: &str) -> ProgramPlanner {
-    ProgramPlanner::from_program(&program(source), &mut None)
+    ProgramPlanner::before_layout_search(&program(source), &mut None)
         .unwrap_or_else(|e| panic!("plan of {source:?}: {e:?}"))
 }
 
@@ -65,6 +65,6 @@ pub(crate) fn shown<T: ToString>(items: &[T]) -> Vec<String> {
 /// Parses and plans `source`, and returns the program beside its plan.
 pub(crate) fn planned(source: &str) -> (Program, ProgramPlanner) {
     let program = program(source);
-    let plan = ProgramPlanner::from_program(&program, &mut None).unwrap();
+    let plan = ProgramPlanner::before_layout_search(&program, &mut None).unwrap();
     (program, plan)
 }
