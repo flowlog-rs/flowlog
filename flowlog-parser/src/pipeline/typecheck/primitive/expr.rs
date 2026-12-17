@@ -58,8 +58,7 @@ pub(super) fn infer_factor(
         // A cast is a runtime no-op, so its scalar operand must already have
         // the target's primitive, or the cast would be silently dropped. A
         // polymorphic literal takes it, so the cast, not the expression
-        // around it, fixes the literal's width. A tuple construct's literal
-        // fields are defaulted when inferred, so a tuple keeps its own type
+        // around it, fixes the literal's width. A tuple keeps its own type
         // under a cast to a tuple type as wide, and any other target is
         // illegal; the `subtype` pass checks a tuple variable bound by an
         // atom against the target's fields.
@@ -94,12 +93,13 @@ pub(super) fn infer_factor(
         },
         Factor::Group(expr) => infer_expr(expr, bindings, udfs)?,
         // Tuple construct `(e0, ...)`: the type is the fixed tuple of the
-        // fields' concrete types.
+        // fields' types. A literal field keeps its literal type, for what
+        // the tuple is compared with or flows into to fix its width.
         Factor::Tuple(fields) => {
             let mut types = Vec::with_capacity(fields.len());
             for field in fields {
                 match infer_expr(field, bindings, udfs)? {
-                    Some(kind) => types.push(kind.defaulted()),
+                    Some(kind) => types.push(kind),
                     // A field is unbound: the range-restriction pass reports
                     // it; we can't determine the tuple type yet.
                     None => return Ok(None),
@@ -344,7 +344,7 @@ fn pin_builtin_call(
 // tuple among those of its type. A width picked by default here could
 // differ from the one the same tuple takes in a column and number it
 // apart, silently, so the program states the width instead. The fields are
-// walked because a tuple's inferred type already holds the defaults.
+// walked so that the error points at the one without a width.
 fn pin_numbered(
     operand: &mut Arithmetic,
     bindings: &Bindings,

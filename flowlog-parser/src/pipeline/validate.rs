@@ -6,6 +6,7 @@
 //! - every variable an aggregate reads is bound: one it shares with the
 //!   rest of the rule by a body around it, a local one by its own body,
 //!   and the target reads at least one local;
+//! - no aggregate needs its own value;
 //! - every head variable is bound;
 //! - every variable of a negated atom or a comparison is bound (range
 //!   restriction);
@@ -23,6 +24,7 @@ use std::collections::HashSet;
 
 use crate::OutputSink;
 use crate::Relation;
+use crate::ast::AggregateExpr;
 use crate::ast::FlowLogRule;
 use crate::ast::Predicate;
 use crate::ast::Variable;
@@ -46,6 +48,7 @@ pub(crate) fn validate(program: &Program) -> Result<(), ParseError> {
         let mut body_bound = rule.bound_vars();
         body_bound.extend(rule.assigned_vars());
         check_aggregate_vars_bound(rule, rule.rhs(), &head_vars, &body_bound)?;
+        check_aggregates_acyclic(rule.rhs())?;
         check_head_vars_bound(rule)?;
         check_body_vars_bound(rule, &body_bound)?;
     }
@@ -142,6 +145,48 @@ fn check_aggregate_vars_bound(
         let mut nested_enclosing = enclosing.clone();
         nested_enclosing.extend(own);
         check_aggregate_vars_bound(rule, aggregate.body(), &outside, &nested_enclosing)?;
+    }
+    Ok(())
+}
+
+/// Checks that the aggregates of `body`, and those nested in each, can be
+/// computed one after another: none reads itself, directly or through others.
+fn check_aggregates_acyclic(body: &[Predicate]) -> Result<(), ParseError> {
+    let mut waiting: Vec<&AggregateExpr> = Vec::new();
+    for predicate in body {
+        if let Predicate::Aggregate(aggregate) = predicate {
+            check_aggregates_acyclic(aggregate.body())?;
+            waiting.push(aggregate);
+        }
+    }
+    // Drop each that reads none still waiting, until every one left reads
+    // another of them or itself.
+    loop {
+        let before = waiting.len();
+        let vars: HashSet<&Variable> = waiting.iter().filter_map(|agg| agg.var()).collect();
+        waiting.retain(|agg| !agg.vars().is_disjoint(&vars));
+        if waiting.len() == before {
+            break;
+        }
+    }
+    // Going from one to one it reads therefore never ends, and the first met
+    // twice closes a cycle.
+    let mut passed: Vec<&AggregateExpr> = Vec::new();
+    let mut next = waiting.first().copied();
+    while let Some(aggregate) = next {
+        if let Some(start) = passed.iter().position(|agg| agg.var() == aggregate.var()) {
+            let through = &passed[start + 1..];
+            return Err(ParseError::AggregateCycle {
+                span: aggregate.span(),
+                through: through.iter().map(|agg| agg.span()).collect(),
+            });
+        }
+        passed.push(aggregate);
+        let read = aggregate.vars();
+        next = waiting
+            .iter()
+            .copied()
+            .find(|agg| agg.var().is_some_and(|var| read.contains(var)));
     }
     Ok(())
 }
@@ -274,6 +319,7 @@ fn check_sqlite_outputs_distinct(program: &Program) -> Result<(), ParseError> {
 
 #[cfg(test)]
 mod tests {
+    use flowlog_common::Span;
     use rstest::rstest;
 
     use super::*;
@@ -327,6 +373,72 @@ mod tests {
             validated(&format!("{AGGREGATE_DECLS}{rule}\n")),
             ParseError::EmptyAggregateBraces { .. }
         );
+    }
+
+    /// The error marks the first aggregate of the cycle and, as `through`,
+    /// the others, and no aggregate that only reads one of them.
+    // Cases: rule, marked, through.
+    #[rstest]
+    #[case::reading_itself_in_its_target(
+        "Total(a) :- a = min a + x : Node(x).",
+        "min a + x : Node(x)",
+        &[]
+    )]
+    #[case::reading_itself_in_a_tuple(
+        "Total(a) :- a = min (a, x) : Node(x).",
+        "min (a, x) : Node(x)",
+        &[]
+    )]
+    #[case::reading_itself_in_its_braces(
+        "Total(a) :- a = count : { Node(x), x > a }.",
+        "count : { Node(x), x > a }",
+        &[]
+    )]
+    #[case::reading_itself_in_nested_braces(
+        "Total(a) :- a = count : { Node(x), count : { Edge(x, y), y > a } > 0 }.",
+        "count : { Node(x), count : { Edge(x, y), y > a } > 0 }",
+        &[]
+    )]
+    #[case::reading_each_other(
+        "Total(1) :- a = min b + x : Node(x), b = max a + y : Node(y).",
+        "min b + x : Node(x)",
+        &["max a + y : Node(y)"]
+    )]
+    #[case::nested_and_reading_each_other(
+        "Total(c) :- c = count : { Node(z), a = min b + x : Node(x), b = max a + y : Node(y) }.",
+        "min b + x : Node(x)",
+        &["max a + y : Node(y)"]
+    )]
+    #[case::read_by_one_outside_the_cycle(
+        "Total(c) :- c = sum a + z : Node(z), a = min b + x : Node(x), b = max a + y : Node(y).",
+        "min b + x : Node(x)",
+        &["max a + y : Node(y)"]
+    )]
+    fn an_aggregate_that_needs_its_own_value_is_rejected(
+        #[case] rule: &str,
+        #[case] marked: &str,
+        #[case] expected: &[&str],
+    ) {
+        let src = format!("{AGGREGATE_DECLS}{rule}\n");
+        let text = |span: &Span| src[span.range()].trim_end();
+        let err = validated(&src).expect_err("the rule has a cycle");
+        let ParseError::AggregateCycle { span, through } = &err else {
+            panic!("got {err:?}");
+        };
+        assert_eq!(text(span), marked);
+        assert_eq!(through.iter().map(text).collect::<Vec<_>>(), expected);
+    }
+
+    /// One aggregate may read another, wherever the two are written.
+    // Cases: rule.
+    #[rstest]
+    #[case::written_before("Total(a) :- b = max y : Node(y), a = min b + x : Node(x).")]
+    #[case::written_after("Total(a) :- a = min b + x : Node(x), b = max y : Node(y).")]
+    #[case::read_twice(
+        "Total(c) :- a = max y : Node(y), b = min a + x : Node(x), c = sum a + b + z : Node(z)."
+    )]
+    fn an_aggregate_that_reads_another_is_accepted(#[case] rule: &str) {
+        validated(&format!("{AGGREGATE_DECLS}{rule}\n")).unwrap();
     }
 
     /// A variable the aggregate shares with the rest of the rule selects

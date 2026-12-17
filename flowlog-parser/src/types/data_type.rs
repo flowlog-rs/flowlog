@@ -140,37 +140,59 @@ impl DataType {
         }
     }
 
-    /// Combines two operand types across an arithmetic operator: equal
-    /// types combine to themselves, and a polymorphic literal family
-    /// adopts a concrete partner of the same family. `None` on any other
-    /// pairing (cross-family, or two different concrete widths).
+    /// Combines two types that have to be one: equal types combine to
+    /// themselves, a polymorphic literal family adopts a concrete partner
+    /// of the same family, and two tuples as wide combine field by field.
+    /// `None` on any other pairing (cross-family, or two different concrete
+    /// widths).
+    #[must_use]
     pub(crate) fn merge(&self, other: &Self) -> Option<Self> {
         match (self, other) {
             (x, y) if x == y => Some(x.clone()),
             (Self::IntLit, t) | (t, Self::IntLit) if t.is_integer() => Some(t.clone()),
             (Self::FloatLit, t) | (t, Self::FloatLit) if t.is_float() => Some(t.clone()),
+            (Self::FixedTuple(left), Self::FixedTuple(right)) if left.len() == right.len() => {
+                let fields = left.iter().zip(right);
+                let merged: Option<Vec<DataType>> =
+                    fields.map(|(left, right)| left.merge(right)).collect();
+                merged.map(Self::FixedTuple)
+            }
             _ => None,
         }
     }
 
     /// Returns `true` if a value of this type can inhabit a column of
     /// type `expected`: a polymorphic literal family fits any concrete
-    /// width of its family; anything else must match exactly.
+    /// width of its family, and a tuple a tuple whose fields its own fit;
+    /// anything else must match exactly.
+    #[must_use]
     pub(crate) fn fits(&self, expected: &DataType) -> bool {
-        match self {
-            Self::IntLit => expected.is_integer(),
-            Self::FloatLit => expected.is_float(),
-            t => t == expected,
+        match (self, expected) {
+            (Self::IntLit, _) => expected.is_integer(),
+            (Self::FloatLit, _) => expected.is_float(),
+            (Self::FixedTuple(fields), Self::FixedTuple(expected)) => {
+                fields.len() == expected.len()
+                    && fields
+                        .iter()
+                        .zip(expected)
+                        .all(|(field, expected)| field.fits(expected))
+            }
+            (t, _) => t == expected,
         }
     }
 
-    /// This type with a polymorphic literal family replaced by its
-    /// representative width: `IntLit` becomes `Int32`, `FloatLit` becomes
-    /// `Float32`; concrete types return themselves.
+    /// This type with each polymorphic literal family in it, a tuple's
+    /// fields included, replaced by its representative width: `IntLit`
+    /// becomes `Int32`, `FloatLit` becomes `Float32`; concrete types return
+    /// themselves.
+    #[must_use]
     pub(crate) fn defaulted(&self) -> DataType {
         match self {
             Self::IntLit => DataType::Int32,
             Self::FloatLit => DataType::Float32,
+            Self::FixedTuple(fields) => {
+                DataType::FixedTuple(fields.iter().map(DataType::defaulted).collect())
+            }
             t => t.clone(),
         }
     }
@@ -473,10 +495,15 @@ mod tests {
         assert_eq!(Int32.merge(&Float32), None);
         assert_eq!(Bool.merge(&IntLit), None);
 
-        // Tuples (reachable via tuple-typed variables in comparisons):
-        // structural equality merges, anything else rejects.
+        // Tuples (reachable via tuple-typed variables in comparisons) merge
+        // field by field, each literal field with the one it faces.
         let pair = FixedTuple(vec![Int32, String]);
         assert_eq!(pair.merge(&pair), Some(pair.clone()));
+        assert_eq!(
+            FixedTuple(vec![IntLit, Int64]).merge(&FixedTuple(vec![Int8, IntLit])),
+            Some(FixedTuple(vec![Int8, Int64]))
+        );
+        assert_eq!(pair.merge(&FixedTuple(vec![Int64, String])), None);
         assert_eq!(pair.merge(&FixedTuple(vec![Int32])), None);
         assert_eq!(pair.merge(&Int32), None);
     }
@@ -491,6 +518,18 @@ mod tests {
         assert!(!String.fits(&Bool));
     }
 
+    /// Each field fits on its own, at any depth, and the widths of the two
+    /// tuples are the same.
+    #[test]
+    fn a_tuple_fits_a_tuple_field_by_field() {
+        use DataType::*;
+        let written = FixedTuple(vec![IntLit, FixedTuple(vec![String])]);
+        assert!(written.fits(&FixedTuple(vec![Int64, FixedTuple(vec![String])])));
+        assert!(!written.fits(&FixedTuple(vec![Float64, FixedTuple(vec![String])])));
+        assert!(!written.fits(&FixedTuple(vec![Int64])));
+        assert!(!written.fits(&Int64));
+    }
+
     /// A changed default would silently repin every orphan all-literal
     /// expression (`5 > 10` with no variables) to a different width.
     #[test]
@@ -498,6 +537,13 @@ mod tests {
         assert_eq!(DataType::IntLit.defaulted(), DataType::Int32);
         assert_eq!(DataType::FloatLit.defaulted(), DataType::Float32);
         assert_eq!(DataType::Bool.defaulted(), DataType::Bool);
+    }
+
+    #[test]
+    fn defaulted_reaches_the_literal_fields_of_a_tuple() {
+        let written = DataType::FixedTuple(vec![DataType::IntLit, DataType::Int64]);
+        let defaulted = DataType::FixedTuple(vec![DataType::Int32, DataType::Int64]);
+        assert_eq!(written.defaulted(), defaulted);
     }
 
     /// The lit families have no grammar spelling; they render as prose

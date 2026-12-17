@@ -2,14 +2,17 @@
 //! [`crate::pipeline::typecheck::subtype`] is Pass 2.
 //!
 //! A module per construct, built on the literal-typing algebra on [`DataType`]
-//! (`merge`/`fits`/`defaulted`): `expr`, `atom`, `fact`, `compare`, and `rule`
-//! (the composer). [`check_and_pin`] runs the pass.
+//! (`merge`/`fits`/`defaulted`): `expr`, `atom`, `fact`, `compare`,
+//! `aggregate`, and `rule` (the composer). [`check_and_pin`] runs the pass.
 //!
 //! Function names read `<verb>_<node>`, where the verb is one of:
 //!
-//! - **bind**: record a variable's type from the atom column it fills: in a
-//!   positive atom, or in a negative atom for a variable an assignment
-//!   defines. The only place a variable's type is introduced.
+//! - **bind**: record a variable's type: that of the atom column it fills, in
+//!   a positive atom, or in a negative atom for a variable an assignment
+//!   defines; for the variable of an aggregate, that of the aggregate's
+//!   value. The only place a variable's type is introduced.
+//! - **ask**: find the width a node gives an aggregate's variable that has
+//!   none of its own, recording nothing.
 //! - **infer**: compute an expression's `DataType` from its parts.
 //! - **check**: verify a site's types agree (variables with their bindings,
 //!   constants with their column family), introducing nothing.
@@ -17,6 +20,7 @@
 //!   to its concrete `DataType`, in place.
 //! - **check_and_pin**: `check` then `pin` in one walk.
 
+mod aggregate;
 mod atom;
 mod compare;
 mod expr;
