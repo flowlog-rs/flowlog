@@ -336,7 +336,7 @@ mod tests {
         #[case] expected_score: u128,
     ) {
         let program = program(source);
-        let plan = ProgramPlanner::from_program(&program, &mut None).unwrap();
+        let plan = ProgramPlanner::before_layout_search(&program, &mut None).unwrap();
         let costs = prepare_costs(plan.strata(), &program).unwrap();
         let mut matching = costs.iter().filter_map(|cost| match cost.output {
             Source::Produced(Producer::Transformation { step, location, .. })

@@ -560,7 +560,7 @@ mod tests {
              .decl B(k:int32,l:int32,a:int32,b:int32)\n.output B\n\
              B(k,l,a,b) :- A(k,l,_,_), E(k,l,a,b)."
         ));
-        let plan = ProgramPlanner::from_program(&program, &mut None).unwrap();
+        let plan = ProgramPlanner::before_layout_search(&program, &mut None).unwrap();
         let inputs = ["e", "seed"].map(|relation| {
             let relation = compute_fp(relation);
             (relation, plan.input_layout(relation).unwrap().to_vec())
@@ -646,7 +646,7 @@ mod tests {
              A(b,a,c) :- R(k,a,b), S(k,c).\n\
              B(a,c,b) :- R(k,a,b), S(k,c).",
         );
-        let plan = ProgramPlanner::from_program(&program, &mut None).unwrap();
+        let plan = ProgramPlanner::before_layout_search(&program, &mut None).unwrap();
         let inputs = ["r", "s"].map(|relation| {
             let relation = compute_fp(relation);
             (relation, plan.input_layout(relation).unwrap().to_vec())
@@ -722,7 +722,7 @@ mod tests {
              Out(x,z) :- R(x,y), S(y,z).\n\
              Swapped(z,x) :- R(x,y), S(y,z).",
         );
-        let plan = ProgramPlanner::from_program(&program, &mut None).unwrap();
+        let plan = ProgramPlanner::before_layout_search(&program, &mut None).unwrap();
         let mut inputs = BTreeMap::from(["r", "s"].map(|name| {
             let relation = compute_fp(name);
             (relation, plan.input_layout(relation).unwrap().to_vec())

@@ -636,23 +636,23 @@ mod tests {
         );
     }
 
-    /// `end` is the second column of `Block` and the first of its values,
-    /// which the lookup bounds by the least value at each end's point: the
-    /// one after an excluded lower end, and the one after an included
-    /// upper end.
+    /// The plan holds `Block` as `(end, beg)`, so `end` is the first of its
+    /// values, which the lookup bounds by the least value at each end's
+    /// point: the one after an excluded lower end, and the one after an
+    /// included upper end.
     #[test]
     fn a_range_lookup_bounds_the_values_at_their_leading_point() {
         let dataflow =
             dataflow_of("Out(beg, end) :- Addr(a), Block(beg, end), a < end, end <= a + 8.");
 
         assert!(
-            dataflow.contains("\"Arrange: V:(V1, V0) <- Block\""),
+            dataflow.contains("\"Arrange: V:(V0, V1) <- Block\""),
             "{dataflow}"
         );
-        let lower = ":: std :: ops :: Bound :: Included ((i32 :: saturating_add (lv . 0 , 1) , \
+        let lower = ":: std :: ops :: Bound :: Included ((i32 :: saturating_add (rv . 0 , 1) , \
                      i32 :: MIN))";
         assert!(dataflow.contains(lower), "{dataflow}");
-        let upper = "match i32 :: checked_add (:: flowlog_runtime :: arith :: add (lv . 0 , 8i32) , \
+        let upper = "match i32 :: checked_add (:: flowlog_runtime :: arith :: add (rv . 0 , 8i32) , \
                      1) { Some (point) => :: std :: ops :: Bound :: Excluded ((point , i32 :: MIN)) , \
                      None => :: std :: ops :: Bound :: Unbounded , }";
         assert!(dataflow.contains(upper), "{dataflow}");
