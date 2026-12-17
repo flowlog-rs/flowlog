@@ -9,6 +9,9 @@ takes a symbol or a tuple of any shape, and needs `--str-intern`.
   they are equal. Ordinals start at 1.
 - Values of different types may share an ordinal: a symbol and a tuple, or
   two tuple types. Souffle's records and symbols overlap the same way.
+- The repeatability claims below assume the same input order and initial
+  symbol and tuple tables, with no concurrent numbering elsewhere. All
+  FlowLog engines in a process share these tables.
 - An ordinal is deterministic only for a symbol loaded from input before any
   rule runs: from every input of a batch program, or in the first epoch of
   an incremental one. With `ord` in the program, input is interned serially
