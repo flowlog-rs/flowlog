@@ -14,8 +14,12 @@ takes a symbol or a tuple of any shape, and needs `--str-intern`.
   loaded symbol has the same ordinal at any worker count. A symbol a rule
   builds (`cat`, `substr`, `to_string`) and every tuple are numbered when a
   worker first asks for them, so with several workers their ordinals can
-  change from run to run. Tuples cannot be loaded (a tuple-valued `.input`
-  column is refused), so no tuple ordinal is fixed by input.
+  change from run to run. With one worker they repeat, but they follow the
+  column orders and join sides the planner selects, so another version of
+  the compiler can number them differently, which changes what is computed
+  from them, such as a bucket `ord(v) % n`. Tuples cannot be loaded (a
+  tuple-valued `.input` column is refused), so no tuple ordinal is fixed by
+  input.
 
 ### A literal needs a width
 

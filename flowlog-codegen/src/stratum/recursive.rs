@@ -757,6 +757,11 @@ mod tests {
             .iter()
             .find(|plan| plan.is_recursive())
             .unwrap();
+        // `gen_recursion` records these before it makes the variables.
+        let bindings = stratum.relation_bindings().values();
+        for binding in bindings {
+            codegen.record_collapse_type(binding).unwrap();
+        }
         let mut recursion = Recursion::new(Mutability::Static);
         let statements = codegen
             .gen_variables(stratum, &mut recursion, &mut None)
@@ -764,7 +769,7 @@ mod tests {
         let expected = quote! {
             let last_iteration = loops.last_iteration(1usize);
             let (recursive_rel_0_r_var, recursive_rel_0_r) =
-                Variable::<_, (i32, String, i64), ::flowlog_runtime::diff::Static>::new(
+                Variable::<_, (String, i64, i32), ::flowlog_runtime::diff::Static>::new(
                     inner, "R", last_iteration, &loops,
                 );
         };
