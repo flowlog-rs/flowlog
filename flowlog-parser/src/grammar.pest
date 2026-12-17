@@ -507,6 +507,9 @@ rule = { rule_heads ~ ":-" ~ rule_bodies ~ "." ~ plan_directive? }
 // positive atoms. Applied at parse time by permuting the rule's RHS, so
 // downstream the source order is the plan order.
 //
+// The hint fixes which atoms each join adds, not which input of a join is
+// its left one: the planner can exchange the two.
+//
 // Example:
 //   A(x,z) :- B(x,y), C(y,z), D(z,w).
 //   .plan (3, 1, 2)

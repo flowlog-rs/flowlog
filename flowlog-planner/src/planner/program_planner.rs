@@ -45,6 +45,9 @@ impl ProgramPlanner {
     /// which can renumber the `ord` of a tuple or of a symbol a rule builds,
     /// and can round a floating-point `sum` or `mean` another way.
     ///
+    /// A `.plan` still fixes which atoms each join of its rule adds, but not
+    /// which input is the left one: the search can exchange them.
+    ///
     /// The orders are selected by a heuristic search over a score that
     /// knows no row counts: it does not promise a faster program.
     ///
