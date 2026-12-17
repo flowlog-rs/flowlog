@@ -45,6 +45,10 @@
 //!   differs from `T`'s, in an expression Pass 1 gave no type. Assembly
 //!   already rejected an undeclared `T`.
 //!
+//! Pass 1 also checks the value of an assignment whose variable a rule does
+//! not read, against the body of that rule. Nothing computes such a value,
+//! so it never changes a type the program computes with.
+//!
 //! # What we allow
 //!
 //! - Integer literals fit any integer column (`Int8`..`UInt64`), floats any
@@ -77,13 +81,16 @@ use crate::Program;
 ///
 /// Runs two passes: Pass 1 (`primitive`) checks primitive `DataType`s and
 /// pins literals; Pass 2 (`subtype`) enforces subtype rules. `as()` casts
-/// are then stripped (`lower`), having nothing left to say. `config` gates
-/// config-dependent builtins (`ord`) and is updated with `ord`'s
-/// serial-load requirement.
+/// are then stripped (`lower`) and the values that nothing reads dropped,
+/// having nothing left to say. `config` gates config-dependent builtins
+/// (`ord`) and is updated with `ord`'s serial-load requirement.
 pub fn check_program(program: &mut Program, config: &mut Config) -> Result<(), ParseError> {
     let env = PrimitiveEnv::from_program(program);
     primitive::check_and_pin(program, &env, config)?;
     subtype::check(program.rules(), &SubtypeEnv::from_program(program))?;
+    for rule in program.rules_mut() {
+        rule.set_unread_values(Vec::new());
+    }
     lower::lower_casts(program);
     Ok(())
 }
@@ -107,5 +114,17 @@ mod tests {
             OnlyUsers(as(x, UserId)) :- Plain(x).\n";
         let program = checked(src).expect("type-checks");
         assert_eq!(program.rules()[0].to_string(), "onlyusers(x) :- Plain(x).");
+    }
+
+    /// An unread value may hold a literal without a width, which no later
+    /// stage accepts.
+    #[test]
+    fn a_checked_program_holds_no_unread_value() {
+        let src = "\
+            .decl Plain(x: number)\n.input Plain\n\
+            .decl Out(x: number)\n.output Out\n\
+            Out(x) :- Plain(x), t = 1.\n";
+        let program = checked(src).expect("type-checks");
+        assert!(program.rules()[0].unread_values().is_empty());
     }
 }

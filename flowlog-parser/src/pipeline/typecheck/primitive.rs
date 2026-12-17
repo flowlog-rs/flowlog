@@ -36,6 +36,7 @@ use crate::Arithmetic;
 use crate::BuiltinOperator;
 use crate::DataType;
 use crate::Factor;
+use crate::FlowLogRule;
 use crate::HeadArg;
 use crate::ParseError;
 use crate::Predicate;
@@ -64,8 +65,8 @@ pub(crate) fn check_and_pin(
 
 /// Checks `ord(_)` usage across every rule: rejects it without
 /// `--str-intern` ([`ParseError::OrdRequiresStrIntern`]), and otherwise sets
-/// [`Config::serialize_load`] so the loader interns serially and `ord` stays
-/// deterministic across worker counts.
+/// [`Config::serialize_load`] if a rule computes one, so the loader interns
+/// serially and `ord` stays deterministic across worker counts.
 fn check_ord(program: &Program, config: &mut Config) -> Result<(), ParseError> {
     #[must_use]
     fn ord_in_expr(expr: &Arithmetic) -> Option<Span> {
@@ -101,7 +102,7 @@ fn check_ord(program: &Program, config: &mut Config) -> Result<(), ParseError> {
         })
     }
 
-    let ord_span = program.rules().iter().find_map(|rule| {
+    let computed: Option<Span> = program.rules().iter().find_map(|rule| {
         ord_in_predicates(rule.rhs()).or_else(|| {
             rule.head()
                 .head_arguments()
@@ -113,12 +114,17 @@ fn check_ord(program: &Program, config: &mut Config) -> Result<(), ParseError> {
         })
     });
 
-    if let Some(span) = ord_span {
-        if !config.str_intern_enabled() {
-            return Err(ParseError::OrdRequiresStrIntern { span });
-        }
-        config.serialize_load = true;
+    let mut unread_values = program.rules().iter().flat_map(FlowLogRule::unread_values);
+    let unread: Option<Span> = unread_values.find_map(ord_in_expr);
+
+    if let Some(span) = computed.or(unread)
+        && !config.str_intern_enabled()
+    {
+        return Err(ParseError::OrdRequiresStrIntern { span });
     }
+    // A value that nothing reads is never computed, so its `ord` asks
+    // nothing of the load.
+    config.serialize_load |= computed.is_some();
     Ok(())
 }
 
@@ -240,6 +246,54 @@ mod tests {
         checked_interned(&src).expect("every literal has a width");
     }
 
+    /// In a value that nothing reads, `ord` numbers an aggregate at the
+    /// width it takes by default, as it would if the rule read the value.
+    // Cases: value.
+    #[rstest]
+    #[case::a_count("ord((c,))")]
+    #[case::a_count_beside_a_typed_field("ord((c, n))")]
+    #[case::a_count_in_a_field_of_the_value("(ord((c,)), n)")]
+    fn ord_in_an_unread_value_numbers_an_aggregate_at_its_default_width(#[case] value: &str) {
+        let src = format!(
+            ".decl In(n: int64)\n\
+             .decl Out(n: int32)\n\
+             .input In(IO=\"file\", filename=\"In.csv\", delimiter=\",\")\n\
+             .output Out\n\
+             Out(1) :- In(n), c = count : {{ In(m) }}, unused = {value}.\n"
+        );
+        checked_interned(&src).expect("the count is an int32 by default");
+    }
+
+    /// The default width of the aggregate holds the literal beside it.
+    #[test]
+    fn ord_in_an_unread_value_holds_a_literal_to_the_default_width_of_its_aggregate() {
+        let src = "\
+            .decl In(n: int64)\n\
+            .decl Out(n: int32)\n\
+            .input In(IO=\"file\", filename=\"In.csv\", delimiter=\",\")\n\
+            .output Out\n\
+            Out(1) :- c = count : { In(m) }, unused = ord((c + 3000000000,)).\n";
+        assert_err!(
+            checked_interned(src),
+            ParseError::LiteralOutOfRange {
+                target: DataType::Int32,
+                ..
+            }
+        );
+    }
+
+    /// An aggregate beside it gives a literal field no width.
+    #[test]
+    fn ord_in_an_unread_value_refuses_a_literal_field_beside_an_aggregate() {
+        let src = "\
+            .decl In(n: int64)\n\
+            .decl Out(n: int32)\n\
+            .input In(IO=\"file\", filename=\"In.csv\", delimiter=\",\")\n\
+            .output Out\n\
+            Out(1) :- c = count : { In(m) }, unused = ord((c, 1)).\n";
+        assert_err!(checked_interned(src), ParseError::OrdLiteralWidth { .. });
+    }
+
     /// Each copy of an assigned value takes the width its own context asks:
     /// beside an `int64` column, a copy in an operand that fixes its own
     /// width, here `substr`'s `int32` index, an `int8` parameter, and a cast
@@ -312,6 +366,41 @@ mod tests {
             .output Out\n\
             Out(ord(s)) :- In(s).\n";
         assert_err!(checked(src), ParseError::OrdRequiresStrIntern { .. });
+    }
+
+    #[test]
+    fn ord_in_a_value_that_nothing_reads_requires_str_intern() {
+        let src = "\
+            .decl In(s: symbol)\n\
+            .decl Out(s: symbol)\n\
+            .input In(IO=\"file\", filename=\"In.csv\", delimiter=\",\")\n\
+            .output Out\n\
+            Out(s) :- In(s), t = ord(s).\n";
+        assert_err!(checked(src), ParseError::OrdRequiresStrIntern { .. });
+    }
+
+    // Cases: rule, serialize_load.
+    #[rstest]
+    #[case::computed("Out(s) :- In(s), ord(s) > 0.", true)]
+    #[case::read_by_nothing("Out(s) :- In(s), t = ord(s).", false)]
+    fn only_an_ord_the_program_computes_serializes_the_load(
+        #[case] rule: &str,
+        #[case] expected: bool,
+    ) {
+        let src = format!(
+            ".decl In(s: symbol)\n\
+             .decl Out(s: symbol)\n\
+             .input In(IO=\"file\", filename=\"In.csv\", delimiter=\",\")\n\
+             .output Out\n\
+             {rule}\n"
+        );
+        let mut program = assembled(&src).expect("assembles");
+        let mut config = Config {
+            str_intern: true,
+            ..Config::default()
+        };
+        crate::check_program(&mut program, &mut config).expect("type-checks");
+        assert_eq!(config.serialize_load, expected);
     }
 
     /// The `ord` gate looks inside aggregates too.

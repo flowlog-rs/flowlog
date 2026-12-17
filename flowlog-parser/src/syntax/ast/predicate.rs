@@ -35,6 +35,19 @@ pub enum Predicate {
     Aggregate(AggregateExpr),
 }
 
+impl Predicate {
+    /// Every variable the predicate mentions; for an aggregate, its target's
+    /// and its body's, not the variable it binds.
+    #[must_use]
+    pub fn vars(&self) -> HashSet<&Variable> {
+        match self {
+            Self::PositiveAtom(atom) | Self::NegativeAtom(atom) => atom.vars().collect(),
+            Self::Compare(comparison) => comparison.vars_set(),
+            Self::Aggregate(aggregate) => aggregate.vars(),
+        }
+    }
+}
+
 /// Variables `body` binds: those of its positive atoms and each aggregate's
 /// variable. Variables of the aggregates' own bodies are bound there, not
 /// here.

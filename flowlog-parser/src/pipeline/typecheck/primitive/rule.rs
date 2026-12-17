@@ -19,35 +19,78 @@ use crate::pipeline::typecheck::env::PrimitiveEnv;
 use crate::pipeline::typecheck::env::UdfSigs;
 use crate::pipeline::typecheck::primitive::Bindings;
 use crate::pipeline::typecheck::primitive::aggregate::bind_aggregate_vars;
+use crate::pipeline::typecheck::primitive::aggregate::bind_aggregate_vars_for_value;
 use crate::pipeline::typecheck::primitive::atom::bind_atom;
 use crate::pipeline::typecheck::primitive::atom::bind_negated_atom;
 use crate::pipeline::typecheck::primitive::atom::check_atom;
 use crate::pipeline::typecheck::primitive::atom::pin_atom;
 use crate::pipeline::typecheck::primitive::compare::check_and_pin_comparison;
+use crate::pipeline::typecheck::primitive::expr::check_own_widths;
 use crate::pipeline::typecheck::primitive::expr::infer_expr;
 use crate::pipeline::typecheck::primitive::expr::pin_expr;
 
 /// Checks and pins every rule (plain and loop-internal) against the
-/// primitive type environment. Per rule: binds variables from positive
-/// atoms, then those assignments define, then those of aggregates, first (so
-/// out-of-order body predicates resolve), then checks and pins each
-/// predicate, then the head.
+/// primitive type environment, and checks each value that a rule does not
+/// read ([`FlowLogRule::unread_values`]) against the body of that rule.
 pub(super) fn check_and_pin_rules(
     program: &mut Program,
     env: &PrimitiveEnv,
 ) -> Result<(), ParseError> {
     for rule in program.rules_mut() {
-        let mut bindings: Bindings = HashMap::new();
-        // Inside an aggregate a variable keeps its rule-wide name: one that
-        // also occurs outside is the same variable, so its atoms bind it
-        // like any other.
-        bind_positive_atoms(rule.rhs(), &env.decls, &mut bindings)?;
-        bind_assigned_vars(rule, &env.decls, &mut bindings)?;
-        bind_aggregate_vars(rule, env, &mut bindings)?;
-        check_and_pin_predicates(rule.rhs_mut(), env, &bindings)?;
-        check_and_pin_head(rule, env, &bindings)?;
+        // A value is checked against the body as written: a literal the
+        // rule's own check has pinned would ask its width of an aggregate
+        // beside it. The rule goes first, so that its own mistakes are
+        // reported as if the values were not there.
+        let written = (!rule.unread_values().is_empty()).then(|| rule.clone());
+        check_and_pin_rule(rule, env)?;
+        if let Some(written) = written {
+            for value in written.unread_values() {
+                check_unread_value(&written, value, env)?;
+            }
+        }
     }
     Ok(())
+}
+
+/// Checks and pins `rule`. Binds variables from positive atoms, then those
+/// assignments define, then those of aggregates, first (so out-of-order
+/// body predicates resolve), then checks and pins each predicate, then the
+/// head.
+fn check_and_pin_rule(rule: &mut FlowLogRule, env: &PrimitiveEnv) -> Result<(), ParseError> {
+    let mut bindings = bind_body_vars(rule, &env.decls)?;
+    bind_aggregate_vars(rule, env, &mut bindings)?;
+    check_and_pin_predicates(rule.rhs_mut(), env, &bindings)?;
+    check_and_pin_head(rule, env, &bindings)
+}
+
+/// Checks `value`, the value of an assignment whose variable `rule` does
+/// not read, as if one more head of the rule read it: against the body
+/// alone. The head of `rule` has no say in a value it does not read, so the
+/// check does not depend on which heads the rule was written with, and the
+/// types it settles never reach the rule.
+///
+/// The body is not checked again at the widths `value` asks: it may hold a
+/// literal that only fits the width the head asks.
+fn check_unread_value(
+    rule: &FlowLogRule,
+    value: &Arithmetic,
+    env: &PrimitiveEnv,
+) -> Result<(), ParseError> {
+    let mut bindings = bind_body_vars(rule, &env.decls)?;
+    let asked = bind_aggregate_vars_for_value(rule.rhs(), value, env, &mut bindings)?;
+    check_own_widths(value, &asked, &bindings, &env.udfs)
+}
+
+/// The types of the variables that the positive atoms of `rule`'s body
+/// bind, and of those its assignments define.
+fn bind_body_vars(rule: &FlowLogRule, decls: &DeclTypes) -> Result<Bindings, ParseError> {
+    let mut bindings: Bindings = HashMap::new();
+    // Inside an aggregate a variable keeps its rule-wide name: one that
+    // also occurs outside is the same variable, so its atoms bind it
+    // like any other.
+    bind_positive_atoms(rule.rhs(), decls, &mut bindings)?;
+    bind_assigned_vars(rule, decls, &mut bindings)?;
+    Ok(bindings)
 }
 
 /// Binds the variables of every positive atom in `predicates`, those in
@@ -300,12 +343,10 @@ fn head_or_literal_mismatch(
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
+    use super::*;
     use crate::Constant;
-    use crate::DataType;
-    use crate::Factor;
-    use crate::ParseError;
-    use crate::Predicate;
-    use crate::Program;
     use crate::assert_err;
     use crate::test_harness::checked;
 
@@ -396,7 +437,8 @@ mod tests {
     /// type-checked.
     fn assigned(rule: &str) -> Result<Program, ParseError> {
         checked(&format!(
-            ".decl Item(x: int16)\n\
+            ".type Pair = (a: int16, b: int64)\n\
+             .decl Item(x: int16)\n\
              .decl Narrow(v: int16)\n\
              .decl Wide(v: int64)\n\
              .decl Name(s: symbol)\n\
@@ -440,6 +482,290 @@ mod tests {
         assert_err!(
             assigned("Out(x) :- Item(x), t = x + 1, !Narrow(t), !Wide(t)."),
             ParseError::TypeMismatch { var, .. } if var == "t"
+        );
+    }
+
+    // --- Assigned values that nothing reads ---
+
+    // Cases: rule.
+    #[rstest]
+    #[case::in_the_body("Out(x) :- Item(x), t = \"a\" + 1.")]
+    #[case::in_braces("Out(x) :- Item(x), count : { Narrow(v), t = \"a\" + 1 } > 0.")]
+    #[case::in_one_alternative("Out(x) :- Item(x), (t = x, t > 0 ; t = \"a\" + 1).")]
+    #[case::in_the_alternative_that_does_not_read_it(
+        "Out(x) :- Item(x), u = t + 1, (t = \"a\", Narrow(x) ; t = x, Wide(v), u > 0)."
+    )]
+    #[case::behind_an_assignment_that_one_alternative_reads(
+        "Out(x) :- Item(x), u = t, (t = 1, u > 0 ; t = \"a\" + 1)."
+    )]
+    #[case::beside_a_count("Out(x) :- Item(x), c = count : Narrow(_), t = c + \"a\".")]
+    #[case::in_a_rule_left_without_a_body("Out(1) :- t = \"a\" + 1.")]
+    fn an_ill_typed_value_is_rejected_though_nothing_reads_it(#[case] rule: &str) {
+        assert_err!(assigned(rule), ParseError::ArithmeticTypeMismatch { .. });
+    }
+
+    /// `x`, or the field a cast over the value declares, gives the literal
+    /// the width `int16`, which 40000 exceeds.
+    // Cases: value.
+    #[rstest]
+    #[case::scalar("x + 40000")]
+    #[case::tuple_field("(x + 40000, 1)")]
+    #[case::nested_tuple_field("((1, x + 40000), 1)")]
+    #[case::field_under_a_cast("as((x + 40000, 1), Pair)")]
+    #[case::literal_field_under_a_cast("as((40000, 1), Pair)")]
+    fn an_unread_literal_beyond_the_width_of_its_value_is_rejected(#[case] value: &str) {
+        assert_err!(
+            assigned(&format!("Out(x) :- Item(x), t = {value}.")),
+            ParseError::LiteralOutOfRange {
+                target: DataType::Int16,
+                ..
+            }
+        );
+    }
+
+    /// A count beside the literal leaves the width that the parameter or cast
+    /// gives it.
+    // Cases: value.
+    #[rstest]
+    #[case::of_a_parameter("substr(\"abc\", c, 3000000000)")]
+    #[case::of_a_cast("as((c + 3000000000), int32)")]
+    fn an_unread_literal_beyond_the_width_of_its_place_is_rejected(#[case] value: &str) {
+        assert_err!(
+            assigned(&format!(
+                "Out(x) :- Item(x), c = count : Narrow(_), t = {value}."
+            )),
+            ParseError::LiteralOutOfRange {
+                target: DataType::Int32,
+                ..
+            }
+        );
+    }
+
+    /// What would read the value could give the literal a width that holds
+    /// it.
+    // Cases: value.
+    #[rstest]
+    #[case::scalar("3000000000")]
+    #[case::tuple_field("(x, 3000000000)")]
+    #[case::beside_a_count_without_a_width("(count : Narrow(_)) + 3000000000")]
+    fn an_unread_literal_without_a_width_is_accepted(#[case] value: &str) {
+        assigned(&format!("Out(x) :- Item(x), t = {value}."))
+            .expect("nothing gives the literal a width");
+    }
+
+    /// The program computes with the default width of an aggregate, whatever
+    /// width an unread value would ask of it.
+    // Cases: the rule's body after `Item(x)`.
+    #[rstest]
+    #[case::beside_a_narrower_term("s = sum 100 : Narrow(_), t = s + x")]
+    #[case::under_a_cast("s = sum 100 : Narrow(_), t = as(s, int64)")]
+    fn an_unread_value_leaves_the_width_of_an_aggregate(#[case] body: &str) {
+        let program = assigned(&format!("Out(x) :- Item(x), {body}.")).unwrap();
+        let Predicate::Aggregate(sum) = &program.rules()[0].rhs()[1] else {
+            panic!("expected the sum second");
+        };
+        assert_eq!(sum.var_type(), Some(&DataType::Int32));
+        let literal = Factor::Const(Constant::new(DataType::Int32, "100"));
+        assert_eq!(sum.target().map(Arithmetic::init), Some(&literal));
+    }
+
+    /// The head has no say in a value it does not read: its column holds the
+    /// count as an `int16`, and the cast asks an `int64` of it.
+    // Cases: rule.
+    #[rstest]
+    #[case::the_head("Out(c) :- c = count : Item(_), t = as(c, int64).")]
+    #[case::each_of_two_heads("Out(c), Narrow(c) :- c = count : Item(_), t = as(c, int64).")]
+    #[case::a_head_beside_the_one_that_reads_it(
+        "Out(c), Wide(t) :- c = count : Item(_), t = as(c, int64)."
+    )]
+    #[case::the_head_through_the_aggregate_around_it(
+        "Out(k) :- k = max c : { c = count : Item(_), t = as(c, int64) }."
+    )]
+    fn an_unread_value_is_checked_whatever_the_head_asks_of_its_aggregate(#[case] rule: &str) {
+        assigned(rule).expect("the cast gives the count its width");
+    }
+
+    /// The body is what every head of the rule shares: the comparison holds
+    /// the count to the `int16` of `x`.
+    #[test]
+    fn an_unread_value_at_another_width_than_the_body_asks_is_rejected() {
+        assert_err!(
+            assigned("Out(x) :- Item(x), c = count : Item(_), c > x, t = as(c, int64)."),
+            ParseError::IllegalCast { from, to, .. } if from == "int16" && to == "int64"
+        );
+    }
+
+    /// The body holds the count to an `int16` through an aggregate that the
+    /// value does not read.
+    #[rstest]
+    #[case::compared_with_it(
+        "Out(x) :- Item(x), Wide(w), c = count : Item(_), m = max y : Item(y), c < m, t = c + w."
+    )]
+    #[case::compared_with_one_that_is(
+        "Out(x) :- Item(x), Wide(w), c = count : Item(_), d = count : Item(_), \
+         m = max y : Item(y), c < d, d < m, t = c + w."
+    )]
+    #[case::read_by_its_target(
+        "Out(x) :- Item(x), Wide(w), \
+         s = sum c : { Item(y), c = count : Narrow(y), c > x }, t = s + w."
+    )]
+    #[case::reading_it_in_its_target(
+        "Out(x) :- Item(x), Narrow(s), \
+         s = sum c : { Item(y), Wide(w), c = count : Narrow(y), t = c + w }."
+    )]
+    fn an_unread_value_is_held_to_what_the_body_asks_through_another_aggregate(#[case] rule: &str) {
+        assert_err!(
+            assigned(rule),
+            ParseError::ArithmeticTypeMismatch {
+                left: DataType::Int16,
+                right: DataType::Int64,
+                ..
+            }
+        );
+    }
+
+    /// Each could be meant for a head of its own.
+    #[test]
+    fn two_unread_values_may_ask_an_aggregate_different_widths() {
+        assigned("Out(x) :- Item(x), c = count : Item(_), s = c + x, t = as(c, int64).")
+            .expect("each value is checked by itself");
+    }
+
+    /// Neither the body nor the value asks the count a width, so the value
+    /// holds it at its default, though the head asks an `int64`.
+    #[test]
+    fn an_unread_value_holds_an_aggregate_only_the_head_asks_at_its_default() {
+        assert_err!(
+            assigned("Wide(c) :- c = count : Item(_), t = to_string(c + 3000000000)."),
+            ParseError::LiteralOutOfRange {
+                target: DataType::Int32,
+                ..
+            }
+        );
+    }
+
+    /// The body may hold a literal that only fits the width the head asks,
+    /// so it is not checked again at the default the value is checked at.
+    #[test]
+    fn the_body_is_not_checked_again_for_an_unread_value() {
+        assigned("Wide(c) :- c = count : Item(_), c > 3000000000, t = 1.")
+            .expect("the literal fits the width the head asks");
+    }
+
+    /// A cast over a tuple that nothing reads holds each field to the type
+    /// its target declares for it.
+    #[test]
+    fn an_unread_tuple_cast_across_primitive_roots_is_rejected() {
+        assert_err!(
+            assigned("Out(x) :- Item(x), t = as((1, x), Pair)."),
+            ParseError::IllegalCast { from, to, .. }
+                if from == "(integer literal, int16)" && to == "Pair"
+        );
+    }
+
+    /// A field taken out of a tuple under a cast keeps the width the target
+    /// declares for it, though the rule reads only the other field. The
+    /// error has a location: that of the tuple the pattern takes apart.
+    #[test]
+    fn an_unread_field_of_a_tuple_cast_beyond_its_width_is_rejected() {
+        assert_err!(
+            assigned("Out(x) :- Item(x), Wide(w), p = as((40000, w), Pair), p = (a, b), b > 0."),
+            ParseError::LiteralOutOfRange {
+                target: DataType::Int16,
+                span,
+                ..
+            } if *span != Span::DUMMY
+        );
+    }
+
+    /// Such a field keeps the primitive the target declares for it as well.
+    #[test]
+    fn an_unread_field_of_a_tuple_cast_across_primitive_roots_is_rejected() {
+        assert_err!(
+            assigned("Out(x) :- Item(x), Wide(w), p = as((w, w), Pair), p = (a, b), b > 0."),
+            ParseError::IllegalCast { from, to, .. } if from == "int64" && to == "int16"
+        );
+    }
+
+    /// Each alternative is a rule of its own, and checks a value written
+    /// outside the parentheses against its own body, whatever another
+    /// alternative does with it: `v` is an `int16` in the second.
+    // Cases: the first alternative.
+    #[rstest]
+    #[case::does_not_read_it("Wide(v)")]
+    #[case::reads_it("Wide(v), t > 0")]
+    #[case::tests_it("Wide(v), Wide(t)")]
+    fn an_unread_value_ill_typed_in_one_alternative_is_rejected(#[case] first: &str) {
+        assert_err!(
+            assigned(&format!("Out(1) :- t = v + 40000, ({first} ; Narrow(v)).")),
+            ParseError::LiteralOutOfRange {
+                target: DataType::Int16,
+                ..
+            }
+        );
+    }
+
+    #[test]
+    fn a_value_written_in_the_alternative_that_reads_it_is_unchecked_in_the_other() {
+        assigned("Out(1) :- (Wide(v), t = v + 40000, Wide(t) ; Narrow(v)).")
+            .expect("the second alternative does not hold the assignment");
+    }
+
+    /// `inits` after a component whose rule gives `value` to `B` alone, and
+    /// one that inherits it and overrides `B`, type-checked.
+    fn with_an_overridden_reader(value: &str, inits: &str) -> Result<Program, ParseError> {
+        checked(&format!(
+            ".decl R(x: int32)\n\
+             .input R(IO=\"file\", filename=\"R.csv\", delimiter=\",\")\n\
+             .comp Keeps {{\n\
+                 .decl A(x: int32)\n\
+                 .decl B(x: int64) overridable\n\
+                 .output A\n\
+                 A(c), B(t) :- c = count : R(_), t = {value}.\n\
+             }}\n\
+             .comp Overrides : Keeps {{\n\
+                 .override B\n\
+                 B(1).\n\
+             }}\n\
+             {inits}\n"
+        ))
+    }
+
+    /// An instance that overrides `B` keeps the rule of `A`, which does not
+    /// read the value. It is checked there as in any rule, whether or not
+    /// another instance keeps the rule that reads it.
+    // Cases: inits.
+    #[rstest]
+    #[case::alone(".init o = Overrides")]
+    #[case::beside_an_instance_that_reads_it(".init o = Overrides\n.init k = Keeps")]
+    fn a_value_is_accepted_in_an_instance_that_overrides_its_reader(#[case] inits: &str) {
+        with_an_overridden_reader("as(c, int64)", inits).expect("the cast gives the count a width");
+    }
+
+    // Cases: inits.
+    #[rstest]
+    #[case::alone(".init o = Overrides")]
+    #[case::beside_an_instance_that_reads_it(".init o = Overrides\n.init k = Keeps")]
+    fn an_ill_typed_value_is_rejected_in_an_instance_that_overrides_its_reader(
+        #[case] inits: &str,
+    ) {
+        assert_err!(
+            with_an_overridden_reader("\"a\" + 1", inits),
+            ParseError::ArithmeticTypeMismatch { .. }
+        );
+    }
+
+    /// The projection is of a tuple the rule binds, so the error has a
+    /// location.
+    #[test]
+    fn a_pattern_wider_than_its_tuple_is_rejected_though_nothing_reads_it() {
+        assert_err!(
+            assigned(
+                "Out(x) :- Item(x), P(p), (a, b, c) = p.\n\
+                 .decl P(p: Pair)\n\
+                 P((x, 1)) :- Item(x)."
+            ),
+            ParseError::TupleDestructure { span, .. } if *span != Span::DUMMY
         );
     }
 }

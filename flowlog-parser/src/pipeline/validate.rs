@@ -90,7 +90,7 @@ fn check_aggregate_vars_bound(
             if j == i {
                 continue;
             }
-            predicate_vars(other, &mut outside);
+            outside.extend(other.vars());
             if let Predicate::Aggregate(other) = other {
                 outside.extend(other.var());
             }
@@ -103,7 +103,7 @@ fn check_aggregate_vars_bound(
         }
         for inner in aggregate.body() {
             if !matches!(inner, Predicate::Aggregate(_)) {
-                predicate_vars(inner, &mut inside);
+                inside.extend(inner.vars());
             }
         }
         let own = aggregate.bound_vars();
@@ -192,16 +192,6 @@ fn check_aggregates_acyclic(body: &[Predicate]) -> Result<(), ParseError> {
             .find(|agg| agg.var().is_some_and(|var| read.contains(var)));
     }
     Ok(())
-}
-
-/// Adds every variable `predicate` mentions to `out`; for an aggregate, its
-/// target's and body's, not the variable it binds.
-fn predicate_vars<'a>(predicate: &'a Predicate, out: &mut HashSet<&'a Variable>) {
-    match predicate {
-        Predicate::PositiveAtom(atom) | Predicate::NegativeAtom(atom) => out.extend(atom.vars()),
-        Predicate::Compare(cmp) => out.extend(cmp.vars_set()),
-        Predicate::Aggregate(aggregate) => out.extend(aggregate.vars()),
-    }
 }
 
 /// Checks every head variable against the rule's grounded set
@@ -362,6 +352,23 @@ mod tests {
     #[case("Deg(x, c) :- Node(x), c = count : { x > 3 }.")]
     fn aggregates_with_bound_variables_are_accepted(#[case] rule: &str) {
         validated(&format!("{AGGREGATE_DECLS}{rule}\n")).unwrap();
+    }
+
+    /// A `_` of a pattern leaves a test of its field in the braces, so they
+    /// read the tuple they take apart.
+    #[test]
+    fn braces_reading_a_tuple_of_the_rule_by_placeholders_alone_are_accepted() {
+        validated(
+            ".type Pair = (a: int32, b: int32)\n\
+             .decl Node(x: int32)\n\
+             .decl Pairs(p: Pair)\n\
+             .decl Total(c: int32)\n\
+             .input Node(IO=\"file\", filename=\"Node.csv\", delimiter=\",\")\n\
+             .output Total\n\
+             Pairs((x, x)) :- Node(x).\n\
+             Total(c) :- Pairs(p), c = count : { p = (_, _) }.\n",
+        )
+        .unwrap();
     }
 
     /// Braces reading no relation and no variable of the rule match

@@ -7,8 +7,11 @@
 //! through the whole rule before a default fills what nothing asks for.
 //! [`collect_use_sites`] finds where the rule uses each variable, and
 //! [`WidthSearch`] what the uses of one variable ask.
+//! [`bind_aggregate_vars_for_value`] does the same for the check of a value
+//! that the rule does not read.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 
 use crate::AggregateExpr;
 use crate::AggregationOperator;
@@ -47,22 +50,75 @@ pub(super) fn bind_aggregate_vars(
     env: &PrimitiveEnv,
     bindings: &mut Bindings,
 ) -> Result<(), ParseError> {
-    let mut aggregates = Vec::new();
-    collect_aggregates(rule.rhs(), None, &mut aggregates)?;
+    let aggregates = collect_aggregates(rule.rhs())?;
     let sites = collect_use_sites(rule, env)?;
+    let no_value = UseSites::new();
+    bind_asked_widths(&aggregates, &sites, &no_value, env, bindings)?;
+    bind_default_widths(&aggregates, &sites, &no_value, env, bindings)
+}
+
+/// Binds the variable of each aggregate in `body` that the check of `value`
+/// depends on ([`agreeing_with`]), as [`bind_aggregate_vars`] does. `value`
+/// is an expression that the rule of `body` does not read. A variable takes
+/// the width that `body` asks of it, else the one that `value` asks, else
+/// its default. Returns the types before the defaults.
+// The head asks nothing here. Each head of a written rule is a rule of its
+// own, and a value may be meant for another: in
+// `A(c), B(t) :- c = count : R(_), t = as(c, int64).` the column of `A`
+// holds the count at a width of its own. The body is what the two share.
+pub(super) fn bind_aggregate_vars_for_value(
+    body: &[Predicate],
+    value: &Arithmetic,
+    env: &PrimitiveEnv,
+    bindings: &mut Bindings,
+) -> Result<Bindings, ParseError> {
+    let mut sites = UseSites::new();
+    push_use_sites(body, env, &mut sites)?;
+    let aggregates = agreeing_with(value, &sites, collect_aggregates(body)?);
+    let value_sites = collect_value_use_sites(value);
+    bind_asked_widths(&aggregates, &sites, &value_sites, env, bindings)?;
+    let asked = bindings.clone();
+    bind_default_widths(&aggregates, &sites, &value_sites, env, bindings)?;
+    Ok(asked)
+}
+
+/// Follows every width asked for until nothing changes: at `sites` before
+/// `value_sites`, those in a value that the rule does not read.
+fn bind_asked_widths(
+    aggregates: &[Bound],
+    sites: &UseSites,
+    value_sites: &UseSites,
+    env: &PrimitiveEnv,
+    bindings: &mut Bindings,
+) -> Result<(), ParseError> {
     // A step runs only when those before it have nothing left to add. Uses
     // are followed one at a time, so that an aggregate and its target, which
     // the first step keeps in agreement, never each take a width from a use
     // of their own. This ends, as a step that adds something gives a
     // variable its literal type or turns that into a concrete one.
     loop {
-        let progressed = bind_from_targets(&aggregates, env, bindings)?
-            || bind_from_use(&aggregates, &sites, env, bindings)?
-            || bind_default(&aggregates, bindings);
+        let progressed = bind_from_targets(aggregates, env, bindings)?
+            || bind_from_use(aggregates, sites, env, bindings)?
+            || bind_from_use(aggregates, value_sites, env, bindings)?;
         if !progressed {
             return Ok(());
         }
     }
+}
+
+/// Binds each variable that [`bind_asked_widths`] left at a literal type to
+/// a default width, one at a time, each followed like a width asked for.
+fn bind_default_widths(
+    aggregates: &[Bound],
+    sites: &UseSites,
+    value_sites: &UseSites,
+    env: &PrimitiveEnv,
+    bindings: &mut Bindings,
+) -> Result<(), ParseError> {
+    while bind_default(aggregates, bindings) {
+        bind_asked_widths(aggregates, sites, value_sites, env, bindings)?;
+    }
+    Ok(())
 }
 
 /// An aggregate of a rule's body, the variable it binds, and the aggregate
@@ -73,9 +129,16 @@ struct Bound<'rule> {
     enclosing: Option<&'rule AggregateExpr>,
 }
 
-/// Pushes every aggregate of `body` onto `out` in written order, each before
-/// those nested in it.
-fn collect_aggregates<'rule>(
+/// Every aggregate of `body` in written order, each before those nested in
+/// it.
+fn collect_aggregates(body: &[Predicate]) -> Result<Vec<Bound<'_>>, ParseError> {
+    let mut aggregates = Vec::new();
+    push_aggregates(body, None, &mut aggregates)?;
+    Ok(aggregates)
+}
+
+/// [`collect_aggregates`] onto `out`, for the body of `enclosing`.
+fn push_aggregates<'rule>(
     body: &'rule [Predicate],
     enclosing: Option<&'rule AggregateExpr>,
     out: &mut Vec<Bound<'rule>>,
@@ -94,9 +157,61 @@ fn collect_aggregates<'rule>(
             var,
             enclosing,
         });
-        collect_aggregates(aggregate.body(), Some(aggregate), out)?;
+        push_aggregates(aggregate.body(), Some(aggregate), out)?;
     }
     Ok(())
+}
+
+/// Those of `aggregates` that the check of `value` depends on, in their
+/// order: each whose variable `value` reads, and each that has to agree
+/// with one kept. Two aggregates have to agree when a use site holds the
+/// variables of both, or the target of one reads the variable of the other.
+/// The rest take their widths whatever `value` asks, and `value` reads none
+/// of them.
+// Settling every aggregate of the rule for each value takes time in the
+// product of the two, and a rule may have many of each.
+fn agreeing_with<'rule>(
+    value: &'rule Arithmetic,
+    sites: &UseSites<'rule>,
+    mut aggregates: Vec<Bound<'rule>>,
+) -> Vec<Bound<'rule>> {
+    // For the variable of each aggregate, the variables its target reads
+    // and those of the aggregates whose target reads it.
+    let mut by_target: HashMap<&Variable, Vec<&Variable>> = aggregates
+        .iter()
+        .map(|bound| (bound.var, Vec::new()))
+        .collect();
+    for bound in &aggregates {
+        let Some(target) = bound.aggregate.target() else {
+            continue;
+        };
+        for var in target.vars_set() {
+            if let Some(agreeing) = by_target.get_mut(var) {
+                agreeing.push(bound.var);
+            }
+            by_target.entry(bound.var).or_default().push(var);
+        }
+    }
+    let mut reached = value.vars_set();
+    let mut pending: Vec<&Variable> = reached.iter().copied().collect();
+    while let Some(var) = pending.pop() {
+        // Any other variable has its type from an atom, and passes on no
+        // width.
+        let Some(through_target) = by_target.get(var) else {
+            continue;
+        };
+        let at_sites = sites.get(var).into_iter().flatten();
+        let agreeing = at_sites
+            .flat_map(|site| site.vars())
+            .chain(through_target.iter().copied());
+        for other in agreeing {
+            if reached.insert(other) {
+                pending.push(other);
+            }
+        }
+    }
+    aggregates.retain(|bound| reached.contains(bound.var));
+    aggregates
 }
 
 /// The literal type `var` is bound to, if it has yet to take a width.
@@ -284,11 +399,24 @@ enum UseSite<'rule> {
     Comparison(&'rule ComparisonExpr),
     /// An expression the variable is in, and the type of the place `expr`
     /// stands in: its column for an argument of the head, none for the
-    /// target of an aggregate.
+    /// target of an aggregate or a value that the rule does not read.
     Expr {
         expr: &'rule Arithmetic,
         place: Option<&'rule DataType>,
     },
+}
+
+impl<'rule> UseSite<'rule> {
+    /// The variables whose types the site holds to one another: none for
+    /// a column, which has a type of its own.
+    #[must_use]
+    fn vars(self) -> HashSet<&'rule Variable> {
+        match self {
+            Self::Column(_) => HashSet::new(),
+            Self::Comparison(comparison) => comparison.vars_set(),
+            Self::Expr { expr, .. } => expr.vars_set(),
+        }
+    }
 }
 
 /// The use sites of each variable of a rule, in the order the rule writes
@@ -368,6 +496,20 @@ fn push_use_sites<'rule>(
         }
     }
     Ok(())
+}
+
+/// Collects the use sites that `value`, an expression that stands in no
+/// typed place, is for its variables.
+fn collect_value_use_sites(value: &Arithmetic) -> UseSites<'_> {
+    let mut sites = UseSites::new();
+    for var in value.vars_set() {
+        let site = UseSite::Expr {
+            expr: value,
+            place: None,
+        };
+        sites.entry(var).or_default().push(site);
+    }
+    sites
 }
 
 // =============================================================================
