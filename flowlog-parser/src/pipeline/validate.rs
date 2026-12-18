@@ -2,11 +2,11 @@
 //! declarations that parse and type-check but are semantically broken. Each
 //! check's rule is documented on the [`ParseError`] variant it raises:
 //!
+//! - no aggregate needs its own value;
 //! - an aggregate's braces read a relation or a variable of the rule;
 //! - every variable an aggregate reads is bound: one it shares with the
 //!   rest of the rule by a body around it, a local one by its own body,
 //!   and the target reads at least one local;
-//! - no aggregate needs its own value;
 //! - every head variable is bound;
 //! - every variable of a negated atom or a comparison is bound (range
 //!   restriction);
@@ -36,8 +36,12 @@ use crate::program::Program;
 /// for the checks.
 pub(crate) fn validate(program: &Program) -> Result<(), ParseError> {
     for rule in program.rules() {
-        // Aggregates first: a head variable bound only inside one is better
-        // explained as a shared variable than as an unbound one.
+        // A cycle first: an aggregate that reads its own variable is better
+        // explained as needing its own value than as reading a variable
+        // that nothing binds.
+        check_aggregates_acyclic(rule.rhs())?;
+        // Aggregates before the head: a head variable bound only inside one
+        // is better explained as a shared variable than as an unbound one.
         let head_vars: HashSet<&Variable> = rule
             .head()
             .head_arguments()
@@ -48,7 +52,6 @@ pub(crate) fn validate(program: &Program) -> Result<(), ParseError> {
         let mut body_bound = rule.bound_vars();
         body_bound.extend(rule.assigned_vars());
         check_aggregate_vars_bound(rule, rule.rhs(), &head_vars, &body_bound)?;
-        check_aggregates_acyclic(rule.rhs())?;
         check_head_vars_bound(rule)?;
         check_body_vars_bound(rule, &body_bound)?;
     }
@@ -376,12 +379,23 @@ mod tests {
     }
 
     /// The error marks the first aggregate of the cycle and, as `through`,
-    /// the others, and no aggregate that only reads one of them.
+    /// the others, and no aggregate that only reads one of them. Nothing
+    /// else has to read the aggregate.
     // Cases: rule, marked, through.
     #[rstest]
     #[case::reading_itself_in_its_target(
         "Total(a) :- a = min a + x : Node(x).",
         "min a + x : Node(x)",
+        &[]
+    )]
+    #[case::reading_itself_in_its_target_alone(
+        "Total(1) :- a = min a + x : Node(x).",
+        "min a + x : Node(x)",
+        &[]
+    )]
+    #[case::reading_itself_in_its_braces_alone(
+        "Total(1) :- a = count : { Node(x), x > a }.",
+        "count : { Node(x), x > a }",
         &[]
     )]
     #[case::reading_itself_in_a_tuple(
