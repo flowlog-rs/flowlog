@@ -316,10 +316,6 @@ pub enum ParseError {
         column: String,
     },
 
-    /// `R($B(x))`: a variant with fields as an atom's argument.
-    #[error("`{value}` has fields, which a variant in an atom's argument cannot have yet")]
-    VariantFieldsInAtom { span: Span, value: String },
-
     /// `$B(1, 2)` where the variant `B` declares another number of fields.
     #[error("variant `{variant}` has {expected} field(s) but got {found}")]
     VariantArity {
@@ -327,6 +323,22 @@ pub enum ParseError {
         variant: String,
         expected: usize,
         found: usize,
+    },
+
+    /// `count : { R($B(_)) }`: a pattern written as an atom's argument
+    /// inside an aggregate's braces holds a `_`. The value the pattern
+    /// faces has no name, so the `_` would tell two matches apart.
+    #[error("pattern `{pattern}` in an aggregate's braces holds a `_`")]
+    PlaceholderInBracePattern { span: Span, pattern: String },
+
+    /// `v = $B(x)` or `R($B(x))` where the value matched against the
+    /// variant `B` is not of the type that declares it.
+    #[error("pattern `${variant}` matches a `{expected}` but got `{found}`")]
+    VariantPatternType {
+        span: Span,
+        variant: String,
+        expected: DataType,
+        found: DataType,
     },
 
     /// `$B(x)` where `x` is not of the type the variant `B` declares for
@@ -815,6 +827,18 @@ pub enum ParseError {
         var: Variable,
     },
 
+    /// A variant in a negated atom holds a `_` or a variable that nothing
+    /// binds: `!R($B(_))`. A negated atom binds nothing, so the variant is
+    /// a value to look up, all of it known.
+    #[error("variant `{variant}` in a negated atom holds `{var}`, which nothing binds")]
+    UnboundNegatedVariant {
+        /// Display form of the variant.
+        variant: String,
+        variant_span: Span,
+        rule_span: Span,
+        var: Variable,
+    },
+
     /// A variable an aggregate's target or comparison reads is bound
     /// nowhere: the aggregate's own body does not bind it, and the rule
     /// outside the aggregate does not mention it.
@@ -1211,15 +1235,27 @@ impl Diagnostic for ParseError {
                     "fill the relation from rules of the program instead".into(),
                 ]),
 
-            ParseError::VariantFieldsInAtom { span, value } => base
+            ParseError::PlaceholderInBracePattern { span, .. } => base
                 .with_labels(primary_only(*span))
                 .with_notes(vec![
-                    format!(
-                        "to test for the value, name the argument and compare it: \
-                         `R(v), v = {value}`; a variable in the value has to be bound elsewhere"
-                    ),
-                    "a rule cannot read a field out of a value yet".into(),
+                    "an aggregate takes each distinct binding of the variables its braces name \
+                     once, and two values that differ only where the `_` stands would be taken \
+                     twice"
+                        .into(),
+                    "name the field to take each of its values, or match in a rule of its own \
+                     and aggregate over that rule's relation"
+                        .into(),
                 ]),
+
+            ParseError::VariantPatternType {
+                span,
+                expected,
+                found,
+                ..
+            } => base.with_labels(labels(
+                *span,
+                format!("the value it is matched against is a `{found}`, not a `{expected}`"),
+            )),
 
             ParseError::VariantArity {
                 span,
@@ -1646,6 +1682,27 @@ impl Diagnostic for ParseError {
                 .with_notes(vec![
                     "every variable in the rule head must appear in a positive body \
                      atom or be an aggregate's value, so it is determined during evaluation"
+                        .into(),
+                ]),
+
+            ParseError::UnboundNegatedVariant {
+                variant_span,
+                rule_span,
+                var,
+                ..
+            } => base
+                .with_labels(dup_labels(
+                    *variant_span,
+                    *rule_span,
+                    &format!("`{var}` has no value here"),
+                    "in this rule",
+                ))
+                .with_notes(vec![
+                    "a negated atom binds nothing, so a variant in it is a value to look up: \
+                     a positive atom or an aggregate has to bind each variable in it"
+                        .into(),
+                    "to test that no such value is there, match it in a rule of its own and \
+                     negate that rule's relation"
                         .into(),
                 ]),
 
@@ -2101,5 +2158,27 @@ mod tests {
         );
         assert!(out.contains("never bound in a positive atom"), "got: {out}");
         assert!(out.contains("in this rule"), "got: {out}");
+    }
+
+    /// The label names the unbound part of the variant, and a note says
+    /// how to test that no such value is there.
+    #[test]
+    fn unbound_negated_variant_labels_the_variant_and_notes_the_way_out() {
+        let (sm, f) = make_sm_with("Safe(x) :- Lit(x), !Vals(x, $Cst(_)).\n");
+        let out = render(
+            ParseError::UnboundNegatedVariant {
+                variant: "$Cst(_)".into(),
+                variant_span: Span::new(f, 29, 36),
+                rule_span: Span::new(f, 0, 38),
+                var: Variable::Anonymous(0),
+            },
+            &sm,
+        );
+        assert!(
+            out.contains("variant `$Cst(_)` in a negated atom holds `_`, which nothing binds"),
+            "got: {out}"
+        );
+        assert!(out.contains("`_` has no value here"), "got: {out}");
+        assert!(out.contains("in a rule of its own"), "got: {out}");
     }
 }

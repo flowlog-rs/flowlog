@@ -154,7 +154,9 @@ impl Catalog {
                 AtomArg::Const(constant) => {
                     constant_map.insert(signature, constant.clone());
                 }
-                AtomArg::Placeholder => {
+                // Rule construction left no pattern: a column it stood in
+                // is a variable's.
+                AtomArg::Placeholder | AtomArg::Pattern(_) => {
                     placeholders.insert(signature);
                 }
             }

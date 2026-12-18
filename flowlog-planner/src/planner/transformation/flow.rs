@@ -500,6 +500,22 @@ impl TransformationFlow {
                                 index: *index,
                             }
                         }
+                        FactorPos::VariantRead {
+                            value,
+                            adt,
+                            name,
+                            part,
+                        } => {
+                            let inner = lower_call_args(slice::from_ref(value))
+                                .pop()
+                                .expect("a read lowers the one value it reads");
+                            FactorArgument::VariantRead {
+                                value: Box::new(inner),
+                                adt: Arc::clone(adt),
+                                name: name.clone(),
+                                part: *part,
+                            }
+                        }
                     }
                 };
 

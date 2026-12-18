@@ -1,0 +1,132 @@
+// =============================================================================
+// Suite   : type_enum_match
+// Feature : patterns over algebraic data types: a variant with fields as
+//           an atom's argument, `R($B(x))`, or equated with a column,
+//           `v = $B(x)`, keeps the rows whose value is that variant and
+//           binds its fields
+// Covers  : a field bound to a fresh variable, in an atom and through `=`;
+//           `_` for a field; a constant and an already-bound variable as a
+//           field; a pattern inside a pattern; a field read in arithmetic,
+//           in a comparison, as a join key, as the key of a negated atom
+//           and in an aggregate; a whole value under a negation; two
+//           patterns over one relation; a pattern in a recursive rule; a
+//           pattern's test before a comparison written after it; an
+//           aggregate as a pattern's argument; a pattern over a value the
+//           rule itself wrote, through a variable and in place
+// =============================================================================
+
+.type Val = Top {} | Cst { v: number } | Pair { a: number, s: symbol }
+.type Wrap = W { inner: Val } | Two { l: Val, r: Val }
+
+.decl Lit(x: symbol, n: number)
+.input Lit(IO="file", filename="Lit.csv", delimiter=",")
+
+.decl Vals(x: symbol, v: Val)
+Vals(x, $Cst(n)) :- Lit(x, n).
+Vals(x, $Pair(n, x)) :- Lit(x, n), n <= 1.
+Vals(x, $Top()) :- Lit(x, 0).
+
+.decl Wrapped(w: Wrap)
+Wrapped($W(v)) :- Vals(_, v).
+Wrapped($Two(v, $Cst(n))) :- Vals(x, v), Lit(x, n), n >= 0.
+
+// R1: a pattern in an atom binds a fresh variable
+.decl Unwrapped(x: symbol, n: number)
+Unwrapped(x, n) :- Vals(x, $Cst(n)).
+.output Unwrapped
+
+// R2: a pattern equated with a column, two fields
+.decl Parts(x: symbol, a: number, s: symbol)
+Parts(x, a, s) :- Vals(x, v), v = $Pair(a, s).
+.output Parts
+
+// R3: `_` for a field, and for every field
+.decl Names(s: symbol)
+Names(s) :- Vals(_, $Pair(_, s)).
+.output Names
+.decl HasPair(x: symbol)
+HasPair(x) :- Vals(x, $Pair(_, _)).
+.output HasPair
+
+// R4: a constant as a field beside a fresh variable
+.decl ZeroPair(s: symbol)
+ZeroPair(s) :- Vals(_, $Pair(0, s)).
+.output ZeroPair
+
+// R5: a pattern inside a pattern
+.decl Inner(n: number)
+Inner(n) :- Wrapped($W($Cst(n))).
+.output Inner
+.decl TwoParts(a: number, n: number)
+TwoParts(a, n) :- Wrapped($Two($Pair(a, _), $Cst(n))).
+.output TwoParts
+
+// R6: a field in arithmetic and in a comparison
+.decl Inverse(x: symbol, q: number)
+Inverse(x, 100 / n) :- Vals(x, $Cst(n)), n != 0.
+.output Inverse
+
+// R7: with its variable bound by another atom, a whole value to compare
+.decl SameNumber(x: symbol, y: symbol)
+SameNumber(x, y) :- Vals(x, $Cst(n)), Lit(y, n), x != y.
+.output SameNumber
+
+// R8: a field in an aggregate
+.decl Total(t: number)
+Total(t) :- t = sum n : { Vals(x, $Cst(n)) }.
+.output Total
+
+// R9: a value under a negation
+.decl NoPair(x: symbol)
+NoPair(x) :- Lit(x, n), !Vals(x, $Pair(n, x)).
+.output NoPair
+
+// R10: two patterns over one relation
+.decl Both(x: symbol, d: number)
+Both(x, n - a) :- Vals(x, $Cst(n)), Vals(x, $Pair(a, _)).
+.output Both
+
+// R11: a field read out of the value is a join key
+.decl JoinKey(x: symbol, y: symbol)
+JoinKey(x, y) :- Vals(x, $Cst(n)), Lit(y, m), n = m, x != y.
+.output JoinKey
+
+// R12: a field read out of the value is the key of a negated atom
+.decl HasNext(n: number)
+HasNext(n) :- Lit(_, n), Lit(_, m), m = n + 1.
+.decl Last(x: symbol)
+Last(x) :- Vals(x, $Pair(n, _)), !HasNext(n).
+.output Last
+
+// R13: a pattern over a recursive relation that holds other variants too
+.decl Reach(v: Val)
+Reach(v) :- Vals("c", v).
+Reach($Cst(m)) :- Reach($Cst(n)), Lit(_, m), m = n + 1.
+.decl Steps(n: number)
+Steps(n) :- Reach($Cst(n)).
+.output Steps
+
+// R14: the test of a pattern holds before a comparison written after it:
+// the row `(0, $Top)` never reaches the division
+.decl Zeros(n: number, v: Val)
+Zeros(n, $Cst(n)) :- Lit(_, n), n != 0.
+Zeros(0, $Top()) :- Lit(_, 0).
+.decl Guarded(n: number)
+Guarded(n) :- Zeros(n, $Cst(_)), 10 / n > 0.
+.output Guarded
+
+// R15: an aggregate as a pattern's argument
+.decl CountIs(x: symbol)
+CountIs(x) :- Vals(x, $Cst(count : { Lit(y, n), n > 2 })).
+.output CountIs
+
+// R16: a pattern over a value the rule itself wrote: its test is known
+// and each field is the argument written for it
+.decl Known(x: symbol, m: number)
+Known(x, m) :- Lit(x, n), v = $Pair(n + 1, x), v = $Pair(m, _), m > 2.
+.output Known
+
+// R17: a pattern equated with a value written in place
+.decl Direct(x: symbol, m: number)
+Direct(x, m) :- Lit(x, n), $W($Cst(n)) = $W($Cst(m)), m < 1.
+.output Direct

@@ -14,6 +14,7 @@ use pest::iterators::Pair;
 use super::AggregateExpr;
 use super::Arithmetic;
 use super::Atom;
+use super::AtomArg;
 use super::ComparisonExpr;
 use super::ComparisonOperator;
 use super::Constant;
@@ -324,7 +325,9 @@ impl FlowLogRule {
                     unread_values: Vec::new(),
                 };
                 rule.hoist_aggregates();
+                rule.hoist_patterns();
                 rule.name_placeholders();
+                rule.check_brace_patterns()?;
                 rule.split_tuple_equalities()?;
                 rules.push(rule);
             }
@@ -369,15 +372,32 @@ impl FlowLogRule {
     }
 }
 
-/// Returns `body` with the aggregates of its comparisons hoisted, each
-/// bound just before its comparison.
+/// Returns `body` with the aggregates of its comparisons and of the
+/// patterns in its atoms hoisted, each bound just before the predicate
+/// that held it.
 fn hoist_body(body: Vec<Predicate>, next_var: &mut usize) -> Vec<Predicate> {
     let mut hoisted = Vec::with_capacity(body.len());
     for mut predicate in body {
-        if let Predicate::Compare(cmp) = &mut predicate {
-            let mut bind = |aggregate| bind_aggregate(&mut hoisted, next_var, aggregate);
-            cmp.left_mut().hoist_aggregates(&mut bind);
-            cmp.right_mut().hoist_aggregates(&mut bind);
+        let mut bind = |aggregate| bind_aggregate(&mut hoisted, next_var, aggregate);
+        match &mut predicate {
+            Predicate::Compare(cmp) => {
+                cmp.left_mut().hoist_aggregates(&mut bind);
+                cmp.right_mut().hoist_aggregates(&mut bind);
+            }
+            Predicate::PositiveAtom(atom) | Predicate::NegativeAtom(atom) => {
+                for arg in atom.arguments_mut() {
+                    match arg {
+                        AtomArg::Pattern(pattern) => {
+                            for field in pattern.args_mut() {
+                                field.hoist_aggregates(&mut bind);
+                            }
+                        }
+                        AtomArg::Var(_) | AtomArg::Const(_) | AtomArg::Placeholder => {}
+                    }
+                }
+            }
+            // A binding is what this hoist makes: a body holds none yet.
+            Predicate::Aggregate(_) => {}
         }
         hoisted.push(predicate);
     }
@@ -402,6 +422,101 @@ fn bind_aggregate(
     *expr.body_mut() = body;
     rhs.push(Predicate::Aggregate(expr));
     var
+}
+
+// =============================================================================
+// Pattern hoisting
+// =============================================================================
+
+impl FlowLogRule {
+    /// Moves every variant pattern out of the body's atoms, those inside
+    /// aggregates included: a fresh variable, `@pat_<n>`, takes the
+    /// argument's place, and a comparison after the atom equates it with
+    /// the pattern. `R($Cst(x))` thus becomes `R(@pat_0), @pat_0 = $Cst(x)`,
+    /// which assignment substitution later reads as a destructure of the
+    /// column, or under a negation as the value to look up.
+    fn hoist_patterns(&mut self) {
+        let mut next_var = 0;
+        self.rhs = hoist_body_patterns(std::mem::take(&mut self.rhs), &mut next_var);
+    }
+}
+
+/// [`FlowLogRule::hoist_patterns`] for `body`.
+fn hoist_body_patterns(body: Vec<Predicate>, next_var: &mut usize) -> Vec<Predicate> {
+    let mut hoisted = Vec::with_capacity(body.len());
+    for mut predicate in body {
+        let mut comparisons = Vec::new();
+        match &mut predicate {
+            Predicate::PositiveAtom(atom) | Predicate::NegativeAtom(atom) => {
+                let span = atom.span();
+                for arg in atom.arguments_mut() {
+                    let var = Variable::Pattern(*next_var);
+                    let pattern = match std::mem::replace(arg, AtomArg::Var(var.clone())) {
+                        AtomArg::Pattern(pattern) => pattern,
+                        other @ (AtomArg::Var(_) | AtomArg::Const(_) | AtomArg::Placeholder) => {
+                            *arg = other;
+                            continue;
+                        }
+                    };
+                    *next_var += 1;
+                    comparisons.push(Predicate::Compare(ComparisonExpr::new(
+                        Arithmetic::var(var),
+                        ComparisonOperator::Equal,
+                        Arithmetic::new(Factor::Variant(pattern), vec![]),
+                        span,
+                    )));
+                }
+            }
+            Predicate::Compare(_) => {}
+            Predicate::Aggregate(aggregate) => {
+                let body = std::mem::take(aggregate.body_mut());
+                *aggregate.body_mut() = hoist_body_patterns(body, next_var);
+            }
+        }
+        hoisted.push(predicate);
+        hoisted.extend(comparisons);
+    }
+    hoisted
+}
+
+impl FlowLogRule {
+    /// Refuses a `_` in a pattern written as an atom's argument inside an
+    /// aggregate's braces, nested braces included
+    /// ([`ParseError::PlaceholderInBracePattern`]). The matches of the
+    /// braces are the distinct bindings of the variables they name, and
+    /// the argument has no name: two values that differ only where the
+    /// `_` stands would be two matches.
+    // TODO: remove with `ParseError::PlaceholderInBracePattern` once the
+    // braces tell their matches apart by the fields a pattern names.
+    fn check_brace_patterns(&self) -> Result<(), ParseError> {
+        check_brace_patterns_in(&self.rhs)
+    }
+}
+
+/// [`FlowLogRule::check_brace_patterns`] for the aggregates of `body`.
+fn check_brace_patterns_in(body: &[Predicate]) -> Result<(), ParseError> {
+    for predicate in body {
+        let Predicate::Aggregate(aggregate) = predicate else {
+            continue;
+        };
+        for inner in aggregate.body() {
+            let Predicate::Compare(cmp) = inner else {
+                continue;
+            };
+            let Some((_, pattern)) = cmp.as_hoisted_pattern() else {
+                continue;
+            };
+            let vars = pattern.vars();
+            if vars.iter().any(|var| matches!(var, Variable::Anonymous(_))) {
+                return Err(ParseError::PlaceholderInBracePattern {
+                    span: pattern.span(),
+                    pattern: pattern.to_string(),
+                });
+            }
+        }
+        check_brace_patterns_in(aggregate.body())?;
+    }
+    Ok(())
 }
 
 // =============================================================================
@@ -1090,6 +1205,68 @@ mod tests {
                  @agg_1 = count : { C(_) }.",
                 "g(1) :- A(x), @agg_0 = count : { B(_) }, x < @agg_0 + 1.",
             ]
+        );
+    }
+
+    /// A pattern leaves its atom for a comparison just after it, under a
+    /// negation and inside an aggregate's braces too, and its `_` is
+    /// named like any other.
+    #[test]
+    fn a_pattern_moves_out_of_its_atom_into_a_comparison() {
+        let rule = parse_rule(
+            "H(x, c) :- A($Cst(x), $Pair(_, y)), !B($Cst(y)), c = count : { C($Cst(x)) }.",
+        );
+        assert_eq!(
+            rule.to_string(),
+            "h(x, c) :- A(@pat_0, @pat_1), @pat_0 = $Cst(x), @pat_1 = $Pair(_, y), \
+             !B(@pat_2), @pat_2 = $Cst(y), \
+             @agg_0 = count : { C(@pat_3), @pat_3 = $Cst(x) }, c = @agg_0."
+        );
+    }
+
+    /// A `_` in a pattern written as an atom's argument is refused inside
+    /// an aggregate's braces: the argument has no name, so the `_` would
+    /// tell two matches apart.
+    // Cases: rule, pattern.
+    #[rstest]
+    #[case::in_the_braces("H(c) :- c = count : { C($Pair(_, y)) }.", "$Pair(_, y)")]
+    #[case::in_a_pattern_in_the_pattern("H(c) :- c = count : { C($W($Cst(_))) }.", "$W($Cst(_))")]
+    #[case::in_nested_braces(
+        "H(c) :- c = count : { D(d), sum w : { E(d, $Cst(_), w) } > 2 }.",
+        "$Cst(_)"
+    )]
+    fn a_placeholder_in_a_pattern_in_an_atom_inside_braces_is_rejected(
+        #[case] rule: &str,
+        #[case] expected: &str,
+    ) {
+        let rules =
+            FlowLogRule::expand_from_parsed_rule(parse_pair(Rule::rule, rule), FileId::new(0));
+        assert_err!(
+            rules,
+            ParseError::PlaceholderInBracePattern { pattern, .. } if pattern == expected
+        );
+    }
+
+    /// Inside braces a pattern may hold a `_` where its value has a name,
+    /// and a pattern in an atom may name every field; outside braces a `_`
+    /// in a pattern tells no two rows of a relation apart.
+    // Cases: rule.
+    #[rstest]
+    #[case::equated_with_a_named_variable("H(c) :- c = count : { C(v), v = $Pair(_, y) }.")]
+    #[case::every_field_named("H(c) :- c = count : { C($Pair(x, y)) }.")]
+    #[case::outside_the_braces("H(c) :- A($Pair(_, y)), c = count : { C(y) }.")]
+    fn a_pattern_that_tells_no_two_matches_apart_by_a_placeholder_is_accepted(#[case] rule: &str) {
+        parse_rule(rule);
+    }
+
+    /// An aggregate written as a pattern's argument is bound just before
+    /// the atom, as one in a comparison is before the comparison.
+    #[test]
+    fn an_aggregate_in_a_pattern_is_bound_before_its_atom() {
+        let rule = parse_rule("H(x) :- A(x, $Cst(count : { B(y) })).");
+        assert_eq!(
+            rule.to_string(),
+            "h(x) :- @agg_0 = count : { B(y) }, A(x, @pat_0), @pat_0 = $Cst(@agg_0)."
         );
     }
 

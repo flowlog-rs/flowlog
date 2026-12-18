@@ -9,6 +9,7 @@ use flowlog_parser::ArithmeticOperator;
 use flowlog_parser::BuiltinOperator;
 use flowlog_parser::Constant;
 use flowlog_parser::Factor;
+use flowlog_parser::VariantPart;
 
 use crate::catalog::AtomArgumentSignature;
 use crate::catalog::CatalogError;
@@ -48,6 +49,14 @@ pub(crate) enum FactorPos {
         tuple: Box<ArithmeticPos>,
         index: usize,
     },
+    /// What a pattern reads of `value`, a value of `adt`: whether it is
+    /// the variant `name`, or one field of it as that variant.
+    VariantRead {
+        value: Box<ArithmeticPos>,
+        adt: Arc<AdtType>,
+        name: String,
+        part: VariantPart,
+    },
 }
 
 impl FactorPos {
@@ -61,7 +70,8 @@ impl FactorPos {
             | FactorPos::Variant { .. }
             | FactorPos::Group(_)
             | FactorPos::Tuple { .. }
-            | FactorPos::TupleProj { .. } => None,
+            | FactorPos::TupleProj { .. }
+            | FactorPos::VariantRead { .. } => None,
         }
     }
 
@@ -78,6 +88,7 @@ impl FactorPos {
             FactorPos::Group(a) => a.signatures(),
             FactorPos::Tuple { fields } => fields.iter().flat_map(|a| a.signatures()).collect(),
             FactorPos::TupleProj { tuple, .. } => tuple.signatures(),
+            FactorPos::VariantRead { value, .. } => value.signatures(),
         }
     }
 
@@ -111,6 +122,17 @@ impl FactorPos {
                 tuple: Box::new(tuple.map_factors(f)),
                 index: *index,
             },
+            FactorPos::VariantRead {
+                value,
+                adt,
+                name,
+                part,
+            } => FactorPos::VariantRead {
+                value: Box::new(value.map_factors(f)),
+                adt: Arc::clone(adt),
+                name: name.clone(),
+                part: *part,
+            },
         }
     }
 
@@ -140,6 +162,17 @@ impl FactorPos {
             FactorPos::TupleProj { tuple, index } => FactorPos::TupleProj {
                 tuple: Box::new(tuple.map_vars(f)),
                 index: *index,
+            },
+            FactorPos::VariantRead {
+                value,
+                adt,
+                name,
+                part,
+            } => FactorPos::VariantRead {
+                value: Box::new(value.map_vars(f)),
+                adt: Arc::clone(adt),
+                name: name.clone(),
+                part: *part,
             },
         }
     }
@@ -184,6 +217,12 @@ impl fmt::Display for FactorPos {
                 write!(f, "[{inner}]")
             }
             FactorPos::TupleProj { tuple, index } => write!(f, "({tuple}).{index}"),
+            FactorPos::VariantRead {
+                value, name, part, ..
+            } => match part {
+                VariantPart::Is => write!(f, "({value}) is ${name}"),
+                VariantPart::Field(index) => write!(f, "({value}).${name}.{index}"),
+            },
         }
     }
 }
@@ -326,6 +365,16 @@ impl ArithmeticPos {
                     FactorPos::TupleProj {
                         tuple: Box::new(ArithmeticPos::from_arithmetic(tuple, sigs)?),
                         index: *index,
+                    }
+                }
+                Factor::VariantRead(read) => {
+                    let num_vars = read.value().vars().len();
+                    let sigs = take_signatures(var_signatures, var_id, num_vars)?;
+                    FactorPos::VariantRead {
+                        value: Box::new(ArithmeticPos::from_arithmetic(read.value(), sigs)?),
+                        adt: Arc::clone(read.adt()),
+                        name: read.name().to_string(),
+                        part: read.part(),
                     }
                 }
             })

@@ -51,7 +51,8 @@ pub(super) fn bind_atom(
                     });
                 }
             }
-            AtomArg::Placeholder => {}
+            // Rule construction moved every pattern into a comparison.
+            AtomArg::Placeholder | AtomArg::Pattern(_) => {}
         }
     }
     Ok(())
@@ -117,7 +118,8 @@ pub(super) fn check_atom(
                     });
                 }
             }
-            AtomArg::Placeholder => {}
+            // Rule construction moved every pattern into a comparison.
+            AtomArg::Placeholder | AtomArg::Pattern(_) => {}
         }
     }
     Ok(())

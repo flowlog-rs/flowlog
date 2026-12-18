@@ -33,6 +33,7 @@ use crate::Predicate;
 use crate::TypeId;
 use crate::Variable;
 use crate::VariantExpr;
+use crate::VariantPart;
 use crate::error::grammar_bug;
 use crate::pipeline::typecheck::env::SubtypeEnv;
 
@@ -391,9 +392,9 @@ fn widens(held: &[TypeId], expected_id: TypeId, env: &SubtypeEnv) -> bool {
 
 /// Infers the scalar types `expr` may be when it is a single factor that
 /// carries a type identity: a bound variable, an `as()` cast, or a field of
-/// a tuple. `None` for multi-factor arithmetic and unbound variables:
-/// arithmetic drops subtype identity, and the primitive pass already
-/// validated the underlying types.
+/// a tuple or of a variant. `None` for multi-factor arithmetic and unbound
+/// variables: arithmetic drops subtype identity, and the primitive pass
+/// already validated the underlying types.
 fn infer_expr(
     expr: &Arithmetic,
     env: &SubtypeEnv,
@@ -415,6 +416,16 @@ fn infer_expr(
                 .and_then(|field_ids| field_ids.get(*index))
                 .map(|&field_id| reg.held(field_id)),
             Some(_) | None => None,
+        },
+        // A field read out of a variant carries the identity its field
+        // declares, as a projection does. The test of the variant is a
+        // boolean.
+        Factor::VariantRead(read) => match read.part() {
+            VariantPart::Field(index) => reg
+                .variant_field_ids(read.name())
+                .and_then(|field_ids| field_ids.get(index))
+                .map(|&field_id| reg.held(field_id)),
+            VariantPart::Is => None,
         },
         // A tuple construct has no single identity (validated field-wise by
         // `widening_mismatch`); constants/arithmetic/calls carry none either.
@@ -533,6 +544,7 @@ fn check_factor_casts(
             .iter()
             .try_for_each(|field| check_expr_casts(field, env, bindings)),
         Factor::TupleProj { tuple, .. } => check_expr_casts(tuple, env, bindings),
+        Factor::VariantRead(read) => check_expr_casts(read.value(), env, bindings),
         Factor::Aggregate(aggregate) => Err(grammar_bug(format!(
             "aggregate `{aggregate}` was not hoisted out of its expression"
         ))),
@@ -563,6 +575,7 @@ fn factor_primitive_root(
         | Factor::Tuple(_)
         | Factor::Placeholder
         | Factor::TupleProj { .. }
+        | Factor::VariantRead(_)
         | Factor::Aggregate(_) => None,
     })
 }
@@ -692,6 +705,40 @@ mod tests {
             checked(&owners_from(head)),
             ParseError::VariantFieldSubtype { variant, index: 0, expected, found, .. }
                 if variant == "User" && expected == "userid" && found == value_type
+        );
+    }
+
+    /// A field read out of a variant has the type its field declares: it
+    /// fills a column of that type or of its parent, and compares with a
+    /// value of that type.
+    // Cases: rule.
+    #[rstest]
+    #[case::into_its_own_type("Users(n) :- Owners($User(n)).")]
+    #[case::into_its_parent("Plain(n) :- Owners($User(n)).")]
+    #[case::compared_with_its_own_type("Plain(1) :- Owners($User(n)), Users(u), n = u.")]
+    fn a_field_read_out_of_a_variant_has_its_fields_type(#[case] rule: &str) {
+        checked(&owners_with(rule)).unwrap();
+    }
+
+    // Cases: rule.
+    #[rstest]
+    #[case::read_in_an_atom("Products(n) :- Owners($User(n)).")]
+    #[case::read_through_an_equality("Products(n) :- Owners(o), o = $User(n).")]
+    fn a_field_read_out_of_a_variant_refuses_a_column_of_a_sibling_subtype(#[case] rule: &str) {
+        assert_err!(
+            checked(&owners_with(rule)),
+            ParseError::HeadSubtypeMismatch { col: 0, expected, found, .. }
+                if expected == "productid" && found == "userid"
+        );
+    }
+
+    #[test]
+    fn a_field_read_out_of_a_variant_refuses_a_comparison_with_a_sibling_subtype() {
+        let src = owners_with("Plain(1) :- Owners($User(n)), Products(p), n = p.");
+        assert_err!(
+            checked(&src),
+            ParseError::ComparisonSubtypeMismatch { left_ty, right_ty, .. }
+                if left_ty == "userid" && right_ty == "productid"
         );
     }
 

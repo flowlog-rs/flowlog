@@ -223,6 +223,7 @@ pub(super) fn projected_rows(
             | FactorArgument::FnCall { .. }
             | FactorArgument::Builtin { .. }
             | FactorArgument::Variant { .. }
+            | FactorArgument::VariantRead { .. }
             | FactorArgument::Group(_)
             | FactorArgument::Tuple { .. }
             | FactorArgument::TupleProj { .. } => {
