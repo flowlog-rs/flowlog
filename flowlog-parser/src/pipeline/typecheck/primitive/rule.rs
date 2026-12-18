@@ -438,6 +438,7 @@ mod tests {
     fn assigned(rule: &str) -> Result<Program, ParseError> {
         checked(&format!(
             ".type Pair = (a: int16, b: int64)\n\
+             .type Val = Cst {{ v: int16 }}\n\
              .decl Item(x: int16)\n\
              .decl Narrow(v: int16)\n\
              .decl Wide(v: int64)\n\
@@ -619,6 +620,33 @@ mod tests {
             ParseError::ArithmeticTypeMismatch {
                 left: DataType::Int16,
                 right: DataType::Int64,
+                ..
+            }
+        );
+    }
+
+    /// A variant's field holds its argument to its type in a value that
+    /// nothing reads, as in one that is read.
+    #[test]
+    fn an_unread_variant_given_another_type_than_its_field_is_rejected() {
+        assert_err!(
+            assigned("Out(x) :- Item(x), Name(s), t = $Cst(s)."),
+            ParseError::VariantFieldType {
+                index: 0,
+                expected: DataType::Int16,
+                found: DataType::String,
+                ..
+            }
+        );
+    }
+
+    /// The field, not the value around it, gives the literal its width.
+    #[test]
+    fn an_unread_variant_given_a_literal_beyond_its_fields_width_is_rejected() {
+        assert_err!(
+            assigned("Out(x) :- Item(x), t = $Cst(40000)."),
+            ParseError::LiteralOutOfRange {
+                target: DataType::Int16,
                 ..
             }
         );

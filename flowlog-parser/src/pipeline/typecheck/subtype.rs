@@ -57,6 +57,12 @@ fn check_rule(rule: &FlowLogRule, env: &SubtypeEnv) -> Result<(), ParseError> {
     bind_assigned_vars(rule, env, &mut bindings)?;
     bind_aggregate_vars(rule.rhs(), env, &mut bindings)?;
     check_predicates(rule.rhs(), env, &bindings)?;
+    // A value that the rule does not read stands in no place of a type, so
+    // only what it holds is checked: a variant's arguments against their
+    // fields.
+    for value in rule.unread_values() {
+        check_expr_casts(value, env, &bindings)?;
+    }
     check_head(rule, env, &bindings)
 }
 
@@ -640,6 +646,12 @@ mod tests {
     /// The program whose `Owner` holds a `UserId`, with `Users`,
     /// `Products` and `Plain` to build one from in `head`.
     fn owners_from(head: &str) -> String {
+        owners_with(&format!("{head} :- Users(u), Products(p), Plain(x)."))
+    }
+
+    /// The program whose `Owner` holds a `UserId`, with `rule` over `Users`,
+    /// `Products` and `Plain`.
+    fn owners_with(rule: &str) -> String {
         format!(
             ".type UserId <: number\n\
              .type ProductId <: number\n\
@@ -655,7 +667,7 @@ mod tests {
              .input Plain(IO=\"file\", filename=\"Plain.csv\", delimiter=\",\")\n\
              .output Owners\n\
              .output Deeds\n\
-             {head} :- Users(u), Products(p), Plain(x).\n"
+             {rule}\n"
         )
     }
 
@@ -680,6 +692,18 @@ mod tests {
             checked(&owners_from(head)),
             ParseError::VariantFieldSubtype { variant, index: 0, expected, found, .. }
                 if variant == "User" && expected == "userid" && found == value_type
+        );
+    }
+
+    /// The subtype of a field holds an argument in a value that nothing
+    /// reads, as in one that is read.
+    #[test]
+    fn an_unread_variant_refuses_a_value_of_another_subtype() {
+        let src = owners_with("Owners($Nobody()) :- Products(p), unread = $User(p).");
+        assert_err!(
+            checked(&src),
+            ParseError::VariantFieldSubtype { variant, index: 0, expected, found, .. }
+                if variant == "User" && expected == "userid" && found == "productid"
         );
     }
 
