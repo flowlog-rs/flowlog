@@ -789,6 +789,11 @@ pub enum ParseError {
     #[error("aggregate braces read no relation and no variable of the rule")]
     EmptyAggregateBraces { span: Span, rule_span: Span },
 
+    /// An aggregate needs its own value before it can be computed: it reads
+    /// itself, or each of `through` in turn and the last reads it.
+    #[error("aggregate depends on its own value")]
+    AggregateCycle { span: Span, through: Vec<Span> },
+
     /// A relation declares more than one lattice column. A lattice merges
     /// one value per combination of the other columns.
     #[error("relation `{relation}` declares more than one lattice column")]
@@ -1601,6 +1606,15 @@ impl Diagnostic for ParseError {
                      them"
                         .into(),
                 ]),
+
+            ParseError::AggregateCycle { span, through } => {
+                let mut cycle = labels(*span, "this aggregate needs its own value");
+                let through = through.iter().filter_map(|&span| secondary_label(span));
+                cycle.extend(through.map(|label| label.with_message("through this aggregate")));
+                base.with_labels(cycle).with_notes(vec![
+                    "an aggregate is computed once every value it reads is known".into(),
+                ])
+            }
 
             ParseError::MultipleLatticeColumns { span, .. } => base
                 .with_labels(primary_only(*span))

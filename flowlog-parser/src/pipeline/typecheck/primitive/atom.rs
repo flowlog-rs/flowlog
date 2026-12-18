@@ -13,9 +13,11 @@ use crate::pipeline::typecheck::primitive::Bindings;
 
 /// Binds the variables of a positive atom. A positive atom is a binding site:
 /// each variable takes its column's type, and a later use at a different type
-/// is a `TypeMismatch`. Const arguments are only checked for family fit here,
-/// not pinned; [`pin_atom`] does that, so a rule's whole binding map is built
-/// before any argument is mutated.
+/// is a `TypeMismatch`. The variable of an aggregate is the exception: the
+/// aggregate binds it, and an atom in another one's braces only reads it, for
+/// [`check_atom`] to check. Const arguments are only checked for family fit
+/// here, not pinned; [`pin_atom`] does that, so a rule's whole binding map is
+/// built before any argument is mutated.
 pub(super) fn bind_atom(
     atom: &Atom,
     decls: &DeclTypes,
@@ -24,6 +26,7 @@ pub(super) fn bind_atom(
     let typed_args = atom.arguments().iter().zip(declared_columns(atom, decls)?);
     for (arg, col_ty) in typed_args {
         match arg {
+            AtomArg::Var(Variable::Aggregate(_)) => {}
             AtomArg::Var(var) => match bindings.get(var) {
                 None => {
                     bindings.insert(var.clone(), (col_ty.clone(), atom.span()));
@@ -80,11 +83,10 @@ pub(super) fn bind_negated_atom(
     Ok(())
 }
 
-/// Checks the arguments of a negative atom. A negative atom is not a binding
-/// site, so it introduces nothing: a variable already bound, by a positive
-/// atom or [`bind_negated_atom`], must match this column's type, while an
-/// unbound one is left for the range-restriction pass. Const arguments are
-/// checked for family fit, as in [`bind_atom`].
+/// Checks the arguments of an atom, introducing nothing: a variable already
+/// bound, by [`bind_atom`], [`bind_negated_atom`] or an aggregate, must match
+/// this column's type, while an unbound one is left for the range-restriction
+/// pass. Const arguments are checked for family fit, as in [`bind_atom`].
 pub(super) fn check_atom(
     atom: &Atom,
     decls: &DeclTypes,
@@ -146,7 +148,10 @@ pub(super) fn pin_atom(atom: &mut Atom, decls: &DeclTypes) -> Result<(), ParseEr
 /// The declared column types of `atom`'s relation, one per argument.
 /// `AtomArity` if the atom's argument count differs from its `.decl`;
 /// `grammar_bug` if the relation is undeclared, which assembly rules out.
-fn declared_columns<'a>(atom: &Atom, decls: &'a DeclTypes) -> Result<&'a [DataType], ParseError> {
+pub(super) fn declared_columns<'a>(
+    atom: &Atom,
+    decls: &'a DeclTypes,
+) -> Result<&'a [DataType], ParseError> {
     let decl = decls
         .get(atom.name())
         .ok_or_else(|| grammar_bug(format!("atom `{}` not declared", atom.name())))?;

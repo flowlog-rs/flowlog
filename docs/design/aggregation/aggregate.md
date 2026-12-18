@@ -66,6 +66,20 @@ no value, so the rule derives nothing for that binding. `mean` answers a
 float whatever its target's type, `float64` unless a use of it fixes the
 width; the others answer in the target's.
 
+A `count`, a `mean`, or an aggregate of literals has no width of its own and
+takes the one its uses ask for: the column it fills, or the terms it is added
+to or compared with. A width asked of one aggregate holds for every other
+that has to agree with it, in whatever order the rule writes them, and the
+defaults fill in only what nothing asks for:
+
+```
+.decl Out(d: int64)
+Out(d) :- c = count : A(_), d = count : B(_), c > d.   // both int64
+```
+
+An aggregate may read the value of another aggregate of its rule, but not,
+directly or through others, its own (`AggregateCycle`).
+
 Aggregate expressions are stratified: every relation inside the braces must
 be complete before the rule runs, as for negation. The rule itself may be
 recursive, so long as its aggregates read only relations of earlier strata:
