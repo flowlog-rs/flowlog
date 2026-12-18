@@ -5,18 +5,19 @@
 //! variable is asked of every other that has to agree with it, in whatever
 //! order the rule writes them, so [`bind_aggregate_vars`] follows every ask
 //! through the whole rule before a default fills what nothing asks for.
-//! [`WidthSearch`] finds what the uses of one variable ask.
+//! [`collect_use_sites`] finds where the rule uses each variable, and
+//! [`WidthSearch`] what the uses of one variable ask.
+
+use std::collections::HashMap;
 
 use crate::AggregateExpr;
 use crate::AggregationOperator;
 use crate::Arithmetic;
-use crate::Atom;
 use crate::AtomArg;
 use crate::ComparisonExpr;
 use crate::DataType;
 use crate::Factor;
 use crate::FlowLogRule;
-use crate::Head;
 use crate::HeadArg;
 use crate::ParseError;
 use crate::Predicate;
@@ -48,6 +49,7 @@ pub(super) fn bind_aggregate_vars(
 ) -> Result<(), ParseError> {
     let mut aggregates = Vec::new();
     collect_aggregates(rule.rhs(), None, &mut aggregates)?;
+    let sites = collect_use_sites(rule, env)?;
     // A step runs only when those before it have nothing left to add. Uses
     // are followed one at a time, so that an aggregate and its target, which
     // the first step keeps in agreement, never each take a width from a use
@@ -55,7 +57,7 @@ pub(super) fn bind_aggregate_vars(
     // variable its literal type or turns that into a concrete one.
     loop {
         let progressed = bind_from_targets(&aggregates, env, bindings)?
-            || bind_from_use(&aggregates, rule, env, bindings)?
+            || bind_from_use(&aggregates, &sites, env, bindings)?
             || bind_default(&aggregates, bindings);
         if !progressed {
             return Ok(());
@@ -195,16 +197,19 @@ fn answered_target(aggregate: &AggregateExpr) -> Option<&Arithmetic> {
     }
 }
 
-/// Binds the first of `aggregates` still without a width that a use in
-/// `rule` asks one of. Returns `true` if it bound one.
+/// Binds the first of `aggregates` still without a width that one of its
+/// use sites asks one of. Returns `true` if it bound one.
 fn bind_from_use(
     aggregates: &[Bound],
-    rule: &FlowLogRule,
+    sites: &UseSites,
     env: &PrimitiveEnv,
     bindings: &mut Bindings,
 ) -> Result<bool, ParseError> {
     for bound in aggregates {
         let Some(kind) = open_type(bound.var, bindings) else {
+            continue;
+        };
+        let Some(var_sites) = sites.get(bound.var) else {
             continue;
         };
         let search = WidthSearch {
@@ -213,11 +218,7 @@ fn bind_from_use(
             env,
             bindings,
         };
-        let asked = match search.ask_head(rule.head())? {
-            Some(width) => Some(width),
-            None => search.ask_body(rule.rhs())?,
-        };
-        if let Some(width) = asked {
+        if let Some(width) = search.ask_sites(var_sites)? {
             bindings.insert(bound.var.clone(), (width, bound.aggregate.span()));
             return Ok(true);
         }
@@ -271,6 +272,105 @@ fn default_type(bound: &Bound, kind: &DataType, bindings: &Bindings) -> DataType
 }
 
 // =============================================================================
+// Use sites
+// =============================================================================
+
+/// A place where a rule uses a variable, and holds it to a type.
+#[derive(Clone, Copy)]
+enum UseSite<'rule> {
+    /// An argument of the head or of an atom, in a column of this type.
+    Column(&'rule DataType),
+    /// A comparison the variable is in.
+    Comparison(&'rule ComparisonExpr),
+    /// An expression the variable is in, and the type of the place `expr`
+    /// stands in: its column for an argument of the head, none for the
+    /// target of an aggregate.
+    Expr {
+        expr: &'rule Arithmetic,
+        place: Option<&'rule DataType>,
+    },
+}
+
+/// The use sites of each variable of a rule, in the order the rule writes
+/// them: the head's, then the body's, an aggregate's target before its body.
+type UseSites<'rule> = HashMap<&'rule Variable, Vec<UseSite<'rule>>>;
+
+/// Collects the use sites of every variable of `rule`.
+// Collected once, so that asking the sites of one variable takes time in
+// their number, not in the size of the rule: every aggregate still without
+// a width is asked again after each width found.
+fn collect_use_sites<'rule>(
+    rule: &'rule FlowLogRule,
+    env: &'rule PrimitiveEnv,
+) -> Result<UseSites<'rule>, ParseError> {
+    let head = rule.head();
+    let Some(columns) = env.decls.get(head.name()) else {
+        return Err(grammar_bug(format!(
+            "head relation `{}` not declared",
+            head.name()
+        )));
+    };
+    let mut sites = UseSites::new();
+    let typed_args = head.head_arguments().iter().zip(columns);
+    for (arg, column) in typed_args {
+        match arg {
+            HeadArg::Var(var) => {
+                sites.entry(var).or_default().push(UseSite::Column(column));
+            }
+            HeadArg::Arith(expr) => {
+                let place = Some(column);
+                for var in expr.vars_set() {
+                    let site = UseSite::Expr { expr, place };
+                    sites.entry(var).or_default().push(site);
+                }
+            }
+        }
+    }
+    push_use_sites(rule.rhs(), env, &mut sites)?;
+    Ok(sites)
+}
+
+/// Pushes the use sites in `body` onto `sites`.
+fn push_use_sites<'rule>(
+    body: &'rule [Predicate],
+    env: &'rule PrimitiveEnv,
+    sites: &mut UseSites<'rule>,
+) -> Result<(), ParseError> {
+    for predicate in body {
+        match predicate {
+            Predicate::PositiveAtom(atom) | Predicate::NegativeAtom(atom) => {
+                let columns = declared_columns(atom, &env.decls)?;
+                let typed_args = atom.arguments().iter().zip(columns);
+                for (arg, column) in typed_args {
+                    match arg {
+                        AtomArg::Var(var) => {
+                            sites.entry(var).or_default().push(UseSite::Column(column));
+                        }
+                        AtomArg::Const(_) | AtomArg::Placeholder => {}
+                    }
+                }
+            }
+            Predicate::Compare(comparison) => {
+                for var in comparison.vars_set() {
+                    let site = UseSite::Comparison(comparison);
+                    sites.entry(var).or_default().push(site);
+                }
+            }
+            Predicate::Aggregate(aggregate) => {
+                if let Some(expr) = aggregate.target() {
+                    for var in expr.vars_set() {
+                        let site = UseSite::Expr { expr, place: None };
+                        sites.entry(var).or_default().push(site);
+                    }
+                }
+                push_use_sites(aggregate.body(), env, sites)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// =============================================================================
 // WidthSearch
 // =============================================================================
 
@@ -290,61 +390,22 @@ struct WidthSearch<'rule> {
 }
 
 impl WidthSearch<'_> {
-    fn ask_head(&self, head: &Head) -> Result<Option<DataType>, ParseError> {
-        let Some(columns) = self.env.decls.get(head.name()) else {
-            return Err(grammar_bug(format!(
-                "head relation `{}` not declared",
-                head.name()
-            )));
-        };
-        let typed_args = head.head_arguments().iter().zip(columns);
-        for (arg, column) in typed_args {
-            let asked = match arg {
-                HeadArg::Var(var) => self.ask_var(var, Some(column)),
-                HeadArg::Arith(expr) => self.ask_expr(expr, Some(column))?,
+    /// Asks each of `sites`, the use sites of the variable.
+    fn ask_sites(&self, sites: &[UseSite]) -> Result<Option<DataType>, ParseError> {
+        for site in sites {
+            let asked = match *site {
+                UseSite::Column(column) => self.ask_var(self.var, Some(column)),
+                UseSite::Comparison(comparison) => self.ask_comparison(comparison)?,
+                UseSite::Expr { expr, place } => self.ask_expr(expr, place)?,
             };
             if asked.is_some() {
                 return Ok(asked);
             }
         }
         Ok(None)
-    }
-
-    fn ask_body(&self, body: &[Predicate]) -> Result<Option<DataType>, ParseError> {
-        for predicate in body {
-            let asked = match predicate {
-                Predicate::PositiveAtom(atom) | Predicate::NegativeAtom(atom) => {
-                    self.ask_atom(atom)?
-                }
-                Predicate::Compare(comparison) => self.ask_comparison(comparison)?,
-                Predicate::Aggregate(aggregate) => {
-                    let target = aggregate.target().map(|target| (target, None));
-                    match self.ask_exprs(target)? {
-                        Some(width) => Some(width),
-                        None => self.ask_body(aggregate.body())?,
-                    }
-                }
-            };
-            if asked.is_some() {
-                return Ok(asked);
-            }
-        }
-        Ok(None)
-    }
-
-    fn ask_atom(&self, atom: &Atom) -> Result<Option<DataType>, ParseError> {
-        let columns = declared_columns(atom, &self.env.decls)?;
-        let mut typed_args = atom.arguments().iter().zip(columns);
-        Ok(typed_args.find_map(|(arg, column)| match arg {
-            AtomArg::Var(var) => self.ask_var(var, Some(column)),
-            AtomArg::Const(_) | AtomArg::Placeholder => None,
-        }))
     }
 
     fn ask_comparison(&self, comparison: &ComparisonExpr) -> Result<Option<DataType>, ParseError> {
-        if !comparison.vars_set().contains(self.var) {
-            return Ok(None);
-        }
         let left = infer_expr(comparison.left(), self.bindings, &self.env.udfs)?;
         let right = infer_expr(comparison.right(), self.bindings, &self.env.udfs)?;
         self.ask_exprs([
