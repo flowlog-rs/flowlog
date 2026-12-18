@@ -634,6 +634,11 @@ impl WidthSearch<'_> {
                     });
                 self.ask_exprs(call.args().iter().zip(params))
             }
+            // A field asks of its argument what a parameter does.
+            Factor::Variant(variant) => {
+                let fields = variant.field_types()?.iter().map(Some);
+                self.ask_exprs(variant.args().iter().zip(fields))
+            }
             Factor::Tuple(fields) => {
                 let types: &[DataType] = match ty {
                     Some(DataType::FixedTuple(types)) => types,
@@ -892,6 +897,15 @@ mod tests {
     ) {
         let decls = format!(".extern fn narrow(a: int64) -> int8\n{decls}");
         assert_eq!(var_types(&decls, rule).unwrap(), expected);
+    }
+
+    /// A variant's field picks the width of an aggregate variable given to
+    /// it, as a parameter does.
+    #[test]
+    fn a_variant_field_picks_the_width_of_an_aggregate_variable_given_to_it() {
+        let decls = ".type Total = Sum { of: int64 }\n.decl Out(x: int16, t: Total)";
+        let rule = "Out(x, $Sum(c)) :- Node(x), c = count : Edge(x, _).";
+        assert_eq!(var_types(decls, rule).unwrap(), [DataType::Int64]);
     }
 
     /// A built-in's parameter of one type picks the width of a nested count

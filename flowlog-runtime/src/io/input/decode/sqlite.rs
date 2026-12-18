@@ -141,7 +141,8 @@ impl ReadSqlite for Symbol {
 }
 
 /// A value of an algebraic data type is the text SQLite output stores
-/// for it, `$` and its variant's name, under either layout.
+/// for one without fields, `$` and its variant's name, under either
+/// layout.
 impl<A: Adt> ReadSqlite for A {
     const COLUMNS: usize = 1;
     fn read<const DICTIONARY: bool>(

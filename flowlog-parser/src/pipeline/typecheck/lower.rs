@@ -69,6 +69,11 @@ fn lower_factor(factor: &mut Factor) {
                 lower_expr(arg);
             }
         }
+        Factor::Variant(variant) => {
+            for arg in variant.args_mut() {
+                lower_expr(arg);
+            }
+        }
         Factor::Group(expr) => lower_expr(expr),
         Factor::Tuple(fields) => {
             for field in fields {

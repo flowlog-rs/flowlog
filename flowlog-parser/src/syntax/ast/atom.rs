@@ -10,7 +10,9 @@ use flowlog_common::Span;
 use flowlog_common::compute_fp;
 
 use super::Constant;
+use super::Factor;
 use super::Variable;
+use super::variant::lower_variant;
 use crate::Lexeme;
 use crate::Node;
 use crate::Rule;
@@ -63,6 +65,17 @@ impl Lexeme for AtomArg {
         Ok(match inner.rule() {
             Rule::variable => Self::Var(inner.text().into()),
             Rule::constant => Self::Const(inner.lower()?),
+            Rule::variant => match lower_variant(inner)? {
+                Factor::Const(constant) => Self::Const(constant),
+                // TODO: lower to a pattern that binds its variables once
+                // the planner can match a column against a variant.
+                other => {
+                    return Err(ParseError::VariantFieldsInAtom {
+                        span,
+                        value: other.to_string(),
+                    });
+                }
+            },
             Rule::placeholder => Self::Placeholder,
             _ => {
                 return Err(ParseError::Syntax {
@@ -258,6 +271,7 @@ mod tests {
     #[case("?True", AtomArg::Var("?True".into()))]
     #[case("_", AtomArg::Placeholder)]
     #[case("42", AtomArg::Const(Constant::new(DataType::IntLit, "42")))]
+    #[case("$Pos()", AtomArg::Const(Constant::new(DataType::VariantLit, "Pos")))]
     fn atom_arg_parses_each_variant(
         #[values(Rule::atom_arg, Rule::call_arg)] start_rule: Rule,
         #[case] src: &str,
@@ -273,6 +287,17 @@ mod tests {
     fn expression_arguments_cannot_be_lowered_as_atom_arguments(#[case] source: &str) {
         let node = Node::new(parse_pair(Rule::call_arg, source), FileId::new(0));
         assert_err!(node.lower::<AtomArg>(), ParseError::Syntax { .. });
+    }
+
+    #[rstest]
+    fn a_variant_with_fields_is_no_atom_argument_yet(
+        #[values(Rule::atom_arg, Rule::call_arg)] start_rule: Rule,
+    ) {
+        let node = Node::new(parse_pair(start_rule, "$Cst(x)"), FileId::new(0));
+        assert_err!(
+            node.lower::<AtomArg>(),
+            ParseError::VariantFieldsInAtom { value, .. } if value == "$Cst(x)"
+        );
     }
 
     #[test]

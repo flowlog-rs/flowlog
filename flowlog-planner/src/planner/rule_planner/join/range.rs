@@ -186,6 +186,7 @@ fn is_eager(expr: &ArithmeticArgument) -> bool {
         FactorArgument::Group(inner) => is_eager(inner),
         FactorArgument::FnCall { .. }
         | FactorArgument::Builtin { .. }
+        | FactorArgument::Variant { .. }
         | FactorArgument::Tuple { .. }
         | FactorArgument::TupleProj { .. } => false,
     };

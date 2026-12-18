@@ -475,6 +475,11 @@ impl TransformationFlow {
                             op: *op,
                             args: lower_call_args(args),
                         },
+                        FactorPos::Variant { adt, name, args } => FactorArgument::Variant {
+                            adt: Arc::clone(adt),
+                            name: name.clone(),
+                            args: lower_call_args(args),
+                        },
                         FactorPos::Group(a) => {
                             // Reuse the call-arg lowering: a grouped expression
                             // resolves its inner signatures the same way.

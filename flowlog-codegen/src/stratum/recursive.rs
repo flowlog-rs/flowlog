@@ -614,6 +614,7 @@ fn keys_variable(step: &Transformation, variables: &HashSet<u64>) -> bool {
             | FactorArgument::Const(_)
             | FactorArgument::FnCall { .. }
             | FactorArgument::Builtin { .. }
+            | FactorArgument::Variant { .. }
             | FactorArgument::Group(_)
             | FactorArgument::Tuple { .. }
             | FactorArgument::TupleProj { .. } => None,

@@ -480,8 +480,9 @@ impl<V: Scalar, F: Float> Accumulator for MeanAccumulator<V, F> {
 ///
 /// An interned string's key orders by when the string was first interned,
 /// not by its text, so a [`Symbol`] compares the text it stands for, as a
-/// comparison between interned strings does. Every other column type
-/// compares by its own `Ord`.
+/// comparison between interned strings does, and an algebraic data type
+/// compares by [`Adt::value_cmp`], as one of its fields may be such a
+/// string. Every other column type compares by its own `Ord`.
 pub trait ValueOrd: ExchangeData {
     /// Compares `self` with `other` in FlowLog's order.
     fn value_cmp(&self, other: &Self) -> Ordering;
@@ -520,7 +521,7 @@ ord_value!(
 impl<A: Adt + ExchangeData> ValueOrd for A {
     #[inline]
     fn value_cmp(&self, other: &Self) -> Ordering {
-        self.cmp(other)
+        Adt::value_cmp(self, other)
     }
 }
 
@@ -778,6 +779,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::adt::Tag;
     use crate::intern::intern;
     use crate::row::Row13;
 
@@ -1132,6 +1134,19 @@ mod tests {
             "zebra was interned first, so its key is smaller"
         );
         assert_eq!((7, zebra).value_cmp(&(7, apple)), Ordering::Greater);
+    }
+
+    /// A value of an algebraic data type compares as its type orders it,
+    /// an interned field by its text as a tuple's is.
+    #[test]
+    fn an_adt_holding_an_interned_string_compares_by_text() {
+        let zebra = Tag::Named(intern("accumulator-test-adt-zebra"));
+        let apple = Tag::Named(intern("accumulator-test-adt-apple"));
+        assert!(
+            zebra < apple,
+            "zebra was interned first, so its key is smaller"
+        );
+        assert_eq!(ValueOrd::value_cmp(&zebra, &apple), Ordering::Greater);
     }
 
     /// A choice accumulates from its group's first candidate to the least

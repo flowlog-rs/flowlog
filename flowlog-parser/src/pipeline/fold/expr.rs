@@ -44,6 +44,11 @@ fn fold_factor(f: &mut Factor) {
                 fold_arith(arg);
             }
         }
+        Factor::Variant(variant) => {
+            for arg in variant.args_mut() {
+                fold_arith(arg);
+            }
+        }
         Factor::Tuple(fields) => {
             for a in fields {
                 fold_arith(a);

@@ -138,8 +138,8 @@ impl DecodeCell for Symbol {
 }
 
 /// A column of an algebraic data type: the cell is what output writes for
-/// a value, `$` and its variant's name, with surrounding whitespace
-/// ignored.
+/// a value without fields, `$` and its variant's name, with surrounding
+/// whitespace ignored.
 impl<A: Adt> DecodeCell for A {
     #[inline]
     fn decode_cell(cell: &str, row: &TextRow<'_>, column: usize) -> Result<Self, RuntimeError> {

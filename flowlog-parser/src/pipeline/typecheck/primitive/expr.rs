@@ -1,5 +1,7 @@
 //! Infer and pin an expression (`Arithmetic`/`Factor`).
 
+use std::sync::Arc;
+
 use flowlog_common::Span;
 
 use crate::Arithmetic;
@@ -9,6 +11,7 @@ use crate::DataType;
 use crate::Factor;
 use crate::FnCall;
 use crate::ParseError;
+use crate::VariantExpr;
 use crate::error::grammar_bug;
 use crate::pipeline::typecheck::env::UdfSigs;
 use crate::pipeline::typecheck::primitive::Bindings;
@@ -75,6 +78,7 @@ pub(super) fn infer_factor(
             }
             None => None,
         },
+        Factor::Variant(variant) => Some(infer_variant(variant, bindings, udfs)?),
         Factor::Group(expr) => infer_expr(expr, bindings, udfs)?,
         // Tuple construct `(e0, ...)`: the type is the fixed tuple of the
         // fields' types. A literal field keeps its literal type, for what
@@ -214,6 +218,35 @@ fn infer_fn_call(
     Ok(ret_ty.clone())
 }
 
+/// Type-checks a variant expression against the fields its variant
+/// declares: each argument is of its field's type. There are as many
+/// arguments as fields in a program whose names resolved. The expression
+/// has the variant's algebraic data type.
+fn infer_variant(
+    variant: &VariantExpr,
+    bindings: &Bindings,
+    udfs: &UdfSigs,
+) -> Result<DataType, ParseError> {
+    let field_types = variant.field_types()?;
+    let typed_args = variant.args().iter().zip(field_types).enumerate();
+    for (index, (arg, expected)) in typed_args {
+        // An unbound variable is reported by the range-restriction pass.
+        let Some(kind) = infer_expr(arg, bindings, udfs)? else {
+            continue;
+        };
+        if !kind.fits(expected) {
+            return Err(ParseError::VariantFieldType {
+                span: arg.span(),
+                variant: variant.name().to_string(),
+                index,
+                expected: expected.clone(),
+                found: kind.defaulted(),
+            });
+        }
+    }
+    Ok(DataType::Adt(Arc::clone(variant.adt()?)))
+}
+
 /// Numeric ops (`+`, `-`, `*`, `/`, `%`, `^`) require numeric factors;
 /// the bitwise ops require integer factors. String / bool / tuple
 /// factors can't appear in arithmetic.
@@ -273,6 +306,16 @@ fn pin_factor(
         Factor::Cast(cast) => {
             let root = cast.target()?.root().clone();
             pin_factor(cast.inner_mut(), &root, span, bindings, udfs)
+        }
+        // An argument's literals take the width the variant declares for
+        // its field, whatever the enclosing context asks of the whole value.
+        Factor::Variant(variant) => {
+            let field_types = variant.field_types()?.to_vec();
+            let typed_args = variant.args_mut().iter_mut().zip(&field_types);
+            for (arg, field_type) in typed_args {
+                pin_expr(arg, field_type, bindings, udfs)?;
+            }
+            Ok(())
         }
         Factor::Group(expr) => pin_expr(expr, target, bindings, udfs),
         // Tuple construct: pin each field against its declared field type.
@@ -435,6 +478,65 @@ mod tests {
             .output Out\n\
             Out(pts + 5.0) :- Score(pts).\n";
         assert_err!(checked(src), ParseError::ArithmeticTypeMismatch { .. });
+    }
+
+    // --- Variant expressions ---
+
+    /// A program over the type `Val` whose rule derives `Out(<head>)` from
+    /// `In(x: int32, s: string)`.
+    fn val_program(head: &str) -> String {
+        format!(
+            ".type Val = Top {{}} | Cst {{ v: int64 }} | Pair {{ a: int32, s: string }}\n\
+             .type Wrap = W {{ inner: Val }}\n\
+             .decl In(x: int32, s: string)\n\
+             .decl Out(v: Val)\n\
+             .decl Wrapped(w: Wrap)\n\
+             .input In(IO=\"file\", filename=\"In.csv\", delimiter=\",\")\n\
+             .output Out\n\
+             .output Wrapped\n\
+             {head} :- In(x, s).\n"
+        )
+    }
+
+    #[rstest]
+    #[case::fields_of_its_own("Out($Pair(x + 1, s))")]
+    #[case::a_field_of_another_adt("Wrapped($W($Top()))")]
+    fn a_variant_expr_of_its_fields_types_checks(#[case] head: &str) {
+        checked(&val_program(head)).unwrap();
+    }
+
+    /// A literal has no width of its own: the field's declared type gives
+    /// it one, whatever the type of the column the value goes to.
+    #[test]
+    fn a_literal_argument_takes_the_width_its_field_declares() {
+        let program = checked(&val_program("Out($Cst(7))")).unwrap();
+        let HeadArg::Arith(arith) = &program.rules()[0].head().head_arguments()[0] else {
+            panic!("expected an expression as the head's argument");
+        };
+        let Factor::Variant(variant) = arith.init() else {
+            panic!("expected a variant expression, got {arith}");
+        };
+        assert_eq!(
+            variant.args()[0].init(),
+            &Factor::Const(Constant::new(DataType::Int64, "7"))
+        );
+    }
+
+    // Cases: head, the field's position, its declared type.
+    #[rstest]
+    #[case::another_integer_width("Out($Cst(x))", 0, "int64")]
+    #[case::the_second_field("Out($Pair(x, x))", 1, "string")]
+    #[case::another_adt("Wrapped($W($W($Top())))", 0, "Val")]
+    fn an_argument_of_another_type_than_its_field_is_rejected(
+        #[case] head: &str,
+        #[case] at: usize,
+        #[case] declared: &str,
+    ) {
+        assert_err!(
+            checked(&val_program(head)),
+            ParseError::VariantFieldType { index, expected, .. }
+                if *index == at && expected.to_string() == declared
+        );
     }
 
     /// A call to a function with no `.extern fn` declaration is rejected.
