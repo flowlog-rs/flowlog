@@ -7,8 +7,11 @@
 // Covers  : a field bound to a fresh variable, in an atom and through `=`;
 //           `_` for a field; a constant and an already-bound variable as a
 //           field; a pattern inside a pattern; a field read in arithmetic,
-//           in a comparison, as a join key, in an aggregate and under a
-//           negation; two patterns over one relation
+//           in a comparison, as a join key, as the key of a negated atom
+//           and in an aggregate; a whole value under a negation; two
+//           patterns over one relation; a pattern in a recursive rule; a
+//           pattern's test before a comparison written after it; an
+//           aggregate as a pattern's argument
 // =============================================================================
 
 .type Val = Top {} | Cst { v: number } | Pair { a: number, s: symbol }
@@ -62,7 +65,7 @@ TwoParts(a, n) :- Wrapped($Two($Pair(a, _), $Cst(n))).
 Inverse(x, 100 / n) :- Vals(x, $Cst(n)), n != 0.
 .output Inverse
 
-// R7: a field another atom binds is a join key
+// R7: with its variable bound by another atom, a whole value to compare
 .decl SameNumber(x: symbol, y: symbol)
 SameNumber(x, y) :- Vals(x, $Cst(n)), Lit(y, n), x != y.
 .output SameNumber
@@ -81,3 +84,37 @@ NoPair(x) :- Lit(x, n), !Vals(x, $Pair(n, x)).
 .decl Both(x: symbol, d: number)
 Both(x, n - a) :- Vals(x, $Cst(n)), Vals(x, $Pair(a, _)).
 .output Both
+
+// R11: a field read out of the value is a join key
+.decl JoinKey(x: symbol, y: symbol)
+JoinKey(x, y) :- Vals(x, $Cst(n)), Lit(y, m), n = m, x != y.
+.output JoinKey
+
+// R12: a field read out of the value is the key of a negated atom
+.decl HasNext(n: number)
+HasNext(n) :- Lit(_, n), Lit(_, m), m = n + 1.
+.decl Last(x: symbol)
+Last(x) :- Vals(x, $Pair(n, _)), !HasNext(n).
+.output Last
+
+// R13: a pattern over a recursive relation that holds other variants too
+.decl Reach(v: Val)
+Reach(v) :- Vals("c", v).
+Reach($Cst(m)) :- Reach($Cst(n)), Lit(_, m), m = n + 1.
+.decl Steps(n: number)
+Steps(n) :- Reach($Cst(n)).
+.output Steps
+
+// R14: the test of a pattern holds before a comparison written after it:
+// the row `(0, $Top)` never reaches the division
+.decl Zeros(n: number, v: Val)
+Zeros(n, $Cst(n)) :- Lit(_, n), n != 0.
+Zeros(0, $Top()) :- Lit(_, 0).
+.decl Guarded(n: number)
+Guarded(n) :- Zeros(n, $Cst(_)), 10 / n > 0.
+.output Guarded
+
+// R15: an aggregate as a pattern's argument
+.decl CountIs(x: symbol)
+CountIs(x) :- Vals(x, $Cst(count : { Lit(y, n), n > 2 })).
+.output CountIs
