@@ -545,7 +545,7 @@ impl Arithmetic {
     }
 
     /// Preserves evaluation order when embedding an expression as an operand.
-    fn into_factor(self) -> Factor {
+    pub(crate) fn into_factor(self) -> Factor {
         if self.rest.is_empty() {
             self.init
         } else {
