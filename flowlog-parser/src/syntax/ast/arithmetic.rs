@@ -503,6 +503,17 @@ impl Arithmetic {
         }
     }
 
+    /// Creates a synthesized expression that stands for what `span` wrote,
+    /// for an error in it to point there.
+    #[must_use]
+    pub(crate) fn new_with_span(
+        init: Factor,
+        rest: Vec<(ArithmeticOperator, Factor)>,
+        span: Span,
+    ) -> Self {
+        Self { init, rest, span }
+    }
+
     /// Preserves evaluation order when embedding an expression as an operand.
     fn into_factor(self) -> Factor {
         if self.rest.is_empty() {

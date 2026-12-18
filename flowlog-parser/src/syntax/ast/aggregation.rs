@@ -164,15 +164,7 @@ impl AggregateExpr {
             .iter()
             .flat_map(|target| target.vars())
             .collect();
-        for predicate in &self.body {
-            match predicate {
-                Predicate::PositiveAtom(atom) | Predicate::NegativeAtom(atom) => {
-                    vars.extend(atom.vars());
-                }
-                Predicate::Compare(comparison) => vars.extend(comparison.vars_set()),
-                Predicate::Aggregate(nested) => vars.extend(nested.vars()),
-            }
-        }
+        vars.extend(self.body.iter().flat_map(Predicate::vars));
         vars
     }
 

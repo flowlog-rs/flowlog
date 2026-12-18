@@ -40,6 +40,12 @@ pub struct FlowLogRule {
     /// supplied a `.plan` hint and the positive-atom order in `rhs` has
     /// already been permuted to match it; the optimizer must not reorder.
     plan_pinned: bool,
+    /// The value of each assignment whose variable the rule does not read,
+    /// resolved over the variables the body binds. Substitution copies a
+    /// value to where its variable is read, so these stand nowhere in the
+    /// rule; it keeps them here for the type check, which drops them. Empty
+    /// before and after.
+    unread_values: Vec<Arithmetic>,
 }
 
 impl fmt::Display for FlowLogRule {
@@ -69,6 +75,7 @@ impl FlowLogRule {
             rhs,
             span: Span::DUMMY,
             plan_pinned: false,
+            unread_values: Vec::new(),
         }
     }
 
@@ -242,6 +249,19 @@ impl FlowLogRule {
         self.rhs = rhs;
     }
 
+    /// The values of the assignments whose variable the rule does not read,
+    /// between substitution and the end of the type check.
+    #[must_use]
+    #[inline]
+    pub(crate) fn unread_values(&self) -> &[Arithmetic] {
+        &self.unread_values
+    }
+
+    #[inline]
+    pub(crate) fn set_unread_values(&mut self, values: Vec<Arithmetic>) {
+        self.unread_values = values;
+    }
+
     /// Extract constants from a fact's head.
     ///
     /// Returns [`ParseError::GroundRuleNotConst`] if any head argument is
@@ -301,6 +321,7 @@ impl FlowLogRule {
                     rhs: body.clone(),
                     span,
                     plan_pinned: false,
+                    unread_values: Vec::new(),
                 };
                 rule.hoist_aggregates();
                 rule.name_placeholders();

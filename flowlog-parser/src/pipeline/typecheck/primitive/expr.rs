@@ -356,6 +356,41 @@ fn pin_numbered(
     }
 }
 
+/// Checks `value`, an expression that no place gives a type: the types in
+/// it, and each literal of a part that has a width against that width. The
+/// parts are the value, or for a written tuple its fields, as one field may
+/// have a width and another none. A part without a width is held to none.
+///
+/// A part has a width when it has one in `asked`, the types before the
+/// aggregates took their defaults: what would read `c + 3000000000` could
+/// give the count `c` a width that holds the literal. Its literals are
+/// checked in `bindings`, the types after, as a call in it reads an
+/// aggregate that nothing asked a width of at its default: `ord((c,))`.
+pub(super) fn check_own_widths(
+    value: &Arithmetic,
+    asked: &Bindings,
+    bindings: &Bindings,
+    udfs: &UdfSigs,
+) -> Result<(), ParseError> {
+    if value.rest().is_empty()
+        && let Factor::Tuple(fields) = value.init()
+    {
+        return fields
+            .iter()
+            .try_for_each(|field| check_own_widths(field, asked, bindings, udfs));
+    }
+    let has_width = infer_expr(value, asked, udfs)?.is_some_and(|kind| !kind.is_literal());
+    if !has_width {
+        return Ok(());
+    }
+    match infer_expr(value, bindings, udfs)? {
+        // Pinned in a copy, as pinning is what finds a literal out of range.
+        Some(width) => pin_expr(&mut value.clone(), &width, bindings, udfs),
+        // An unbound variable is reported by the range-restriction pass.
+        None => Ok(()),
+    }
+}
+
 fn pin_fn_call(call: &mut FnCall, bindings: &Bindings, udfs: &UdfSigs) -> Result<(), ParseError> {
     // Collected by value so the recursive `pin_expr` below can reborrow `udfs`;
     // holding `&param_types` from `udfs.get(...)` across the recursion would

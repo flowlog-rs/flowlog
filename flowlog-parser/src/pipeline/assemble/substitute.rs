@@ -24,6 +24,10 @@
 //! P(x) :- x = 1 + 2.                      =>  body empties; fold makes P(3)
 //! ```
 //!
+//! The type check runs later and meets a value where a copy of it landed. One
+//! that the rule does not read has no copy in it, so it is set aside for
+//! that check ([`FlowLogRule::unread_values`]).
+//!
 //! [`substitute_assignments`] drives [`substitute_rule`] per rule; a rule left
 //! with an empty body becomes a fact in the fold stage.
 
@@ -44,6 +48,27 @@ use crate::Variable;
 use crate::error::ParseError;
 use crate::error::grammar_bug;
 
+/// An assignment `var = value` that substitution removes.
+struct Assignment {
+    var: Variable,
+    value: Arithmetic,
+    /// The equality, or the tuple pattern, it was written as.
+    span: Span,
+}
+
+impl Assignment {
+    /// The equality `var = value`, for a body that keeps it as a test.
+    #[must_use]
+    fn to_predicate(&self) -> Predicate {
+        Predicate::Compare(ComparisonExpr::new(
+            Arithmetic::var(self.var.clone()),
+            ComparisonOperator::Equal,
+            self.value.clone(),
+            self.span,
+        ))
+    }
+}
+
 /// Rewrites every rule in `rules`, removing equality assignments by
 /// substitution. A rule that reduces to an empty body (all its literals were
 /// assignments) is left in place for the fold stage to convert to a fact.
@@ -54,42 +79,54 @@ pub(crate) fn substitute_assignments(rules: &mut [FlowLogRule]) -> Result<(), Pa
     Ok(())
 }
 
-/// Eliminates a single rule's equality assignments by substitution, in place.
-/// A rule left with an empty body was all assignments and is a ground fact;
-/// the fold stage materializes it.
+/// Eliminates a single rule's equality assignments by substitution, in place,
+/// and sets aside the values that the rule does not read. A rule left with
+/// an empty body was all assignments and is a ground fact; the fold stage
+/// materializes it.
+// One written rule becomes a rule per head and alternative, and each sets
+// aside what it does not read itself, whatever another of them reads: the
+// type check holds such a value to the body alone, which every head of an
+// alternative shares.
 fn substitute_rule(rule: &mut FlowLogRule) -> Result<(), ParseError> {
     let bound: HashSet<Variable> = rule.bound_vars().into_iter().cloned().collect();
+    let head_args = rule.head().head_arguments().iter();
+    let head_vars: HashSet<Variable> = head_args.flat_map(HeadArg::vars).cloned().collect();
     let mut rhs = rule.rhs().to_vec();
-    let resolved = substitute_body(&mut rhs, bound)?;
-    for (var, value) in &resolved {
+    let mut unread = Vec::new();
+    let removed = substitute_body(&mut rhs, bound, head_vars, &mut unread)?;
+    for Assignment { var, value, .. } in &removed {
         subst_head(rule, var, value);
     }
     rule.set_rhs(rhs);
+    rule.set_unread_values(unread);
     Ok(())
 }
 
 /// Eliminates the assignments of one body, given the variables `bound`
 /// before it: the rule's binders for the rule body, the enclosing bodies'
-/// plus its own for an aggregate's. Returns the substitutions made, in
-/// order, for the caller to apply to what reads the body's variables: the
-/// head, or the aggregate's target. An assignment of a computed value to a
-/// variable that a negated atom of the body reads is substituted everywhere
-/// but in those atoms, and kept, resolved, at the end of the body; an atom
-/// in braces that reads it keeps it too ([`subst_predicate`]). Each
-/// aggregate of the body then gets the same treatment, so an assignment
-/// inside braces is substituted within them.
+/// plus its own for an aggregate's. Returns the assignments, in order, for
+/// the caller to substitute in what else reads the body's variables: the
+/// head, or the aggregate's target, whose variables `read` holds. An
+/// assignment of a computed value to a variable that a negated atom of the
+/// body reads is substituted everywhere but in those atoms, and kept,
+/// resolved, at the end of the body; an atom in braces that reads it keeps
+/// it too ([`subst_predicate`]). Each aggregate of the body then gets the
+/// same treatment, so an assignment inside braces is substituted within
+/// them. `unread` takes the value of each assignment, of this body or of
+/// those braces, whose variable nothing reads.
 fn substitute_body(
     body: &mut Vec<Predicate>,
     mut bound: HashSet<Variable>,
-) -> Result<Vec<(Variable, Arithmetic)>, ParseError> {
+    mut read: HashSet<Variable>,
+    unread: &mut Vec<Arithmetic>,
+) -> Result<Vec<Assignment>, ParseError> {
     // Discover assignment comparisons to a fixpoint. `assignment_idx` records
     // which `body` slots are consumed (assignments and destructures, dropped
-    // later); `order` preserves discovery order so chains resolve correctly,
-    // each binding with the span of the literal it came from.
+    // later); `order` preserves discovery order so chains resolve correctly.
     // `destructure_filters` holds synthesized `proj(x,i) = field` predicates
     // for tuple destructure fields that were already bound.
     let mut assignment_idx: HashSet<usize> = HashSet::new();
-    let mut order: Vec<(Variable, Arithmetic, Span)> = Vec::new();
+    let mut order: Vec<Assignment> = Vec::new();
     let mut destructure_filters: Vec<Predicate> = Vec::new();
     loop {
         let mut progressed = false;
@@ -104,15 +141,19 @@ fn substitute_body(
                 continue;
             }
             if let Some((var, value)) = expr.as_assignment(|v| bound.contains(v)) {
-                let (var, value) = (var.clone(), value.clone());
                 bound.insert(var.clone());
                 assignment_idx.insert(i);
-                order.push((var, value, expr.span()));
+                order.push(Assignment {
+                    var: var.clone(),
+                    value: value.clone(),
+                    span: expr.span(),
+                });
                 progressed = true;
-            } else if let Some((rec_var, lit)) = as_destructure(expr.left(), expr.right(), &bound) {
+            } else if let Some((tuple, fields)) = as_destructure(expr.left(), expr.right(), &bound)
+            {
                 expand_destructure(
-                    &rec_var,
-                    &lit,
+                    &tuple,
+                    &fields,
                     expr.span(),
                     &mut bound,
                     &mut order,
@@ -127,14 +168,30 @@ fn substitute_body(
         }
     }
 
+    // What the body keeps reads its variables. Before any substitution,
+    // which leaves no occurrence of a variable it replaces.
+    let written = body.iter().enumerate();
+    let kept = written
+        .filter(|(i, _)| !assignment_idx.contains(i))
+        .map(|(_, pred)| pred)
+        .chain(&destructure_filters);
+    for pred in kept {
+        read.extend(pred.vars().into_iter().cloned());
+    }
+    let assigned_values = order.iter().map(|assignment| &assignment.value);
+    read.extend(assigned_values.flat_map(Arithmetic::vars).cloned());
+
     // Back-substitute so each binding is expressed only over variables that
     // positive atoms or aggregates bind, and constants.
-    let mut resolved: Vec<(Variable, Arithmetic, Span)> = Vec::with_capacity(order.len());
-    for (var, mut value, span) in order {
-        for (prior, prior_value, _) in &resolved {
-            subst_arith(&mut value, prior, prior_value);
+    let mut resolved: Vec<Assignment> = Vec::with_capacity(order.len());
+    for mut assignment in order {
+        for prior in &resolved {
+            subst_arith(&mut assignment.value, &prior.var, &prior.value);
         }
-        resolved.push((var, value, span));
+        if !read.contains(&assignment.var) {
+            unread.push(assignment.value.clone());
+        }
+        resolved.push(assignment);
     }
 
     // The variables a negated atom reads a computed value of: they stay in
@@ -152,8 +209,10 @@ fn substitute_body(
             .collect();
         resolved
             .iter()
-            .filter(|(var, value, _)| negated.contains(var) && atom_arg_from_value(value).is_none())
-            .map(|(var, ..)| var.clone())
+            .filter(|Assignment { var, value, .. }| {
+                negated.contains(var) && atom_arg_from_value(value).is_none()
+            })
+            .map(|assignment| assignment.var.clone())
             .collect()
     };
 
@@ -163,15 +222,15 @@ fn substitute_body(
             if assignment_idx.contains(&i) {
                 continue;
             }
-            for (var, value, span) in &resolved {
+            for assignment in &resolved {
                 let keeps_var = match pred {
-                    Predicate::NegativeAtom(_) => kept.contains(var),
+                    Predicate::NegativeAtom(_) => kept.contains(&assignment.var),
                     Predicate::PositiveAtom(_)
                     | Predicate::Compare(_)
                     | Predicate::Aggregate(_) => false,
                 };
                 if !keeps_var {
-                    subst_predicate(&mut pred, var, value, *span)?;
+                    subst_predicate(&mut pred, assignment)?;
                 }
             }
             new_body.push(pred);
@@ -179,20 +238,17 @@ fn substitute_body(
         // Append destructure filters (i.e., `proj(x, i) = field` for
         // already-bound fields), substituting any resolved variables first.
         for mut filt in destructure_filters {
-            for (var, value, span) in &resolved {
-                subst_predicate(&mut filt, var, value, *span)?;
+            for assignment in &resolved {
+                subst_predicate(&mut filt, assignment)?;
             }
             new_body.push(filt);
         }
         // Each kept variable keeps its assignment, its value resolved over
         // the binders like every other use.
-        for (var, value, span) in resolved.iter().filter(|(var, ..)| kept.contains(var)) {
-            new_body.push(Predicate::Compare(ComparisonExpr::new(
-                Arithmetic::var(var.clone()),
-                ComparisonOperator::Equal,
-                value.clone(),
-                *span,
-            )));
+        for assignment in &resolved {
+            if kept.contains(&assignment.var) {
+                new_body.push(assignment.to_predicate());
+            }
         }
         *body = new_body;
     }
@@ -204,78 +260,81 @@ fn substitute_body(
         let mut inner_bound = bound.clone();
         inner_bound.extend(aggregate.bound_vars().into_iter().cloned());
         let mut inner = std::mem::take(aggregate.body_mut());
-        let inner_resolved = substitute_body(&mut inner, inner_bound)?;
+        let target_vars = aggregate.target().into_iter().flat_map(Arithmetic::vars);
+        let inner_read: HashSet<Variable> = target_vars.cloned().collect();
+        let inner_resolved = substitute_body(&mut inner, inner_bound, inner_read, unread)?;
         *aggregate.body_mut() = inner;
         if let Some(target) = aggregate.target_mut() {
-            for (var, value) in &inner_resolved {
+            for Assignment { var, value, .. } in &inner_resolved {
                 subst_arith(target, var, value);
             }
         }
     }
-    Ok(resolved
-        .into_iter()
-        .map(|(var, value, _)| (var, value))
-        .collect())
+    Ok(resolved)
 }
 
 /// Recognizes a tuple **destructure**: `x = (a, b, c)` (or `(a, b, c) = x`)
 /// where `x` is a single **bound** variable and the other side is a bare
-/// tuple literal. Returns the bound tuple variable and the literal's fields.
+/// tuple literal. Returns `x` as written and the literal's fields.
 fn as_destructure(
     lhs: &Arithmetic,
     rhs: &Arithmetic,
     bound: &HashSet<Variable>,
-) -> Option<(Variable, Vec<Arithmetic>)> {
+) -> Option<(Arithmetic, Vec<Arithmetic>)> {
     let try_side = |var_side: &Arithmetic, lit_side: &Arithmetic| {
         if !var_side.is_var() {
             return None;
         }
-        let var = var_side.vars().into_iter().next()?.clone();
-        if !bound.contains(&var) {
+        let var = var_side.vars().into_iter().next()?;
+        if !bound.contains(var) {
             return None;
         }
-        Some((var, lit_side.as_tuple()?.to_vec()))
+        Some((var_side.clone(), lit_side.as_tuple()?.to_vec()))
     };
     try_side(lhs, rhs).or_else(|| try_side(rhs, lhs))
 }
 
-/// Expands a destructure of bound tuple `rec_var` against `fields`. Each
-/// field: a fresh variable becomes an assignment `field := proj(rec_var, i)`;
+/// Expands a destructure of the bound variable `tuple` against `fields`. Each
+/// field: a fresh variable becomes an assignment `field := proj(tuple, i)`;
 /// an already-bound variable, a constant, or an expression becomes a filter
-/// `proj(rec_var, i) = field`.
+/// `proj(tuple, i) = field`. A projection has the location of `tuple`, for
+/// an error in the field it stands for: one that `tuple` does not have, or
+/// one whose value is ill-typed.
 fn expand_destructure(
-    rec_var: &Variable,
+    tuple: &Arithmetic,
     fields: &[Arithmetic],
     span: Span,
     bound: &mut HashSet<Variable>,
-    order: &mut Vec<(Variable, Arithmetic, Span)>,
+    order: &mut Vec<Assignment>,
     filters: &mut Vec<Predicate>,
 ) -> Result<(), ParseError> {
     for (idx, field) in fields.iter().enumerate() {
-        let proj = Arithmetic::new(
+        let proj = Arithmetic::new_with_span(
             Factor::TupleProj {
-                tuple: Box::new(Arithmetic::var(rec_var.clone())),
+                tuple: Box::new(tuple.clone()),
                 index: idx,
             },
             vec![],
+            tuple.span(),
         );
         let fresh: Option<&Variable> = field
             .is_var()
             .then(|| field.vars()[0])
             .filter(|var| !bound.contains(*var));
         let (lhs, rhs) = match fresh {
-            // An anonymous variable (a `_`) is read by nothing, so its
-            // assignment would be dropped and the type-checker, which runs
-            // after this pass, would never see the field. The filter
-            // `proj = proj` is trivially true at runtime but keeps the field
-            // in view, so a `_` past the tuple's width is rejected rather
-            // than silently dropped.
-            // TODO: remove once type checking runs before this pass, which
-            // then sees the pattern as written.
+            // An anonymous variable (a `_`) is read by nothing. The filter
+            // `proj = proj` is trivially true at runtime but keeps the tuple
+            // read where the pattern stands: braces that take a tuple of the
+            // rule apart by `_` alone read nothing else. It also keeps the
+            // field in the rule, so a `_` past the tuple's width is rejected.
             Some(Variable::Anonymous(_)) => (proj.clone(), proj),
             Some(var) => {
                 bound.insert(var.clone());
-                order.push((var.clone(), proj, span));
+                order.push(Assignment {
+                    var: var.clone(),
+                    value: proj,
+                    span,
+                });
                 continue;
             }
             None => (proj, field.clone()),
@@ -317,14 +376,9 @@ fn subst_head(rule: &mut FlowLogRule, var: &Variable, value: &Arithmetic) {
     }
 }
 
-/// Replaces `var` by `value` in `pred`. `span` is the assignment's, for an
-/// equality the substitution adds.
-fn subst_predicate(
-    pred: &mut Predicate,
-    var: &Variable,
-    value: &Arithmetic,
-    span: Span,
-) -> Result<(), ParseError> {
+/// Replaces the variable of `assignment` by its value in `pred`.
+fn subst_predicate(pred: &mut Predicate, assignment: &Assignment) -> Result<(), ParseError> {
+    let Assignment { var, value, .. } = assignment;
     match pred {
         // The assignment variable is never grounded by a positive atom, so it
         // cannot appear in one.
@@ -359,16 +413,11 @@ fn subst_predicate(
                     Predicate::PositiveAtom(atom) => keeps_var |= !subst_atom(atom, var, value),
                     Predicate::NegativeAtom(_)
                     | Predicate::Compare(_)
-                    | Predicate::Aggregate(_) => subst_predicate(inner, var, value, span)?,
+                    | Predicate::Aggregate(_) => subst_predicate(inner, assignment)?,
                 }
             }
             if keeps_var {
-                braces.push(Predicate::Compare(ComparisonExpr::new(
-                    Arithmetic::var(var.clone()),
-                    ComparisonOperator::Equal,
-                    value.clone(),
-                    span,
-                )));
+                braces.push(assignment.to_predicate());
             }
         }
     }
@@ -496,10 +545,13 @@ fn subst_factor(factor: &mut Factor, var: &Variable, value: &Arithmetic) {
 
 #[cfg(test)]
 mod tests {
+    use flowlog_common::FileId;
     use rstest::rstest;
 
     use super::*;
+    use crate::Rule;
     use crate::test_harness::assembled;
+    use crate::test_harness::parse_pair;
     use crate::test_harness::parse_rule;
 
     /// A negated atom's argument is a variable or a constant, so a negated
@@ -606,6 +658,82 @@ mod tests {
         );
         let program = assembled(&src).expect("assembles");
         assert_eq!(program.rules()[0].to_string(), expected);
+    }
+
+    /// Resolved over the binders, and only the last of a chain, whose value
+    /// holds the others.
+    // Cases: rule, the values set aside.
+    #[rstest]
+    #[case::unread("R(x) :- A(x), t = x + 1.", &["x + 1"])]
+    #[case::read_by_the_head("R(t) :- A(x), t = x + 1.", &[])]
+    #[case::read_by_a_comparison("R(x) :- A(x), t = x + 1, t > 2.", &[])]
+    #[case::read_by_a_second_equality("R(x) :- A(x), t = x + 1, t = 2.", &[])]
+    #[case::read_by_a_negated_atom("R(x) :- A(x), t = x + 1, !B(t).", &[])]
+    #[case::read_in_braces("R(x) :- A(x), t = x + 1, count : B(t) > 0.", &[])]
+    #[case::chained("R(x) :- A(x), u = t * 2, t = x + 1.", &["(x + 1) * 2"])]
+    #[case::one_field_of_a_pattern("R(a) :- A(p), p = (a, b).", &["(p).1"])]
+    #[case::one_field_of_a_written_tuple(
+        "R(a) :- A(x), p = (x, x + 1), p = (a, b).",
+        &["(x + 1)"]
+    )]
+    #[case::unread_in_braces("R(x) :- A(x), count : { B(y), t = y + x } > 0.", &["y + x"])]
+    #[case::read_by_the_target("R(x) :- A(x), sum t : { B(y), t = y + x } > 0.", &[])]
+    #[case::one_name_in_two_braces(
+        "R(x) :- A(x), count : { B(y), t = y } > 0, count : { B(z), t = z + 1 } > 0.",
+        &["y", "z + 1"]
+    )]
+    fn a_value_that_nothing_reads_is_set_aside(#[case] rule: &str, #[case] expected: &[&str]) {
+        let mut rules = [parse_rule(rule)];
+        substitute_assignments(&mut rules).expect("substitutes");
+        assert_eq!(unread_values(&rules[0]), expected);
+    }
+
+    /// A written rule becomes one per head and alternative, and each sets
+    /// aside what it does not read itself, whatever another of them reads.
+    // Cases: rule, the values set aside in each.
+    #[rstest]
+    #[case::read_by_one_head("R(x), S(t) :- A(x), t = x + 1.", [vec!["x + 1"], vec![]])]
+    #[case::read_in_one_alternative(
+        "R(x) :- A(x), t = x + 1, (B(x), t > 0 ; C(x)).",
+        [vec![], vec!["x + 1"]]
+    )]
+    #[case::tested_in_one_alternative(
+        "R(x) :- A(x), t = x + 1, (B(t) ; C(x)).",
+        [vec![], vec!["x + 1"]]
+    )]
+    #[case::read_in_none("R(x), S(x) :- A(x), t = x + 1.", [vec!["x + 1"], vec!["x + 1"]])]
+    #[case::one_name_assigned_in_each_alternative(
+        "R(x) :- A(x), u = t + 1, (t = 2, B(x) ; t = x, C(x), u > 0).",
+        [vec!["2 + 1"], vec![]]
+    )]
+    fn a_value_is_set_aside_in_each_rule_that_does_not_read_it(
+        #[case] rule: &str,
+        #[case] expected: [Vec<&str>; 2],
+    ) {
+        let parsed = parse_pair(Rule::rule, rule);
+        let mut rules = FlowLogRule::expand_from_parsed_rule(parsed, FileId::new(0)).unwrap();
+        substitute_assignments(&mut rules).expect("substitutes");
+        let values: Vec<Vec<String>> = rules.iter().map(unread_values).collect();
+        assert_eq!(values, expected);
+    }
+
+    fn unread_values(rule: &FlowLogRule) -> Vec<String> {
+        let values = rule.unread_values().iter();
+        values.map(Arithmetic::to_string).collect()
+    }
+
+    /// The error for a pattern that does not fit its tuple, or for a field
+    /// whose value is ill-typed, points at the tuple.
+    #[test]
+    fn a_field_taken_out_of_a_tuple_has_the_location_of_the_tuple() {
+        let mut rules = [parse_rule("R(x) :- A(x), x=(a, b).")];
+        substitute_assignments(&mut rules).expect("substitutes");
+        let field = &rules[0].unread_values()[0];
+        let Factor::TupleProj { tuple, .. } = field.init() else {
+            panic!("the first field is a projection");
+        };
+        let written = Span::new(FileId::new(0), 14, 15);
+        assert_eq!((field.span(), tuple.span()), (written, written));
     }
 
     /// Chained assignments resolve to a fixpoint regardless of source order
