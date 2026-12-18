@@ -11,7 +11,8 @@
 //           and in an aggregate; a whole value under a negation; two
 //           patterns over one relation; a pattern in a recursive rule; a
 //           pattern's test before a comparison written after it; an
-//           aggregate as a pattern's argument
+//           aggregate as a pattern's argument; a pattern over a value the
+//           rule itself wrote
 // =============================================================================
 
 .type Val = Top {} | Cst { v: number } | Pair { a: number, s: symbol }
@@ -118,3 +119,9 @@ Guarded(n) :- Zeros(n, $Cst(_)), 10 / n > 0.
 .decl CountIs(x: symbol)
 CountIs(x) :- Vals(x, $Cst(count : { Lit(y, n), n > 2 })).
 .output CountIs
+
+// R16: a pattern over a value the rule itself wrote: its test is known
+// and each field is the argument written for it
+.decl Known(x: symbol, m: number)
+Known(x, m) :- Lit(x, n), v = $Pair(n + 1, x), v = $Pair(m, _), m > 2.
+.output Known
