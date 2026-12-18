@@ -1213,9 +1213,13 @@ impl Diagnostic for ParseError {
 
             ParseError::VariantFieldsInAtom { span, value } => base
                 .with_labels(primary_only(*span))
-                .with_notes(vec![format!(
-                    "name the argument and compare it instead: `R(v), v = {value}`"
-                )]),
+                .with_notes(vec![
+                    format!(
+                        "to test for the value, name the argument and compare it: \
+                         `R(v), v = {value}`; a variable in the value has to be bound elsewhere"
+                    ),
+                    "a rule cannot read a field out of a value yet".into(),
+                ]),
 
             ParseError::VariantArity {
                 span,
