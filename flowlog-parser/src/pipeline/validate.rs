@@ -31,6 +31,7 @@ use crate::ast::AggregateExpr;
 use crate::ast::FlowLogRule;
 use crate::ast::Predicate;
 use crate::ast::Variable;
+use crate::ast::VariantExpr;
 use crate::error::ParseError;
 use crate::error::UnsafePredicateKind;
 use crate::program::Program;
@@ -227,6 +228,14 @@ fn check_body_vars_bound(rule: &FlowLogRule, bound: &HashSet<&Variable>) -> Resu
             Predicate::PositiveAtom(_) | Predicate::Aggregate(_) => {}
             Predicate::NegativeAtom(atom) => {
                 if let Some(var) = atom.vars().find(|v| !bound.contains(v)) {
+                    if let Some((variant, var)) = unbound_in_variant(rule.rhs(), var, bound) {
+                        return Err(ParseError::UnboundNegatedVariant {
+                            variant: variant.to_string(),
+                            variant_span: variant.span(),
+                            rule_span: rule.span(),
+                            var: var.clone(),
+                        });
+                    }
                     return Err(ParseError::UnsafeVariable {
                         kind: UnsafePredicateKind::Negation,
                         predicate: format!("!{atom}"),
@@ -251,6 +260,29 @@ fn check_body_vars_bound(rule: &FlowLogRule, bound: &HashSet<&Variable>) -> Resu
         }
     }
     Ok(())
+}
+
+/// The variant that `var`, an unbound argument of a negated atom, was
+/// written as, and the first variable in it that `bound` lacks. Rule
+/// construction moved the variant out of the atom, into `var = variant`
+/// in `body` ([`as_hoisted_pattern`]). `None` for a variable the rule
+/// itself names.
+///
+/// [`as_hoisted_pattern`]: crate::ComparisonExpr::as_hoisted_pattern
+fn unbound_in_variant<'rule>(
+    body: &'rule [Predicate],
+    var: &Variable,
+    bound: &HashSet<&Variable>,
+) -> Option<(&'rule VariantExpr, &'rule Variable)> {
+    let variant = body.iter().find_map(|predicate| match predicate {
+        Predicate::Compare(cmp) => cmp
+            .as_hoisted_pattern()
+            .filter(|(hoisted, _)| *hoisted == var)
+            .map(|(_, variant)| variant),
+        Predicate::PositiveAtom(_) | Predicate::NegativeAtom(_) | Predicate::Aggregate(_) => None,
+    })?;
+    let unbound = variant.vars().into_iter().find(|v| !bound.contains(*v))?;
+    Some((variant, unbound))
 }
 
 /// Rejects a declared mutability on a relation that is not an EDB. Runs
@@ -650,6 +682,31 @@ mod tests {
             validated(&format!("{BODY_DECLS}{rule}\n")),
             ParseError::UnsafeVariable { kind, predicate, var, .. }
                 if *kind == expected_kind && predicate == expected_predicate && var == expected_var
+        );
+    }
+
+    /// A variant in a negated atom is a value to look up, so a `_` or a
+    /// variable in it that nothing binds is reported as the rule wrote it,
+    /// not as the variable that took the variant's place.
+    // Cases: negated atom, variant, var.
+    #[rstest]
+    #[case::a_placeholder("!Held($Cst(_))", "$Cst(_)", "_")]
+    #[case::an_unbound_variable("!Held($Cst(other))", "$Cst(other)", "other")]
+    fn an_unbound_variable_of_a_negated_variant_is_rejected(
+        #[case] negated: &str,
+        #[case] expected_variant: &str,
+        #[case] expected_var: &str,
+    ) {
+        let src = format!(
+            ".type Val = Top {{}} | Cst {{ v: int32 }}\n\
+             .decl Held(v: Val)\n\
+             Held($Cst(x)) :- Edge(x, _).\n\
+             {BODY_DECLS}Reach(x) :- Edge(x, _), {negated}.\n"
+        );
+        assert_err!(
+            validated(&src),
+            ParseError::UnboundNegatedVariant { variant, var, .. }
+                if variant == expected_variant && var.to_string() == expected_var
         );
     }
 

@@ -41,6 +41,7 @@
 //! [`substitute_assignments`] drives [`substitute_rule`] per rule; a rule left
 //! with an empty body becomes a fact in the fold stage.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -136,18 +137,17 @@ fn substitute_body(
     mut read: HashSet<Variable>,
     unread: &mut Vec<Arithmetic>,
 ) -> Result<Vec<Assignment>, ParseError> {
-    // Discover assignment comparisons to a fixpoint. `assignment_idx` records
-    // which `body` slots are consumed (assignments and destructures, dropped
-    // later); `order` preserves discovery order so chains resolve correctly.
-    // `destructure_filters` holds synthesized `proj(x,i) = field` predicates
-    // for tuple destructure fields that were already bound.
-    let mut assignment_idx: HashSet<usize> = HashSet::new();
+    // Discover assignment comparisons to a fixpoint. `replaced` records
+    // which `body` slots are consumed, and what each leaves where it stood:
+    // nothing for an assignment, and for a destructure the test of its
+    // variant and `field = value` for each field already bound. `order`
+    // preserves discovery order so chains resolve correctly.
+    let mut replaced: HashMap<usize, Vec<Predicate>> = HashMap::new();
     let mut order: Vec<Assignment> = Vec::new();
-    let mut destructure_filters: Vec<Predicate> = Vec::new();
     loop {
         let mut progressed = false;
         for (i, pred) in body.iter().enumerate() {
-            if assignment_idx.contains(&i) {
+            if replaced.contains_key(&i) {
                 continue;
             }
             let Predicate::Compare(expr) = pred else {
@@ -158,7 +158,7 @@ fn substitute_body(
             }
             if let Some((var, value)) = expr.as_assignment(|v| bound.contains(v)) {
                 bound.insert(var.clone());
-                assignment_idx.insert(i);
+                replaced.insert(i, Vec::new());
                 order.push(Assignment {
                     var: var.clone(),
                     value: value.clone(),
@@ -166,27 +166,28 @@ fn substitute_body(
                 });
                 progressed = true;
             } else if let Some((var, pattern)) = as_pattern(expr.left(), expr.right(), &bound) {
+                let filters = replaced.entry(i).or_default();
+                let value = Arithmetic::var(var);
                 expand_pattern(
-                    Arithmetic::var(var),
+                    value,
                     &pattern,
                     expr.span(),
                     &mut bound,
                     &mut order,
-                    &mut destructure_filters,
+                    filters,
                 )?;
-                assignment_idx.insert(i);
                 progressed = true;
             } else if let Some((tuple, fields)) = as_destructure(expr.left(), expr.right(), &bound)
             {
+                let filters = replaced.entry(i).or_default();
                 expand_destructure(
                     &tuple,
                     &fields,
                     expr.span(),
                     &mut bound,
                     &mut order,
-                    &mut destructure_filters,
+                    filters,
                 )?;
-                assignment_idx.insert(i);
                 progressed = true;
             }
         }
@@ -199,9 +200,9 @@ fn substitute_body(
     // which leaves no occurrence of a variable it replaces.
     let written = body.iter().enumerate();
     let kept = written
-        .filter(|(i, _)| !assignment_idx.contains(i))
+        .filter(|(i, _)| !replaced.contains_key(i))
         .map(|(_, pred)| pred)
-        .chain(&destructure_filters);
+        .chain(replaced.values().flatten());
     for pred in kept {
         read.extend(pred.vars().into_iter().cloned());
     }
@@ -243,32 +244,26 @@ fn substitute_body(
             .collect()
     };
 
-    if !resolved.is_empty() || !assignment_idx.is_empty() {
+    if !replaced.is_empty() {
         let mut new_body: Vec<Predicate> = Vec::with_capacity(body.len());
-        for (i, mut pred) in std::mem::take(body).into_iter().enumerate() {
-            if assignment_idx.contains(&i) {
-                continue;
-            }
-            for assignment in &resolved {
-                let keeps_var = match pred {
-                    Predicate::NegativeAtom(_) => kept.contains(&assignment.var),
-                    Predicate::PositiveAtom(_)
-                    | Predicate::Compare(_)
-                    | Predicate::Aggregate(_) => false,
-                };
-                if !keeps_var {
-                    subst_predicate(&mut pred, assignment)?;
+        for (i, pred) in std::mem::take(body).into_iter().enumerate() {
+            // What a destructure leaves stands where it was written, so
+            // its test runs before a comparison written after it.
+            let in_place = replaced.remove(&i).unwrap_or_else(|| vec![pred]);
+            for mut pred in in_place {
+                for assignment in &resolved {
+                    let keeps_var = match pred {
+                        Predicate::NegativeAtom(_) => kept.contains(&assignment.var),
+                        Predicate::PositiveAtom(_)
+                        | Predicate::Compare(_)
+                        | Predicate::Aggregate(_) => false,
+                    };
+                    if !keeps_var {
+                        subst_predicate(&mut pred, assignment)?;
+                    }
                 }
+                new_body.push(pred);
             }
-            new_body.push(pred);
-        }
-        // Append destructure filters (i.e., `proj(x, i) = field` for
-        // already-bound fields), substituting any resolved variables first.
-        for mut filt in destructure_filters {
-            for assignment in &resolved {
-                subst_predicate(&mut filt, assignment)?;
-            }
-            new_body.push(filt);
         }
         // Each kept variable keeps its assignment, its value resolved over
         // the binders like every other use.
@@ -775,6 +770,37 @@ mod tests {
         #[case] expected: &str,
     ) {
         assert_eq!(pattern_rule(rule).unwrap(), expected);
+    }
+
+    /// The test a pattern leaves stands where the pattern was written, so
+    /// it holds before a comparison written after it is evaluated.
+    // Cases: rule, substituted.
+    #[rstest]
+    #[case::in_an_atom(
+        "R(x) :- A(x, $Cst(_)), 10 / x > 0.",
+        "r(x) :- A(x, @pat_0), (@pat_0) is $Cst = True, 10 / x > 0."
+    )]
+    #[case::through_an_equality(
+        "R(x) :- A(x, v), x != 0, v = $Cst(_), 10 / x > 0.",
+        "r(x) :- A(x, v), x != 0, (v) is $Cst = True, 10 / x > 0."
+    )]
+    fn a_patterns_test_stands_where_the_pattern_was_written(
+        #[case] rule: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(pattern_rule(rule).unwrap(), expected);
+    }
+
+    /// A field of a tuple that is already bound is tested where the tuple
+    /// was taken apart, before a comparison written after it.
+    #[test]
+    fn a_tuples_field_test_stands_where_the_tuple_was_taken_apart() {
+        let mut rule = parse_rule("R(a) :- A(p, x), p = (a, x), 10 / x > 0.");
+        substitute_rule(&mut rule).expect("substitutes");
+        assert_eq!(
+            rule.to_string(),
+            "r((p).0) :- A(p, x), (p).1 = x, 10 / x > 0."
+        );
     }
 
     /// Taking apart a tuple the rule itself wrote leaves each field as
