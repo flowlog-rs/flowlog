@@ -12,7 +12,7 @@
 //           patterns over one relation; a pattern in a recursive rule; a
 //           pattern's test before a comparison written after it; an
 //           aggregate as a pattern's argument; a pattern over a value the
-//           rule itself wrote
+//           rule itself wrote, through a variable and in place
 // =============================================================================
 
 .type Val = Top {} | Cst { v: number } | Pair { a: number, s: symbol }
@@ -125,3 +125,8 @@ CountIs(x) :- Vals(x, $Cst(count : { Lit(y, n), n > 2 })).
 .decl Known(x: symbol, m: number)
 Known(x, m) :- Lit(x, n), v = $Pair(n + 1, x), v = $Pair(m, _), m > 2.
 .output Known
+
+// R17: a pattern equated with a value written in place
+.decl Direct(x: symbol, m: number)
+Direct(x, m) :- Lit(x, n), $W($Cst(n)) = $W($Cst(m)), m < 1.
+.output Direct
