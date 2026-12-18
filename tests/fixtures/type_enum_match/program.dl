@@ -12,7 +12,8 @@
 //           patterns over one relation; a pattern in a recursive rule; a
 //           pattern's test before a comparison written after it; an
 //           aggregate as a pattern's argument; a pattern over a value the
-//           rule itself wrote, through a variable and in place
+//           rule itself wrote, through a variable and in place; a `_` in a
+//           pattern inside an aggregate's braces
 // =============================================================================
 
 .type Val = Top {} | Cst { v: number } | Pair { a: number, s: symbol }
@@ -130,3 +131,13 @@ Known(x, m) :- Lit(x, n), v = $Pair(n + 1, x), v = $Pair(m, _), m > 2.
 .decl Direct(x: symbol, m: number)
 Direct(x, m) :- Lit(x, n), $W($Cst(n)) = $W($Cst(m)), m < 1.
 .output Direct
+
+// R18: in an aggregate's braces a `_` in a pattern names nothing: the
+// matches are the distinct values of the fields the pattern names, and
+// with none named there is one match where a row has the variant
+.decl Distinct(t: number)
+Distinct(t) :- t = sum n : { Vals(_, $Cst(n)) }.
+.output Distinct
+.decl PairsOf(x: symbol, c: number)
+PairsOf(x, c) :- Lit(x, _), c = count : { Vals(x, $Pair(_, _)) }.
+.output PairsOf
