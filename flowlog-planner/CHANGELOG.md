@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/flowlog-rs/flowlog/compare/flowlog-planner-v0.4.1...flowlog-planner-v0.5.0) - 2026-12-18
+
+### Added
+
+- [**breaking**] match algebraic data types against variant patterns ([#716](https://github.com/flowlog-rs/flowlog/pull/716))
+- [**breaking**] build algebraic data types whose variants have fields ([#715](https://github.com/flowlog-rs/flowlog/pull/715))
+- *(planner)* always plan with optimized layouts ([#745](https://github.com/flowlog-rs/flowlog/pull/745))
+- *(planner)* enable native physical layout optimization ([#702](https://github.com/flowlog-rs/flowlog/pull/702))
+- *(planner)* add bounded randomized layout search ([#701](https://github.com/flowlog-rs/flowlog/pull/701))
+- *(planner)* add local layout alignment operations ([#700](https://github.com/flowlog-rs/flowlog/pull/700))
+- *(planner)* model native layout conversion costs ([#699](https://github.com/flowlog-rs/flowlog/pull/699))
+- *(planner)* apply layout assignments across stratum plans ([#698](https://github.com/flowlog-rs/flowlog/pull/698))
+- *(planner)* rewrite binding collapse layouts and adapt direct seeds ([#697](https://github.com/flowlog-rs/flowlog/pull/697))
+- *(planner)* rewrite transformation layouts with expressions and metadata ([#696](https://github.com/flowlog-rs/flowlog/pull/696))
+- [**breaking**] let an input hold its rows in another column order ([#656](https://github.com/flowlog-rs/flowlog/pull/656))
+
+### Fixed
+
+- *(planner)* [**breaking**] limit where a lattice value may go inside its recursion ([#688](https://github.com/flowlog-rs/flowlog/pull/688))
+- *(planner)* name each planned step by what it computes ([#624](https://github.com/flowlog-rs/flowlog/pull/624))
+
+### Other
+
+- *(codegen)* look up the range a join on no key is filtered to ([#719](https://github.com/flowlog-rs/flowlog/pull/719))
+- *(codegen)* prepare types from physical binding layouts ([#694](https://github.com/flowlog-rs/flowlog/pull/694))
+- *(codegen)* [**breaking**] look a loop variable's keying up in static arrangements ([#687](https://github.com/flowlog-rs/flowlog/pull/687))
+- *(codegen)* [**breaking**] give each loop's time a type that knows its order ([#659](https://github.com/flowlog-rs/flowlog/pull/659))
+- name module entries foo.rs, not foo/mod.rs ([#686](https://github.com/flowlog-rs/flowlog/pull/686))
+- *(codegen)* [**breaking**] compute an incremental engine's static part once, at `()` ([#658](https://github.com/flowlog-rs/flowlog/pull/658))
+- *(planner)* [**breaking**] carry a step's operation as a field ([#654](https://github.com/flowlog-rs/flowlog/pull/654))
+- list every crate and how the runtime is depended on ([#601](https://github.com/flowlog-rs/flowlog/pull/601))
+
 ## [0.4.1](https://github.com/flowlog-rs/flowlog/compare/flowlog-planner-v0.4.0...flowlog-planner-v0.4.1) - 2026-11-23
 
 ### Added
