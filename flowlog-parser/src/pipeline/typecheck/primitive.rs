@@ -182,9 +182,8 @@ mod tests {
     }
 
     /// `ord` refuses a literal that nothing gives a width, wherever it sits
-    /// in the operand: written in it, assigned to a variable in it, taken
-    /// out of an assigned tuple, or in a tuple under a cast to a tuple type,
-    /// which keeps the type its fields give it.
+    /// in the operand: written in it, assigned to a variable in it, or taken
+    /// out of an assigned tuple.
     #[rstest]
     #[case::a_field("Out(ord((x, 1))) :- In(x, y).")]
     #[case::a_float_field("Out(ord((x, 1.5))) :- In(x, y).")]
@@ -194,7 +193,6 @@ mod tests {
     #[case::an_assigned_literal("Out(ord((x, i))) :- In(x, y), i = 1.")]
     #[case::a_destructured_tuple("Out(ord(q)) :- In(x, y), p = ((1,),), p = (q,).")]
     #[case::a_destructured_field("Out(ord((a,))) :- In(x, y), p = (1,), p = (a,).")]
-    #[case::under_a_tuple_cast("Out(ord(as(p, T))) :- In(x, y), p = (1,).")]
     fn ord_refuses_a_literal_of_unknown_width(#[case] rule: &str) {
         let src = format!(
             ".type T = ( a: int64 )\n\
@@ -207,12 +205,13 @@ mod tests {
         assert_err!(checked_interned(&src), ParseError::OrdLiteralWidth { .. });
     }
 
-    /// A literal in `ord`'s operand has a width when a cast states one, a
-    /// typed term of its expression fixes one, or it is a field taken out of
-    /// a tuple cast to a tuple type, whose field declares one.
+    /// A literal in `ord`'s operand has a width when a cast states one, of
+    /// the literal or of the tuple it is a field of, or a typed term of its
+    /// expression fixes one.
     #[rstest]
     #[case::a_cast("Out(ord((n, as(1, int64)))) :- In(n).")]
     #[case::a_cast_in_an_assigned_tuple("Out(ord(p)) :- In(n), p = (n, as(1, int8)).")]
+    #[case::a_field_under_a_tuple_cast("Out(ord(as(p, T))) :- In(n), p = (1,).")]
     #[case::a_typed_term("Out(ord((n + 1,))) :- In(n).")]
     #[case::a_typed_term_of_a_field_destructured_under_a_cast(
         "Out(ord((a,))) :- In(n), p = as((n + 1,), T), p = (a,)."

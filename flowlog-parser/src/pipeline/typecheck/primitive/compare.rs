@@ -149,7 +149,8 @@ mod tests {
     }
 
     /// A literal field of a written tuple takes the width of the field it
-    /// faces, through a cast over the tuple too, and not a default one.
+    /// faces, or under a cast the one the cast's target declares, and not a
+    /// default one.
     // Cases: written tuple.
     #[rstest]
     #[case::bare("(1, x)")]

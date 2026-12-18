@@ -408,10 +408,6 @@ impl WidthSearch<'_> {
             Factor::Group(expr) => self.ask_terms(expr, ty),
             Factor::Cast(cast) => {
                 let own = infer_factor(cast.inner(), self.bindings, &self.env.udfs)?;
-                // A tuple keeps its own type under a cast.
-                if own.as_ref().is_some_and(DataType::is_tuple) {
-                    return self.ask_factor(cast.inner(), ty);
-                }
                 let operand = agreed(own, Some(cast.target()?.root()));
                 self.ask_factor(cast.inner(), operand.as_ref())
             }
