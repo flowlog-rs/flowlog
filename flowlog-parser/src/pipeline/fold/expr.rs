@@ -175,6 +175,10 @@ mod tests {
     // Cases: rule, folded.
     #[rstest]
     #[case::a_variable("Out(n) :- Item(x), v = $Cst(x), v = $Cst(n).", "out(x) :- Item(x).")]
+    #[case::two_written_variants_equated(
+        "Out(n) :- Item(x), $Cst(x) = $Cst(n).",
+        "out(x) :- Item(x)."
+    )]
     #[case::a_computed_argument(
         "Out(n) :- Item(x), v = $Cst(x + 1), v = $Cst(n), n * 2 > 3.",
         "out((x + 1)) :- Item(x), (x + 1) * 2 > 3."

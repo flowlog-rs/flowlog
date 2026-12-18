@@ -27,11 +27,15 @@
 //! A tuple or a variant with arguments equated with a bound variable is a
 //! pattern, taken apart the same way: each variable it binds becomes the
 //! field it faces, read out of the bound value, and a variant also leaves
-//! the test that the value is that variant.
+//! the test that the value is that variant. A variant is matched against
+//! any value whose variables are all bound, one the rule wrote out
+//! included; the fold stage then reads what was written.
 //!
 //! ```text
 //! R(a) :- A(p), p = (a, _).     =>  R((p).0) :- A(p).
 //! R(n) :- A(v), v = $Cst(n).    =>  R((v).$Cst.0) :- A(v), (v) is $Cst = True.
+//! R(n) :- A(x), $Cst(x) = $Cst(n).
+//!     =>  R(($Cst(x)).$Cst.0) :- A(x), ($Cst(x)) is $Cst = True.
 //! ```
 //!
 //! The type check runs later and meets a value where a copy of it landed. One
@@ -165,9 +169,8 @@ fn substitute_body(
                     span: expr.span(),
                 });
                 progressed = true;
-            } else if let Some((var, pattern)) = as_pattern(expr.left(), expr.right(), &bound) {
+            } else if let Some((value, pattern)) = as_pattern(expr.left(), expr.right(), &bound) {
                 let filters = replaced.entry(i).or_default();
-                let value = Arithmetic::var(var);
                 expand_pattern(
                     value,
                     &pattern,
@@ -317,25 +320,28 @@ fn as_destructure(
 }
 
 /// Recognizes a variant **pattern**: `v = $Cst(x)` (or `$Cst(x) = v`)
-/// where `v` is a single **bound** variable and the other side is a bare
+/// where every variable of `v` is **bound** and the other side is a bare
 /// variant with arguments, one of which holds a variable nothing binds yet.
-/// With every variable bound the comparison is an equality of two values,
-/// left as it stands. Returns the variable and the pattern.
+/// `v` is a variable or any other value, `$Cst(y) = $Cst(x)` under a bound
+/// `y` included. With every variable of both sides bound the comparison is
+/// an equality of two values, left as it stands, and with an unbound
+/// variable on both sides neither is a value to match. Returns the value
+/// and the pattern.
 fn as_pattern(
     lhs: &Arithmetic,
     rhs: &Arithmetic,
     bound: &HashSet<Variable>,
-) -> Option<(Variable, VariantExpr)> {
-    let try_side = |var_side: &Arithmetic, pattern_side: &Arithmetic| {
-        if !var_side.is_var() {
-            return None;
-        }
-        let var = var_side.vars().into_iter().next()?.clone();
-        if !bound.contains(&var) {
+) -> Option<(Arithmetic, VariantExpr)> {
+    let try_side = |value_side: &Arithmetic, pattern_side: &Arithmetic| {
+        if value_side
+            .vars()
+            .into_iter()
+            .any(|var| !bound.contains(var))
+        {
             return None;
         }
         let pattern = pattern_side.as_variant()?;
-        has_unbound_var(pattern, bound).then(|| (var, pattern.clone()))
+        has_unbound_var(pattern, bound).then(|| (value_side.clone(), pattern.clone()))
     };
     try_side(lhs, rhs).or_else(|| try_side(rhs, lhs))
 }
@@ -789,6 +795,41 @@ mod tests {
         #[case] expected: &str,
     ) {
         assert_eq!(pattern_rule(rule).unwrap(), expected);
+    }
+
+    /// A pattern is matched against any value whose variables are all
+    /// bound: one the rule wrote out stands where a bound variable would,
+    /// on either side, and so does the value of a variable assigned
+    /// outside the braces that match it.
+    // Cases: rule, substituted.
+    #[rstest]
+    #[case::a_written_value(
+        "R(n) :- N(x), $Cst(x) = $Cst(n).",
+        "r(($Cst(x)).$Cst.0) :- N(x), ($Cst(x)) is $Cst = True."
+    )]
+    #[case::the_pattern_on_the_left(
+        "R(n) :- N(x), $Cst(n) = $Cst(x).",
+        "r(($Cst(x)).$Cst.0) :- N(x), ($Cst(x)) is $Cst = True."
+    )]
+    #[case::a_variable_assigned_outside_the_braces(
+        "R(c) :- N(x), v = $Cst(x), c = count : { N(y), v = $Cst(n), n > y }.",
+        "r(@agg_0) :- N(x), @agg_0 = count : { N(y), ($Cst(x)) is $Cst = True, \
+         ($Cst(x)).$Cst.0 > y }."
+    )]
+    fn a_pattern_is_matched_against_a_written_value(#[case] rule: &str, #[case] expected: &str) {
+        assert_eq!(pattern_rule(rule).unwrap(), expected);
+    }
+
+    /// With a variable that nothing binds on both sides, neither variant
+    /// is a value to match the other against: the equality is left as
+    /// written, for validation to report the variable.
+    #[test]
+    fn two_variants_that_each_hold_an_unbound_variable_are_left_as_written() {
+        let rule = pattern_rule("R(n) :- N(x), $Pair(x, m) = $Pair(n, \"a\").");
+        assert_eq!(
+            rule.unwrap(),
+            "r(n) :- N(x), $Pair(x, m) = $Pair(n, \"a\")."
+        );
     }
 
     /// A field of a tuple that is already bound is tested where the tuple
