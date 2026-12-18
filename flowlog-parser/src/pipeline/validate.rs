@@ -690,12 +690,12 @@ mod tests {
     /// not as the variable that took the variant's place.
     // Cases: negated atom, variant, var.
     #[rstest]
-    #[case::a_placeholder("!Held($Cst(_))", "$Cst(_)", "_")]
-    #[case::an_unbound_variable("!Held($Cst(other))", "$Cst(other)", "other")]
+    #[case::a_placeholder("!Held($Cst(_))", "$Cst(_)", Variable::Anonymous(0))]
+    #[case::an_unbound_variable("!Held($Cst(other))", "$Cst(other)", Variable::from("other"))]
     fn an_unbound_variable_of_a_negated_variant_is_rejected(
         #[case] negated: &str,
         #[case] expected_variant: &str,
-        #[case] expected_var: &str,
+        #[case] expected_var: Variable,
     ) {
         let src = format!(
             ".type Val = Top {{}} | Cst {{ v: int32 }}\n\
@@ -706,7 +706,7 @@ mod tests {
         assert_err!(
             validated(&src),
             ParseError::UnboundNegatedVariant { variant, var, .. }
-                if variant == expected_variant && var.to_string() == expected_var
+                if variant == expected_variant && *var == expected_var
         );
     }
 
