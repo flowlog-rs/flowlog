@@ -460,6 +460,30 @@ impl ArithmeticPos {
             .collect();
         ArithmeticPos::new(init, rest)
     }
+
+    /// Returns this expression with each column it reads replaced by the
+    /// position `positions` holds for it, counted by argument id. The
+    /// position has to be a single factor, to stand as a term here.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error for a column past `positions`, or one
+    /// whose position is not a single factor.
+    pub(crate) fn remap(&self, positions: &[ArithmeticPos]) -> Result<Self, CatalogError> {
+        for sig in self.signatures() {
+            let id = sig.argument_id();
+            let pos = positions.get(id).ok_or_else(|| {
+                CatalogError::internal(format!("remap: missing argument id {id} in positions"))
+            })?;
+            if !pos.rest().is_empty() {
+                return Err(CatalogError::internal(format!(
+                    "remap: expected single-factor position for argument id {id}, got compound \
+                     expression"
+                )));
+            }
+        }
+        Ok(self.map_vars(&|sig| positions[sig.argument_id()].init().clone()))
+    }
 }
 
 impl fmt::Display for ArithmeticPos {
@@ -671,6 +695,52 @@ Out() :- A(x, y, z), {left} > 0.
                 },
                 vec![(ArithmeticOperator::Plus, FactorPos::Var(target_2))],
             )
+        );
+    }
+
+    /// `left + right`, each a column of the first atom.
+    fn sum_of_columns(left: usize, right: usize) -> ArithmeticPos {
+        let column = |id| AtomArgumentSignature::new(AtomSignature::new(true, 0), id);
+        ArithmeticPos::new(
+            FactorPos::Var(column(left)),
+            vec![(ArithmeticOperator::Plus, FactorPos::Var(column(right)))],
+        )
+    }
+
+    #[test]
+    fn remap_takes_each_column_from_its_position() {
+        let column = |id| AtomArgumentSignature::new(AtomSignature::new(true, 0), id);
+        let positions = [
+            ArithmeticPos::from_var_signature(column(5)),
+            ArithmeticPos::from_var_signature(column(3)),
+        ];
+        let remapped = sum_of_columns(1, 0).remap(&positions).unwrap();
+        assert_eq!(remapped.to_string(), "0.3 + 0.5");
+    }
+
+    #[test]
+    fn remap_rejects_a_column_past_the_positions() {
+        let error = sum_of_columns(0, 0).remap(&[]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "internal compiler error at stage `catalog`: remap: missing argument id 0 in positions"
+        );
+    }
+
+    /// A position of several factors cannot stand as one term of the
+    /// expression that reads its column.
+    #[test]
+    fn remap_rejects_a_position_of_several_factors() {
+        let column = |id| AtomArgumentSignature::new(AtomSignature::new(true, 0), id);
+        let positions = [
+            ArithmeticPos::from_var_signature(column(5)),
+            sum_of_columns(3, 4),
+        ];
+        let error = sum_of_columns(0, 1).remap(&positions).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "internal compiler error at stage `catalog`: remap: expected single-factor position \
+             for argument id 1, got compound expression"
         );
     }
 }
