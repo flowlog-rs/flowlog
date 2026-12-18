@@ -11,13 +11,16 @@ use std::fmt;
 pub enum Variable {
     /// Named by the user.
     Named(String),
-    /// What the `n`th `_` in a tuple literal of its rule became: a
-    /// variable nothing else names, so it takes whatever value the field
-    /// it faces has. Displays as `_`.
+    /// What the `n`th `_` in a tuple literal or a variant of its rule
+    /// became: a variable nothing else names, so it takes whatever value
+    /// the field it faces has. Displays as `_`.
     Anonymous(usize),
-    /// Stands for the atom argument the `n`th variant pattern of its rule
-    /// was written as: `R($Cst(x))` reads `R(@pat_0)` beside
-    /// `@pat_0 = $Cst(x)`. Displays as `@pat_n`.
+    /// The column an atom reads where it held the `n`th pattern of its
+    /// rule, once the patterns are taken out of the rule's atoms
+    /// ([`FlowLogRule::unpack_patterns`]): `R($Cst(x))` reads `R(@pat_0)`.
+    /// Displays as `@pat_n`.
+    ///
+    /// [`FlowLogRule::unpack_patterns`]: crate::FlowLogRule::unpack_patterns
     Pattern(usize),
     /// Stands for the answer of the `n`th aggregate hoisted out of its
     /// rule's expressions. Displays as `@agg_n`, which no identifier can

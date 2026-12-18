@@ -35,7 +35,13 @@ fn lower_rule(rule: &mut FlowLogRule) {
 fn lower_predicates(predicates: &mut [Predicate]) {
     for predicate in predicates {
         match predicate {
-            Predicate::PositiveAtom(_) | Predicate::NegativeAtom(_) => {}
+            Predicate::PositiveAtom(atom) | Predicate::NegativeAtom(atom) => {
+                for pattern in atom.patterns_mut() {
+                    for arg in pattern.args_mut() {
+                        lower_expr(arg);
+                    }
+                }
+            }
             Predicate::Compare(comparison) => {
                 lower_expr(comparison.left_mut());
                 lower_expr(comparison.right_mut());
@@ -82,8 +88,8 @@ fn lower_factor(factor: &mut Factor) {
         }
         Factor::TupleProj { tuple, .. } => lower_expr(tuple),
         Factor::VariantRead(read) => lower_expr(read.value_mut()),
-        // Rule construction hoisted every aggregate into a binding and
-        // named every placeholder.
+        // Rule construction hoisted every aggregate into a binding. A
+        // placeholder it left is an argument of a pattern in an atom.
         Factor::Placeholder | Factor::Aggregate(_) => {}
         // Drop the cast (`as(as(x, A), B)` collapses to `x`) and re-lower the
         // inner factor, so nested casts unwrap through the recursion.
@@ -114,8 +120,10 @@ mod tests {
         .type UserId <: number\n\
         .type Pair = (a: number, b: number)\n\
         .extern fn bump(x: number) -> number\n\
+        .type Boxed = Box { of: UserId }\n\
         .decl Plain(x: number)\n.input Plain\n\
-        .decl Pairs(p: Pair)\n.output Pairs\n";
+        .decl Pairs(p: Pair)\n.output Pairs\n\
+        .decl Boxes(b: Boxed)\n.output Boxes\n";
 
     /// A cast gives way to its operand wherever a rule holds one, a cast
     /// of a cast included, and a rule without one is left as written.
@@ -150,6 +158,10 @@ mod tests {
     #[case::aggregate(
         "Plain(m) :- m = max as(x, UserId) : { Plain(x), as(x, UserId) > 0 }.",
         "plain(@agg_0) :- @agg_0 = max x : { Plain(x), x > 0 }."
+    )]
+    #[case::pattern_in_an_atom(
+        "Plain(x) :- Plain(x), Boxes($Box(as(x, UserId))), !Boxes($Box(as(x, UserId))).",
+        "plain(x) :- Plain(x), Boxes($Box(x)), !Boxes($Box(x))."
     )]
     #[case::no_cast("Plain(x + 1) :- Plain(x), x > 0.", "plain(x + 1) :- Plain(x), x > 0.")]
     fn lower_casts_replaces_each_cast_by_its_operand(#[case] rule: &str, #[case] lowered: &str) {

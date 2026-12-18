@@ -25,6 +25,7 @@ use crate::HeadArg;
 use crate::ParseError;
 use crate::Predicate;
 use crate::Variable;
+use crate::VariantExpr;
 use crate::error::grammar_bug;
 use crate::pipeline::typecheck::env::PrimitiveEnv;
 use crate::pipeline::typecheck::env::UdfSigs;
@@ -398,8 +399,9 @@ enum UseSite<'rule> {
     /// A comparison the variable is in.
     Comparison(&'rule ComparisonExpr),
     /// An expression the variable is in, and the type of the place `expr`
-    /// stands in: its column for an argument of the head, none for the
-    /// target of an aggregate or a value that the rule does not read.
+    /// stands in: its column for an argument of the head, its field for an
+    /// argument of a pattern in an atom, none for the target of an
+    /// aggregate or a value that the rule does not read.
     Expr {
         expr: &'rule Arithmetic,
         place: Option<&'rule DataType>,
@@ -445,17 +447,24 @@ fn collect_use_sites<'rule>(
             HeadArg::Var(var) => {
                 sites.entry(var).or_default().push(UseSite::Column(column));
             }
-            HeadArg::Arith(expr) => {
-                let place = Some(column);
-                for var in expr.vars_set() {
-                    let site = UseSite::Expr { expr, place };
-                    sites.entry(var).or_default().push(site);
-                }
-            }
+            HeadArg::Arith(expr) => push_expr_use_sites(expr, Some(column), &mut sites),
         }
     }
     push_use_sites(rule.rhs(), env, &mut sites)?;
     Ok(sites)
+}
+
+/// Pushes onto `sites` the use site that `expr` is for each of its
+/// variables, in a place of type `place` when it stands in a typed one.
+fn push_expr_use_sites<'rule>(
+    expr: &'rule Arithmetic,
+    place: Option<&'rule DataType>,
+    sites: &mut UseSites<'rule>,
+) {
+    for var in expr.vars_set() {
+        let site = UseSite::Expr { expr, place };
+        sites.entry(var).or_default().push(site);
+    }
 }
 
 /// Pushes the use sites in `body` onto `sites`.
@@ -474,9 +483,8 @@ fn push_use_sites<'rule>(
                         AtomArg::Var(var) => {
                             sites.entry(var).or_default().push(UseSite::Column(column));
                         }
-                        // Rule construction moved every pattern into a
-                        // comparison.
-                        AtomArg::Const(_) | AtomArg::Placeholder | AtomArg::Pattern(_) => {}
+                        AtomArg::Pattern(pattern) => push_pattern_use_sites(pattern, sites)?,
+                        AtomArg::Const(_) | AtomArg::Placeholder => {}
                     }
                 }
             }
@@ -488,13 +496,27 @@ fn push_use_sites<'rule>(
             }
             Predicate::Aggregate(aggregate) => {
                 if let Some(expr) = aggregate.target() {
-                    for var in expr.vars_set() {
-                        let site = UseSite::Expr { expr, place: None };
-                        sites.entry(var).or_default().push(site);
-                    }
+                    push_expr_use_sites(expr, None, sites);
                 }
                 push_use_sites(aggregate.body(), env, sites)?;
             }
+        }
+    }
+    Ok(())
+}
+
+/// Pushes onto `sites` the use sites in `pattern`, a pattern in an atom:
+/// each argument stands in a place of its field's type, those of the
+/// patterns among the arguments in turn.
+fn push_pattern_use_sites<'rule>(
+    pattern: &'rule VariantExpr,
+    sites: &mut UseSites<'rule>,
+) -> Result<(), ParseError> {
+    let typed_args = pattern.args().iter().zip(pattern.field_types()?);
+    for (expr, field_type) in typed_args {
+        match expr.as_variant() {
+            Some(inner) => push_pattern_use_sites(inner, sites)?,
+            None => push_expr_use_sites(expr, Some(field_type), sites),
         }
     }
     Ok(())
@@ -504,13 +526,7 @@ fn push_use_sites<'rule>(
 /// typed place, is for its variables.
 fn collect_value_use_sites(value: &Arithmetic) -> UseSites<'_> {
     let mut sites = UseSites::new();
-    for var in value.vars_set() {
-        let site = UseSite::Expr {
-            expr: value,
-            place: None,
-        };
-        sites.entry(var).or_default().push(site);
-    }
+    push_expr_use_sites(value, None, &mut sites);
     sites
 }
 

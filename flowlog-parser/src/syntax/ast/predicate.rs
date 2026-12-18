@@ -10,9 +10,13 @@
 use std::collections::HashSet;
 use std::fmt;
 
+use flowlog_common::Span;
+
 use super::AggregateExpr;
+use super::Arithmetic;
 use super::Atom;
 use super::ComparisonExpr;
+use super::ComparisonOperator;
 use super::Variable;
 use crate::Lexeme;
 use crate::Node;
@@ -36,26 +40,39 @@ pub enum Predicate {
 }
 
 impl Predicate {
+    /// The comparison `left = right`, located at `span`.
+    #[must_use]
+    pub(crate) fn equality(left: Arithmetic, right: Arithmetic, span: Span) -> Self {
+        Self::Compare(ComparisonExpr::new(
+            left,
+            ComparisonOperator::Equal,
+            right,
+            span,
+        ))
+    }
+
     /// Every variable the predicate mentions; for an aggregate, its target's
     /// and its body's, not the variable it binds.
     #[must_use]
     pub fn vars(&self) -> HashSet<&Variable> {
         match self {
-            Self::PositiveAtom(atom) | Self::NegativeAtom(atom) => atom.vars().collect(),
+            Self::PositiveAtom(atom) | Self::NegativeAtom(atom) => {
+                atom.vars().into_iter().collect()
+            }
             Self::Compare(comparison) => comparison.vars_set(),
             Self::Aggregate(aggregate) => aggregate.vars(),
         }
     }
 }
 
-/// Variables `body` binds: those of its positive atoms and each aggregate's
-/// variable. Variables of the aggregates' own bodies are bound there, not
-/// here.
+/// Variables `body` binds: those its positive atoms bind
+/// ([`Atom::bound_vars`]) and each aggregate's variable. Variables of the
+/// aggregates' own bodies are bound there, not here.
 pub(super) fn bound_vars(body: &[Predicate]) -> HashSet<&Variable> {
     let mut bound = HashSet::new();
     for predicate in body {
         match predicate {
-            Predicate::PositiveAtom(atom) => bound.extend(atom.vars()),
+            Predicate::PositiveAtom(atom) => bound.extend(atom.bound_vars()),
             Predicate::Aggregate(aggregate) => bound.extend(aggregate.var()),
             Predicate::NegativeAtom(_) | Predicate::Compare(_) => {}
         }
@@ -178,6 +195,18 @@ mod tests {
     use crate::assert_err;
     use crate::test_harness::parse_node;
     use crate::test_harness::parse_pair;
+
+    #[test]
+    fn equality_is_the_comparison_of_its_two_sides_at_its_span() {
+        let left: Arithmetic = parse_node(Rule::arithmetic_expr, "x");
+        let right: Arithmetic = parse_node(Rule::arithmetic_expr, "y + 1");
+        let span = Span::new(FileId::new(0), 3, 9);
+        let Predicate::Compare(equality) = Predicate::equality(left, right, span) else {
+            panic!("an equality is a comparison");
+        };
+        assert_eq!(equality.to_string(), "x = y + 1");
+        assert_eq!(equality.span(), span);
+    }
 
     #[rstest]
     #[case("as(x, 5)")]

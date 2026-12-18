@@ -47,7 +47,13 @@ pub(super) fn fold_rule(rule: &mut FlowLogRule) {
 fn fold_predicates(predicates: &mut [Predicate]) {
     for predicate in predicates {
         match predicate {
-            Predicate::PositiveAtom(_) | Predicate::NegativeAtom(_) => {}
+            Predicate::PositiveAtom(atom) | Predicate::NegativeAtom(atom) => {
+                for pattern in atom.patterns_mut() {
+                    for arg in pattern.args_mut() {
+                        fold_arith(arg);
+                    }
+                }
+            }
             Predicate::Compare(cmp) => {
                 fold_arith(cmp.left_mut());
                 fold_arith(cmp.right_mut());

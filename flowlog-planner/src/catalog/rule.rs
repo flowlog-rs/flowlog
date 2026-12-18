@@ -172,6 +172,11 @@ impl Catalog {
     /// fingerprint is in `produced`: a collection an earlier step of the
     /// planner made, in a body the planner wrote.
     ///
+    /// The catalog holds the rule with the patterns taken out of its
+    /// body's atoms ([`FlowLogRule::unpack_patterns`]): an atom of a plan
+    /// reads whole columns. Those in an aggregate's braces are taken out
+    /// when the braces become a body of their own.
+    ///
     /// # Errors
     ///
     /// Returns an internal error if derived metadata is inconsistent.
@@ -179,6 +184,11 @@ impl Catalog {
         rule: &FlowLogRule,
         produced: &BTreeSet<u64>,
     ) -> Result<Self, CatalogError> {
+        let rule = &rule.unpack_patterns().map_err(|unresolved| {
+            CatalogError::internal(format!(
+                "rule `{rule}` reached planning with a pattern of no type: {unresolved}"
+            ))
+        })?;
         let mut catalog = Self::with_empty_metadata(rule);
         catalog.populate_all_metadata()?;
 
@@ -1036,6 +1046,29 @@ mod tests {
     use flowlog_parser::FlowLogRule;
 
     use crate::test_harness::catalog;
+
+    /// A catalog holds its rule with the patterns taken out of the atoms
+    /// of its body. Those in an aggregate's braces stay, for the catalog
+    /// of the braces to take out.
+    #[test]
+    fn a_catalog_holds_its_rule_without_the_patterns_in_its_bodys_atoms() {
+        let catalog = catalog(
+            "\
+            .type Val = Top {} | Cst { v: int32 }\n\
+            .decl In(x: int32)\n\
+            .decl Vals(x: int32, v: Val)\n\
+            .decl Out(x: int32, c: int32)\n\
+            .input In(IO=\"file\", filename=\"In.csv\", delimiter=\",\")\n\
+            .output Out\n\
+            Out(x, c) :- Vals(x, $Cst(n)), c = count : { Vals(n, $Cst(m)) }.\n\
+            Vals(x, $Cst(x)) :- In(x).\n",
+        );
+        assert_eq!(
+            catalog.rule().to_string(),
+            "out(x, @agg_0) :- Vals(x, @pat_0), (@pat_0) is $Cst = True, \
+             (@pat_0).$Cst.0 = n, @agg_0 = count : { Vals(n, $Cst(m)) }."
+        );
+    }
 
     /// A rewrite rebuilds the rule without its pin, and the catalog keeps
     /// it anyway: only the first step would otherwise honor a `.plan`.

@@ -727,8 +727,10 @@ fn body_mutability(
 
 /// Returns where `rule` uses `value` outside the places it may go: column
 /// `read_column` of body predicate `read_at`, which reads it, column
-/// `head_lattice` of the head, and a comparison. The use is the head, or
-/// the first atom, aggregate, or assignment for a negated atom of the body.
+/// `head_lattice` of the head, and a comparison, which a pattern in a
+/// positive atom is of its arguments with the fields they face. The use is
+/// the head, or the first atom, aggregate, or assignment for a negated
+/// atom of the body.
 #[must_use]
 fn lattice_value_use(
     rule: &FlowLogRule,
@@ -747,6 +749,15 @@ fn lattice_value_use(
     let predicates = rule.rhs().iter().enumerate();
     for (at, predicate) in predicates {
         match predicate {
+            // Under a negation a variant is a value written to look up, so
+            // one that holds the value puts it there.
+            Predicate::NegativeAtom(atom)
+                if atom
+                    .patterns()
+                    .any(|written| written.vars().contains(&value)) =>
+            {
+                return Some(atom.span());
+            }
             Predicate::PositiveAtom(atom) | Predicate::NegativeAtom(atom) => {
                 let mut columns = atom.arguments().iter().enumerate();
                 let uses_value = columns.any(|(column, arg)| {
@@ -1184,6 +1195,11 @@ mod tests {
         "t = d + 1",
         "Near(y, d) :- Near(x, d), Edge(x, y, _), t = d + 1, !Edge(t, _, _)."
     )]
+    #[case::in_a_variant_under_a_negation(
+        "Held($Cst(d))",
+        ".type Val = Cst { v: int32 }\n.decl Held(v: Val)\nHeld($Cst(x)) :- Edge(x, _, _).\n\
+         Near(y, d) :- Near(x, d), Edge(x, y, _), !Held($Cst(d))."
+    )]
     #[case::aggregated(
         "count : Edge(d, _, _)",
         "Near(y, d + c) :- Near(x, d), Edge(x, y, _), c = count : Edge(d, _, _)."
@@ -1231,6 +1247,10 @@ mod tests {
     #[case::assigned_into_its_own_lattice("Near(y, t) :- Near(x, d), Edge(x, y, _), t = d + 1.")]
     #[case::compared("Near(y, d + w) :- Near(x, d), Edge(x, y, w), d < 100.")]
     #[case::compared_with_a_column("Near(y, d) :- Near(x, d), Edge(x, y, t), t = d + 1.")]
+    #[case::compared_with_a_field_of_a_pattern(
+        ".type Val = Cst { v: int32 }\n.decl Held(v: Val)\nHeld($Cst(x)) :- Edge(x, _, _).\n\
+         Near(y, d) :- Near(x, d), Edge(x, y, _), Held($Cst(d))."
+    )]
     #[case::beside_an_aggregate(
         "Near(y, d + c) :- Near(x, d), Edge(x, y, _), c = count : Edge(y, _, _)."
     )]

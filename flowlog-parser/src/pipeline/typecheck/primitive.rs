@@ -85,15 +85,17 @@ fn check_ord(program: &Program, config: &mut Config) -> Result<(), ParseError> {
             Factor::Tuple(fields) => fields.iter().find_map(ord_in_expr),
             Factor::TupleProj { tuple, .. } => ord_in_expr(tuple),
             Factor::VariantRead(read) => ord_in_expr(read.value()),
-            // Rule construction hoisted every aggregate into a binding and
-            // named every placeholder.
+            // Rule construction hoisted every aggregate into a binding. A
+            // placeholder it left is an argument of a pattern in an atom.
             Factor::Placeholder | Factor::Aggregate(_) => None,
         }
     }
     #[must_use]
     fn ord_in_predicates(predicates: &[Predicate]) -> Option<Span> {
         predicates.iter().find_map(|predicate| match predicate {
-            Predicate::PositiveAtom(_) | Predicate::NegativeAtom(_) => None,
+            Predicate::PositiveAtom(atom) | Predicate::NegativeAtom(atom) => atom
+                .patterns()
+                .find_map(|pattern| pattern.args().iter().find_map(ord_in_expr)),
             Predicate::Compare(comparison) => {
                 ord_in_expr(comparison.left()).or_else(|| ord_in_expr(comparison.right()))
             }
@@ -414,6 +416,21 @@ mod tests {
             .input In(IO=\"file\", filename=\"In.csv\", delimiter=\",\")\n\
             .output Out\n\
             Out(s, n) :- In(s), n = count : { In(t), ord(t) > 0 }.\n";
+        assert_err!(checked(src), ParseError::OrdRequiresStrIntern { .. });
+    }
+
+    /// The `ord` gate looks inside the patterns in atoms too.
+    #[test]
+    fn ord_inside_a_pattern_in_an_atom_requires_str_intern() {
+        let src = "\
+            .type Val = Cst { v: int32 }\n\
+            .decl In(s: symbol)\n\
+            .decl Held(v: Val)\n\
+            .decl Out(s: symbol)\n\
+            .input In(IO=\"file\", filename=\"In.csv\", delimiter=\",\")\n\
+            .output Out\n\
+            Held($Cst(1)) :- In(_).\n\
+            Out(s) :- In(s), Held($Cst(ord(s))).\n";
         assert_err!(checked(src), ParseError::OrdRequiresStrIntern { .. });
     }
 }

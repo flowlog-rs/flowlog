@@ -197,9 +197,10 @@ pub enum Factor {
     /// Whether a value is one variant, or one field of it as that variant:
     /// the inverse of [`Factor::Variant`], which a pattern lowers to.
     VariantRead(VariantRead),
-    /// `_`, a field of a tuple literal. Surface syntax only: rule
+    /// `_`, a field of a tuple literal or an argument of a variant. Rule
     /// construction replaces each by a fresh anonymous variable
-    /// (`Arithmetic::name_placeholders`), so no rule holds one.
+    /// (`Arithmetic::name_placeholders`), but for an argument of a pattern
+    /// in a positive atom, which reads nothing: a rule holds no other.
     Placeholder,
     /// `op target : { body }`. Surface syntax only: rule lowering hoists
     /// every aggregate into a [`Predicate::Aggregate`](super::Predicate)
@@ -606,6 +607,16 @@ impl Arithmetic {
         std::iter::once(&mut self.init).chain(self.rest.iter_mut().map(|(_, factor)| factor))
     }
 
+    /// The variable this expression consists of, when it is a lone one
+    /// with no operators.
+    #[must_use]
+    pub fn as_var(&self) -> Option<&Variable> {
+        let Factor::Var(var) = &self.init else {
+            return None;
+        };
+        self.rest.is_empty().then_some(var)
+    }
+
     /// The fields of the tuple literal this expression consists of, when
     /// it is a lone one with no operators.
     #[must_use]
@@ -624,6 +635,20 @@ impl Arithmetic {
             return None;
         };
         self.rest.is_empty().then_some(variant)
+    }
+
+    /// [`Self::as_variant`], mutably.
+    pub(crate) fn as_variant_mut(&mut self) -> Option<&mut VariantExpr> {
+        let Factor::Variant(variant) = &mut self.init else {
+            return None;
+        };
+        self.rest.is_empty().then_some(variant)
+    }
+
+    /// Returns `true` for a `_` alone, with no operators.
+    #[must_use]
+    pub fn is_placeholder(&self) -> bool {
+        self.rest.is_empty() && matches!(self.init, Factor::Placeholder)
     }
 
     /// Replaces each `_` in this expression, in source order, by

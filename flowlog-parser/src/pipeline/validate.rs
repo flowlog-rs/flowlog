@@ -28,6 +28,7 @@ use crate::DataType;
 use crate::OutputSink;
 use crate::Relation;
 use crate::ast::AggregateExpr;
+use crate::ast::AtomArg;
 use crate::ast::FlowLogRule;
 use crate::ast::Predicate;
 use crate::ast::Variable;
@@ -217,32 +218,59 @@ fn check_head_vars_bound(rule: &FlowLogRule) -> Result<(), ParseError> {
     Ok(())
 }
 
-/// Checks every variable of a negated atom or a comparison against `bound`:
+/// Checks every variable of a negated atom or a comparison, and every one
+/// a pattern in a positive atom reads without binding it, against `bound`:
 /// the rule's grounded set ([`FlowLogRule::bound_vars`]) and the variables
 /// its assignments define ([`FlowLogRule::assigned_vars`]). Reports the
 /// first unbound one in source order: Datalog's range restriction.
 /// Variables inside an aggregate are [`check_aggregate_vars_bound`]'s.
 fn check_body_vars_bound(rule: &FlowLogRule, bound: &HashSet<&Variable>) -> Result<(), ParseError> {
+    let first_unbound = |variant: &VariantExpr| -> Option<Variable> {
+        let mut vars = variant.vars().into_iter();
+        vars.find(|var| !bound.contains(*var)).cloned()
+    };
     for predicate in rule.rhs() {
         match predicate {
-            Predicate::PositiveAtom(_) | Predicate::Aggregate(_) => {}
-            Predicate::NegativeAtom(atom) => {
-                if let Some(var) = atom.vars().find(|v| !bound.contains(v)) {
-                    if let Some((variant, var)) = unbound_in_variant(rule.rhs(), var, bound) {
-                        return Err(ParseError::UnboundNegatedVariant {
-                            variant: variant.to_string(),
-                            variant_span: variant.span(),
+            Predicate::Aggregate(_) => {}
+            Predicate::PositiveAtom(atom) => {
+                for pattern in atom.patterns() {
+                    if let Some(var) = first_unbound(pattern) {
+                        return Err(ParseError::UnsafeVariable {
+                            kind: UnsafePredicateKind::Pattern,
+                            predicate: pattern.to_string(),
+                            predicate_span: pattern.span(),
                             rule_span: rule.span(),
-                            var: var.clone(),
+                            var,
                         });
                     }
-                    return Err(ParseError::UnsafeVariable {
-                        kind: UnsafePredicateKind::Negation,
-                        predicate: format!("!{atom}"),
-                        predicate_span: atom.span(),
-                        rule_span: rule.span(),
-                        var: var.clone(),
-                    });
+                }
+            }
+            Predicate::NegativeAtom(atom) => {
+                for arg in atom.arguments() {
+                    match arg {
+                        AtomArg::Var(var) => {
+                            if !bound.contains(var) {
+                                return Err(ParseError::UnsafeVariable {
+                                    kind: UnsafePredicateKind::Negation,
+                                    predicate: format!("!{atom}"),
+                                    predicate_span: atom.span(),
+                                    rule_span: rule.span(),
+                                    var: var.clone(),
+                                });
+                            }
+                        }
+                        AtomArg::Pattern(variant) => {
+                            if let Some(var) = first_unbound(variant) {
+                                return Err(ParseError::UnboundNegatedVariant {
+                                    variant: variant.to_string(),
+                                    variant_span: variant.span(),
+                                    rule_span: rule.span(),
+                                    var,
+                                });
+                            }
+                        }
+                        AtomArg::Const(_) | AtomArg::Placeholder => {}
+                    }
                 }
             }
             Predicate::Compare(cmp) => {
@@ -260,29 +288,6 @@ fn check_body_vars_bound(rule: &FlowLogRule, bound: &HashSet<&Variable>) -> Resu
         }
     }
     Ok(())
-}
-
-/// The variant that `var`, an unbound argument of a negated atom, was
-/// written as, and the first variable in it that `bound` lacks. Rule
-/// construction moved the variant out of the atom, into `var = variant`
-/// in `body` ([`as_hoisted_pattern`]). `None` for a variable the rule
-/// itself names.
-///
-/// [`as_hoisted_pattern`]: crate::ComparisonExpr::as_hoisted_pattern
-fn unbound_in_variant<'rule>(
-    body: &'rule [Predicate],
-    var: &Variable,
-    bound: &HashSet<&Variable>,
-) -> Option<(&'rule VariantExpr, &'rule Variable)> {
-    let variant = body.iter().find_map(|predicate| match predicate {
-        Predicate::Compare(cmp) => cmp
-            .as_hoisted_pattern()
-            .filter(|(hoisted, _)| *hoisted == var)
-            .map(|(_, variant)| variant),
-        Predicate::PositiveAtom(_) | Predicate::NegativeAtom(_) | Predicate::Aggregate(_) => None,
-    })?;
-    let unbound = variant.vars().into_iter().find(|v| !bound.contains(*v))?;
-    Some((variant, unbound))
 }
 
 /// Rejects a declared mutability on a relation that is not an EDB. Runs
@@ -685,9 +690,19 @@ mod tests {
         );
     }
 
+    /// The program of `BODY_DECLS` with `Held`, a relation of `Val`s,
+    /// that ends in `rule`.
+    fn held_program(rule: &str) -> String {
+        format!(
+            ".type Val = Top {{}} | Cst {{ v: int32 }}\n\
+             .decl Held(v: Val)\n\
+             Held($Cst(x)) :- Edge(x, _).\n\
+             {BODY_DECLS}{rule}\n"
+        )
+    }
+
     /// A variant in a negated atom is a value to look up, so a `_` or a
-    /// variable in it that nothing binds is reported as the rule wrote it,
-    /// not as the variable that took the variant's place.
+    /// variable in it that nothing binds is reported with the variant.
     // Cases: negated atom, variant, var.
     #[rstest]
     #[case::a_placeholder("!Held($Cst(_))", "$Cst(_)", Variable::Anonymous(0))]
@@ -697,16 +712,39 @@ mod tests {
         #[case] expected_variant: &str,
         #[case] expected_var: Variable,
     ) {
-        let src = format!(
-            ".type Val = Top {{}} | Cst {{ v: int32 }}\n\
-             .decl Held(v: Val)\n\
-             Held($Cst(x)) :- Edge(x, _).\n\
-             {BODY_DECLS}Reach(x) :- Edge(x, _), {negated}.\n"
-        );
+        let src = held_program(&format!("Reach(x) :- Edge(x, _), {negated}."));
         assert_err!(
             validated(&src),
             ParseError::UnboundNegatedVariant { variant, var, .. }
                 if variant == expected_variant && *var == expected_var
+        );
+    }
+
+    /// A pattern in a positive atom binds a variable that is its argument
+    /// alone, and only reads one inside a computed argument, which
+    /// something else must bind.
+    #[test]
+    fn an_unbound_variable_a_pattern_only_reads_is_rejected() {
+        validated(&held_program("Reach(x) :- Edge(x, _), Held($Cst(x + 1)).")).unwrap();
+        assert_err!(
+            validated(&held_program("Reach(x) :- Edge(x, _), Held($Cst(z + 1)).")),
+            ParseError::UnsafeVariable { kind, predicate, var, .. }
+                if *kind == UnsafePredicateKind::Pattern
+                    && predicate == "$Cst(z + 1)"
+                    && var == "z"
+        );
+    }
+
+    /// A pattern in an atom binds the variables it names as the atom's
+    /// own arguments do, so one that two sibling aggregates each bind is
+    /// shared and bound outside neither.
+    #[test]
+    fn a_variable_sibling_aggregates_bind_through_patterns_is_rejected() {
+        let rule = "Reach(x) :- Edge(x, _), a = count : { Held($Cst(n)) }, \
+                    b = count : { Held($Cst(n)) }, a = b.";
+        assert_err!(
+            validated(&held_program(rule)),
+            ParseError::UngroundedAggregateVariable { var, .. } if var == "n"
         );
     }
 

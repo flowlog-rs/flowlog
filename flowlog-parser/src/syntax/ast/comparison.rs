@@ -11,7 +11,6 @@ use flowlog_common::Span;
 
 use super::Arithmetic;
 use super::Variable;
-use super::VariantExpr;
 use crate::Lexeme;
 use crate::Node;
 use crate::Rule;
@@ -239,19 +238,6 @@ impl ComparisonExpr {
         }
         split_assignment(&self.left, &self.right, &is_bound)
             .or_else(|| split_assignment(&self.right, &self.left, &is_bound))
-    }
-
-    /// Splits `@pat_n = pattern`, the comparison rule construction makes
-    /// of a pattern written as an atom's argument, into the variable that
-    /// took the argument's place and the pattern.
-    #[must_use]
-    pub fn as_hoisted_pattern(&self) -> Option<(&Variable, &VariantExpr)> {
-        if self.operator != ComparisonOperator::Equal || !self.left.is_var() {
-            return None;
-        }
-        let var = self.left.vars()[0];
-        let pattern = self.right.as_variant()?;
-        matches!(var, Variable::Pattern(_)).then_some((var, pattern))
     }
 }
 

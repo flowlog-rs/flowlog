@@ -1,6 +1,6 @@
 //! Atom types for FlowLog Datalog programs.
 //!
-//! - [`AtomArg`]: variable / constant / placeholder (`_`)
+//! - [`AtomArg`]: variable / constant / placeholder (`_`) / pattern
 //! - [`Atom`]: `name(arg1, ..., argN)`
 
 use std::fmt;
@@ -20,16 +20,17 @@ use crate::Rule;
 use crate::error::ParseError;
 use crate::error::grammar_bug;
 
-/// An argument to an atom: variable, constant, or `_`.
+/// An argument to an atom: variable, constant, `_`, or pattern.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum AtomArg {
     Var(Variable),
     Const(Constant),
     Placeholder,
     /// `$Cst(x)`, a variant with arguments: the column is that variant and
-    /// its fields are as the arguments say. Surface syntax only: rule
-    /// construction moves each into a comparison of its own
-    /// (`FlowLogRule::hoist_patterns`), so no rule holds one.
+    /// its fields are as the arguments say. In a positive atom it is a
+    /// pattern: an argument that is a variable alone is bound to its
+    /// field, a `_` reads nothing, and any other argument is a value the
+    /// field equals. In a negated atom it is a value to look up.
     Pattern(VariantExpr),
 }
 
@@ -158,13 +159,51 @@ impl Atom {
         &mut self.arguments
     }
 
-    /// Variable names among the arguments, in source order, repeats
-    /// included; constants and placeholders name nothing.
-    pub fn vars(&self) -> impl Iterator<Item = &Variable> {
+    /// The patterns among the arguments, in source order.
+    pub fn patterns(&self) -> impl Iterator<Item = &VariantExpr> {
         self.arguments.iter().filter_map(|arg| match arg {
-            AtomArg::Var(v) => Some(v),
-            AtomArg::Const(_) | AtomArg::Placeholder | AtomArg::Pattern(_) => None,
+            AtomArg::Pattern(pattern) => Some(pattern),
+            AtomArg::Var(_) | AtomArg::Const(_) | AtomArg::Placeholder => None,
         })
+    }
+
+    pub(crate) fn patterns_mut(&mut self) -> impl Iterator<Item = &mut VariantExpr> {
+        self.arguments.iter_mut().filter_map(|arg| match arg {
+            AtomArg::Pattern(pattern) => Some(pattern),
+            AtomArg::Var(_) | AtomArg::Const(_) | AtomArg::Placeholder => None,
+        })
+    }
+
+    /// Variables the atom mentions, in source order, repeats included:
+    /// its variable arguments and those its patterns hold. Constants and
+    /// placeholders name nothing.
+    #[must_use]
+    pub fn vars(&self) -> Vec<&Variable> {
+        let mut vars = Vec::new();
+        for arg in &self.arguments {
+            match arg {
+                AtomArg::Var(var) => vars.push(var),
+                AtomArg::Pattern(pattern) => vars.extend(pattern.vars()),
+                AtomArg::Const(_) | AtomArg::Placeholder => {}
+            }
+        }
+        vars
+    }
+
+    /// Variables the atom binds where it is positive, in source order,
+    /// repeats included: its variable arguments and those its patterns
+    /// bind ([`VariantExpr::bound_vars`]).
+    #[must_use]
+    pub fn bound_vars(&self) -> Vec<&Variable> {
+        let mut bound = Vec::new();
+        for arg in &self.arguments {
+            match arg {
+                AtomArg::Var(var) => bound.push(var),
+                AtomArg::Pattern(pattern) => bound.extend(pattern.bound_vars()),
+                AtomArg::Const(_) | AtomArg::Placeholder => {}
+            }
+        }
+        bound
     }
 
     /// Number of arguments.
@@ -301,6 +340,29 @@ mod tests {
             panic!("expected a pattern");
         };
         assert_eq!(pattern.to_string(), "$Cst(x, _)");
+    }
+
+    /// An atom mentions every variable its patterns hold, and binds those
+    /// that are an argument alone, of the atom or of a pattern, at any
+    /// depth: one inside a computed argument is only read, and a `_`
+    /// names nothing.
+    // Cases: atom, the variables it mentions, those it binds.
+    #[rstest]
+    #[case::no_pattern("Edge(x, 1, _)", &["x"], &["x"])]
+    #[case::a_pattern("Edge(x, $Pair(y, _))", &["x", "y"], &["x", "y"])]
+    #[case::a_computed_argument("Edge($Pair(y, z + 1))", &["y", "z"], &["y"])]
+    #[case::a_pattern_in_a_pattern("Edge($W($Cst(n)), $W(m + 1))", &["n", "m"], &["n"])]
+    fn an_atom_binds_the_variables_its_patterns_name(
+        #[case] source: &str,
+        #[case] mentioned: &[&str],
+        #[case] bound: &[&str],
+    ) {
+        let atom: Atom = parse_node(Rule::atom, source);
+        let names = |vars: Vec<&Variable>| -> Vec<String> {
+            vars.into_iter().map(ToString::to_string).collect()
+        };
+        assert_eq!(names(atom.vars()), mentioned);
+        assert_eq!(names(atom.bound_vars()), bound);
     }
 
     #[test]

@@ -4,8 +4,10 @@
 //! and aggregates, never from `=`. A `t = expr` whose `t` is already defined
 //! by an atom is an ordinary equality test, kept.
 //!
-//! An atom's argument is a variable or a constant, so an atom that reads `t`
-//! keeps it when `expr` is computed, and `t = expr` stays beside the atom:
+//! A pattern in an atom, `B($Cst(t + 1))`, holds expressions, and `t` in
+//! one takes `expr`. An argument that is `t` alone takes only a variable or
+//! a constant, so an atom with one keeps `t` when `expr` is computed, and
+//! `t = expr` stays beside the atom:
 //!
 //! - in an aggregate's braces, a positive atom binds `t`, so the braces gain
 //!   `t = expr` as an ordinary test;
@@ -21,6 +23,7 @@
 //! R(x) :- A(x), t = x + 1, !B(t).         =>  R(x) :- A(x), !B(t), t = x + 1.
 //! R(c) :- A(x), t = x + 1, c = count : B(t, y).
 //!     =>  R(c) :- A(x), c = count : { B(t, y), t = x + 1 }.
+//! R(x) :- A(x), t = x + 1, !B($Cst(t)).   =>  R(x) :- A(x), !B($Cst(x + 1)).
 //! P(x) :- x = 1 + 2.                      =>  body empties; fold makes P(3)
 //! ```
 //!
@@ -47,14 +50,12 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::sync::Arc;
 
 use flowlog_common::Span;
 
 use crate::Arithmetic;
 use crate::Atom;
 use crate::AtomArg;
-use crate::ComparisonExpr;
 use crate::ComparisonOperator;
 use crate::Constant;
 use crate::DataType;
@@ -65,7 +66,6 @@ use crate::Predicate;
 use crate::Variable;
 use crate::VariantExpr;
 use crate::VariantPart;
-use crate::VariantRead;
 use crate::error::ParseError;
 use crate::error::grammar_bug;
 
@@ -81,12 +81,11 @@ impl Assignment {
     /// The equality `var = value`, for a body that keeps it as a test.
     #[must_use]
     fn to_predicate(&self) -> Predicate {
-        Predicate::Compare(ComparisonExpr::new(
+        Predicate::equality(
             Arithmetic::var(self.var.clone()),
-            ComparisonOperator::Equal,
             self.value.clone(),
             self.span,
-        ))
+        )
     }
 }
 
@@ -225,8 +224,9 @@ fn substitute_body(
         resolved.push(assignment);
     }
 
-    // The variables a negated atom reads a computed value of: they stay in
-    // the atom, and their assignments stay in the body.
+    // The variables a negated atom reads a computed value of as an
+    // argument by itself: they stay in the atom, and their assignments stay
+    // in the body. A pattern holds expressions, so it takes the value.
     let kept: HashSet<Variable> = {
         let negated: HashSet<&Variable> = body
             .iter()
@@ -236,7 +236,11 @@ fn substitute_body(
                     None
                 }
             })
-            .flat_map(Atom::vars)
+            .flat_map(Atom::arguments)
+            .filter_map(|arg| match arg {
+                AtomArg::Var(var) => Some(var),
+                AtomArg::Const(_) | AtomArg::Placeholder | AtomArg::Pattern(_) => None,
+            })
             .collect();
         resolved
             .iter()
@@ -255,14 +259,14 @@ fn substitute_body(
             let in_place = replaced.remove(&i).unwrap_or_else(|| vec![pred]);
             for mut pred in in_place {
                 for assignment in &resolved {
-                    let keeps_var = match pred {
-                        Predicate::NegativeAtom(_) => kept.contains(&assignment.var),
-                        Predicate::PositiveAtom(_)
+                    match &mut pred {
+                        Predicate::NegativeAtom(atom) if kept.contains(&assignment.var) => {
+                            subst_patterns(atom, &assignment.var, &assignment.value);
+                        }
+                        Predicate::NegativeAtom(_)
+                        | Predicate::PositiveAtom(_)
                         | Predicate::Compare(_)
-                        | Predicate::Aggregate(_) => false,
-                    };
-                    if !keeps_var {
-                        subst_predicate(&mut pred, assignment)?;
+                        | Predicate::Aggregate(_) => subst_predicate(&mut pred, assignment)?,
                     }
                 }
                 new_body.push(pred);
@@ -367,33 +371,16 @@ fn expand_pattern(
     order: &mut Vec<Assignment>,
     filters: &mut Vec<Predicate>,
 ) -> Result<(), ParseError> {
-    let adt = pattern.adt()?;
-    let read = |part| {
-        let read = VariantRead::new(
-            value.clone(),
-            Arc::clone(adt),
-            pattern.name().to_string(),
-            part,
-            pattern.span(),
-        );
-        Arithmetic::new(Factor::VariantRead(read), vec![])
-    };
-    let equal = |lhs, rhs| {
-        Predicate::Compare(ComparisonExpr::new(
-            lhs,
-            ComparisonOperator::Equal,
-            rhs,
-            span,
-        ))
-    };
     let is_variant = Factor::Const(Constant::new(DataType::Bool, "True"));
-    filters.push(equal(
-        read(VariantPart::Is),
+    filters.push(Predicate::equality(
+        pattern.read_of(value.clone(), VariantPart::Is)?,
         Arithmetic::new(is_variant, vec![]),
+        span,
     ));
     // Name resolution left the pattern one argument per field.
-    for (index, arg) in pattern.args().iter().enumerate() {
-        let field_value = read(VariantPart::Field(index));
+    let args = pattern.args().iter().enumerate();
+    for (index, arg) in args {
+        let field_value = pattern.read_of(value.clone(), VariantPart::Field(index))?;
         if let Some(inner) = arg.as_variant()
             && has_unbound_var(inner, bound)
         {
@@ -414,7 +401,7 @@ fn expand_pattern(
                     span,
                 });
             }
-            None => filters.push(equal(field_value, arg.clone())),
+            None => filters.push(Predicate::equality(field_value, arg.clone(), span)),
         }
     }
     Ok(())
@@ -465,12 +452,7 @@ fn expand_destructure(
             }
             None => (proj, field.clone()),
         };
-        filters.push(Predicate::Compare(ComparisonExpr::new(
-            lhs,
-            ComparisonOperator::Equal,
-            rhs,
-            span,
-        )));
+        filters.push(Predicate::equality(lhs, rhs, span));
     }
     Ok(())
 }
@@ -506,9 +488,10 @@ fn subst_head(rule: &mut FlowLogRule, var: &Variable, value: &Arithmetic) {
 fn subst_predicate(pred: &mut Predicate, assignment: &Assignment) -> Result<(), ParseError> {
     let Assignment { var, value, .. } = assignment;
     match pred {
-        // The assignment variable is never grounded by a positive atom, so it
-        // cannot appear in one.
-        Predicate::PositiveAtom(_) => {}
+        // A positive atom binds each variable that is an argument by
+        // itself, so none of those is assigned: only its patterns read
+        // one.
+        Predicate::PositiveAtom(atom) => subst_patterns(atom, var, value),
         // The body's negated atoms keep a variable assigned a computed
         // value (see `substitute_body`), and braces hold no negated atom, so
         // only a variable or a constant reaches one here.
@@ -551,23 +534,31 @@ fn subst_predicate(pred: &mut Predicate, assignment: &Assignment) -> Result<(), 
 }
 
 /// Replaces `var` in `atom`'s arguments by `value`. Returns `false`, leaving
-/// `atom` as is, when `atom` reads `var` and `value` is computed, which no
-/// atom argument can hold.
+/// `atom` as is, when `var` is an argument of `atom` by itself and `value`
+/// is computed: only a pattern can hold a computed value.
 fn subst_atom(atom: &mut Atom, var: &Variable, value: &Arithmetic) -> bool {
-    if !atom.vars().any(|v| v == var) {
-        return true;
-    }
-    let Some(replacement) = atom_arg_from_value(value) else {
-        return false;
-    };
-    for arg in atom.arguments_mut() {
-        if let AtomArg::Var(v) = arg
-            && v == var
-        {
-            *arg = replacement.clone();
+    let is_var = |arg: &AtomArg| matches!(arg, AtomArg::Var(v) if v == var);
+    if atom.arguments().iter().any(is_var) {
+        let Some(replacement) = atom_arg_from_value(value) else {
+            return false;
+        };
+        for arg in atom.arguments_mut() {
+            if is_var(arg) {
+                *arg = replacement.clone();
+            }
         }
     }
+    subst_patterns(atom, var, value);
     true
+}
+
+/// Replaces `var` in the patterns among `atom`'s arguments by `value`.
+fn subst_patterns(atom: &mut Atom, var: &Variable, value: &Arithmetic) {
+    for pattern in atom.patterns_mut() {
+        for arg in pattern.args_mut() {
+            subst_arith(arg, var, value);
+        }
+    }
 }
 
 /// An atom argument can only receive a bare variable or constant: not a
@@ -673,8 +664,8 @@ fn subst_factor(factor: &mut Factor, var: &Variable, value: &Arithmetic) {
                 *factor = field;
             }
         }
-        // Rule construction hoisted every aggregate into a binding and
-        // named every placeholder.
+        // Rule construction hoisted every aggregate into a binding. A
+        // placeholder it left is an argument of a pattern in an atom.
         Factor::Placeholder | Factor::Aggregate(_) => {}
     }
 }
@@ -742,18 +733,18 @@ mod tests {
         Ok(rule.to_string())
     }
 
-    /// A pattern tests that its value is the variant, and each field
-    /// reads out of the value: a fresh variable takes the field, a `_`
-    /// reads nothing, a pattern as an argument is matched against it, and
-    /// anything else is equated with it. With every variable bound it is
-    /// a value like any other, compared whole or looked up.
+    /// A pattern equated with a value tests that the value is the
+    /// variant, and each field reads out of the value: a fresh variable
+    /// takes the field, a `_` reads nothing, a pattern as an argument is
+    /// matched against it, and anything else is equated with it. With
+    /// every variable bound it is a value like any other, compared whole.
     // Cases: rule, substituted.
     #[rstest]
     #[case::a_fresh_variable(
-        "R(n) :- A(_, $Cst(n)).",
-        "r((@pat_0).$Cst.0) :- A(_, @pat_0), (@pat_0) is $Cst = True."
+        "R(n) :- A(_, v), v = $Cst(n).",
+        "r((v).$Cst.0) :- A(_, v), (v) is $Cst = True."
     )]
-    #[case::through_an_equality(
+    #[case::the_pattern_on_the_left(
         "R(n) :- A(_, v), $Cst(n) = v.",
         "r((v).$Cst.0) :- A(_, v), (v) is $Cst = True."
     )]
@@ -762,15 +753,10 @@ mod tests {
         "r(x) :- A(x, v), (v) is $Pair = True, (v).$Pair.0 = x."
     )]
     #[case::a_pattern_as_an_argument(
-        "R(n) :- B($W($Cst(n))).",
-        "r(((@pat_0).$W.0).$Cst.0) :- B(@pat_0), (@pat_0) is $W = True, \
-         ((@pat_0).$W.0) is $Cst = True."
+        "R(n) :- B(w), w = $W($Cst(n)).",
+        "r(((w).$W.0).$Cst.0) :- B(w), (w) is $W = True, ((w).$W.0) is $Cst = True."
     )]
     #[case::every_variable_bound("R(x) :- A(x, v), v = $Cst(x).", "r(x) :- A(x, v), v = $Cst(x).")]
-    #[case::under_a_negation(
-        "R(x) :- N(x), !A(x, $Cst(x)).",
-        "r(x) :- N(x), !A(x, @pat_0), @pat_0 = $Cst(x)."
-    )]
     fn a_pattern_tests_the_variant_and_reads_its_fields(
         #[case] rule: &str,
         #[case] expected: &str,
@@ -780,21 +766,50 @@ mod tests {
 
     /// The test a pattern leaves stands where the pattern was written, so
     /// it holds before a comparison written after it is evaluated.
+    #[test]
+    fn a_patterns_test_stands_where_the_pattern_was_written() {
+        assert_eq!(
+            pattern_rule("R(x) :- A(x, v), x != 0, v = $Cst(_), 10 / x > 0.").unwrap(),
+            "r(x) :- A(x, v), x != 0, (v) is $Cst = True, 10 / x > 0."
+        );
+    }
+
+    /// A pattern in an atom holds expressions, so an assigned variable in
+    /// one takes its value, computed or not. A negated atom still keeps
+    /// one that is its argument alone.
     // Cases: rule, substituted.
     #[rstest]
-    #[case::in_an_atom(
-        "R(x) :- A(x, $Cst(_)), 10 / x > 0.",
-        "r(x) :- A(x, @pat_0), (@pat_0) is $Cst = True, 10 / x > 0."
+    #[case::in_a_positive_atom(
+        "R(x) :- N(x), k = x + 1, A(_, $Cst(k * 2)).",
+        "r(x) :- N(x), A(_, $Cst((x + 1) * 2))."
     )]
-    #[case::through_an_equality(
-        "R(x) :- A(x, v), x != 0, v = $Cst(_), 10 / x > 0.",
-        "r(x) :- A(x, v), x != 0, (v) is $Cst = True, 10 / x > 0."
+    #[case::in_a_negated_atom(
+        "R(x) :- N(x), k = x + 1, !A(x, $Cst(k)).",
+        "r(x) :- N(x), !A(x, $Cst((x + 1)))."
     )]
-    fn a_patterns_test_stands_where_the_pattern_was_written(
+    #[case::beside_the_variable_alone(
+        "R(x) :- N(x), k = x + 1, !A(k, $Cst(k)).",
+        "r(x) :- N(x), !A(k, $Cst((x + 1))), k = x + 1."
+    )]
+    #[case::in_the_braces_of_an_aggregate(
+        "R(x) :- N(x), k = x + 1, c = count : { A(_, $Cst(k)) }, c > 0.",
+        "r(x) :- N(x), @agg_0 = count : { A(_, $Cst((x + 1))) }, @agg_0 > 0."
+    )]
+    fn an_assigned_variable_in_a_pattern_in_an_atom_takes_its_value(
         #[case] rule: &str,
         #[case] expected: &str,
     ) {
         assert_eq!(pattern_rule(rule).unwrap(), expected);
+    }
+
+    /// A variable that is an argument alone of a pattern in a positive
+    /// atom is bound there, so an `=` on it is a test, kept.
+    #[test]
+    fn a_variable_a_pattern_in_an_atom_binds_is_not_assigned() {
+        assert_eq!(
+            pattern_rule("R(n) :- N(x), A(_, $Cst(n)), n = x + 1.").unwrap(),
+            "r(n) :- N(x), A(_, $Cst(n)), n = x + 1."
+        );
     }
 
     /// A pattern is matched against any value whose variables are all
