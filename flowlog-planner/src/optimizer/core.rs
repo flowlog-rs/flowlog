@@ -79,7 +79,7 @@ impl Optimizer {
     }
 
     /// Returns each positive atom's join keys, its variables and its
-    /// [`JoinKey::Equality`] keys, and the equalities equijoin fusion keys
+    /// [`JoinKey::Equality`] keys, and the equalities equijoin fusion joins
     /// each pair on. Fusion fires only on a pair that shares no variable;
     /// on any other pair an equality stays a filter.
     ///

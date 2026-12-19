@@ -24,7 +24,7 @@ use flowlog_parser::Variable;
 pub(crate) enum JoinKey {
     /// A variable of the atom.
     Variable(Variable),
-    /// A spanning equality, by comparison index, that equijoin fusion keys
+    /// A spanning equality, by comparison index, that equijoin fusion joins
     /// at least one pair on. Every atom that resolves either side holds
     /// it, as every such atom would hold the column fusion adds.
     Equality(usize),
@@ -35,7 +35,7 @@ pub(crate) enum JoinKey {
 // =============================================================================
 
 /// The join keys of each positive atom of a rule body, and the equalities
-/// fusion keys each pair on, by catalog index.
+/// fusion joins each pair on, by catalog index.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AtomKeys {
     keys: Vec<BTreeSet<JoinKey>>,
@@ -57,7 +57,7 @@ impl AtomKeys {
 
     /// Returns how many keys atoms `a` and `b` can join on; 0 means joining
     /// them is a cross product. A shared equality counts only when fusion
-    /// keys this pair on it: elsewhere it stays a filter.
+    /// joins this pair on it: elsewhere it stays a filter.
     fn shared(&self, a: usize, b: usize) -> usize {
         let pair = (a.min(b), a.max(b));
         self.keys[a]

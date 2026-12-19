@@ -3,6 +3,7 @@
 //!
 //! - `range`: the range a join on no key is looked up by.
 
+use flowlog_parser::ComparisonOperator;
 use flowlog_parser::Variable;
 use tracing::trace;
 
@@ -11,6 +12,7 @@ use crate::catalog::ArithmeticPos;
 use crate::catalog::AtomArgumentSignature;
 use crate::catalog::AtomSignature;
 use crate::catalog::Catalog;
+use crate::catalog::ComparisonExprPos;
 use crate::catalog::JoinPredicates;
 use crate::planner::KeyValueLayout;
 use crate::planner::PlanError;
@@ -56,8 +58,11 @@ impl RulePlanner {
         self.fold_to_fixpoint(catalog)
     }
 
-    /// Fuse spanning equalities between the two join atoms into shadow-column
-    /// join keys, consuming the fused equalities.
+    /// Fuses spanning equalities between the two join atoms into
+    /// shadow-column join keys, consuming the fused equalities. A value is
+    /// a key once: an equality that reads it again filters the other atom,
+    /// so `A(x, y), B(z), z = x, z = y` joins on `z = x` the rows of `A`
+    /// where `x = y`.
     fn apply_equijoin_fusion(
         &mut self,
         catalog: &mut Catalog,
@@ -82,14 +87,46 @@ impl RulePlanner {
             return Ok(());
         }
 
-        // One shadow column per equality side that needs it: when a side is
+        // Keying on a variable twice would give the other atom two columns
+        // of its name, and a join matches one column per name. A value that
+        // is already a key equals that key's other side, so the second
+        // equality holds exactly where that side equals the new value: a
+        // filter on the one atom that has both.
+        let mut keys: Vec<(usize, ArithmeticPos, ArithmeticPos)> = Vec::new();
+        let mut lhs_filters: Vec<ComparisonExprPos> = Vec::new();
+        let mut rhs_filters: Vec<ComparisonExprPos> = Vec::new();
+        let consumed: Vec<usize> = fusable.iter().map(|&(comp_id, ..)| comp_id).collect();
+        for (comp_id, l, r) in fusable {
+            let key = keys
+                .iter()
+                .find(|(_, key_l, key_r)| *key_l == l || *key_r == r);
+            let Some((_, key_l, key_r)) = key else {
+                keys.push((comp_id, l, r));
+                continue;
+            };
+            if *key_l != l {
+                lhs_filters.push(ComparisonExprPos::from_parts(
+                    key_l.clone(),
+                    ComparisonOperator::Equal,
+                    l,
+                ));
+            }
+            if *key_r != r {
+                rhs_filters.push(ComparisonExprPos::from_parts(
+                    key_r.clone(),
+                    ComparisonOperator::Equal,
+                    r,
+                ));
+            }
+        }
+
+        // One shadow column per key side that needs it: when a side is
         // already a bare variable, the other side shadows *its name* (no new
         // column on the bare side); when both sides are computed, both shadow
         // a fresh name.
         let mut lhs_shadows: Vec<(Variable, ArithmeticPos)> = Vec::new();
         let mut rhs_shadows: Vec<(Variable, ArithmeticPos)> = Vec::new();
-        let consumed: Vec<usize> = fusable.iter().map(|&(comp_id, ..)| comp_id).collect();
-        for (comp_id, l, r) in fusable {
+        for (comp_id, l, r) in keys {
             match (l.plain_var(), r.plain_var()) {
                 (_, Some(sig)) => {
                     lhs_shadows.push((catalog.signature_to_variable(&sig)?.clone(), l));
@@ -105,9 +142,12 @@ impl RulePlanner {
             }
         }
 
-        for (atom_idx, shadows) in [(lhs_idx, lhs_shadows), (rhs_idx, rhs_shadows)] {
-            if !shadows.is_empty() {
-                self.create_shadow_column_premap(catalog, atom_idx, shadows)?;
+        for (atom_idx, shadows, filters) in [
+            (lhs_idx, lhs_shadows, lhs_filters),
+            (rhs_idx, rhs_shadows, rhs_filters),
+        ] {
+            if !shadows.is_empty() || !filters.is_empty() {
+                self.create_shadow_column_premap(catalog, atom_idx, shadows, filters)?;
             }
         }
 
@@ -224,6 +264,8 @@ impl RulePlanner {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
     use crate::test_harness::rule_planner;
 
@@ -442,6 +484,49 @@ mod tests {
             2,
             3,
         );
+    }
+
+    /// A value two equalities read is one key, whichever atom has it, and
+    /// the second equality filters the other atom.
+    // Cases: equalities, filter on `A` (atom 0), filter on `B` (atom 1).
+    #[rstest]
+    #[case::value_of_the_right_atom("z = x, z = y", "[0.0 = 0.1]", "")]
+    #[case::value_of_the_left_atom("x = z, x = w", "", "[1.0 = 1.1]")]
+    #[case::value_of_each_atom("x = z, x = w, y = z", "[0.0 = 0.1]", "[1.0 = 1.1]")]
+    #[case::computed_value("x + 1 = z, x + 1 = w", "", "[1.0 = 1.1]")]
+    #[case::against_computed_values("x = z + 1, x = w + 2", "", "[1.0 + 1 = 1.1 + 2]")]
+    #[case::equality_written_twice("x = z, z = x", "", "")]
+    fn a_value_two_equalities_read_is_one_join_key(
+        #[case] equalities: &str,
+        #[case] filter_on_a: &str,
+        #[case] filter_on_b: &str,
+    ) {
+        let (mut planner, mut catalog) = rule_planner(&format!(
+            "\
+            .decl A(x: int32, y: int32)\n\
+            .decl B(z: int32, w: int32)\n\
+            .decl Out(x: int32, y: int32, z: int32, w: int32)\n\
+            .input A(IO=\"file\", filename=\"A.csv\", delimiter=\",\")\n\
+            .input B(IO=\"file\", filename=\"B.csv\", delimiter=\",\")\n\
+            .output Out\n\
+            Out(x, y, z, w) :- A(x, y), B(z, w), {equalities}.\n"
+        ));
+        planner.prepare(&mut catalog).expect("prepare");
+        let atom_fps = [0, 1].map(|idx| catalog.positive_atom_fingerprint(idx).expect("an atom"));
+        planner.join(&mut catalog, (0, 1)).expect("join");
+
+        let (left, right) = find_join(&planner).input_kv_layout();
+        assert_eq!(left.key().len(), 1);
+        assert_eq!(right.expect("right layout").key().len(), 1);
+        let filters = atom_fps.map(|atom_fp| {
+            let map = planner
+                .transformation_infos()
+                .iter()
+                .find(|info| info.input_info_fp() == (atom_fp, None))
+                .expect("a map reads the atom");
+            map.kv_predicates().to_string()
+        });
+        assert_eq!(filters, [filter_on_a, filter_on_b]);
     }
 
     /// No connecting condition at all: the empty-key cross product must be
