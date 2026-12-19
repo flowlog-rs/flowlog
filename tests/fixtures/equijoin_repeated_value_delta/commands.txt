@@ -1,0 +1,19 @@
+begin
+insert edge 1,1
+insert edge 1,2
+insert edge 2,2
+insert node 1
+insert node 2
+insert blocked 2
+commit
+begin
+delete edge 1,1
+insert edge 3,3
+insert node 3
+delete blocked 2
+commit
+begin
+insert blocked 3
+delete node 2
+commit
+quit

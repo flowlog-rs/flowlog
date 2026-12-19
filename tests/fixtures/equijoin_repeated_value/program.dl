@@ -1,0 +1,42 @@
+// ============================================================================
+// Suite   : equijoin_repeated_value
+// Feature : two equalities over one value, between atoms that share no
+//           variable. The join keys on the value once, and the other atom
+//           keeps the rows whose own two values are equal.
+// Covers  : a variable twice in a tuple, with the tuple's atom second and
+//           first; computed values; an atom that a negated atom filters;
+//           the braces of an aggregate
+// ============================================================================
+
+.type Pair = (a: int32, b: int32)
+
+.decl Edge(a: int32, b: int32)
+.input Edge(IO="file", filename="Edge.csv", delimiter=",")
+.decl Node(n: int32)
+.input Node(IO="file", filename="Node.csv", delimiter=",")
+.decl Blocked(n: int32)
+.input Blocked(IO="file", filename="Blocked.csv", delimiter=",")
+
+.decl Link(c: Pair)
+Link(c) :- Edge(a, b), c = (a, b).
+
+// The nodes with an edge to themselves.
+.decl SelfLoop(v: int32)
+SelfLoop(v) :- Node(v), Link(c), c = (v, v).
+.output SelfLoop
+
+.decl SelfLoopLinkFirst(v: int32)
+SelfLoopLinkFirst(v) :- Link(c), Node(v), c = (v, v).
+.output SelfLoopLinkFirst
+
+.decl AfterLoop(v: int32, a: int32)
+AfterLoop(v, a) :- Node(v), Edge(a, b), v = a + 1, v = b + 1.
+.output AfterLoop
+
+.decl OpenLoop(v: int32)
+OpenLoop(v) :- Edge(a, b), !Blocked(a), Node(v), v = a, v = b.
+.output OpenLoop
+
+.decl LoopCount(v: int32, n: int32)
+LoopCount(v, n) :- Node(v), n = count : { Edge(a, b), v = a, v = b }.
+.output LoopCount

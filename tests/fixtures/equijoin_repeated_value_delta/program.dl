@@ -1,0 +1,21 @@
+// ============================================================================
+// Suite   : equijoin_repeated_value_delta
+// Feature : two equalities over one value, re-checked per epoch: the answer
+//           follows changes to either atom, and to a negated atom that
+//           filters one of them
+// ============================================================================
+
+.decl Edge(a: int32, b: int32) mutable
+.input Edge(IO="command", delimiter=",")
+.decl Node(n: int32) mutable
+.input Node(IO="command", delimiter=",")
+.decl Blocked(n: int32) mutable
+.input Blocked(IO="command", delimiter=",")
+
+.decl SelfLoop(v: int32)
+SelfLoop(v) :- Node(v), Edge(a, b), v = a, v = b.
+.output SelfLoop
+
+.decl OpenLoop(v: int32)
+OpenLoop(v) :- Edge(a, b), !Blocked(a), Node(v), v = a, v = b.
+.output OpenLoop
