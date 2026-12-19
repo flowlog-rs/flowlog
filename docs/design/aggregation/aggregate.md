@@ -35,9 +35,13 @@ A name means one variable throughout a rule, inside braces or out. A
 variable inside the braces is **correlated** if it also occurs outside
 them, and **local** otherwise. Every correlated variable must be bound by
 a body around the aggregate, the rule's or an enclosing aggregate's;
-Soufflé rejects the same program ("witness problem"). The target must read
-a local variable: with every target variable fixed outside, each group has
-one value and there is nothing to aggregate (`FixedAggregateTarget`).
+Soufflé rejects the same program ("witness problem"). The exception is a
+name that the braces assign a value fixed outside them; it is then a
+variable of those braces alone. Where the rule binds `x`, the two `n` of
+`a = count : { R(n), n = x + 1 }, b = count : { S(n), n = x + 2 }` are
+different variables. The target must read a local variable: with every
+target variable fixed outside, each group has one value and there is
+nothing to aggregate (`FixedAggregateTarget`).
 
 For each binding of the correlated variables, the inner body's **matches**
 are the distinct bindings of its named variables. `_` names nothing and
@@ -103,8 +107,9 @@ recursion is a lattice column's job.
 - **Scoping.** Soufflé reads a target variable as fresh even when the rule
   binds it outside, so `E(d, w), s = sum w : E(d, w)` sums every `w` of
   `d` there, and FlowLog rejects it (`FixedAggregateTarget`). Soufflé also
-  keeps a local name in two sibling aggregates apart; FlowLog reads the
-  two as one variable, which no body around them binds, and rejects the
+  keeps a local name in two sibling aggregates apart. FlowLog does so only
+  where each assigns it a value fixed outside its braces; otherwise it reads
+  the two as one variable, which no body around them binds, and rejects the
   rule (`UngroundedAggregateVariable`) until one is renamed. A target
   reading a correlated variable beside a local one, `sum y + c`, is
   ungrounded in Soufflé and ordinary here.
