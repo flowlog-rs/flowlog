@@ -1,7 +1,7 @@
 //! Constant folding: a post-typecheck optimization pass.
 //!
 //! Runs after [`check_program`](crate::check_program) (literals pinned,
-//! `as()` casts stripped) and before [`prune`](crate::prune). It collapses
+//! `as()` casts lowered) and before [`prune`](crate::prune). It collapses
 //! fully-constant expressions to a single literal so the generated dataflow
 //! doesn't recompute them per row, and eliminates rules a constant makes
 //! dead. Layered over a value core:

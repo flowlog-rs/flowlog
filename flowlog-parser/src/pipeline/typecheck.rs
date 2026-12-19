@@ -59,7 +59,7 @@
 //! - Implicit widening subtype -> parent in a head column, no `as()` needed
 //!   (`UserId` into a `number` column).
 //! - `as(e, T)` between types sharing a primitive root (two `<: number`
-//!   subtypes); the cast is stripped after checking.
+//!   subtypes).
 //! - Unbound variables in negated atoms, comparisons, or UDF calls: reported
 //!   separately by the range-restriction pass, not here.
 
@@ -80,10 +80,11 @@ use crate::Program;
 /// fully concrete and subtype rules have been enforced.
 ///
 /// Runs two passes: Pass 1 (`primitive`) checks primitive `DataType`s and
-/// pins literals; Pass 2 (`subtype`) enforces subtype rules. `as()` casts
-/// are then stripped (`lower`) and the values that nothing reads dropped,
-/// having nothing left to say. `config` gates config-dependent builtins
-/// (`ord`) and is updated with `ord`'s serial-load requirement.
+/// pins literals; Pass 2 (`subtype`) enforces subtype rules. What then has
+/// nothing left to say is dropped: the values that nothing reads, and every
+/// `as()` cast that no equality needs (`lower`). `config` gates
+/// config-dependent builtins (`ord`) and is updated with `ord`'s
+/// serial-load requirement.
 pub fn check_program(program: &mut Program, config: &mut Config) -> Result<(), ParseError> {
     let env = PrimitiveEnv::from_program(program);
     primitive::check_and_pin(program, &env, config)?;
@@ -103,10 +104,10 @@ pub fn check_program(program: &mut Program, config: &mut Config) -> Result<(), P
 mod tests {
     use crate::test_harness::checked;
 
-    /// A program that type-checks holds no `as()`: each cast is stripped
-    /// once the subtype pass has read it.
+    /// The subtype pass is the last to read the type a cast names, so the
+    /// cast goes once it has.
     #[test]
-    fn a_checked_program_holds_no_cast() {
+    fn a_checked_cast_is_stripped() {
         let src = "\
             .type UserId <: number\n\
             .decl Plain(x: number)\n.input Plain\n\

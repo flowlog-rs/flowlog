@@ -65,7 +65,7 @@ fn fold_factor(f: &mut Factor) {
                 *f = written;
             }
         }
-        // Casts are stripped by the subtype pass before folding runs. Rule
+        // Type checking leaves a cast only around a variable. Rule
         // construction hoisted every aggregate into a binding, and left a
         // placeholder only in an atom.
         Factor::Var(_)
