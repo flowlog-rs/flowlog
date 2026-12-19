@@ -10,7 +10,7 @@ pub fn join_str(a: String, sep: String, b: String) -> String {
     format!("{}{}{}", a, sep, b)
 }
 
-pub fn strlen(s: String) -> i32 {
+pub fn byte_len(s: String) -> i32 {
     s.len() as i32
 }
 

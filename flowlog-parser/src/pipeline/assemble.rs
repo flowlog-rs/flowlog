@@ -19,6 +19,7 @@ use crate::FlowLogParser;
 use crate::Item;
 use crate::Node;
 use crate::Rule;
+use crate::ast::BuiltinOperator;
 use crate::ast::FlowLogRule;
 use crate::declaration::CompDecl;
 use crate::declaration::ExternFn;
@@ -162,7 +163,7 @@ impl Assembler {
     ///
     /// Errors if the item is an `.init`, a `.comp`, or an `.override`,
     /// which component expansion must have removed, or an `.extern fn` of
-    /// a name already declared.
+    /// a built-in's name or of a name already declared.
     fn add(&mut self, item: Item) -> Result<(), ParseError> {
         match item {
             Item::Type(decl) => self.types.push(decl),
@@ -173,6 +174,12 @@ impl Assembler {
             Item::Output(directive) => self.output_directives.push(directive),
             Item::Printsize(directive) => self.printsize_directives.push(directive),
             Item::ExternFn(ext) => {
+                if BuiltinOperator::from_keyword(ext.name()).is_some() {
+                    return Err(ParseError::ReservedExternFnName {
+                        span: ext.span(),
+                        name: ext.name().to_string(),
+                    });
+                }
                 if let Some(prior) = self.udfs.iter().find(|udf| udf.name() == ext.name()) {
                     return Err(ParseError::DuplicateExternFn {
                         span: ext.span(),
@@ -345,6 +352,16 @@ mod tests {
                 FileId::new(0),
             ),
             ParseError::DuplicateExternFn { .. }
+        );
+    }
+
+    /// Every call by a built-in's name reaches the built-in, so an
+    /// `.extern fn` of that name could never run.
+    #[test]
+    fn rejects_extern_fn_named_after_a_built_in() {
+        assert_err!(
+            assemble(".extern fn strlen(s: string) -> int32\n", FileId::new(0)),
+            ParseError::ReservedExternFnName { name, .. } if name == "strlen"
         );
     }
 
