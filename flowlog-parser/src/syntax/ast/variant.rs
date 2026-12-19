@@ -72,20 +72,6 @@ impl VariantExpr {
         self.args.iter().flat_map(Arithmetic::vars).collect()
     }
 
-    /// The read of `part` out of `value`, taken as this variant: what a
-    /// match of `value` against this pattern reads of it.
-    ///
-    /// Returns an internal error before assembly, as [`Self::adt`] does.
-    pub(crate) fn read_of(
-        &self,
-        value: Arithmetic,
-        part: VariantPart,
-    ) -> Result<Arithmetic, ParseError> {
-        let adt = Arc::clone(self.adt()?);
-        let read = VariantRead::new(value, adt, self.name.clone(), part, self.span);
-        Ok(Arithmetic::new(Factor::VariantRead(read), vec![]))
-    }
-
     /// The algebraic data type that declares the variant.
     ///
     /// Returns an internal error before assembly: assembly resolves every

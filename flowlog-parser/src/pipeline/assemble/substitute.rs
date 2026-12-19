@@ -48,6 +48,7 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use flowlog_common::Span;
 
@@ -64,6 +65,7 @@ use crate::Predicate;
 use crate::Variable;
 use crate::VariantExpr;
 use crate::VariantPart;
+use crate::VariantRead;
 use crate::error::ParseError;
 use crate::error::grammar_bug;
 
@@ -364,16 +366,26 @@ fn expand_pattern(
     order: &mut Vec<Assignment>,
     filters: &mut Vec<Predicate>,
 ) -> Result<(), ParseError> {
+    let adt = pattern.adt()?;
+    let read = |part| {
+        let read = VariantRead::new(
+            value.clone(),
+            Arc::clone(adt),
+            pattern.name().to_string(),
+            part,
+            pattern.span(),
+        );
+        Arithmetic::new(Factor::VariantRead(read), vec![])
+    };
     let is_variant = Factor::Const(Constant::new(DataType::Bool, "True"));
     filters.push(Predicate::equality(
-        pattern.read_of(value.clone(), VariantPart::Is)?,
+        read(VariantPart::Is),
         Arithmetic::new(is_variant, vec![]),
         span,
     ));
     // Name resolution left the pattern one argument per field.
-    let args = pattern.args().iter().enumerate();
-    for (index, arg) in args {
-        let field_value = pattern.read_of(value.clone(), VariantPart::Field(index))?;
+    for (index, arg) in pattern.args().iter().enumerate() {
+        let field_value = read(VariantPart::Field(index));
         if let Some(inner) = arg.as_variant()
             && has_unbound_var(inner, bound)
         {
