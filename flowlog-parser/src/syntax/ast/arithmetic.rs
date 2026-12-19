@@ -267,74 +267,37 @@ impl Factor {
         }
     }
 
-    /// Replaces each aggregate in this factor by `Var(bind(aggregate))`.
-    fn hoist_aggregates(&mut self, bind: &mut impl FnMut(AggregateExpr) -> Variable) {
+    /// [`Arithmetic::for_each_factor_mut`] for this factor.
+    fn for_each_factor_mut(&mut self, visit: &mut impl FnMut(&mut Self)) {
         match self {
-            Self::Var(_) | Self::Const(_) | Self::Placeholder => {}
-            Self::FnCall(fc) => fc
-                .args_mut()
-                .iter_mut()
-                .for_each(|a| a.hoist_aggregates(bind)),
-            Self::Builtin(bc) => bc
-                .args_mut()
-                .iter_mut()
-                .for_each(|a| a.hoist_aggregates(bind)),
-            Self::Cast(c) => c.inner_mut().hoist_aggregates(bind),
+            Self::Var(_) | Self::Const(_) | Self::Placeholder | Self::Aggregate(_) => {}
+            Self::FnCall(call) => {
+                for arg in call.args_mut() {
+                    arg.for_each_factor_mut(visit);
+                }
+            }
+            Self::Builtin(call) => {
+                for arg in call.args_mut() {
+                    arg.for_each_factor_mut(visit);
+                }
+            }
+            Self::Cast(cast) => cast.inner_mut().for_each_factor_mut(visit),
             Self::Variant(variant) => {
-                for a in variant.args_mut() {
-                    a.hoist_aggregates(bind);
+                for arg in variant.args_mut() {
+                    arg.for_each_factor_mut(visit);
                 }
             }
-            Self::Group(a) | Self::TupleProj { tuple: a, .. } => a.hoist_aggregates(bind),
-            Self::VariantRead(read) => read.value_mut().hoist_aggregates(bind),
+            Self::Group(inner) | Self::TupleProj { tuple: inner, .. } => {
+                inner.for_each_factor_mut(visit);
+            }
+            Self::VariantRead(read) => read.value_mut().for_each_factor_mut(visit),
             Self::Tuple(fields) => {
-                for a in fields {
-                    a.hoist_aggregates(bind);
+                for field in fields {
+                    field.for_each_factor_mut(visit);
                 }
-            }
-            Self::Aggregate(agg) => {
-                let name = bind(AggregateExpr::clone(agg));
-                *self = Self::Var(name);
             }
         }
-    }
-
-    /// Replaces each `_` in this factor by `Var(Variable::Anonymous(next))`,
-    /// counting `next` up, in source order.
-    fn name_placeholders(&mut self, next: &mut usize) {
-        match self {
-            Self::Var(_) | Self::Const(_) => {}
-            Self::FnCall(fc) => {
-                for a in fc.args_mut() {
-                    a.name_placeholders(next);
-                }
-            }
-            Self::Builtin(bc) => {
-                for a in bc.args_mut() {
-                    a.name_placeholders(next);
-                }
-            }
-            Self::Cast(c) => c.inner_mut().name_placeholders(next),
-            Self::Variant(variant) => {
-                for a in variant.args_mut() {
-                    a.name_placeholders(next);
-                }
-            }
-            Self::Group(a) | Self::TupleProj { tuple: a, .. } => a.name_placeholders(next),
-            Self::VariantRead(read) => read.value_mut().name_placeholders(next),
-            Self::Tuple(fields) => {
-                for a in fields {
-                    a.name_placeholders(next);
-                }
-            }
-            Self::Placeholder => {
-                *self = Self::Var(Variable::Anonymous(*next));
-                *next += 1;
-            }
-            // Rule construction hoists aggregates before it names
-            // placeholders, so none is left to look into.
-            Self::Aggregate(_) => {}
-        }
+        visit(self);
     }
 }
 
@@ -661,12 +624,24 @@ impl Arithmetic {
         self.rest.is_empty() && matches!(self.init, Factor::Placeholder)
     }
 
+    /// Calls `visit` on every factor of this expression, at any depth, in
+    /// source order, each after the factors it holds. An aggregate is
+    /// visited as a whole: what its target and body hold is not.
+    pub(crate) fn for_each_factor_mut(&mut self, visit: &mut impl FnMut(&mut Factor)) {
+        for factor in self.factors_mut() {
+            factor.for_each_factor_mut(visit);
+        }
+    }
+
     /// Replaces each `_` in this expression, in source order, by
     /// `Variable::Anonymous(next)`, counting `next` up.
     pub(crate) fn name_placeholders(&mut self, next: &mut usize) {
-        for factor in self.factors_mut() {
-            factor.name_placeholders(next);
-        }
+        self.for_each_factor_mut(&mut |factor| {
+            if matches!(factor, Factor::Placeholder) {
+                *factor = Factor::Var(Variable::Anonymous(*next));
+                *next += 1;
+            }
+        });
     }
 
     /// Variables in order of appearance (duplicates preserved).
@@ -696,9 +671,12 @@ impl Arithmetic {
     /// Replaces each aggregate in this expression, in source order, by a
     /// variable: the name `bind` returns for it.
     pub(crate) fn hoist_aggregates(&mut self, bind: &mut impl FnMut(AggregateExpr) -> Variable) {
-        for factor in self.factors_mut() {
-            factor.hoist_aggregates(bind);
-        }
+        self.for_each_factor_mut(&mut |factor| {
+            if let Factor::Aggregate(aggregate) = factor {
+                let var = bind(AggregateExpr::clone(aggregate));
+                *factor = Factor::Var(var);
+            }
+        });
     }
 }
 
@@ -1269,6 +1247,21 @@ mod tests {
             node.lower::<Factor>(),
             ParseError::Syntax { span, message }
                 if &src[span.range()] == invalid && message == "expected a value expression"
+        );
+    }
+
+    /// A factor comes after those it holds, so a visit that replaces one
+    /// sees its parts already replaced. An aggregate comes whole: the `z`
+    /// it holds is not visited.
+    #[test]
+    fn factors_are_visited_from_the_inside_out() {
+        let source = "(x + 1) - as(y, int32) - count : R(z)";
+        let mut expr: Arithmetic = parse_node(Rule::arithmetic_expr, source);
+        let mut visited = Vec::new();
+        expr.for_each_factor_mut(&mut |factor| visited.push(factor.to_string()));
+        assert_eq!(
+            visited,
+            ["x", "1", "(x + 1)", "y", "as(y, int32)", "count : { R(z) }"]
         );
     }
 
