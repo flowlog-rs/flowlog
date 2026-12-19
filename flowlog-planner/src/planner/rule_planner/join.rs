@@ -87,59 +87,60 @@ impl RulePlanner {
             return Ok(());
         }
 
-        // Keying on a variable twice would give the other atom two columns
-        // of its name, and a join matches one column per name. A value that
-        // is already a key equals that key's other side, so the second
-        // equality holds exactly where that side equals the new value: a
-        // filter on the one atom that has both.
-        let mut keys: Vec<(usize, ArithmeticPos, ArithmeticPos)> = Vec::new();
-        let mut lhs_filters: Vec<ComparisonExprPos> = Vec::new();
-        let mut rhs_filters: Vec<ComparisonExprPos> = Vec::new();
-        let consumed: Vec<usize> = fusable.iter().map(|&(comp_id, ..)| comp_id).collect();
-        for (comp_id, l, r) in fusable {
-            let key = keys
-                .iter()
-                .find(|(_, key_l, key_r)| *key_l == l || *key_r == r);
-            let Some((_, key_l, key_r)) = key else {
-                keys.push((comp_id, l, r));
-                continue;
-            };
-            if *key_l != l {
-                lhs_filters.push(ComparisonExprPos::from_parts(
-                    key_l.clone(),
-                    ComparisonOperator::Equal,
-                    l,
-                ));
-            }
-            if *key_r != r {
-                rhs_filters.push(ComparisonExprPos::from_parts(
-                    key_r.clone(),
-                    ComparisonOperator::Equal,
-                    r,
-                ));
-            }
-        }
-
         // One shadow column per key side that needs it: when a side is
         // already a bare variable, the other side shadows *its name* (no new
         // column on the bare side); when both sides are computed, both shadow
         // a fresh name.
+        let mut keys: Vec<ComparisonExprPos> = Vec::new();
         let mut lhs_shadows: Vec<(Variable, ArithmeticPos)> = Vec::new();
         let mut rhs_shadows: Vec<(Variable, ArithmeticPos)> = Vec::new();
-        for (comp_id, l, r) in keys {
+        let mut lhs_filters: Vec<ComparisonExprPos> = Vec::new();
+        let mut rhs_filters: Vec<ComparisonExprPos> = Vec::new();
+        let consumed: Vec<usize> = fusable.iter().map(|&(comp_id, ..)| comp_id).collect();
+        for (comp_id, l, r) in fusable {
+            // Keying on a variable twice would give the other atom two
+            // columns of its name, and a join matches one column per name.
+            // A value that is already a key equals that key's other side,
+            // so the second equality holds exactly where that side equals
+            // the new value: a filter on the one atom that has both.
+            let key = keys
+                .iter()
+                .find(|key| *key.left() == l || *key.right() == r);
+            if let Some(key) = key {
+                if *key.left() != l {
+                    lhs_filters.push(ComparisonExprPos::from_parts(
+                        key.left().clone(),
+                        ComparisonOperator::Equal,
+                        l,
+                    ));
+                }
+                if *key.right() != r {
+                    rhs_filters.push(ComparisonExprPos::from_parts(
+                        key.right().clone(),
+                        ComparisonOperator::Equal,
+                        r,
+                    ));
+                }
+                continue;
+            }
             match (l.plain_var(), r.plain_var()) {
                 (_, Some(sig)) => {
-                    lhs_shadows.push((catalog.signature_to_variable(&sig)?.clone(), l));
+                    lhs_shadows.push((catalog.signature_to_variable(&sig)?.clone(), l.clone()));
                 }
                 (Some(sig), None) => {
-                    rhs_shadows.push((catalog.signature_to_variable(&sig)?.clone(), r));
+                    rhs_shadows.push((catalog.signature_to_variable(&sig)?.clone(), r.clone()));
                 }
                 (None, None) => {
                     let name = Variable::EquijoinKey(comp_id);
-                    lhs_shadows.push((name.clone(), l));
-                    rhs_shadows.push((name, r));
+                    lhs_shadows.push((name.clone(), l.clone()));
+                    rhs_shadows.push((name, r.clone()));
                 }
             }
+            keys.push(ComparisonExprPos::from_parts(
+                l,
+                ComparisonOperator::Equal,
+                r,
+            ));
         }
 
         for (atom_idx, shadows, filters) in [
