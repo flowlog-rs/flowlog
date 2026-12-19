@@ -10,11 +10,6 @@
 //!   without an `as()`, and
 //! - an `as()` between types of different primitive roots.
 //!
-//! It is stricter than Souffle about an atom in an aggregate's braces. The
-//! braces may match nothing, so the atom does not narrow a variable for the
-//! rule around them: with `x` a `number`, `count : { Users(x) }` does not
-//! make it a `UserId` outside.
-//!
 //! Function names read `<verb>_<node>`, with the verbs of the primitive
 //! pass ([`crate::pipeline::typecheck::primitive`]): **bind**, **infer**
 //! and **check**.
@@ -54,26 +49,22 @@ pub(super) fn check(rules: &[FlowLogRule], env: &SubtypeEnv) -> Result<(), Parse
 
 /// Checks one rule's subtype rules.
 fn check_rule(rule: &FlowLogRule, env: &SubtypeEnv) -> Result<(), ParseError> {
-    let mut own: Bindings = HashMap::new();
-    bind_own_vars(rule.rhs(), env, &mut own)?;
-    bind_assigned_vars(rule, env, &mut own)?;
+    let mut bindings: Bindings = HashMap::new();
 
-    // Every place a variable stands in has to allow one common type, those
-    // in braces included, though only `own` says what the variable is.
-    let mut everywhere = own.clone();
-    bind_positive_atoms(rule.rhs(), env, &mut everywhere)?;
-
-    for bindings in [&everywhere, &own] {
-        check_predicates(rule.rhs(), env, bindings)?;
-        // A value that the rule does not read stands in no place of a type,
-        // so only what it holds is checked: a variant's arguments against
-        // their fields.
-        for value in rule.unread_values() {
-            check_expr_casts(value, env, bindings)?;
-        }
-        check_head(rule, env, bindings)?;
+    // Bind via positive atoms first, aggregate bodies included, then the
+    // variables assignments define, so out-of-order body predicates can
+    // resolve their variables.
+    bind_positive_atoms(rule.rhs(), env, &mut bindings)?;
+    bind_assigned_vars(rule, env, &mut bindings)?;
+    bind_aggregate_vars(rule.rhs(), env, &mut bindings)?;
+    check_predicates(rule.rhs(), env, &bindings)?;
+    // A value that the rule does not read stands in no place of a type, so
+    // only what it holds is checked: a variant's arguments against their
+    // fields.
+    for value in rule.unread_values() {
+        check_expr_casts(value, env, &bindings)?;
     }
-    Ok(())
+    check_head(rule, env, &bindings)
 }
 
 /// Binds the variables of every positive atom in `predicates`, those in
@@ -112,25 +103,27 @@ fn bind_assigned_vars(
     Ok(())
 }
 
-/// Binds the variables `predicates` give a type outside the braces of the
-/// aggregates among them: those of the positive atoms, then the variable of
-/// each `min` or `max` over a single value, to that value's type, since the
-/// extreme is one of the values. Every other aggregate computes a new
-/// number, which carries no subtype, like arithmetic.
-fn bind_own_vars(
+/// Binds the variable of each `min` or `max` over a single value to that
+/// value's type: the extreme is one of the values. Every other aggregate
+/// computes a new number, which carries no subtype, like arithmetic. Nested
+/// aggregates are bound first, since a target may read their variables.
+///
+/// An atom in the braces of another aggregate may have bound the variable
+/// already, and it then takes the types both allow.
+///
+/// # Errors
+///
+/// Returns [`ParseError::SubtypeMismatch`] when they allow none in common.
+fn bind_aggregate_vars(
     predicates: &[Predicate],
     env: &SubtypeEnv,
     bindings: &mut Bindings,
 ) -> Result<(), ParseError> {
     for predicate in predicates {
-        if let Predicate::PositiveAtom(atom) = predicate {
-            bind_atom(atom, env, bindings)?;
-        }
-    }
-    for predicate in predicates {
         let Predicate::Aggregate(aggregate) = predicate else {
             continue;
         };
+        bind_aggregate_vars(aggregate.body(), env, bindings)?;
         let keeps_identity = match aggregate.operator() {
             AggregationOperator::Min | AggregationOperator::Max => true,
             AggregationOperator::Count | AggregationOperator::Sum | AggregationOperator::Mean => {
@@ -140,21 +133,31 @@ fn bind_own_vars(
         if keeps_identity
             && let Some(var) = aggregate.var()
             && let Some(target) = aggregate.target()
+            && let Some(held) = infer_expr(target, env, bindings)?
         {
-            let mut in_braces = bindings.clone();
-            bind_own_vars(aggregate.body(), env, &mut in_braces)?;
-            if let Some(held) = infer_expr(target, env, &in_braces)? {
-                bindings
-                    .entry(var.clone())
-                    .or_insert_with(|| (held, aggregate.span()));
-            }
+            let types = match bindings.get(var) {
+                Some((filled, filled_span)) => {
+                    let met = env.registry.meet(&held, filled);
+                    if met.is_empty() {
+                        return Err(ParseError::SubtypeMismatch {
+                            var: var.clone(),
+                            first_ty: env.registry.name_of_held(&held),
+                            first_span: aggregate.span(),
+                            later_ty: env.registry.name_of_held(filled),
+                            later_span: *filled_span,
+                        });
+                    }
+                    met
+                }
+                None => held,
+            };
+            bindings.insert(var.clone(), (types, aggregate.span()));
         }
     }
     Ok(())
 }
 
-/// Checks every non-binding predicate in `predicates`, aggregates included:
-/// those in braces with the variables the braces bind beside `bindings`.
+/// Checks every non-binding predicate in `predicates`, aggregates included.
 fn check_predicates(
     predicates: &[Predicate],
     env: &SubtypeEnv,
@@ -170,12 +173,10 @@ fn check_predicates(
                 check_comparison(comparison, env, bindings)?;
             }
             Predicate::Aggregate(aggregate) => {
-                let mut in_braces = bindings.clone();
-                bind_own_vars(aggregate.body(), env, &mut in_braces)?;
                 if let Some(target) = aggregate.target() {
-                    check_expr_casts(target, env, &in_braces)?;
+                    check_expr_casts(target, env, bindings)?;
                 }
-                check_predicates(aggregate.body(), env, &in_braces)?;
+                check_predicates(aggregate.body(), env, bindings)?;
             }
         }
     }
@@ -944,59 +945,6 @@ mod tests {
             checked(&owners_with(&rule)),
             ParseError::SubtypeMismatch { first_ty, later_ty, .. }
                 if first_ty == "productid" && later_ty == "userid"
-        );
-    }
-
-    /// The braces of an aggregate may match nothing, so an atom in them does
-    /// not make a variable of the rule a value of its column's subtype.
-    // Cases: rule.
-    #[rstest]
-    #[case::a_variable("Users(x) :- Plain(x), c = count : { Users(x) }, c = 0.")]
-    #[case::an_extreme("Users(m) :- m = min x : { Plain(x) }, c = count : { Users(m) }, c = 0.")]
-    #[case::an_extreme_bound_after_the_braces(
-        "Users(m) :- c = count : { Users(m) }, c = 0, m = min x : { Plain(x) }."
-    )]
-    #[case::the_value_of_an_extreme(
-        "Users(m) :- m = min x : { Plain(x), count : { Users(x) } = 0 }."
-    )]
-    fn an_atom_in_braces_does_not_narrow_a_variable_outside(#[case] rule: &str) {
-        assert_err!(
-            checked(&owners_with(rule)),
-            ParseError::HeadSubtypeMismatch { expected, found, .. }
-                if expected == "userid" && found == "int32"
-        );
-    }
-
-    /// In its own braces the atom does narrow the variable: a value written
-    /// beside it is there only where the atom matches.
-    #[test]
-    fn an_atom_in_braces_narrows_a_variable_beside_it() {
-        let rule =
-            "Plain(x) :- Plain(x), c = count : { Users(x), Owners(o), o != $User(x) }, c > 0.";
-        checked(&owners_with(rule)).unwrap();
-    }
-
-    #[test]
-    fn an_atom_in_braces_does_not_narrow_a_variable_in_a_sibling() {
-        let rule = "Plain(x) :- Plain(x), c = count : { Users(x) }, \
-             d = count : { Owners(o), o != $User(x) }, c = d.";
-        assert_err!(
-            checked(&owners_with(rule)),
-            ParseError::VariantFieldSubtype { expected, found, .. }
-                if expected == "userid" && found == "int32"
-        );
-    }
-
-    /// An atom in braces still has to allow a type that every other place
-    /// of the variable allows, also one in the braces of a sibling.
-    #[test]
-    fn a_variable_in_braces_at_sibling_subtypes_is_refused() {
-        let rule = "Plain(x) :- Plain(x), c = count : { Users(x) }, \
-             d = count : { Products(x) }, c = d.";
-        assert_err!(
-            checked(&owners_with(rule)),
-            ParseError::SubtypeMismatch { first_ty, later_ty, .. }
-                if first_ty == "userid" && later_ty == "productid"
         );
     }
 
