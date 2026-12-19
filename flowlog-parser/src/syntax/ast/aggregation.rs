@@ -176,6 +176,16 @@ impl AggregateExpr {
         predicate::bound_vars(&self.body)
     }
 
+    /// Variables the assignments in the braces define, each from
+    /// `enclosing`, the variables bound around the braces. Substitution
+    /// leaves one wherever an atom in braces reads a variable that a body
+    /// around them assigns a computed value: the atom cannot hold the value,
+    /// so it keeps the variable and the braces gain the assignment.
+    #[must_use]
+    pub(crate) fn assigned_vars(&self, enclosing: &HashSet<&Variable>) -> HashSet<&Variable> {
+        predicate::assigned_vars(&self.body, enclosing)
+    }
+
     /// The variable this aggregate binds: `Some` once lowering has hoisted
     /// it into a rule body binding, `None` while it sits in an expression.
     #[must_use]

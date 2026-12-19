@@ -25,6 +25,7 @@ use crate::HeadArg;
 use crate::ParseError;
 use crate::Predicate;
 use crate::Variable;
+use crate::VariantExpr;
 use crate::error::grammar_bug;
 use crate::pipeline::typecheck::env::PrimitiveEnv;
 use crate::pipeline::typecheck::env::UdfSigs;
@@ -474,9 +475,8 @@ fn push_use_sites<'rule>(
                         AtomArg::Var(var) => {
                             sites.entry(var).or_default().push(UseSite::Column(column));
                         }
-                        // Rule construction moved every pattern into a
-                        // comparison.
-                        AtomArg::Const(_) | AtomArg::Placeholder | AtomArg::Pattern(_) => {}
+                        AtomArg::Pattern(pattern) => push_pattern_use_sites(pattern, sites)?,
+                        AtomArg::Const(_) | AtomArg::Placeholder => {}
                     }
                 }
             }
@@ -495,6 +495,24 @@ fn push_use_sites<'rule>(
                 }
                 push_use_sites(aggregate.body(), env, sites)?;
             }
+        }
+    }
+    Ok(())
+}
+
+/// Pushes onto `sites` each variable of `pattern`, a pattern in an atom,
+/// as filling a column of its field's type.
+fn push_pattern_use_sites<'rule>(
+    pattern: &'rule VariantExpr,
+    sites: &mut UseSites<'rule>,
+) -> Result<(), ParseError> {
+    let typed_args = pattern.args().iter().zip(pattern.field_types()?);
+    for (arg, field_type) in typed_args {
+        if let Some(var) = arg.as_var() {
+            let site = UseSite::Column(field_type);
+            sites.entry(var).or_default().push(site);
+        } else if let Some(inner) = arg.as_variant() {
+            push_pattern_use_sites(inner, sites)?;
         }
     }
     Ok(())

@@ -107,6 +107,14 @@ fn bind_assigned_vars(
 /// value's type: the extreme is one of the values. Every other aggregate
 /// computes a new number, which carries no subtype, like arithmetic. Nested
 /// aggregates are bound first, since a target may read their variables.
+///
+/// An atom in the braces of another aggregate may have bound the variable
+/// already. It must allow one of the value's types but does not narrow
+/// them: the aggregate has its answer whether or not the atom matches it.
+///
+/// # Errors
+///
+/// Returns [`ParseError::SubtypeMismatch`] when the atom allows none of them.
 fn bind_aggregate_vars(
     predicates: &[Predicate],
     env: &SubtypeEnv,
@@ -128,6 +136,17 @@ fn bind_aggregate_vars(
             && let Some(target) = aggregate.target()
             && let Some(held) = infer_expr(target, env, bindings)?
         {
+            if let Some((filled, filled_span)) = bindings.get(var)
+                && env.registry.meet(&held, filled).is_empty()
+            {
+                return Err(ParseError::SubtypeMismatch {
+                    var: var.clone(),
+                    first_ty: env.registry.name_of_held(&held),
+                    first_span: aggregate.span(),
+                    later_ty: env.registry.name_of_held(filled),
+                    later_span: *filled_span,
+                });
+            }
             bindings.insert(var.clone(), (held, aggregate.span()));
         }
     }
@@ -164,13 +183,35 @@ fn check_predicates(
 // Atoms
 // =============================================================================
 
-/// Binds the variables of a positive atom: each takes the types its column
-/// allows on first sight, and afterwards those of them it may already be.
+/// Binds the variables of a positive atom: each takes the types its
+/// column, or its field in a pattern, allows on first sight, and
+/// afterwards those of them it may already be.
 fn bind_atom(atom: &Atom, env: &SubtypeEnv, bindings: &mut Bindings) -> Result<(), ParseError> {
     let typed_args = atom.arguments().iter().zip(declared_columns(atom, env)?);
     for (arg, &col_id) in typed_args {
-        if let AtomArg::Var(var) = arg {
-            bind_var(var, col_id, atom.span(), env, bindings)?;
+        match arg {
+            AtomArg::Var(var) => bind_var(var, col_id, atom.span(), env, bindings)?,
+            AtomArg::Pattern(pattern) => bind_pattern(pattern, atom.span(), env, bindings)?,
+            AtomArg::Const(_) | AtomArg::Placeholder => {}
+        }
+    }
+    Ok(())
+}
+
+/// Binds the variables of `pattern`, in the positive atom at `span`, each
+/// as [`bind_var`] binds one that fills a column of its field's type.
+fn bind_pattern(
+    pattern: &VariantExpr,
+    span: Span,
+    env: &SubtypeEnv,
+    bindings: &mut Bindings,
+) -> Result<(), ParseError> {
+    let typed_args = pattern.args().iter().zip(variant_field_ids(pattern, env)?);
+    for (arg, &field_id) in typed_args {
+        if let Some(var) = arg.as_var() {
+            bind_var(var, field_id, span, env, bindings)?;
+        } else if let Some(inner) = arg.as_variant() {
+            bind_pattern(inner, span, env, bindings)?;
         }
     }
     Ok(())
@@ -489,9 +530,7 @@ fn check_variant_args(
     bindings: &Bindings,
 ) -> Result<(), ParseError> {
     let reg = env.registry;
-    let field_ids = reg
-        .variant_field_ids(variant.name())
-        .ok_or_else(|| grammar_bug(format!("subtype pass: variant `{variant}` is of no type")))?;
+    let field_ids = variant_field_ids(variant, env)?;
     let typed_args = variant.args().iter().zip(field_ids).enumerate();
     for (index, (arg, &field_id)) in typed_args {
         if let Some((found, expected_id)) = widening_mismatch(arg, field_id, env, bindings)? {
@@ -506,6 +545,17 @@ fn check_variant_args(
         check_expr_casts(arg, env, bindings)?;
     }
     Ok(())
+}
+
+/// The declared type of each field of `variant`, in declaration order. An
+/// internal error if no type declares the variant, which assembly rules out.
+fn variant_field_ids<'a>(
+    variant: &VariantExpr,
+    env: &'a SubtypeEnv,
+) -> Result<&'a [TypeId], ParseError> {
+    env.registry
+        .variant_field_ids(variant.name())
+        .ok_or_else(|| grammar_bug(format!("subtype pass: variant `{variant}` is of no type")))
 }
 
 /// Validates every `as()` cast inside a factor, and every argument of a
@@ -742,6 +792,62 @@ mod tests {
         );
     }
 
+    /// A variable that a pattern in an atom binds is bound to its field's
+    /// type as a column binds one, so a column of a sibling subtype cannot
+    /// bind it too.
+    #[test]
+    fn a_variable_a_pattern_binds_refuses_a_column_of_a_sibling_subtype() {
+        let src = owners_with("Plain(1) :- Owners($User(n)), Products(n).");
+        assert_err!(
+            checked(&src),
+            ParseError::SubtypeMismatch { var, first_ty, later_ty, .. }
+                if var == "n" && first_ty == "userid" && later_ty == "productid"
+        );
+    }
+
+    /// The extreme of an aggregate is a value a pattern's field equals, not
+    /// one it binds: a field of a sibling subtype cannot be equal to it.
+    #[test]
+    fn an_aggregate_in_a_pattern_of_a_sibling_subtype_is_refused() {
+        assert_err!(
+            checked(&owners_with(
+                "Plain(1) :- Owners($User(min p : { Products(p) }))."
+            )),
+            ParseError::ComparisonSubtypeMismatch { left_ty, right_ty, .. }
+                if left_ty == "userid" && right_ty == "productid"
+        );
+    }
+
+    /// A computed argument of a pattern in a positive atom is a value its
+    /// field equals, so the two are held to what a comparison's sides are.
+    #[test]
+    fn a_computed_argument_of_a_pattern_may_be_of_its_fields_subtype() {
+        let src = owners_with("Plain(x) :- Plain(x), Owners($User(as(x, UserId))).");
+        checked(&src).unwrap();
+    }
+
+    #[test]
+    fn a_computed_argument_of_a_pattern_of_a_sibling_subtype_is_refused() {
+        let src = owners_with("Plain(x) :- Plain(x), Owners($User(as(x, ProductId))).");
+        assert_err!(
+            checked(&src),
+            ParseError::ComparisonSubtypeMismatch { left_ty, right_ty, .. }
+                if left_ty == "userid" && right_ty == "productid"
+        );
+    }
+
+    /// Under a negation a variant is a value the rule writes, so each
+    /// argument widens into its field.
+    #[test]
+    fn a_variant_in_a_negated_atom_refuses_a_value_of_another_subtype() {
+        let src = owners_with("Plain(x) :- Plain(x), Products(p), !Owners($User(p)).");
+        assert_err!(
+            checked(&src),
+            ParseError::VariantFieldSubtype { variant, index: 0, expected, found, .. }
+                if variant == "User" && expected == "userid" && found == "productid"
+        );
+    }
+
     /// The subtype of a field holds an argument in a value that nothing
     /// reads, as in one that is read.
     #[test]
@@ -810,6 +916,49 @@ mod tests {
         );
     }
 
+    /// An extreme keeps its value's subtype in the braces of another
+    /// aggregate too: an atom there takes it in a column, or a pattern's
+    /// field, of that subtype or of its parent.
+    // Cases: the relation the extreme is of, the braces.
+    #[rstest]
+    #[case::a_column("Products", "Products(m)")]
+    #[case::a_column_of_the_parent("Products", "Plain(m)")]
+    #[case::a_pattern_field("Users", "Owners($User(m))")]
+    fn an_extreme_fills_a_place_of_its_subtype_in_braces(
+        #[case] relation: &str,
+        #[case] braces: &str,
+    ) {
+        let rule =
+            format!("Plain(c) :- m = min v : {{ {relation}(v) }}, c = count : {{ {braces} }}.");
+        checked(&owners_with(&rule)).unwrap();
+    }
+
+    // Cases: the braces.
+    #[rstest]
+    #[case::a_column("Users(m)")]
+    #[case::a_pattern_field("Owners($User(m))")]
+    fn an_extreme_refuses_a_place_of_a_sibling_subtype_in_braces(#[case] braces: &str) {
+        let rule =
+            format!("Plain(c) :- m = min p : {{ Products(p) }}, c = count : {{ {braces} }}.");
+        assert_err!(
+            checked(&owners_with(&rule)),
+            ParseError::SubtypeMismatch { first_ty, later_ty, .. }
+                if first_ty == "productid" && later_ty == "userid"
+        );
+    }
+
+    /// An atom that looks an extreme up may match nothing, so it does not
+    /// make the extreme a value of its column's subtype.
+    #[test]
+    fn an_extreme_looked_up_in_braces_keeps_its_own_type() {
+        let rule = "Users(m) :- m = min x : { Plain(x) }, c = count : { Users(m) }, c = 0.";
+        assert_err!(
+            checked(&owners_with(rule)),
+            ParseError::HeadSubtypeMismatch { expected, found, .. }
+                if expected == "userid" && found == "int32"
+        );
+    }
+
     /// `count` computes a new number, which carries no subtype, as
     /// arithmetic does.
     #[test]
@@ -852,13 +1001,17 @@ mod tests {
     }
 
     /// The first column the variable fills gives it its subtype, so a
-    /// sibling subtype's column cannot take it too.
-    #[test]
-    fn an_assigned_variable_in_sibling_columns_is_rejected() {
+    /// sibling subtype's column cannot take it too, in braces or out.
+    // Cases: what reads the variable.
+    #[rstest]
+    #[case::negated_atoms("!Banned(t), !Retired(t)")]
+    #[case::a_negated_atom_and_braces("!Banned(t), count : { Retired(t) } > 0")]
+    #[case::two_braces("count : { Banned(t) } > 0, count : { Retired(t) } > 0")]
+    fn an_assigned_variable_in_sibling_columns_is_rejected(#[case] readers: &str) {
         assert_err!(
-            checked(&banned_from(
-                "Out(x) :- Plain(x), t = x + 1, !Banned(t), !Retired(t).",
-            )),
+            checked(&banned_from(&format!(
+                "Out(x) :- Plain(x), t = x + 1, {readers}."
+            ))),
             ParseError::SubtypeMismatch { var, .. } if var == "t"
         );
     }

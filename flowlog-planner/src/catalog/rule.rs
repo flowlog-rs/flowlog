@@ -23,6 +23,7 @@ use crate::catalog::AtomSignature;
 use crate::catalog::CatalogError;
 use crate::catalog::ComparisonExprPos;
 use crate::catalog::Filters;
+use crate::catalog::PatternMatch;
 
 mod modify;
 mod populate;
@@ -395,6 +396,38 @@ impl Catalog {
             "positive atom body index",
         )
         .copied()
+    }
+
+    /// Returns the index, among the positive atoms, of the first that has a
+    /// pattern, if any.
+    #[must_use]
+    pub(crate) fn first_atom_with_pattern(&self) -> Option<usize> {
+        self.positive_atom_body_indices
+            .iter()
+            .position(|&rhs_index| match &self.rule.rhs()[rhs_index] {
+                Predicate::PositiveAtom(atom) => atom.patterns().next().is_some(),
+                Predicate::NegativeAtom(_) | Predicate::Compare(_) | Predicate::Aggregate(_) => {
+                    false
+                }
+            })
+    }
+
+    /// Resolves the patterns of one positive atom against its columns.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error if `index` is outside the positive atoms,
+    /// or as [`PatternMatch::try_new`] does.
+    pub(crate) fn resolve_patterns(&self, index: usize) -> Result<PatternMatch, CatalogError> {
+        let signatures = self.positive_atom_argument_signature(index)?;
+        match &self.rule.rhs()[self.positive_atom_rhs_id(index)?] {
+            Predicate::PositiveAtom(atom) => PatternMatch::try_new(atom, signatures),
+            other @ (Predicate::NegativeAtom(_)
+            | Predicate::Compare(_)
+            | Predicate::Aggregate(_)) => Err(CatalogError::internal(format!(
+                "positive atom {index} maps to non-positive body predicate {other}"
+            ))),
+        }
     }
 
     /// Returns `true` if two positive atoms share at least one variable.
@@ -1059,6 +1092,25 @@ mod tests {
             FlowLogRule::new(catalog.rule().head().clone(), catalog.rule().rhs().to_vec());
         catalog.update_rule(&rewritten).unwrap();
         assert_eq!(catalog.plan_pinned(), expected);
+    }
+
+    /// Only an atom of the body itself counts: one in an aggregate's braces
+    /// is the braces' own.
+    // Cases: rule, index.
+    #[rstest::rstest]
+    #[case::the_second_atom("R(n) :- N(x), A(x, $Cst(n)).", Some(1))]
+    #[case::no_pattern("R(x) :- N(x).", None)]
+    #[case::in_the_braces("R(c) :- c = count : { A(_, $Cst(_)) }.", None)]
+    fn the_first_atom_with_a_pattern_is_found(#[case] rule: &str, #[case] expected: Option<usize>) {
+        let catalog = catalog(&format!(
+            ".type Val = Top {{}} | Cst {{ v: int32 }}\n\
+             .decl N(x: int32)\n.input N\n\
+             .decl A(x: int32, v: Val)\n\
+             .decl R(x: int32)\n.output R\n\
+             {rule}\n\
+             A(x, $Cst(x)) :- N(x).\n"
+        ));
+        assert_eq!(catalog.first_atom_with_pattern(), expected);
     }
 
     #[test]
