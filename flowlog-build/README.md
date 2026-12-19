@@ -150,6 +150,23 @@ Only sequential profiled executions are supported within one process:
 - Saved profiling logs must match the current format. Older log formats
   are not supported.
 
+## Compile Warnings
+
+A program can compile and still deserve a look: a negation inside a
+recursion may never reach a fixpoint, and a relation no output reads is
+pruned. The compile prints each such warning as a `cargo:warning`, which
+`cargo build` shows under your crate's name on every build while the
+program warns:
+
+```text
+warning: my-crate@0.1.0: Pruned dead components:
+warning: my-crate@0.1.0:   unreachable relations: Unused
+```
+
+The compile forwards them through its own `tracing` subscriber, set only
+while a program compiles. Meanwhile it replaces any subscriber your build
+script set, which therefore sees none of the compile's events.
+
 ## Error Rendering
 
 The free `compile()` function renders any pipeline diagnostic against the
