@@ -15,6 +15,10 @@
 //! chain's updates so that the trace stays a set. The trace then holds
 //! what the rewrite decided, and so does the batch stream, which makes the
 //! trace the operator's only state.
+//!
+//! [`arrange_keys`] arranges keys by themselves, as differential's
+//! `arrange_by_self` does, in one operator instead of two: its batcher,
+//! [`Paired`], pairs each key with `()` as the key arrives.
 
 use std::cell::RefCell;
 use std::marker::PhantomData;
@@ -30,6 +34,7 @@ use differential_dataflow::batcher::merge::vec::VecMerger;
 use differential_dataflow::difference::Semigroup;
 use differential_dataflow::hashable::Hashable;
 use differential_dataflow::lattice::Lattice;
+use differential_dataflow::logging::Logger;
 use differential_dataflow::operators::arrange::Arranged;
 use differential_dataflow::operators::arrange::TraceAgent;
 use differential_dataflow::operators::arrange::arrangement::arrange_core;
@@ -40,11 +45,11 @@ use differential_dataflow::trace::Trace;
 use differential_dataflow::trace::TraceReader;
 use differential_dataflow::trace::cursor::cursor_list;
 use differential_dataflow::trace::implementations::ContainerChunker;
+use differential_dataflow::trace::implementations::KeyBatcher;
 use differential_dataflow::trace::implementations::KeyBuilder;
 use differential_dataflow::trace::implementations::KeySpine;
 use differential_dataflow::trace::implementations::ValBuilder;
 use differential_dataflow::trace::implementations::ValSpine;
-use timely::dataflow::Stream;
 use timely::dataflow::channels::pact::Exchange;
 use timely::order::TotalOrder;
 use timely::progress::Antichain;
@@ -111,7 +116,7 @@ macro_rules! arrange {
             type Arranged = Arranged<'scope, TraceAgent<KeySpine<K, T, $weight>>>;
 
             fn arrange_self(self, name: &str) -> Self::Arranged {
-                self.arrange_by_self_named(name)
+                arrange_keys(self, name, KeyBatcher::new)
             }
         }
     };
@@ -139,7 +144,7 @@ where
             diff::Append,
             ValBuilder<K, V, T, diff::Append>,
             ValSpine<K, V, T, diff::Append>,
-        >(self.inner, name)
+        >(|batcher| self.arrange_named(name, batcher))
     }
 }
 
@@ -158,7 +163,80 @@ where
             diff::Append,
             KeyBuilder<K, T, diff::Append>,
             KeySpine<K, T, diff::Append>,
-        >(self.map(|key| (key, ())).inner, name)
+        >(|batcher| arrange_keys(self, name, batcher))
+    }
+}
+
+// =============================================================================
+// Key arrangement
+// =============================================================================
+
+/// Arranges `keys` by themselves, as differential's `arrange_by_self`
+/// does: each key, paired with `()`, goes to the worker its hash picks,
+/// where `batcher` receives it.
+///
+/// Differential pairs the keys in a `map` of its own before arranging
+/// them, which is an operator of its own. Pairing them in the batcher
+/// instead makes the arrangement one operator, as one by key is.
+pub(super) fn arrange_keys<'scope, K, T, R, B>(
+    keys: VecCollection<'scope, T, K, R>,
+    name: &str,
+    batcher: impl FnOnce(Option<Logger>, usize) -> B,
+) -> Arranged<'scope, TraceAgent<KeySpine<K, T, R>>>
+where
+    K: ExchangeData + Hashable,
+    T: Timestamp + Lattice + Ord,
+    R: ExchangeData + Semigroup,
+    B: Batcher<
+            Vec<Update<K, (), T, R>>,
+            Time = T,
+            Output: Into<<KeySpine<K, T, R> as TraceReader>::Batch>,
+        > + 'static,
+{
+    // Differential routes a pair by the hash of its key alone, so a bare
+    // key reaches the worker its pair would, and arrangements built either
+    // way place a key alike.
+    let exchange = Exchange::new(|(key, ..): &(K, T, R)| key.hashed().into());
+    arrange_core(keys.inner, exchange, name, move |logger, operator_id| {
+        Paired {
+            batcher: batcher(logger, operator_id),
+            pairs: Vec::new(),
+        }
+    })
+}
+
+/// A batcher of keys that pairs each with `()` for `batcher`.
+struct Paired<B, K, T, R> {
+    batcher: B,
+    /// The pairs of the keys being inserted, kept empty between inserts
+    /// so its allocation serves the next.
+    pairs: Vec<Update<K, (), T, R>>,
+}
+
+impl<B, K, T, R> Batcher<Vec<(K, T, R)>> for Paired<B, K, T, R>
+where
+    B: Batcher<Vec<Update<K, (), T, R>>>,
+{
+    fn insert(&mut self, keys: &mut Vec<(K, T, R)>) {
+        let pairs = keys
+            .drain(..)
+            .map(|(key, time, diff)| ((key, ()), time, diff));
+        self.pairs.extend(pairs);
+        self.batcher.insert(&mut self.pairs);
+        // `insert` may leave the container it drains in any state.
+        self.pairs.clear();
+    }
+}
+
+impl<B: Extract, K, T, R> Extract for Paired<B, K, T, R> {
+    type Time = B::Time;
+    type Output = B::Output;
+
+    fn extract<'a>(
+        &'a mut self,
+        upper: AntichainRef<'_, B::Time>,
+    ) -> (Option<B::Output>, AntichainRef<'a, B::Time>) {
+        self.batcher.extract(upper)
     }
 }
 
@@ -177,34 +255,36 @@ type Chunk<K, V, T, R> = Vec<Update<K, V, T, R>>;
 type ChainBatcher<K, V, T, R> =
     MergeBatcher<ContainerChunker<Chunk<K, V, T, R>>, VecMerger<(K, V), T, R>, Unsealed>;
 
-/// Arranges `stream` by key, exchanging updates by the key's hash, as a
-/// set: each extracted chain passes through `R`'s [`SetRewrite`] before
-/// `Bu` builds it into a batch.
+/// Builds a [`SetBatcher`] from the logger and operator id that
+/// `arrange_core` passes its batcher's constructor.
+type NewSetBatcher<K, V, T, R, Bu, Tr> =
+    Box<dyn FnOnce(Option<Logger>, usize) -> SetBatcher<K, V, T, R, Bu, Tr>>;
+
+/// Arranges as a set: `arrange` builds the arrangement, exchanging updates
+/// by key, around the batcher it is handed, and each chain that batcher
+/// extracts passes through `R`'s [`SetRewrite`] before `Bu` builds it
+/// into a batch.
 pub(super) fn arrange_set<'scope, K, V, T, R, Bu, Tr>(
-    stream: Stream<'scope, T, Vec<Update<K, V, T, R>>>,
-    name: &str,
+    arrange: impl FnOnce(NewSetBatcher<K, V, T, R, Bu, Tr>) -> Arranged<'scope, TraceAgent<Tr>>,
 ) -> Arranged<'scope, TraceAgent<Tr>>
 where
-    K: ExchangeData + Hashable,
+    K: ExchangeData,
     V: ExchangeData,
     T: Timestamp + TotalOrder,
     R: ExchangeData + SetRewrite<K, V, Tr>,
     Bu: Sealer<Chunk<K, V, T, R>, Output: Into<Tr::Batch>> + 'static,
     Tr: Trace<Time = T> + 'static,
 {
-    let exchange = Exchange::new(move |update: &Update<K, V, T, R>| (update.0).0.hashed().into());
     // `arrange_core` builds the batcher before the trace it feeds, so the
     // batcher reaches that trace through a cell filled here, once both
     // exist and before the dataflow runs.
     let lookup = Rc::new(RefCell::new(None));
     let batcher_lookup = Rc::clone(&lookup);
-    let arranged = arrange_core(stream, exchange, name, move |logger, operator_id| {
-        SetBatcher::<K, V, T, R, Bu, Tr> {
-            batcher: MergeBatcher::new(logger, operator_id),
-            lookup: batcher_lookup,
-            builder: PhantomData,
-        }
-    });
+    let arranged = arrange(Box::new(move |logger, operator_id| SetBatcher {
+        batcher: MergeBatcher::new(logger, operator_id),
+        lookup: batcher_lookup,
+        builder: PhantomData,
+    }));
     let mut handle = arranged.trace.clone();
     // The rewrite reads whole spans, never a cut through the trace, so this
     // handle leaves merging to the trace's other readers.
@@ -215,7 +295,7 @@ where
 
 /// A [`ChainBatcher`] that runs `R`'s [`SetRewrite`] on each extracted
 /// chain before `Bu` builds it into a batch.
-struct SetBatcher<K, V, T, R, Bu, Tr>
+pub(super) struct SetBatcher<K, V, T, R, Bu, Tr>
 where
     K: ExchangeData,
     V: ExchangeData,
@@ -405,6 +485,7 @@ mod tests {
     use differential_dataflow::consolidation::consolidate_updates;
     use differential_dataflow::input::Input;
     use rstest::rstest;
+    use timely::dataflow::Stream;
     use timely::dataflow::operators::probe::Handle;
     use timely::logging::TimelyEvent;
     use timely::logging::TimelyEventBuilder;
@@ -674,6 +755,87 @@ mod tests {
         .collect();
         consolidate_updates(&mut actual);
         assert_eq!(actual, (0..KEYS).map(|key| (key, 0, 1)).collect::<Vec<_>>());
+    }
+
+    /// `arrange_keys` routes a bare key by its hash, as differential routes
+    /// a pair by its key's, so an arrangement by self places a key where one
+    /// by key places its pairs, and a join across them meets every match on
+    /// many workers.
+    #[test]
+    fn an_arrangement_by_self_places_each_key_where_one_by_key_does() {
+        const KEYS: u64 = 64;
+        let mut actual: Vec<_> = timely::execute(timely::Config::process(4), |worker| {
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let (mut keys, mut rows) = worker.dataflow::<u32, _, _>(|scope| {
+                let (keys, by_self) = scope.new_collection::<u64, diff::Mutable>();
+                let (rows, pairs) = scope.new_collection::<Row, diff::Mutable>();
+                let seen = Rc::clone(&seen);
+                join(
+                    arrange_self(by_self, "Keys"),
+                    arrange(pairs, "Pairs"),
+                    "Join",
+                    |key, (), &val| Some((*key, val)),
+                )
+                .inspect(move |update| seen.borrow_mut().push(*update));
+                (keys, rows)
+            });
+            if worker.index() == 0 {
+                for key in 0..KEYS {
+                    keys.update(key, 1);
+                    rows.update((key, 'a'), 1);
+                }
+            }
+            keys.close();
+            rows.close();
+            while worker.step() {}
+            seen.take()
+        })
+        .unwrap()
+        .join()
+        .into_iter()
+        .flat_map(Result::unwrap)
+        .collect();
+        consolidate_updates(&mut actual);
+        assert_eq!(
+            actual,
+            (0..KEYS).map(|key| ((key, 'a'), 0, 1)).collect::<Vec<_>>()
+        );
+    }
+
+    /// An arrangement by self is the arrangement alone, one operator, as
+    /// one by key is: its keys pair with `()` in its batcher, not in a map.
+    // Cases: weight.
+    #[rstest]
+    #[case::static_relation(diff::Static)]
+    #[case::mutable_relation(1)]
+    #[case::append_relation(diff::Append)]
+    fn an_arrangement_by_self_is_one_operator<R>(#[case] _weight: R)
+    where
+        R: ExchangeData + Semigroup,
+        for<'scope> VecCollection<'scope, u32, u64, R>: ArrangeSelf,
+    {
+        let operators = timely::execute_directly(|worker| {
+            let operators = Rc::new(RefCell::new(Vec::new()));
+            let log = Rc::clone(&operators);
+            worker
+                .log_register()
+                .expect("execute_directly enables logging")
+                .insert::<TimelyEventBuilder, _>("timely", move |_, events| {
+                    for (_, event) in events.iter().flatten() {
+                        if let TimelyEvent::Operates(operator) = event {
+                            log.borrow_mut().push(operator.name.clone());
+                        }
+                    }
+                });
+            worker.dataflow::<u32, _, _>(|scope| {
+                let (_input, keys) = scope.new_collection::<u64, R>();
+                arrange_self(keys, "Arrange: by self");
+            });
+            while worker.step() {}
+            operators.take()
+        });
+        // Timely logs a scope after the operators in it.
+        assert_eq!(operators, ["Input", "Arrange: by self", "Dataflow"]);
     }
 
     /// An arrangement sends each update to the worker its key's hash

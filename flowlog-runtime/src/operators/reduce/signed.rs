@@ -21,12 +21,14 @@ use differential_dataflow::trace::BatchCursor;
 use differential_dataflow::trace::Cursor;
 use differential_dataflow::trace::Navigable;
 use differential_dataflow::trace::TraceReader;
+use differential_dataflow::trace::implementations::KeyBatcher;
 use differential_dataflow::trace::implementations::ValBuilder;
 use differential_dataflow::trace::implementations::ValSpine;
 use timely::progress::Timestamp;
 
 use super::accumulator::Accumulator;
 use crate::diff;
+use crate::operators::arrange::arrange_keys;
 
 /// The accumulation that the sums of some keys start from, their
 /// reduction's empty group: the keys of groups whose default answers it.
@@ -146,8 +148,7 @@ where
     // Arrange contributions as weights so compaction can merge history.
     // Each update reads the remaining weights instead of all prior rows,
     // at the cost of a separate arrangement for the accumulated state.
-    weights
-        .arrange_by_self_named(name)
+    arrange_keys(weights, name, KeyBatcher::new)
         .reduce_abelian::<_, ValBuilder<K, S::Value, T, diff::Mutable>, ValSpine<K, S::Value, T, diff::Mutable>, _, _>(
             name,
             // A key's one value, `()`, carries its accumulated weight;
