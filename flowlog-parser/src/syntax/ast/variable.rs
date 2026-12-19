@@ -9,13 +9,8 @@ use std::fmt;
 /// A variable of a rule.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Variable {
-    /// Named by the user, and one variable wherever the rule uses the name.
+    /// Named by the user.
     Named(String),
-    /// The variable a user's name stands for in the braces of the `scope`th
-    /// aggregate alone, the one whose answer is [`Self::Aggregate`] of that
-    /// number: the same name anywhere else is another variable. Displays as
-    /// its name.
-    Local { name: String, scope: usize },
     /// What the `n`th `_` in a tuple literal or a variant of its rule
     /// became: a variable nothing else names, so it takes whatever value
     /// the field it faces has. Displays as `_`.
@@ -48,12 +43,11 @@ impl From<String> for Variable {
     }
 }
 
-/// A user-named variable is the name, wherever it is in scope; a made-up
-/// one equals no spelling.
+/// A user-named variable is the name; a made-up one equals no spelling.
 impl PartialEq<str> for Variable {
     fn eq(&self, name: &str) -> bool {
         match self {
-            Self::Named(own) | Self::Local { name: own, .. } => own == name,
+            Self::Named(own) => own == name,
             Self::Anonymous(_)
             | Self::Pattern(_)
             | Self::Aggregate(_)
@@ -66,7 +60,7 @@ impl PartialEq<str> for Variable {
 impl fmt::Display for Variable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Named(name) | Self::Local { name, .. } => f.write_str(name),
+            Self::Named(name) => f.write_str(name),
             Self::Anonymous(_) => f.write_str("_"),
             Self::Pattern(n) => write!(f, "@pat_{n}"),
             Self::Aggregate(n) => write!(f, "@agg_{n}"),
@@ -80,21 +74,12 @@ impl fmt::Display for Variable {
 mod tests {
     use super::*;
 
-    /// The variable `name` of the `scope`th aggregate.
-    fn local(name: &str, scope: usize) -> Variable {
-        Variable::Local {
-            name: name.to_string(),
-            scope,
-        }
-    }
-
     /// A user's variable displays as its name, an anonymous one as the
     /// `_` its author wrote, and any other made-up one as a name no
     /// identifier can spell.
     #[test]
     fn display_shows_each_variable_by_its_spelling() {
         assert_eq!(Variable::from("x").to_string(), "x");
-        assert_eq!(local("x", 2).to_string(), "x");
         assert_eq!(Variable::Anonymous(2).to_string(), "_");
         assert_eq!(Variable::Aggregate(2).to_string(), "@agg_2");
         assert_eq!(Variable::AggregateTarget(2).to_string(), "@agg_2.target");
@@ -108,8 +93,6 @@ mod tests {
         let x = Variable::from("x");
         assert!(x == *"x");
         assert!(x != *"y");
-        assert!(local("x", 0) == *"x");
-        assert!(local("x", 0) != *"y");
         assert!(Variable::Anonymous(0) != *"_");
         assert!(Variable::Aggregate(0) != *"@agg_0");
         assert!(Variable::EquijoinKey(0) != *"__eqk_0");

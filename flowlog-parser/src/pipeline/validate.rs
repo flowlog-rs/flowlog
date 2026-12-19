@@ -68,9 +68,10 @@ pub(crate) fn validate(program: &Program) -> Result<(), ParseError> {
 /// Checks each aggregate in `body`, nested ones included: its braces read
 /// a relation or a variable, and its variables are bound. One the
 /// aggregate shares with the rest of the rule is fixed outside it, so a
-/// body around it must bind it: the rule's or an enclosing aggregate's.
-/// One local to the aggregate must be bound by its own body. The target
-/// must read a local variable, else it has one value per group.
+/// body around it must bind it, the rule's or an enclosing aggregate's, or
+/// the braces must assign it a value that such a body fixes. One local to
+/// the aggregate must be bound by its own body. The target must read a
+/// local variable, else it has one value per group.
 ///
 /// `outside_body` holds the variables the rule mentions outside `body`, and
 /// `enclosing` those the bodies around the aggregates bind, `body` included.
@@ -112,13 +113,14 @@ fn check_aggregate_vars_bound(
             }
         }
         let own = aggregate.bound_vars();
+        let assigned = aggregate.assigned_vars(enclosing);
 
         // Sorted so the variable reported does not depend on hash order.
         let mut inside: Vec<&Variable> = inside.into_iter().collect();
         inside.sort_unstable();
         for var in inside {
             if outside.contains(var) {
-                if !enclosing.contains(var) {
+                if !enclosing.contains(var) && !assigned.contains(var) {
                     return Err(ParseError::UngroundedAggregateVariable {
                         span: aggregate.span(),
                         rule_span: rule.span(),
@@ -547,6 +549,14 @@ mod tests {
     #[case(
         "Total(c) :- c = count : { Node(x), count : Edge(x, y) > 1 }, y > 0.",
         "y"
+    )]
+    #[case::assigned_in_one_of_two(
+        "Deg(a, b) :- Node(x), a = count : { Edge(k, _), k = x + 1 }, b = count : Edge(_, k).",
+        "k"
+    )]
+    #[case::assigned_a_value_of_the_braces(
+        "Deg(a, b) :- a = count : { Edge(k, y), k = y + 1 }, b = count : Edge(_, k).",
+        "k"
     )]
     fn a_shared_variable_bound_only_inside_is_rejected(#[case] rule: &str, #[case] expected: &str) {
         assert_err!(

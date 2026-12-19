@@ -472,7 +472,7 @@ fn subst_head(rule: &mut FlowLogRule, var: &Variable, value: &Arithmetic) {
 
 /// Replaces the variable of `assignment` by its value in `pred`.
 fn subst_predicate(pred: &mut Predicate, assignment: &Assignment) -> Result<(), ParseError> {
-    let Assignment { var, value, span } = assignment;
+    let Assignment { var, value, .. } = assignment;
     match pred {
         // The assignment variable is never grounded by a positive atom, so it
         // cannot appear in one.
@@ -495,31 +495,23 @@ fn subst_predicate(pred: &mut Predicate, assignment: &Assignment) -> Result<(), 
         // variable is shared with the aggregate when it occurs inside. A
         // positive atom there binds what it reads, so one that cannot take a
         // computed value keeps the variable, and the braces gain
-        // `var = value`, a test of what the atom binds. That variable is
-        // now the braces' own: nothing outside them assigns it anymore, and
-        // another aggregate that keeps it tests its own.
+        // `var = value`, a test of what the atom binds.
         Predicate::Aggregate(aggregate) => {
             if let Some(target) = aggregate.target_mut() {
                 subst_arith(target, var, value);
             }
-            let own_var = Arithmetic::var(aggregate.local_var(var)?);
             let braces = aggregate.body_mut();
             let mut keeps_var = false;
             for inner in braces.iter_mut() {
                 match inner {
-                    Predicate::PositiveAtom(atom) => {
-                        if !subst_atom(atom, var, value) {
-                            subst_atom(atom, var, &own_var);
-                            keeps_var = true;
-                        }
-                    }
+                    Predicate::PositiveAtom(atom) => keeps_var |= !subst_atom(atom, var, value),
                     Predicate::NegativeAtom(_)
                     | Predicate::Compare(_)
                     | Predicate::Aggregate(_) => subst_predicate(inner, assignment)?,
                 }
             }
             if keeps_var {
-                braces.push(Predicate::equality(own_var, value.clone(), *span));
+                braces.push(assignment.to_predicate());
             }
         }
     }

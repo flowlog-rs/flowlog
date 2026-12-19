@@ -176,6 +176,16 @@ impl AggregateExpr {
         predicate::bound_vars(&self.body)
     }
 
+    /// Variables the assignments in the braces define, each from
+    /// `enclosing`, the variables bound around the braces. Substitution
+    /// leaves one wherever an atom in braces reads a variable that a body
+    /// around them assigns a computed value: the atom cannot hold the value,
+    /// so it keeps the variable and the braces gain the assignment.
+    #[must_use]
+    pub(crate) fn assigned_vars(&self, enclosing: &HashSet<&Variable>) -> HashSet<&Variable> {
+        predicate::assigned_vars(&self.body, enclosing)
+    }
+
     /// The variable this aggregate binds: `Some` once lowering has hoisted
     /// it into a rule body binding, `None` while it sits in an expression.
     #[must_use]
@@ -189,29 +199,6 @@ impl AggregateExpr {
     #[inline]
     pub fn var_type(&self) -> Option<&DataType> {
         self.var_type.as_ref()
-    }
-
-    /// The variable that stands for `var` in this aggregate's braces alone:
-    /// a [`Variable::Local`] of the user's name. A made-up `var`, which only
-    /// one place names, stands for itself.
-    ///
-    /// Returns an internal error before lowering gives the aggregate its
-    /// [`Self::var`].
-    pub(crate) fn local_var(&self, var: &Variable) -> Result<Variable, ParseError> {
-        let Some(Variable::Aggregate(scope)) = self.var else {
-            return Err(grammar_bug(format!("aggregate `{self}` was not hoisted")));
-        };
-        Ok(match var {
-            Variable::Named(name) | Variable::Local { name, .. } => Variable::Local {
-                name: name.clone(),
-                scope,
-            },
-            Variable::Anonymous(_)
-            | Variable::Pattern(_)
-            | Variable::Aggregate(_)
-            | Variable::AggregateTarget(_)
-            | Variable::EquijoinKey(_) => var.clone(),
-        })
     }
 
     pub(crate) fn set_var(&mut self, var: Variable) {

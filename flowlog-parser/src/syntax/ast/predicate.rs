@@ -78,6 +78,24 @@ pub(super) fn bound_vars(body: &[Predicate]) -> HashSet<&Variable> {
     bound
 }
 
+/// Variables the assignments of `body` define: the `v` of each comparison
+/// `v = value` whose `value` reads only `bound`
+/// ([`ComparisonExpr::as_assignment`]).
+pub(super) fn assigned_vars<'a>(
+    body: &'a [Predicate],
+    bound: &HashSet<&Variable>,
+) -> HashSet<&'a Variable> {
+    body.iter()
+        .filter_map(|predicate| match predicate {
+            Predicate::Compare(cmp) => cmp.as_assignment(|var| bound.contains(var)),
+            Predicate::PositiveAtom(_) | Predicate::NegativeAtom(_) | Predicate::Aggregate(_) => {
+                None
+            }
+        })
+        .map(|(var, _)| var)
+        .collect()
+}
+
 /// Every atom `body` reads, positive or negated, those inside aggregates
 /// included, in source order.
 pub(super) fn body_atoms(body: &[Predicate]) -> Vec<&Atom> {

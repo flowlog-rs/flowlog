@@ -990,13 +990,17 @@ mod tests {
     }
 
     /// The first column the variable fills gives it its subtype, so a
-    /// sibling subtype's column cannot take it too.
-    #[test]
-    fn an_assigned_variable_in_sibling_columns_is_rejected() {
+    /// sibling subtype's column cannot take it too, in braces or out.
+    // Cases: what reads the variable.
+    #[rstest]
+    #[case::negated_atoms("!Banned(t), !Retired(t)")]
+    #[case::a_negated_atom_and_braces("!Banned(t), count : { Retired(t) } > 0")]
+    #[case::two_braces("count : { Banned(t) } > 0, count : { Retired(t) } > 0")]
+    fn an_assigned_variable_in_sibling_columns_is_rejected(#[case] readers: &str) {
         assert_err!(
-            checked(&banned_from(
-                "Out(x) :- Plain(x), t = x + 1, !Banned(t), !Retired(t).",
-            )),
+            checked(&banned_from(&format!(
+                "Out(x) :- Plain(x), t = x + 1, {readers}."
+            ))),
             ParseError::SubtypeMismatch { var, .. } if var == "t"
         );
     }
