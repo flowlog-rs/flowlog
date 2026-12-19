@@ -107,6 +107,13 @@ fn bind_assigned_vars(
 /// value's type: the extreme is one of the values. Every other aggregate
 /// computes a new number, which carries no subtype, like arithmetic. Nested
 /// aggregates are bound first, since a target may read their variables.
+///
+/// An atom in the braces of another aggregate may have bound the variable
+/// already, and it then takes the types both allow.
+///
+/// # Errors
+///
+/// Returns [`ParseError::SubtypeMismatch`] when they allow none in common.
 fn bind_aggregate_vars(
     predicates: &[Predicate],
     env: &SubtypeEnv,
@@ -128,7 +135,23 @@ fn bind_aggregate_vars(
             && let Some(target) = aggregate.target()
             && let Some(held) = infer_expr(target, env, bindings)?
         {
-            bindings.insert(var.clone(), (held, aggregate.span()));
+            let types = match bindings.get(var) {
+                Some((filled, filled_span)) => {
+                    let met = env.registry.meet(&held, filled);
+                    if met.is_empty() {
+                        return Err(ParseError::SubtypeMismatch {
+                            var: var.clone(),
+                            first_ty: env.registry.name_of_held(&held),
+                            first_span: aggregate.span(),
+                            later_ty: env.registry.name_of_held(filled),
+                            later_span: *filled_span,
+                        });
+                    }
+                    met
+                }
+                None => held,
+            };
+            bindings.insert(var.clone(), (types, aggregate.span()));
         }
     }
     Ok(())
@@ -895,6 +918,33 @@ mod tests {
         assert_err!(
             checked(&order_ids_from(aggregate)),
             ParseError::HeadSubtypeMismatch { .. }
+        );
+    }
+
+    /// An extreme keeps its value's subtype in the braces of another
+    /// aggregate too: an atom there takes it in a column, or a pattern's
+    /// field, of that subtype or of its parent.
+    // Cases: the braces.
+    #[rstest]
+    #[case::its_own_type("Products(m)")]
+    #[case::the_parent("Plain(m)")]
+    fn an_extreme_fills_a_column_of_its_subtype_in_braces(#[case] braces: &str) {
+        let rule =
+            format!("Plain(c) :- m = min p : {{ Products(p) }}, c = count : {{ {braces} }}.");
+        checked(&owners_with(&rule)).unwrap();
+    }
+
+    // Cases: the braces.
+    #[rstest]
+    #[case::a_column("Users(m)")]
+    #[case::a_pattern_field("Owners($User(m))")]
+    fn an_extreme_refuses_a_place_of_a_sibling_subtype_in_braces(#[case] braces: &str) {
+        let rule =
+            format!("Plain(c) :- m = min p : {{ Products(p) }}, c = count : {{ {braces} }}.");
+        assert_err!(
+            checked(&owners_with(&rule)),
+            ParseError::SubtypeMismatch { first_ty, later_ty, .. }
+                if first_ty == "productid" && later_ty == "userid"
         );
     }
 
