@@ -56,7 +56,7 @@ Over `T = {(1,10,a), (1,10,b), (1,20,a)}` with `x = 1`:
 | `sum y : T(x, y, _)` | 30 | `y in {10, 20}` |
 | `sum y : T(x, y, z)` | 40 | `(10,a), (10,b), (20,a)` |
 
-A field of a pattern is named or not like a column: over
+A pattern names its fields as an atom names its columns: over
 `V = {$Pair(1,a), $Pair(1,b), $Pair(2,c)}`, `sum n : V($Pair(n, _))` is 3,
 its matches being `n in {1, 2}`, and `sum n : V($Pair(n, s))` is 4.
 

@@ -530,9 +530,9 @@ fn subst_predicate(pred: &mut Predicate, assignment: &Assignment) -> Result<(), 
     Ok(())
 }
 
-/// Replaces `var` in `atom`'s arguments, and in its patterns', by `value`.
-/// Returns `false`, leaving `atom` as is, when `atom` reads `var` and
-/// `value` is computed, which no atom can hold.
+/// Replaces `var` by `value` in the arguments of `atom` and of its
+/// patterns. Returns `false`, leaving `atom` as is, when `atom` reads `var`
+/// and `value` is computed, which no atom can hold.
 fn subst_atom(atom: &mut Atom, var: &Variable, value: &Arithmetic) -> bool {
     if !atom.vars().any(|v| v == var) {
         return true;

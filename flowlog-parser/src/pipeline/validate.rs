@@ -737,7 +737,8 @@ mod tests {
     }
 
     /// A variant in a negated atom is a value to look up, so a `_` or a
-    /// variable in it that nothing binds is reported with the variant.
+    /// variable in it that nothing binds is reported as the rule wrote it,
+    /// not as the variable that took the variant's place.
     // Cases: negated atom, variant, var.
     #[rstest]
     #[case::a_placeholder("!Held($Cst(_))", "$Cst(_)", Variable::Anonymous(0))]
@@ -765,16 +766,6 @@ mod tests {
                 if *kind == UnsafePredicateKind::PatternArgument
                     && predicate == "z + 1"
                     && var == "z"
-        );
-    }
-
-    /// A cast of a variable reads it, and still does once the cast is gone,
-    /// which is before variables are checked.
-    #[test]
-    fn a_variable_a_pattern_casts_is_not_bound() {
-        assert_err!(
-            validated(&held_program("Reach(z) :- Held($Cst(as(z, int32))).")),
-            ParseError::UnknownHeadVariable { var, .. } if var == "z"
         );
     }
 

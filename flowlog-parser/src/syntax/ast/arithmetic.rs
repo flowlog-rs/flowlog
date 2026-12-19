@@ -1238,7 +1238,7 @@ mod tests {
         #[case] constant: Option<&str>,
         #[case] is_placeholder: bool,
     ) {
-        // Grammar reads a `_` only inside a tuple or a variant.
+        // The grammar reads a `_` only inside a tuple or a variant.
         let variant: Arithmetic = parse_node(Rule::arithmetic_expr, &format!("$Cst({source})"));
         let arg = &variant.as_variant().expect("a lone variant").args()[0];
         assert_eq!(arg.as_var().map(ToString::to_string).as_deref(), var);

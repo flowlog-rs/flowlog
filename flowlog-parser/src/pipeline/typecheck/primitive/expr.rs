@@ -99,7 +99,7 @@ pub(super) fn infer_factor(
             Some(DataType::FixedTuple(types))
         }
         // Rule construction leaves a `_` only as an argument of a pattern
-        // in an atom, which [`infer_variant`] passes over.
+        // in an atom, which `infer_variant` passes over.
         Factor::Placeholder => {
             return Err(grammar_bug("`_` was not named by rule construction"));
         }

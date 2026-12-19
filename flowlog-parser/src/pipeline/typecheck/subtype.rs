@@ -547,9 +547,8 @@ fn check_variant_args(
     Ok(())
 }
 
-/// The declared type of each field of `variant`'s variant, in declaration
-/// order. An internal error if no type declares it, which assembly rules
-/// out.
+/// The declared type of each field of `variant`, in declaration order. An
+/// internal error if no type declares the variant, which assembly rules out.
 fn variant_field_ids<'a>(
     variant: &VariantExpr,
     env: &'a SubtypeEnv,
@@ -920,13 +919,17 @@ mod tests {
     /// An extreme keeps its value's subtype in the braces of another
     /// aggregate too: an atom there takes it in a column, or a pattern's
     /// field, of that subtype or of its parent.
-    // Cases: the braces.
+    // Cases: the relation the extreme is of, the braces.
     #[rstest]
-    #[case::its_own_type("Products(m)")]
-    #[case::the_parent("Plain(m)")]
-    fn an_extreme_fills_a_column_of_its_subtype_in_braces(#[case] braces: &str) {
+    #[case::a_column("Products", "Products(m)")]
+    #[case::a_column_of_the_parent("Products", "Plain(m)")]
+    #[case::a_pattern_field("Users", "Owners($User(m))")]
+    fn an_extreme_fills_a_place_of_its_subtype_in_braces(
+        #[case] relation: &str,
+        #[case] braces: &str,
+    ) {
         let rule =
-            format!("Plain(c) :- m = min p : {{ Products(p) }}, c = count : {{ {braces} }}.");
+            format!("Plain(c) :- m = min v : {{ {relation}(v) }}, c = count : {{ {braces} }}.");
         checked(&owners_with(&rule)).unwrap();
     }
 

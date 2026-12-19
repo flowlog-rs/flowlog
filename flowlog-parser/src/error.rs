@@ -58,7 +58,7 @@ impl fmt::Display for DirectiveKind {
     }
 }
 
-/// Which body predicate carried an unsafe variable. Only affects the
+/// Where in a rule's body an unsafe variable stands. Only affects the
 /// rendered wording; every kind shares the same range-restriction rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnsafePredicateKind {

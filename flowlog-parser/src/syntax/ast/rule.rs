@@ -314,7 +314,7 @@ impl FlowLogRule {
                     unread_values: Vec::new(),
                 };
                 rule.hoist_aggregates();
-                rule.hoist_patterns();
+                rule.hoist_atom_values();
                 rule.name_placeholders();
                 rule.split_tuple_equalities()?;
                 rules.push(rule);
@@ -413,7 +413,7 @@ fn bind_aggregate(
 }
 
 // =============================================================================
-// Pattern hoisting
+// Atom value hoisting
 // =============================================================================
 
 impl FlowLogRule {
@@ -431,14 +431,14 @@ impl FlowLogRule {
     ///
     /// Runs after [`Self::hoist_aggregates`]: an aggregate written as an
     /// argument is a value too, though its variable now stands alone.
-    fn hoist_patterns(&mut self) {
+    fn hoist_atom_values(&mut self) {
         let mut next_var = 0;
-        self.rhs = hoist_body_patterns(std::mem::take(&mut self.rhs), &mut next_var);
+        self.rhs = hoist_body_values(std::mem::take(&mut self.rhs), &mut next_var);
     }
 }
 
-/// [`FlowLogRule::hoist_patterns`] for `body`.
-fn hoist_body_patterns(body: Vec<Predicate>, next_var: &mut usize) -> Vec<Predicate> {
+/// [`FlowLogRule::hoist_atom_values`] for `body`.
+fn hoist_body_values(body: Vec<Predicate>, next_var: &mut usize) -> Vec<Predicate> {
     let mut hoisted = Vec::with_capacity(body.len());
     for mut predicate in body {
         let mut comparisons = Vec::new();
@@ -450,20 +450,23 @@ fn hoist_body_patterns(body: Vec<Predicate>, next_var: &mut usize) -> Vec<Predic
             }
             Predicate::NegativeAtom(atom) => {
                 for arg in atom.arguments_mut() {
-                    let AtomArg::Pattern(variant) = arg else {
-                        continue;
+                    *arg = match std::mem::replace(arg, AtomArg::Placeholder) {
+                        AtomArg::Pattern(variant) => {
+                            let span = variant.span();
+                            let factor = Factor::Variant(variant);
+                            let value = Arithmetic::new_with_span(factor, vec![], span);
+                            AtomArg::Var(equate_fresh(value, span, next_var, &mut comparisons))
+                        }
+                        other @ (AtomArg::Var(_) | AtomArg::Const(_) | AtomArg::Placeholder) => {
+                            other
+                        }
                     };
-                    let span = variant.span();
-                    let factor = Factor::Variant(variant.clone());
-                    let value = Arithmetic::new_with_span(factor, vec![], span);
-                    let var = equate_fresh(value, span, next_var, &mut comparisons);
-                    *arg = AtomArg::Var(var);
                 }
             }
             Predicate::Compare(_) => {}
             Predicate::Aggregate(aggregate) => {
                 let body = std::mem::take(aggregate.body_mut());
-                *aggregate.body_mut() = hoist_body_patterns(body, next_var);
+                *aggregate.body_mut() = hoist_body_values(body, next_var);
             }
         }
         hoisted.push(predicate);
@@ -472,9 +475,9 @@ fn hoist_body_patterns(body: Vec<Predicate>, next_var: &mut usize) -> Vec<Predic
     hoisted
 }
 
-/// Takes out of `pattern`, a pattern in a positive atom, each argument that
-/// is a value and not one a field is matched against, those of the patterns
-/// among its arguments included.
+/// Takes the computed arguments out of `pattern`, a pattern in a positive
+/// atom, and out of the patterns among its arguments. The variable of a
+/// hoisted aggregate stands for a computed one.
 fn hoist_pattern_values(
     pattern: &mut VariantExpr,
     next_var: &mut usize,
@@ -490,8 +493,8 @@ fn hoist_pattern_values(
         if is_named || arg.is_const() || arg.is_placeholder() {
             continue;
         }
-        let var = equate_fresh(arg.clone(), span, next_var, comparisons);
-        *arg = Arithmetic::var(var);
+        let value = std::mem::replace(arg, Arithmetic::new(Factor::Placeholder, vec![]));
+        *arg = Arithmetic::var(equate_fresh(value, span, next_var, comparisons));
     }
 }
 

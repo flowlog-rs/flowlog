@@ -503,11 +503,9 @@ impl RulePlanner {
         predicates: &KvPredicates,
         fused_map_output_name: String,
     ) -> Result<u64, PlanError> {
-        // Build the new output layout by transferring the fused map's
-        // positions onto the current producer output
+        let all_positions = self.collect_output_positions(producer_idx);
         let producer_layout = self.transformation_infos[producer_idx].output_kv_layout();
         let new_out_kv_layout = fused_out_layout.rebuilt_over(producer_layout)?;
-        let all_positions = self.collect_output_positions(producer_idx);
 
         let remapped_const_eq =
             Self::remap_const_eq_constraints(&all_positions, &predicates.const_eq)?;
