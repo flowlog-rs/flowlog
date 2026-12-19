@@ -1,0 +1,65 @@
+// ============================================================================
+// Suite   : agg_sibling_names
+// Feature : a name that only sibling aggregates use is a variable of each
+// Covers  : the name as a counted variable, as a target, at two types, taken
+//           out of a pattern and out of a tuple, computed in the braces, and
+//           shared with a nested aggregate but not with a sibling; an
+//           aggregate that reads another; the same name bound by the rule,
+//           which is one variable
+// ============================================================================
+
+.decl N(n: int32)
+.input N(IO="file", filename="N.csv", delimiter=",")
+.decl M(n: int32)
+.input M(IO="file", filename="M.csv", delimiter=",")
+.decl K(n: int32)
+.input K(IO="file", filename="K.csv", delimiter=",")
+.decl S(s: symbol)
+.input S(IO="file", filename="S.csv", delimiter=",")
+.decl E(x: int32, w: int32)
+.input E(IO="file", filename="E.csv", delimiter=",")
+
+.decl Counts(a: int32, b: int32)
+Counts(a, b) :- a = count : { N(n) }, b = count : { M(n) }.
+.output Counts
+
+.decl Sums(a: int32, b: int32)
+Sums(sum n : { N(n) }, sum n : { M(n) }) :- K(9).
+.output Sums
+
+.decl TwoTypes(a: int32, b: int32)
+TwoTypes(a, b) :- a = count : { N(v) }, b = count : { S(v) }.
+.output TwoTypes
+
+.type Val = Top {} | Cst { v: int32 }
+.decl Held(v: Val)
+Held($Cst(n)) :- N(n).
+.decl OutOfPattern(a: int32, b: int32)
+OutOfPattern(a, b) :- a = sum n : { Held($Cst(n)) }, b = sum n : { M(n) }.
+.output OutOfPattern
+
+.type Pair = (n: int32, twice: int32)
+.decl Pairs(p: Pair)
+Pairs(p) :- N(n), p = (n, n * 2).
+.decl OutOfTuple(a: int32, b: int32)
+OutOfTuple(a, b) :- a = sum n : { Pairs(p), p = (n, _) }, b = sum n : { M(n) }.
+.output OutOfTuple
+
+.decl Computed(a: int32, b: int32)
+Computed(a, b) :- a = sum n : { N(x), n = x * 10 }, b = sum n : { M(n) }.
+.output Computed
+
+// `x` is one variable in the first count and the sum it holds, and another
+// in the second count. Of the first, only 2 has weights that sum above 2.
+.decl Nested(a: int32, b: int32)
+Nested(a, b) :- a = count : { M(x), sum w : { E(x, w) } > 2 }, b = count : { N(x) }.
+.output Nested
+
+.decl Reads(a: int32, b: int32)
+Reads(a, b) :- a = count : { N(n) }, b = count : { M(n), n > a }.
+.output Reads
+
+// `K` binds `n`, so both counts look up that value.
+.decl Keyed(n: int32, a: int32, b: int32)
+Keyed(n, a, b) :- K(n), a = count : { N(n) }, b = count : { M(n) }.
+.output Keyed

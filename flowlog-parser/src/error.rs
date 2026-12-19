@@ -861,8 +861,8 @@ pub enum ParseError {
     /// Every variable of an aggregate's target is bound outside the
     /// aggregate, so the target has one value per group and the aggregate
     /// nothing to range over. Souffle instead reads such a target variable
-    /// as a fresh one, local to the aggregate; FlowLog keeps one meaning per
-    /// name in a rule.
+    /// as a fresh one, local to the aggregate; FlowLog reads the variable
+    /// the rule, or an aggregate around this one, binds.
     #[error("aggregate target `{target}` is fixed outside the aggregate")]
     FixedAggregateTarget {
         span: Span,
@@ -1741,8 +1741,8 @@ impl Diagnostic for ParseError {
                 ))
                 .with_notes(vec![format!(
                     "bind `{var}` with a positive atom outside the aggregate, so each value \
-                     selects one group; a name used in two aggregates is one variable, so \
-                     rename it in one of them if they are meant to be independent"
+                     selects one group; if the aggregate is to range over it instead, \
+                     rename it inside the aggregate"
                 )]),
 
             ParseError::FixedAggregateTarget {
