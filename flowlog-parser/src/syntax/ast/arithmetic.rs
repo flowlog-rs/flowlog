@@ -633,6 +633,16 @@ impl Arithmetic {
         }
     }
 
+    /// Calls `visit` on every variable of this expression, each time it
+    /// occurs. Those of an aggregate it holds are left out.
+    pub(crate) fn for_each_var_mut(&mut self, visit: &mut impl FnMut(&mut Variable)) {
+        self.for_each_factor_mut(&mut |factor| {
+            if let Factor::Var(var) = factor {
+                visit(var);
+            }
+        });
+    }
+
     /// Replaces each `_` in this expression, in source order, by
     /// `Variable::Anonymous(next)`, counting `next` up.
     pub(crate) fn name_placeholders(&mut self, next: &mut usize) {

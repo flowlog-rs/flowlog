@@ -316,6 +316,7 @@ impl FlowLogRule {
                 rule.hoist_aggregates();
                 rule.hoist_atom_values();
                 rule.name_placeholders();
+                rule.name_aggregate_locals()?;
                 rule.split_tuple_equalities()?;
                 rules.push(rule);
             }
@@ -557,6 +558,36 @@ fn name_body_placeholders(body: &mut [Predicate], next: &mut usize) {
                 name_body_placeholders(aggregate.body_mut(), next);
             }
         }
+    }
+}
+
+// =============================================================================
+// Aggregate scopes
+// =============================================================================
+
+impl FlowLogRule {
+    /// Gives each aggregate the names that belong to it alone, as
+    /// [`Variable::Local`]. A name belongs to the outermost place that uses
+    /// it outside the aggregates that place holds: the rule, in its head or
+    /// its body, or else an aggregate, in its target or its braces. The
+    /// aggregates held there share the name. In
+    /// `a = count : { N(n) }, b = count : { M(n) }`, as in Souffle, the two
+    /// `n` are thus two variables; with `K(n)` beside them, they are one.
+    ///
+    /// Runs after [`Self::hoist_aggregates`], which leaves each aggregate in
+    /// a predicate of its own, numbered, and after
+    /// [`Self::hoist_atom_values`], which knows a variable that a pattern
+    /// binds by its being [`Variable::Named`].
+    fn name_aggregate_locals(&mut self) -> Result<(), ParseError> {
+        let head_vars = self.head.head_arguments().iter().flat_map(HeadArg::vars);
+        let mut of_rule: HashSet<Variable> = head_vars.cloned().collect();
+        of_rule.extend(predicate::own_vars(&self.rhs).into_iter().cloned());
+        for predicate in &mut self.rhs {
+            if let Predicate::Aggregate(aggregate) = predicate {
+                aggregate.name_locals(&of_rule)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1292,8 +1323,61 @@ mod tests {
     #[case::in_the_braces_of_an_aggregate("H(c) :- c = count : { A($Pair(_, y)) }.")]
     fn a_placeholder_argument_of_a_pattern_in_a_positive_atom_is_not_named(#[case] rule: &str) {
         let rule = parse_rule(rule);
-        let vars: Vec<&Variable> = rule.body_atoms()[0].vars().collect();
-        assert_eq!(vars, [&Variable::from("y")]);
+        let vars: Vec<String> = rule.body_atoms()[0]
+            .vars()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(vars, ["y"]);
+    }
+
+    /// A name belongs to the outermost place that uses it outside the
+    /// aggregates that place holds. One that belongs to an aggregate is
+    /// shown as `name#scope`.
+    // Cases: rule, the variables of its atoms in source order.
+    #[rstest]
+    #[case::in_siblings("H(a, b) :- a = count : N(n), b = count : M(n).", &["n#0", "n#1"])]
+    #[case::in_a_pattern(
+        "H(a, b) :- a = count : A($Cst(n)), b = count : M(n).",
+        &["n#0", "n#1"]
+    )]
+    #[case::in_an_atom_of_the_rule(
+        "H(a, b) :- K(n), a = count : N(n), b = count : M(n).",
+        &["n", "n", "n"]
+    )]
+    #[case::in_a_comparison_of_the_rule("H(a) :- a = count : N(n), n > 3.", &["n"])]
+    #[case::in_the_head("H(a, n) :- a = count : N(n).", &["n"])]
+    #[case::in_an_aggregate_and_one_it_holds(
+        "H(a, b) :- a = count : { A(x), sum w : B(x, w) > 0 }, b = count : C(x).",
+        &["x#0", "x#0", "w#1", "x#2"]
+    )]
+    #[case::in_the_target_around_an_aggregate(
+        "H(a) :- a = sum x + count : B(x) : A(x).",
+        &["x#0", "x#0"]
+    )]
+    #[case::in_siblings_an_aggregate_holds(
+        "H(a) :- a = count : { A(x), count : B(y) > count : C(y) }.",
+        &["x#0", "y#1", "y#2"]
+    )]
+    fn a_name_belongs_to_the_outermost_place_that_uses_it(
+        #[case] rule: &str,
+        #[case] expected: &[&str],
+    ) {
+        let rule = parse_rule(rule);
+        let atoms = rule.body_atoms();
+        let vars: Vec<String> = atoms
+            .iter()
+            .flat_map(|atom| atom.vars())
+            .map(|var| match var {
+                Variable::Local { name, scope } => format!("{name}#{scope}"),
+                Variable::Named(_)
+                | Variable::Anonymous(_)
+                | Variable::Pattern(_)
+                | Variable::Aggregate(_)
+                | Variable::AggregateTarget(_)
+                | Variable::EquijoinKey(_) => var.to_string(),
+            })
+            .collect();
+        assert_eq!(vars, expected);
     }
 
     /// An aggregate inside another is bound in that one's body: just before
@@ -1372,14 +1456,18 @@ mod tests {
             .collect();
         vars.sort_unstable();
         vars.dedup();
+        let local = |name: &str| Variable::Local {
+            name: name.to_string(),
+            scope: 0,
+        };
         assert_eq!(
             vars,
             [
                 &Variable::from("c"),
                 &Variable::from("p"),
-                &Variable::from("q"),
                 &Variable::from("y"),
-                &Variable::from("z"),
+                &local("q"),
+                &local("z"),
                 &Variable::Anonymous(0),
                 &Variable::Anonymous(1),
                 &Variable::Aggregate(0),
