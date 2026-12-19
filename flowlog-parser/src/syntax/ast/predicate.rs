@@ -61,6 +61,33 @@ impl Predicate {
             Self::Aggregate(aggregate) => aggregate.vars(),
         }
     }
+
+    /// Calls `visit` on every variable [`Self::vars`] collects, each time it
+    /// occurs.
+    pub(crate) fn for_each_var_mut(&mut self, visit: &mut impl FnMut(&mut Variable)) {
+        match self {
+            Self::PositiveAtom(atom) | Self::NegativeAtom(atom) => atom.for_each_var_mut(visit),
+            Self::Compare(comparison) => {
+                comparison.left_mut().for_each_var_mut(visit);
+                comparison.right_mut().for_each_var_mut(visit);
+            }
+            Self::Aggregate(aggregate) => aggregate.for_each_var_mut(visit),
+        }
+    }
+}
+
+/// Variables `body` names outside its aggregates' targets and braces.
+pub(super) fn own_vars(body: &[Predicate]) -> HashSet<&Variable> {
+    let mut vars = HashSet::new();
+    for predicate in body {
+        match predicate {
+            Predicate::PositiveAtom(_) | Predicate::NegativeAtom(_) | Predicate::Compare(_) => {
+                vars.extend(predicate.vars());
+            }
+            Predicate::Aggregate(_) => {}
+        }
+    }
+    vars
 }
 
 /// Variables `body` binds: those of its positive atoms and each aggregate's
