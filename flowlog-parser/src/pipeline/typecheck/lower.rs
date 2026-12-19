@@ -2,13 +2,11 @@
 //! nothing at run time: it only tells the type checker which type a value
 //! is taken as, a literal's width in the primitive pass and a declared type
 //! in the subtype pass. Once both have approved a program, later stages see
-//! no cast, but for one in a rule that validation then refuses.
+//! no cast.
 
-use std::collections::HashSet;
 use std::mem;
 
 use crate::Arithmetic;
-use crate::ComparisonExpr;
 use crate::Constant;
 use crate::DataType;
 use crate::Factor;
@@ -16,35 +14,16 @@ use crate::FlowLogRule;
 use crate::HeadArg;
 use crate::Predicate;
 use crate::Program;
-use crate::Variable;
 
-/// Replaces every `as(e, T)` in `program`'s rules by `e`, except where
-/// [`lower_rule`] keeps it.
+/// Replaces every `as(e, T)` in `program`'s rules by `e`.
 pub(super) fn lower_casts(program: &mut Program) {
     for rule in program.rules_mut() {
         lower_rule(rule);
     }
 }
 
-/// Strips the casts of `rule`, but for a comparison that would become an
-/// assignment without them. A cast reads its operand, so `x = as(z, T)`
-/// gives `z` no value, which `x = z` would: left as written, it is refused
-/// by validation for the unbound `z`.
 fn lower_rule(rule: &mut FlowLogRule) {
-    let mut with_value: HashSet<Variable> = rule.bound_vars().into_iter().cloned().collect();
-    with_value.extend(rule.assigned_vars().into_iter().cloned());
-    for predicate in rule.rhs_mut() {
-        let Predicate::Compare(comparison) = predicate else {
-            lower_predicate(predicate);
-            continue;
-        };
-        let mut lowered = comparison.clone();
-        lower_comparison(&mut lowered);
-        let assignment = lowered.as_assignment(|var| with_value.contains(var));
-        if assignment.is_none() {
-            *comparison = lowered;
-        }
-    }
+    lower_predicates(rule.rhs_mut());
     for arg in rule.head_mut().head_arguments_mut() {
         match arg {
             HeadArg::Var(_) => {}
@@ -53,24 +32,22 @@ fn lower_rule(rule: &mut FlowLogRule) {
     }
 }
 
-fn lower_predicate(predicate: &mut Predicate) {
-    match predicate {
-        Predicate::PositiveAtom(_) | Predicate::NegativeAtom(_) => {}
-        Predicate::Compare(comparison) => lower_comparison(comparison),
-        Predicate::Aggregate(aggregate) => {
-            if let Some(target) = aggregate.target_mut() {
-                lower_expr(target);
+fn lower_predicates(predicates: &mut [Predicate]) {
+    for predicate in predicates {
+        match predicate {
+            Predicate::PositiveAtom(_) | Predicate::NegativeAtom(_) => {}
+            Predicate::Compare(comparison) => {
+                lower_expr(comparison.left_mut());
+                lower_expr(comparison.right_mut());
             }
-            for inner in aggregate.body_mut() {
-                lower_predicate(inner);
+            Predicate::Aggregate(aggregate) => {
+                if let Some(target) = aggregate.target_mut() {
+                    lower_expr(target);
+                }
+                lower_predicates(aggregate.body_mut());
             }
         }
     }
-}
-
-fn lower_comparison(comparison: &mut ComparisonExpr) {
-    lower_expr(comparison.left_mut());
-    lower_expr(comparison.right_mut());
 }
 
 fn lower_expr(expr: &mut Arithmetic) {
@@ -174,29 +151,10 @@ mod tests {
         "Plain(m) :- m = max as(x, UserId) : { Plain(x), as(x, UserId) > 0 }.",
         "plain(@agg_0) :- @agg_0 = max x : { Plain(x), x > 0 }."
     )]
-    #[case::an_assignment(
-        "Plain(x) :- Plain(x), t = as(x, UserId) + 1, !Plain(t).",
-        "plain(x) :- Plain(x), !Plain(t), t = x + 1."
-    )]
     #[case::no_cast("Plain(x + 1) :- Plain(x), x > 0.", "plain(x + 1) :- Plain(x), x > 0.")]
     fn lower_casts_replaces_each_cast_by_its_operand(#[case] rule: &str, #[case] lowered: &str) {
         let mut program = assembled(&format!("{DECLS}{rule}\n")).expect("assembles");
         lower_casts(&mut program);
         assert_eq!(program.rules()[0].to_string(), lowered);
-    }
-
-    /// Without its cast, `z` would stand alone beside a value and so be
-    /// assigned it.
-    // Cases: comparison.
-    #[rstest]
-    #[case::on_the_right("x = as(z, UserId)")]
-    #[case::on_the_left("as(z, UserId) = x + 1")]
-    #[case::a_cast_of_a_cast("x = as(as(z, UserId), number)")]
-    fn a_comparison_that_would_become_an_assignment_keeps_its_cast(#[case] comparison: &str) {
-        let written = format!("plain(x) :- Plain(x), {comparison}.");
-        let source = format!("{DECLS}Plain(x) :- Plain(x), {comparison}.\n");
-        let mut program = assembled(&source).expect("assembles");
-        lower_casts(&mut program);
-        assert_eq!(program.rules()[0].to_string(), written);
     }
 }
