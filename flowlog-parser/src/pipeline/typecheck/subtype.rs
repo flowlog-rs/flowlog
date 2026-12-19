@@ -109,11 +109,12 @@ fn bind_assigned_vars(
 /// aggregates are bound first, since a target may read their variables.
 ///
 /// An atom in the braces of another aggregate may have bound the variable
-/// already, and it then takes the types both allow.
+/// already. It must allow one of the value's types but does not narrow
+/// them: the aggregate has its answer whether or not the atom matches it.
 ///
 /// # Errors
 ///
-/// Returns [`ParseError::SubtypeMismatch`] when they allow none in common.
+/// Returns [`ParseError::SubtypeMismatch`] when the atom allows none of them.
 fn bind_aggregate_vars(
     predicates: &[Predicate],
     env: &SubtypeEnv,
@@ -135,23 +136,18 @@ fn bind_aggregate_vars(
             && let Some(target) = aggregate.target()
             && let Some(held) = infer_expr(target, env, bindings)?
         {
-            let types = match bindings.get(var) {
-                Some((filled, filled_span)) => {
-                    let met = env.registry.meet(&held, filled);
-                    if met.is_empty() {
-                        return Err(ParseError::SubtypeMismatch {
-                            var: var.clone(),
-                            first_ty: env.registry.name_of_held(&held),
-                            first_span: aggregate.span(),
-                            later_ty: env.registry.name_of_held(filled),
-                            later_span: *filled_span,
-                        });
-                    }
-                    met
-                }
-                None => held,
-            };
-            bindings.insert(var.clone(), (types, aggregate.span()));
+            if let Some((filled, filled_span)) = bindings.get(var)
+                && env.registry.meet(&held, filled).is_empty()
+            {
+                return Err(ParseError::SubtypeMismatch {
+                    var: var.clone(),
+                    first_ty: env.registry.name_of_held(&held),
+                    first_span: aggregate.span(),
+                    later_ty: env.registry.name_of_held(filled),
+                    later_span: *filled_span,
+                });
+            }
+            bindings.insert(var.clone(), (held, aggregate.span()));
         }
     }
     Ok(())
@@ -945,6 +941,18 @@ mod tests {
             checked(&owners_with(&rule)),
             ParseError::SubtypeMismatch { first_ty, later_ty, .. }
                 if first_ty == "productid" && later_ty == "userid"
+        );
+    }
+
+    /// An atom that looks an extreme up may match nothing, so it does not
+    /// make the extreme a value of its column's subtype.
+    #[test]
+    fn an_extreme_looked_up_in_braces_keeps_its_own_type() {
+        let rule = "Users(m) :- m = min x : { Plain(x) }, c = count : { Users(m) }, c = 0.";
+        assert_err!(
+            checked(&owners_with(rule)),
+            ParseError::HeadSubtypeMismatch { expected, found, .. }
+                if expected == "userid" && found == "int32"
         );
     }
 
