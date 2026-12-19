@@ -505,7 +505,8 @@ mod tests {
     use super::*;
     use crate::catalog::AtomSignature;
 
-    fn parsed_left_arithmetic(left: &str) -> Arithmetic {
+    /// The left side of `comparison`, over the columns `x`, `y` and `z`.
+    fn parsed_left_arithmetic(comparison: &str) -> Arithmetic {
         // Arithmetic constructors are private to flowlog-parser, so use its
         // public pipeline to obtain a checked expression.
         let source = format!(
@@ -515,7 +516,7 @@ mod tests {
 .decl Out()
 .input A(IO=\"file\", filename=\"A.csv\", delimiter=\",\")
 .output Out
-Out() :- A(x, y, z), {left} > 0.
+Out() :- A(x, y, z), {comparison}.
 "
         );
         rule(&source)
@@ -532,7 +533,7 @@ Out() :- A(x, y, z), {left} > 0.
 
     #[test]
     fn from_arithmetic_consumes_nested_variables_in_source_order() {
-        let arithmetic = parsed_left_arithmetic("combine(x, y + z)");
+        let arithmetic = parsed_left_arithmetic("combine(x, y + z) > 0");
         let atom = AtomSignature::new(true, 0);
         let x = AtomArgumentSignature::new(atom, 0);
         let y = AtomArgumentSignature::new(atom, 1);
@@ -559,9 +560,23 @@ Out() :- A(x, y, z), {left} > 0.
         );
     }
 
+    /// A cast converts nothing at run time, so one that type checking left
+    /// maps as its operand does.
+    #[test]
+    fn from_arithmetic_maps_a_cast_as_its_operand() {
+        let arithmetic = parsed_left_arithmetic("as(x, int32) = y");
+        assert_eq!(arithmetic.to_string(), "as(x, int32)");
+        let x = AtomArgumentSignature::new(AtomSignature::new(true, 0), 0);
+
+        let positional =
+            ArithmeticPos::from_arithmetic(&arithmetic, &[x]).expect("matching signatures");
+
+        assert_eq!(positional, ArithmeticPos::from_var_signature(x));
+    }
+
     #[test]
     fn from_arithmetic_rejects_signature_count_mismatch_in_both_directions() {
-        let arithmetic = parsed_left_arithmetic("combine(x, y + z)");
+        let arithmetic = parsed_left_arithmetic("combine(x, y + z) > 0");
         let atom = AtomSignature::new(true, 0);
         let signatures = [
             AtomArgumentSignature::new(atom, 0),

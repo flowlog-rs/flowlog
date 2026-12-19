@@ -558,6 +558,11 @@ mod tests {
         "Deg(a, b) :- a = count : { Edge(k, y), k = y + 1 }, b = count : Edge(_, k).",
         "k"
     )]
+    #[case::cast_in_both(
+        "Deg(a, b) :- Node(x), a = count : { Node(y), x = as(k, int32) }, \
+         b = count : { Node(z), x = as(k, int32) }.",
+        "k"
+    )]
     fn a_shared_variable_bound_only_inside_is_rejected(#[case] rule: &str, #[case] expected: &str) {
         assert_err!(
             validated(&format!("{AGGREGATE_DECLS}{rule}\n")),
@@ -707,6 +712,12 @@ mod tests {
         "z"
     )]
     #[case(
+        "Reach(x) :- Edge(x, _), x = as(z, int32).",
+        UnsafePredicateKind::Comparison,
+        "x = as(z, int32)",
+        "z"
+    )]
+    #[case(
         "Reach(x) :- Edge(x, _), t = z + 1, !Blocked(t).",
         UnsafePredicateKind::Comparison,
         "t = z + 1",
@@ -758,13 +769,17 @@ mod tests {
 
     /// A variable inside a computed argument of a pattern is read, not
     /// bound, so something else must bind it.
-    #[test]
-    fn an_unbound_variable_a_pattern_only_reads_is_rejected() {
+    // Cases: argument.
+    #[rstest]
+    #[case::an_expression("z + 1")]
+    #[case::a_cast("as(z, int32)")]
+    fn an_unbound_variable_a_pattern_only_reads_is_rejected(#[case] argument: &str) {
+        let src = held_program(&format!("Reach(x) :- Edge(x, _), Held($Cst({argument}))."));
         assert_err!(
-            validated(&held_program("Reach(x) :- Edge(x, _), Held($Cst(z + 1)).")),
+            validated(&src),
             ParseError::UnsafeVariable { kind, predicate, var, .. }
                 if *kind == UnsafePredicateKind::PatternArgument
-                    && predicate == "z + 1"
+                    && predicate == argument
                     && var == "z"
         );
     }
