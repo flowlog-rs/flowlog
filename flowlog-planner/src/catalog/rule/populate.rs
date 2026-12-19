@@ -154,9 +154,10 @@ impl Catalog {
                 AtomArg::Const(constant) => {
                     constant_map.insert(signature, constant.clone());
                 }
-                // The rule's patterns were taken out of its atoms
-                // (`Catalog::from_rule`): a column one stood in is a
-                // variable's.
+                // A pattern's column holds the value matched, which no
+                // variable names: those of the pattern are columns only
+                // once the atom reads its fields
+                // (`Catalog::resolve_patterns`).
                 AtomArg::Placeholder | AtomArg::Pattern(_) => {
                     placeholders.insert(signature);
                 }

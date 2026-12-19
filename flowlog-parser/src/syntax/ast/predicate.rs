@@ -56,23 +56,21 @@ impl Predicate {
     #[must_use]
     pub fn vars(&self) -> HashSet<&Variable> {
         match self {
-            Self::PositiveAtom(atom) | Self::NegativeAtom(atom) => {
-                atom.vars().into_iter().collect()
-            }
+            Self::PositiveAtom(atom) | Self::NegativeAtom(atom) => atom.vars().collect(),
             Self::Compare(comparison) => comparison.vars_set(),
             Self::Aggregate(aggregate) => aggregate.vars(),
         }
     }
 }
 
-/// Variables `body` binds: those its positive atoms bind
-/// ([`Atom::bound_vars`]) and each aggregate's variable. Variables of the
-/// aggregates' own bodies are bound there, not here.
+/// Variables `body` binds: those of its positive atoms and each aggregate's
+/// variable. Variables of the aggregates' own bodies are bound there, not
+/// here.
 pub(super) fn bound_vars(body: &[Predicate]) -> HashSet<&Variable> {
     let mut bound = HashSet::new();
     for predicate in body {
         match predicate {
-            Predicate::PositiveAtom(atom) => bound.extend(atom.bound_vars()),
+            Predicate::PositiveAtom(atom) => bound.extend(atom.vars()),
             Predicate::Aggregate(aggregate) => bound.extend(aggregate.var()),
             Predicate::NegativeAtom(_) | Predicate::Compare(_) => {}
         }

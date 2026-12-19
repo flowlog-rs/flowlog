@@ -72,23 +72,6 @@ impl VariantExpr {
         self.args.iter().flat_map(Arithmetic::vars).collect()
     }
 
-    /// Variables this variant binds as a pattern in a positive atom: each
-    /// argument that is a variable alone, those of the patterns among its
-    /// arguments included. A variable inside any other argument is read,
-    /// and a `_` binds nothing.
-    #[must_use]
-    pub fn bound_vars(&self) -> Vec<&Variable> {
-        let mut bound = Vec::new();
-        for arg in &self.args {
-            if let Some(var) = arg.as_var() {
-                bound.push(var);
-            } else if let Some(inner) = arg.as_variant() {
-                bound.extend(inner.bound_vars());
-            }
-        }
-        bound
-    }
-
     /// The read of `part` out of `value`, taken as this variant: what a
     /// match of `value` against this pattern reads of it.
     ///

@@ -80,8 +80,8 @@ fn bind_var(
     Ok(())
 }
 
-/// Binds the variables that `pattern` binds in the atom at `span`
-/// ([`VariantExpr::bound_vars`]), each to the type of its field.
+/// Binds the variables of `pattern`, in the positive atom at `span`, each
+/// to the type of its field.
 fn bind_pattern(
     pattern: &VariantExpr,
     span: Span,

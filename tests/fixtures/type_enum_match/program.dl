@@ -13,7 +13,8 @@
 //           pattern's test before a comparison written after it; an
 //           aggregate as a pattern's argument; a pattern over a value the
 //           rule itself wrote, through a variable and in place; a `_` in a
-//           pattern inside an aggregate's braces
+//           pattern inside an aggregate's braces; a field that guards a
+//           comparison; a field equated with a value over other columns
 // =============================================================================
 
 .type Val = Top {} | Cst { v: number } | Pair { a: number, s: symbol }
@@ -133,11 +134,28 @@ Direct(x, m) :- Lit(x, n), $W($Cst(n)) = $W($Cst(m)), m < 1.
 .output Direct
 
 // R18: in an aggregate's braces a `_` in a pattern names nothing: the
-// matches are the distinct values of the fields the pattern names, and
-// with none named there is one match where a row has the variant
+// matches are the distinct values of the fields the pattern names, so the
+// number two pairs share is taken once; with none named there is one match
+// where a row has the variant
+.decl Paired(v: Val)
+Paired($Pair(n, x)) :- Lit(x, n).
 .decl Distinct(t: number)
-Distinct(t) :- t = sum n : { Vals(_, $Cst(n)) }.
+Distinct(t) :- t = sum n : { Paired($Pair(n, _)) }.
 .output Distinct
 .decl PairsOf(x: symbol, c: number)
 PairsOf(x, c) :- Lit(x, _), c = count : { Vals(x, $Pair(_, _)) }.
 .output PairsOf
+
+// R19: a comparison over a field keeps its place before one that fails on
+// the rows it rejects
+.decl ByNumber(n: number, v: Val)
+ByNumber(n, $Cst(n)) :- Lit(_, n).
+.decl FieldGuarded(n: number)
+FieldGuarded(n) :- ByNumber(n, $Cst(m)), m != 0, 10 / n > 1.
+.output FieldGuarded
+
+// R20: a field equated with a value over the same atom's columns, written
+// before the atom, is tested
+.decl Square(m: number)
+Square(m) :- m = n * n, ByNumber(n, $Cst(m)).
+.output Square

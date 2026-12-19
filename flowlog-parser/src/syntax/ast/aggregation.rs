@@ -168,10 +168,9 @@ impl AggregateExpr {
         vars
     }
 
-    /// Variables the body binds: those its positive atoms bind
-    /// ([`Atom::bound_vars`]) and each nested aggregate's variable. A
-    /// variable the aggregate holds that occurs nowhere outside it must be
-    /// one of them to have a value.
+    /// Variables the body binds: those of its positive atoms and each
+    /// nested aggregate's variable. A variable the aggregate holds that
+    /// occurs nowhere outside it must be one of them to have a value.
     #[must_use]
     pub fn bound_vars(&self) -> HashSet<&Variable> {
         predicate::bound_vars(&self.body)

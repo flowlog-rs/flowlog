@@ -617,6 +617,16 @@ impl Arithmetic {
         self.rest.is_empty().then_some(var)
     }
 
+    /// The constant this expression consists of, when it is a lone one
+    /// with no operators.
+    #[must_use]
+    pub fn as_const(&self) -> Option<&Constant> {
+        let Factor::Const(constant) = &self.init else {
+            return None;
+        };
+        self.rest.is_empty().then_some(constant)
+    }
+
     /// The fields of the tuple literal this expression consists of, when
     /// it is a lone one with no operators.
     #[must_use]
@@ -1211,6 +1221,29 @@ mod tests {
         // The head's closing delimiter prevents accepting only the `x` prefix.
         let err = FlowLogParser::parse(Rule::head, "C(x cat y)").unwrap_err();
         assert!(matches!(err.variant, ErrorVariant::ParsingError { .. }));
+    }
+
+    /// An expression is taken as its one factor only when that is all of
+    /// it, and only as the kind it is.
+    // Cases: source, variable, constant, is a placeholder.
+    #[rstest]
+    #[case::a_variable("x", Some("x"), None, false)]
+    #[case::a_constant("3", None, Some("3"), false)]
+    #[case::a_placeholder("_", None, None, true)]
+    #[case::a_variable_with_an_operator("x + 1", None, None, false)]
+    #[case::a_constant_with_an_operator("3 + x", None, None, false)]
+    fn a_lone_factor_is_taken_as_its_kind(
+        #[case] source: &str,
+        #[case] var: Option<&str>,
+        #[case] constant: Option<&str>,
+        #[case] is_placeholder: bool,
+    ) {
+        // Grammar reads a `_` only inside a tuple or a variant.
+        let variant: Arithmetic = parse_node(Rule::arithmetic_expr, &format!("$Cst({source})"));
+        let arg = &variant.as_variant().expect("a lone variant").args()[0];
+        assert_eq!(arg.as_var().map(ToString::to_string).as_deref(), var);
+        assert_eq!(arg.as_const().map(ToString::to_string).as_deref(), constant);
+        assert_eq!(arg.is_placeholder(), is_placeholder);
     }
 
     // Cases: source, is a tuple literal.

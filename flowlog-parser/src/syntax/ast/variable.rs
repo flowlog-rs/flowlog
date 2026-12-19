@@ -15,12 +15,9 @@ pub enum Variable {
     /// became: a variable nothing else names, so it takes whatever value
     /// the field it faces has. Displays as `_`.
     Anonymous(usize),
-    /// The column an atom reads where it held the `n`th pattern of its
-    /// rule, once the patterns are taken out of the rule's atoms
-    /// ([`FlowLogRule::unpack_patterns`]): `R($Cst(x))` reads `R(@pat_0)`.
+    /// Stands for the `n`th value hoisted out of its rule's atoms: a
+    /// computed argument of a pattern, or a variant under a negation.
     /// Displays as `@pat_n`.
-    ///
-    /// [`FlowLogRule::unpack_patterns`]: crate::FlowLogRule::unpack_patterns
     Pattern(usize),
     /// Stands for the answer of the `n`th aggregate hoisted out of its
     /// rule's expressions. Displays as `@agg_n`, which no identifier can

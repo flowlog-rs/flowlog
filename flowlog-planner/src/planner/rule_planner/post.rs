@@ -51,7 +51,7 @@ impl RulePlanner {
     /// Aligns an existing producer's output with the logical head: the
     /// head's values, over the columns of the planned atom, are rebuilt
     /// over what the producer outputs for each column, which is a column
-    /// of its input or, for the variable of an assignment, computed.
+    /// of its input or a value computed from them.
     fn update_last_transformation_layout(
         &mut self,
         catalog: &Catalog,
@@ -275,8 +275,8 @@ mod tests {
     }
 
     /// `Out(n, 100 / n) :- Vals(_, $Cst(n)).`: `n` is no column of `Vals`
-    /// but an assignment's, which the last step computes from one. Post
-    /// writes the head over what that step reads.
+    /// but a field, which the last step reads out of one. Post writes the
+    /// head over what that step reads.
     #[test]
     fn post_writes_the_head_over_a_column_the_last_step_computes() {
         let (mut planner, mut catalog) = rule_planner(

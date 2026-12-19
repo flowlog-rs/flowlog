@@ -66,8 +66,8 @@ fn fold_factor(f: &mut Factor) {
             }
         }
         // Casts are stripped by the subtype pass before folding runs, and
-        // rule construction hoisted every aggregate into a binding. A
-        // placeholder it left is an argument of a pattern in an atom.
+        // rule construction hoisted every aggregate into a binding and
+        // named every placeholder.
         Factor::Var(_)
         | Factor::Const(_)
         | Factor::Cast(_)
@@ -167,21 +167,6 @@ mod tests {
              .decl Out(x: int32)\n.output Out\n{rule}\n"
         );
         folded(&src).expect("program type-checks")
-    }
-
-    /// An expression that is an argument of a pattern in an atom folds
-    /// like any other.
-    #[test]
-    fn an_argument_of_a_pattern_in_an_atom_is_folded() {
-        let rule = "Out(x) :- Item(x), Held($Cst(1 + 2)), !Held($Cst(x * (2 + 2))).";
-        let program = folded_with(&format!(
-            ".decl Held(v: Val)\nHeld($Cst(x)) :- Item(x).\n{rule}"
-        ));
-        let rule = program.rules().last().expect("a rule");
-        assert_eq!(
-            rule.to_string(),
-            "out(x) :- Item(x), Held($Cst(3)), !Held($Cst(x * 4))."
-        );
     }
 
     /// A read out of a variant the rule itself wrote is what was written:

@@ -23,9 +23,7 @@ use super::HeadArg;
 use super::Predicate;
 use super::Variable;
 use super::VariantExpr;
-use super::VariantPart;
 use super::predicate;
-use crate::DataType;
 use crate::Node;
 use crate::Rule;
 use crate::error::ParseError;
@@ -111,10 +109,10 @@ impl FlowLogRule {
         Some(rule)
     }
 
-    /// Variables the rule binds: those its positive body atoms bind
-    /// ([`Atom::bound_vars`]) and each aggregate's variable; constants and
-    /// placeholders bind nothing. A variable used anywhere else in the
-    /// rule must be one of them to have a value.
+    /// Variables the rule binds: those of its positive body atoms and each
+    /// aggregate's variable; constants and placeholders bind nothing. A
+    /// variable used anywhere else in the rule must be one of them to have
+    /// a value.
     #[must_use]
     pub fn bound_vars(&self) -> HashSet<&Variable> {
         predicate::bound_vars(&self.rhs)
@@ -329,6 +327,7 @@ impl FlowLogRule {
                     unread_values: Vec::new(),
                 };
                 rule.hoist_aggregates();
+                rule.hoist_patterns();
                 rule.name_placeholders();
                 rule.split_tuple_equalities()?;
                 rules.push(rule);
@@ -427,108 +426,105 @@ fn bind_aggregate(
 }
 
 // =============================================================================
-// Pattern unpacking
+// Pattern hoisting
 // =============================================================================
 
 impl FlowLogRule {
-    /// Returns this rule with every pattern taken out of the atoms of its
-    /// body: the atom reads the whole value into a column of its own, a
-    /// [`Variable::Pattern`], and comparisons after it say of that value
-    /// what the pattern comparisons. The rule keeps its span.
+    /// Leaves in the body's atoms, those inside aggregates included, only
+    /// what an atom can match its rows against: a fresh variable,
+    /// `@pat_<n>`, takes the place of any other expression, and a
+    /// comparison just after the atom equates it with the expression.
     ///
-    /// In a positive atom, `R($Cst(x))` becomes `R(@pat_0), (@pat_0) is
-    /// $Cst = True, (@pat_0).$Cst.0 = x`: a test keeps the rows of the
-    /// variant, and each argument equals the field it faces, read out of
-    /// the value. A `_` says nothing, and a pattern among the arguments is
-    /// matched against its field in turn. In a negated atom the variant is
-    /// a value to look up: `!R($Cst(x))` becomes `!R(@pat_0), @pat_0 =
-    /// $Cst(x)`.
+    /// - A pattern in a positive atom keeps the variables, constants and
+    ///   `_` among its arguments, and the patterns holding only those.
+    ///   `R($Cst(x + 1))` thus becomes `R($Cst(@pat_0)), @pat_0 = x + 1`,
+    ///   which reads `x` where the atom binds every variable it names.
+    /// - A variant in a negated atom is a value to look up. `!R($Cst(x))`
+    ///   becomes `!R(@pat_0), @pat_0 = $Cst(x)`.
     ///
-    /// The patterns in an aggregate's braces stay: they say which
-    /// variables the braces bind, and those tell the aggregate's matches
-    /// apart.
-    ///
-    /// # Errors
-    ///
-    /// Returns an internal error for a pattern of no type, which assembly
-    /// rules out.
-    pub fn unpack_patterns(&self) -> Result<Self, ParseError> {
-        let mut rule = self.clone();
-        let mut next = 0;
-        let mut body = Vec::with_capacity(rule.rhs.len());
-        for mut predicate in std::mem::take(&mut rule.rhs) {
-            let mut comparisons = Vec::new();
-            match &mut predicate {
-                Predicate::PositiveAtom(atom) => {
-                    for (column, pattern) in take_patterns(atom, &mut next) {
-                        unpack_pattern(Arithmetic::var(column), &pattern, &mut comparisons)?;
-                    }
-                }
-                Predicate::NegativeAtom(atom) => {
-                    for (column, value) in take_patterns(atom, &mut next) {
-                        let span = value.span();
-                        let value = Arithmetic::new_with_span(Factor::Variant(value), vec![], span);
-                        comparisons.push(Predicate::equality(Arithmetic::var(column), value, span));
-                    }
-                }
-                Predicate::Compare(_) | Predicate::Aggregate(_) => {}
-            }
-            body.push(predicate);
-            body.extend(comparisons);
-        }
-        rule.rhs = body;
-        Ok(rule)
+    /// Runs after [`Self::hoist_aggregates`]: an aggregate written as an
+    /// argument is a value too, though its variable now stands alone.
+    fn hoist_patterns(&mut self) {
+        let mut next_var = 0;
+        self.rhs = hoist_body_patterns(std::mem::take(&mut self.rhs), &mut next_var);
     }
 }
 
-/// Takes each pattern out of `atom`'s arguments, in source order, leaving
-/// in its place a column of its own, `@pat_<next>`, and counting `next`
-/// up. Returns each column with the pattern it replaced.
-fn take_patterns(atom: &mut Atom, next: &mut usize) -> Vec<(Variable, VariantExpr)> {
-    let mut taken = Vec::new();
-    for arg in atom.arguments_mut() {
-        let column = Variable::Pattern(*next);
-        match std::mem::replace(arg, AtomArg::Var(column.clone())) {
-            AtomArg::Pattern(pattern) => {
-                *next += 1;
-                taken.push((column, pattern));
+/// [`FlowLogRule::hoist_patterns`] for `body`.
+fn hoist_body_patterns(body: Vec<Predicate>, next_var: &mut usize) -> Vec<Predicate> {
+    let mut hoisted = Vec::with_capacity(body.len());
+    for mut predicate in body {
+        let mut comparisons = Vec::new();
+        match &mut predicate {
+            Predicate::PositiveAtom(atom) => {
+                for pattern in atom.patterns_mut() {
+                    hoist_pattern_values(pattern, next_var, &mut comparisons);
+                }
             }
-            other @ (AtomArg::Var(_) | AtomArg::Const(_) | AtomArg::Placeholder) => *arg = other,
+            Predicate::NegativeAtom(atom) => {
+                for arg in atom.arguments_mut() {
+                    let AtomArg::Pattern(variant) = arg else {
+                        continue;
+                    };
+                    let span = variant.span();
+                    let factor = Factor::Variant(variant.clone());
+                    let value = Arithmetic::new_with_span(factor, vec![], span);
+                    let var = equate_fresh(value, span, next_var, &mut comparisons);
+                    *arg = AtomArg::Var(var);
+                }
+            }
+            Predicate::Compare(_) => {}
+            Predicate::Aggregate(aggregate) => {
+                let body = std::mem::take(aggregate.body_mut());
+                *aggregate.body_mut() = hoist_body_patterns(body, next_var);
+            }
         }
+        hoisted.push(predicate);
+        hoisted.extend(comparisons);
     }
-    taken
+    hoisted
 }
 
-/// Pushes onto `comparisons` what `pattern`, a pattern in a positive atom,
-/// says of `value`, the value it is matched against: that it is the
-/// pattern's variant, and that each argument equals the field it faces. A
-/// `_` says nothing, and a pattern among the arguments is matched against
-/// its field in turn.
-fn unpack_pattern(
-    value: Arithmetic,
-    pattern: &VariantExpr,
+/// Takes out of `pattern`, a pattern in a positive atom, each argument that
+/// is a value and not one a field is matched against, those of the patterns
+/// among its arguments included.
+fn hoist_pattern_values(
+    pattern: &mut VariantExpr,
+    next_var: &mut usize,
     comparisons: &mut Vec<Predicate>,
-) -> Result<(), ParseError> {
+) {
     let span = pattern.span();
-    let is_variant = Factor::Const(Constant::new(DataType::Bool, "True"));
-    comparisons.push(Predicate::equality(
-        pattern.read_of(value.clone(), VariantPart::Is)?,
-        Arithmetic::new(is_variant, vec![]),
-        span,
-    ));
-    // Name resolution left the pattern one argument per field.
-    let args = pattern.args().iter().enumerate();
-    for (index, arg) in args {
-        if arg.is_placeholder() {
+    for arg in pattern.args_mut() {
+        if let Some(inner) = arg.as_variant_mut() {
+            hoist_pattern_values(inner, next_var, comparisons);
             continue;
         }
-        let field = pattern.read_of(value.clone(), VariantPart::Field(index))?;
-        match arg.as_variant() {
-            Some(inner) => unpack_pattern(field, inner, comparisons)?,
-            None => comparisons.push(Predicate::equality(field, arg.clone(), span)),
+        let is_named = matches!(arg.as_var(), Some(Variable::Named(_)));
+        if is_named || arg.is_const() || arg.is_placeholder() {
+            continue;
         }
+        let var = equate_fresh(arg.clone(), span, next_var, comparisons);
+        *arg = Arithmetic::var(var);
     }
-    Ok(())
+}
+
+/// Pushes onto `comparisons` the equality of the next fresh variable,
+/// `@pat_<next_var>`, and `value`, located at `span`, and returns that
+/// variable.
+fn equate_fresh(
+    value: Arithmetic,
+    span: Span,
+    next_var: &mut usize,
+    comparisons: &mut Vec<Predicate>,
+) -> Variable {
+    let var = Variable::Pattern(*next_var);
+    *next_var += 1;
+    comparisons.push(Predicate::equality(
+        Arithmetic::var(var.clone()),
+        value,
+        span,
+    ));
+    var
 }
 
 // =============================================================================
@@ -540,10 +536,9 @@ impl FlowLogRule {
     /// bodies included, by its own [`Variable::Anonymous`], numbered in
     /// source order, the body before the head: a `_` is a variable nothing
     /// else names, so the usual rules decide what, if anything, gives it a
-    /// value. The exception is a `_` that is an argument of a pattern in a
-    /// positive atom: like a `_` that is the atom's own argument, it reads
-    /// nothing and stays a [`Factor::Placeholder`], the only ones the rule
-    /// holds after this.
+    /// value. One that is an argument of an atom, or of a pattern in one,
+    /// reads nothing and stays: the only [`Factor::Placeholder`] a rule
+    /// holds after this is an argument of a pattern.
     fn name_placeholders(&mut self) {
         let mut next = 0;
         name_body_placeholders(&mut self.rhs, &mut next);
@@ -556,25 +551,12 @@ impl FlowLogRule {
     }
 }
 
-/// [`FlowLogRule::name_placeholders`] for `body`: each atom's patterns,
-/// each comparison's sides, and each aggregate's target before its body.
+/// [`FlowLogRule::name_placeholders`] for `body`: each comparison's sides,
+/// and each aggregate's target before its body.
 fn name_body_placeholders(body: &mut [Predicate], next: &mut usize) {
     for predicate in body {
         match predicate {
-            Predicate::PositiveAtom(atom) => {
-                for pattern in atom.patterns_mut() {
-                    name_pattern_placeholders(pattern, next);
-                }
-            }
-            // Under a negation a variant is a value to look up, not a
-            // pattern, so a `_` in it is a variable like any other.
-            Predicate::NegativeAtom(atom) => {
-                for value in atom.patterns_mut() {
-                    for arg in value.args_mut() {
-                        arg.name_placeholders(next);
-                    }
-                }
-            }
+            Predicate::PositiveAtom(_) | Predicate::NegativeAtom(_) => {}
             Predicate::Compare(cmp) => {
                 cmp.left_mut().name_placeholders(next);
                 cmp.right_mut().name_placeholders(next);
@@ -585,21 +567,6 @@ fn name_body_placeholders(body: &mut [Predicate], next: &mut usize) {
                 }
                 name_body_placeholders(aggregate.body_mut(), next);
             }
-        }
-    }
-}
-
-/// Names each `_` inside an argument of `pattern`, a pattern in a positive
-/// atom. One that is an argument by itself stays as it is, those of the
-/// patterns among the arguments too.
-fn name_pattern_placeholders(pattern: &mut VariantExpr, next: &mut usize) {
-    for arg in pattern.args_mut() {
-        if arg.is_placeholder() {
-            continue;
-        }
-        match arg.as_variant_mut() {
-            Some(inner) => name_pattern_placeholders(inner, next),
-            None => arg.name_placeholders(next),
         }
     }
 }
@@ -859,7 +826,6 @@ mod tests {
     use crate::assert_err;
     use crate::ast::Arithmetic;
     use crate::ast::Factor;
-    use crate::test_harness::assembled;
     use crate::test_harness::parse_pair;
     use crate::test_harness::parse_rule;
     use crate::types::DataType;
@@ -1247,17 +1213,67 @@ mod tests {
         );
     }
 
-    /// A pattern stays in its atom, under a negation and inside an
-    /// aggregate's braces too.
+    /// A pattern in a positive atom keeps the variables, constants and
+    /// `_` among its arguments, in an aggregate's braces and in a pattern
+    /// among the arguments too.
     #[test]
-    fn a_pattern_stays_in_its_atom() {
-        let rule = parse_rule(
-            "H(x, c) :- A($Cst(x), $Pair(_, y)), !B($Cst(y)), c = count : { C($Cst(x)) }.",
-        );
+    fn a_pattern_in_a_positive_atom_stays_in_it() {
+        let rule =
+            parse_rule("H(x, c) :- A($Cst(x), $Pair(_, 3)), c = count : { C($Two($Cst(x), _)) }.");
         assert_eq!(
             rule.to_string(),
-            "h(x, c) :- A($Cst(x), $Pair(_, y)), !B($Cst(y)), \
-             @agg_0 = count : { C($Cst(x)) }, c = @agg_0."
+            "h(x, c) :- A($Cst(x), $Pair(_, 3)), \
+             @agg_0 = count : { C($Two($Cst(x), _)) }, c = @agg_0."
+        );
+    }
+
+    /// Any other argument of a pattern is a value its field equals: a
+    /// variable takes its place in the pattern, and a comparison just after
+    /// the atom holds the value. One that is an aggregate, whose variable
+    /// stands alone once it is hoisted, is no exception.
+    // Cases: rule, with its values hoisted.
+    #[rstest]
+    #[case::arithmetic(
+        "H(x) :- A(x, $Cst(x + 1)), x > 0.",
+        "h(x) :- A(x, $Cst(@pat_0)), @pat_0 = x + 1, x > 0."
+    )]
+    #[case::a_cast(
+        "H(x) :- A(_, $Cst(as(x, int32))).",
+        "h(x) :- A(_, $Cst(@pat_0)), @pat_0 = as(x, int32)."
+    )]
+    #[case::an_aggregate(
+        "H(x) :- A(x, $Cst(count : { B(y) })).",
+        "h(x) :- @agg_0 = count : { B(y) }, A(x, $Cst(@pat_0)), @pat_0 = @agg_0."
+    )]
+    #[case::in_a_pattern_in_the_pattern(
+        "H(x) :- A(x, $Two($Cst(x + 1), $Cst(x + 2))).",
+        "h(x) :- A(x, $Two($Cst(@pat_0), $Cst(@pat_1))), @pat_0 = x + 1, @pat_1 = x + 2."
+    )]
+    #[case::in_the_braces_of_an_aggregate(
+        "H(c) :- c = count : { B(x), A(_, $Cst(x + 1)) }.",
+        "h(c) :- @agg_0 = count : { B(x), A(_, $Cst(@pat_0)), @pat_0 = x + 1 }, c = @agg_0."
+    )]
+    fn a_value_in_a_pattern_moves_out_of_the_atom(#[case] rule: &str, #[case] expected: &str) {
+        assert_eq!(parse_rule(rule).to_string(), expected);
+    }
+
+    /// Under a negation a variant is a value to look up: all of it leaves
+    /// the atom, and a `_` in it is a variable like any other, for
+    /// validation to find unbound.
+    #[test]
+    fn a_variant_in_a_negated_atom_moves_out_of_it() {
+        let rule = parse_rule("H(y) :- B(y), !A($Pair(_, y)).");
+        assert_eq!(
+            rule.to_string(),
+            "h(y) :- B(y), !A(@pat_0), @pat_0 = $Pair(_, y)."
+        );
+        assert_eq!(
+            rule.rhs()[2].vars(),
+            HashSet::from([
+                &Variable::Pattern(0),
+                &Variable::Anonymous(0),
+                &Variable::from("y"),
+            ])
         );
     }
 
@@ -1271,120 +1287,8 @@ mod tests {
     #[case::in_the_braces_of_an_aggregate("H(c) :- c = count : { A($Pair(_, y)) }.")]
     fn a_placeholder_argument_of_a_pattern_in_a_positive_atom_is_not_named(#[case] rule: &str) {
         let rule = parse_rule(rule);
-        assert_eq!(rule.body_atoms()[0].vars(), [&Variable::from("y")]);
-    }
-
-    /// Under a negation a variant is a value to look up, so a `_` in it is
-    /// a variable like any other, for validation to find unbound.
-    #[test]
-    fn a_placeholder_in_a_variant_under_a_negation_is_named() {
-        let rule = parse_rule("H(y) :- B(y), !A($Pair(_, y)).");
-        assert_eq!(
-            rule.body_atoms()[1].vars(),
-            [&Variable::Anonymous(0), &Variable::from("y")]
-        );
-    }
-
-    /// An aggregate written as a pattern's argument is bound just before
-    /// the atom, as one in a comparison is before the comparison.
-    #[test]
-    fn an_aggregate_in_a_pattern_is_bound_before_its_atom() {
-        let rule = parse_rule("H(x) :- A(x, $Cst(count : { B(y) })).");
-        assert_eq!(
-            rule.to_string(),
-            "h(x) :- @agg_0 = count : { B(y) }, A(x, $Cst(@agg_0))."
-        );
-    }
-
-    /// `rule`, of a program over `Val` and `Wrap`, with its patterns taken
-    /// out of its atoms. Assembled first: a pattern is read as the variant
-    /// its name resolves to.
-    fn unpacked(rule: &str) -> String {
-        let source = format!(
-            ".type Val = Top {{}} | Cst {{ v: int32 }} | Pair {{ a: int32, s: string }}\n\
-             .type Wrap = W {{ inner: Val }}\n\
-             .decl N(x: int32)\n\
-             .decl A(x: int32, v: Val)\n\
-             .decl B(w: Wrap)\n\
-             .decl R(x: int32)\n\
-             .output R\n\
-             {rule}\n"
-        );
-        let program = assembled(&source).expect("assembles");
-        program.rules()[0]
-            .unpack_patterns()
-            .expect("resolved")
-            .to_string()
-    }
-
-    /// A pattern in a positive atom leaves the atom a column of its own, a
-    /// test of the variant, and an equality of each argument with the
-    /// field it faces: none for a `_`, and those of a pattern among the
-    /// arguments against its field.
-    // Cases: rule, with its patterns taken out.
-    #[rstest]
-    #[case::a_variable(
-        "R(n) :- A(_, $Cst(n)).",
-        "r(n) :- A(_, @pat_0), (@pat_0) is $Cst = True, (@pat_0).$Cst.0 = n."
-    )]
-    #[case::a_placeholder(
-        "R(x) :- A(x, $Pair(x, _)).",
-        "r(x) :- A(x, @pat_0), (@pat_0) is $Pair = True, (@pat_0).$Pair.0 = x."
-    )]
-    #[case::a_computed_value(
-        "R(x) :- A(x, $Cst(x + 1)).",
-        "r(x) :- A(x, @pat_0), (@pat_0) is $Cst = True, (@pat_0).$Cst.0 = x + 1."
-    )]
-    #[case::a_pattern_as_an_argument(
-        "R(n) :- B($W($Cst(n))).",
-        "r(n) :- B(@pat_0), (@pat_0) is $W = True, ((@pat_0).$W.0) is $Cst = True, \
-         ((@pat_0).$W.0).$Cst.0 = n."
-    )]
-    fn a_pattern_in_a_positive_atom_becomes_a_test_and_its_fields(
-        #[case] rule: &str,
-        #[case] expected: &str,
-    ) {
-        assert_eq!(unpacked(rule), expected);
-    }
-
-    /// Under a negation the variant is a value: the atom looks up a column
-    /// that is assigned it.
-    #[test]
-    fn a_variant_in_a_negated_atom_becomes_a_value_to_look_up() {
-        assert_eq!(
-            unpacked("R(x) :- N(x), !A(x, $Cst(x))."),
-            "r(x) :- N(x), !A(x, @pat_0), @pat_0 = $Cst(x)."
-        );
-    }
-
-    /// The test a pattern leaves stands just after its atom, so it holds
-    /// before a comparison written after the atom is evaluated.
-    #[test]
-    fn the_test_of_a_pattern_stands_just_after_its_atom() {
-        assert_eq!(
-            unpacked("R(x) :- A(x, $Cst(_)), 10 / x > 0."),
-            "r(x) :- A(x, @pat_0), (@pat_0) is $Cst = True, 10 / x > 0."
-        );
-    }
-
-    /// Each pattern of a rule gets a column of its own.
-    #[test]
-    fn each_pattern_of_a_rule_gets_its_own_column() {
-        assert_eq!(
-            unpacked("R(n) :- A(_, $Cst(n)), !B($W($Cst(n)))."),
-            "r(n) :- A(_, @pat_0), (@pat_0) is $Cst = True, (@pat_0).$Cst.0 = n, \
-             !B(@pat_1), @pat_1 = $W($Cst(n))."
-        );
-    }
-
-    /// A pattern in an aggregate's braces stays in its atom: it says which
-    /// variables the braces bind.
-    #[test]
-    fn a_pattern_in_the_braces_of_an_aggregate_is_left_in_its_atom() {
-        assert_eq!(
-            unpacked("R(c) :- c = count : { A(_, $Pair(n, _)) }."),
-            "r(@agg_0) :- @agg_0 = count : { A(_, $Pair(n, _)) }."
-        );
+        let vars: Vec<&Variable> = rule.body_atoms()[0].vars().collect();
+        assert_eq!(vars, [&Variable::from("y")]);
     }
 
     /// An aggregate inside another is bound in that one's body: just before

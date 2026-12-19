@@ -537,9 +537,14 @@ mod tests {
 
     // --- Variant expressions ---
 
-    /// A program over the type `Val` whose rule derives `Out(<head>)` from
+    /// [`val_rule_program`] whose rule derives `head` from
     /// `In(x: int32, s: string)`.
     fn val_program(head: &str) -> String {
+        val_rule_program(&format!("{head} :- In(x, s)."))
+    }
+
+    /// A program over the type `Val` whose one rule is `rule`.
+    fn val_rule_program(rule: &str) -> String {
         format!(
             ".type Val = Top {{}} | Cst {{ v: int64 }} | Pair {{ a: int32, s: string }}\n\
              .type Wrap = W {{ inner: Val }}\n\
@@ -549,7 +554,7 @@ mod tests {
              .input In(IO=\"file\", filename=\"In.csv\", delimiter=\",\")\n\
              .output Out\n\
              .output Wrapped\n\
-             {head} :- In(x, s).\n"
+             {rule}\n"
         )
     }
 
@@ -581,7 +586,7 @@ mod tests {
     /// `int64` of `Cst`, which the `int32` field of `Pair` refuses.
     #[test]
     fn a_pattern_binds_a_variable_of_its_fields_type() {
-        let rule = |head: &str| val_program(head).replace("In(x, s).", "Out($Cst(n)).");
+        let rule = |head: &str| val_rule_program(&format!("{head} :- Out($Cst(n))."));
         checked(&rule("Out($Cst(n + 1))")).unwrap();
         assert_err!(
             checked(&rule("Out($Pair(n, \"a\"))")),
@@ -593,7 +598,7 @@ mod tests {
     /// field, as one of a variant the rule writes does.
     #[test]
     fn a_literal_in_a_pattern_in_an_atom_takes_the_width_its_field_declares() {
-        let source = val_program("Out($Top())").replace("In(x, s).", "Out($Cst(7)).");
+        let source = val_rule_program("Out($Top()) :- Out($Cst(7)).");
         let program = checked(&source).unwrap();
         let atom = program.rules()[0].body_atoms()[0];
         let AtomArg::Pattern(pattern) = &atom.arguments()[0] else {
@@ -608,17 +613,13 @@ mod tests {
     /// A `_` in a pattern in an atom faces a field of any type.
     #[test]
     fn a_placeholder_in_a_pattern_in_an_atom_type_checks() {
-        let body = "Out($Pair(_, _)), Wrapped($W($Cst(_))).";
-        checked(&val_program("Out($Top())").replace("In(x, s).", body)).unwrap();
+        let rule = "Out($Top()) :- Out($Pair(_, _)), Wrapped($W($Cst(_))).";
+        checked(&val_rule_program(rule)).unwrap();
     }
 
-    /// Under a negation too, a variant is of its column's type.
-    // Cases: body.
-    #[rstest]
-    #[case::in_a_positive_atom("In($Cst(n), _).")]
-    #[case::in_a_negated_atom("In(n, _), !In($Cst(n), _).")]
-    fn a_pattern_in_a_column_of_another_type_is_rejected(#[case] body: &str) {
-        let source = val_program("Out($Top())").replace("In(x, s).", body);
+    #[test]
+    fn a_pattern_over_a_value_of_another_type_is_rejected() {
+        let source = val_rule_program("Out($Top()) :- In($Cst(n), _).");
         assert_err!(
             checked(&source),
             ParseError::VariantPatternType { variant, expected, found, .. }

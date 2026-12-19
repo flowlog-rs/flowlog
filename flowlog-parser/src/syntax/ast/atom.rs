@@ -26,11 +26,12 @@ pub enum AtomArg {
     Var(Variable),
     Const(Constant),
     Placeholder,
-    /// `$Cst(x)`, a variant with arguments: the column is that variant and
-    /// its fields are as the arguments say. In a positive atom it is a
-    /// pattern: an argument that is a variable alone is bound to its
-    /// field, a `_` reads nothing, and any other argument is a value the
-    /// field equals. In a negated atom it is a value to look up.
+    /// `$Cst(x)`, a variant with arguments: the column is that variant, and
+    /// each argument says of its field what an atom's argument says of its
+    /// column. Rule construction takes every other expression out of the
+    /// arguments, and every variant out of a negated atom, so in a rule
+    /// this stands in a positive atom, and each argument is a variable, a
+    /// constant, a `_`, or a variant that is a pattern in turn.
     Pattern(VariantExpr),
 }
 
@@ -174,36 +175,15 @@ impl Atom {
         })
     }
 
-    /// Variables the atom mentions, in source order, repeats included:
-    /// its variable arguments and those its patterns hold. Constants and
-    /// placeholders name nothing.
-    #[must_use]
-    pub fn vars(&self) -> Vec<&Variable> {
-        let mut vars = Vec::new();
-        for arg in &self.arguments {
-            match arg {
-                AtomArg::Var(var) => vars.push(var),
-                AtomArg::Pattern(pattern) => vars.extend(pattern.vars()),
-                AtomArg::Const(_) | AtomArg::Placeholder => {}
-            }
-        }
-        vars
-    }
-
-    /// Variables the atom binds where it is positive, in source order,
-    /// repeats included: its variable arguments and those its patterns
-    /// bind ([`VariantExpr::bound_vars`]).
-    #[must_use]
-    pub fn bound_vars(&self) -> Vec<&Variable> {
-        let mut bound = Vec::new();
-        for arg in &self.arguments {
-            match arg {
-                AtomArg::Var(var) => bound.push(var),
-                AtomArg::Pattern(pattern) => bound.extend(pattern.bound_vars()),
-                AtomArg::Const(_) | AtomArg::Placeholder => {}
-            }
-        }
-        bound
+    /// Variables the atom names, in source order, repeats included: its
+    /// variable arguments and those of its patterns. A positive atom binds
+    /// every one of them.
+    pub fn vars(&self) -> impl Iterator<Item = &Variable> {
+        self.arguments.iter().flat_map(|arg| match arg {
+            AtomArg::Var(var) => vec![var],
+            AtomArg::Pattern(pattern) => pattern.vars(),
+            AtomArg::Const(_) | AtomArg::Placeholder => vec![],
+        })
     }
 
     /// Number of arguments.
@@ -342,27 +322,20 @@ mod tests {
         assert_eq!(pattern.to_string(), "$Cst(x, _)");
     }
 
-    /// An atom mentions every variable its patterns hold, and binds those
-    /// that are an argument alone, of the atom or of a pattern, at any
-    /// depth: one inside a computed argument is only read, and a `_`
-    /// names nothing.
-    // Cases: atom, the variables it mentions, those it binds.
+    /// An atom names its variable arguments and, at any depth, those of
+    /// its patterns; a constant and a `_` name nothing.
+    // Cases: atom, its variables.
     #[rstest]
-    #[case::no_pattern("Edge(x, 1, _)", &["x"], &["x"])]
-    #[case::a_pattern("Edge(x, $Pair(y, _))", &["x", "y"], &["x", "y"])]
-    #[case::a_computed_argument("Edge($Pair(y, z + 1))", &["y", "z"], &["y"])]
-    #[case::a_pattern_in_a_pattern("Edge($W($Cst(n)), $W(m + 1))", &["n", "m"], &["n"])]
-    fn an_atom_binds_the_variables_its_patterns_name(
+    #[case::no_pattern("Edge(x, 1, _)", &["x"])]
+    #[case::a_pattern("Edge(x, $Pair(y, _))", &["x", "y"])]
+    #[case::a_pattern_in_a_pattern("Edge($Two($Cst(n), 3), n)", &["n", "n"])]
+    fn an_atom_names_the_variables_of_its_patterns(
         #[case] source: &str,
-        #[case] mentioned: &[&str],
-        #[case] bound: &[&str],
+        #[case] expected: &[&str],
     ) {
         let atom: Atom = parse_node(Rule::atom, source);
-        let names = |vars: Vec<&Variable>| -> Vec<String> {
-            vars.into_iter().map(ToString::to_string).collect()
-        };
-        assert_eq!(names(atom.vars()), mentioned);
-        assert_eq!(names(atom.bound_vars()), bound);
+        let vars: Vec<String> = atom.vars().map(ToString::to_string).collect();
+        assert_eq!(vars, expected);
     }
 
     #[test]

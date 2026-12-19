@@ -698,9 +698,13 @@ Out() :- A(x, y, z), {left} > 0.
         );
     }
 
+    /// Column `id` of the first atom.
+    fn column(id: usize) -> AtomArgumentSignature {
+        AtomArgumentSignature::new(AtomSignature::new(true, 0), id)
+    }
+
     /// `left + right`, each a column of the first atom.
     fn sum_of_columns(left: usize, right: usize) -> ArithmeticPos {
-        let column = |id| AtomArgumentSignature::new(AtomSignature::new(true, 0), id);
         ArithmeticPos::new(
             FactorPos::Var(column(left)),
             vec![(ArithmeticOperator::Plus, FactorPos::Var(column(right)))],
@@ -709,7 +713,6 @@ Out() :- A(x, y, z), {left} > 0.
 
     #[test]
     fn remap_takes_each_column_from_its_position() {
-        let column = |id| AtomArgumentSignature::new(AtomSignature::new(true, 0), id);
         let positions = [
             ArithmeticPos::from_var_signature(column(5)),
             ArithmeticPos::from_var_signature(column(3)),
@@ -731,7 +734,6 @@ Out() :- A(x, y, z), {left} > 0.
     /// expression that reads its column.
     #[test]
     fn remap_rejects_a_position_of_several_factors() {
-        let column = |id| AtomArgumentSignature::new(AtomSignature::new(true, 0), id);
         let positions = [
             ArithmeticPos::from_var_signature(column(5)),
             sum_of_columns(3, 4),

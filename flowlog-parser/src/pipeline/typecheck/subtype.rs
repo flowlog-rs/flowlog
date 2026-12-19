@@ -142,11 +142,7 @@ fn check_predicates(
 ) -> Result<(), ParseError> {
     for predicate in predicates {
         match predicate {
-            Predicate::PositiveAtom(atom) => {
-                for pattern in atom.patterns() {
-                    check_pattern(pattern, env, bindings)?;
-                }
-            }
+            Predicate::PositiveAtom(_) => {}
             Predicate::NegativeAtom(atom) => check_atom(atom, env, bindings)?,
             Predicate::Compare(comparison) => {
                 check_expr_casts(comparison.left(), env, bindings)?;
@@ -183,9 +179,8 @@ fn bind_atom(atom: &Atom, env: &SubtypeEnv, bindings: &mut Bindings) -> Result<(
     Ok(())
 }
 
-/// Binds the variables that `pattern` binds in the atom at `span`
-/// ([`VariantExpr::bound_vars`]), each as [`bind_var`] binds one that fills
-/// a column of its field's type.
+/// Binds the variables of `pattern`, in the positive atom at `span`, each
+/// as [`bind_var`] binds one that fills a column of its field's type.
 fn bind_pattern(
     pattern: &VariantExpr,
     span: Span,
@@ -198,40 +193,6 @@ fn bind_pattern(
             bind_var(var, field_id, span, env, bindings)?;
         } else if let Some(inner) = arg.as_variant() {
             bind_pattern(inner, span, env, bindings)?;
-        }
-    }
-    Ok(())
-}
-
-/// Checks the arguments of `pattern`, a pattern in a positive atom, that
-/// bind nothing: each is a value its field equals, so the two may hold one
-/// value, as the operands of a comparison ([`check_comparison`]), and its
-/// casts are valid.
-fn check_pattern(
-    pattern: &VariantExpr,
-    env: &SubtypeEnv,
-    bindings: &Bindings,
-) -> Result<(), ParseError> {
-    let reg = env.registry;
-    let typed_args = pattern.args().iter().zip(variant_field_ids(pattern, env)?);
-    for (arg, &field_id) in typed_args {
-        if arg.is_var() || arg.is_placeholder() {
-            continue;
-        }
-        if let Some(inner) = arg.as_variant() {
-            check_pattern(inner, env, bindings)?;
-            continue;
-        }
-        check_expr_casts(arg, env, bindings)?;
-        let field = reg.held(field_id);
-        if let Some(value) = infer_expr(arg, env, bindings)?
-            && reg.meet(&field, &value).is_empty()
-        {
-            return Err(ParseError::ComparisonSubtypeMismatch {
-                span: arg.span(),
-                left_ty: reg.name_of_held(&field),
-                right_ty: reg.name_of_held(&value),
-            });
         }
     }
     Ok(())
@@ -261,17 +222,14 @@ fn bind_negated_atom(
     Ok(())
 }
 
-/// Checks the arguments of a negative atom, which binds nothing: a
-/// variable already bound must fit its column ([`check_var`]), and an
-/// unbound one is left for the range-restriction pass. A variant with
-/// arguments is a value written to look up ([`check_variant_args`]).
+/// Checks the variables of a negative atom, which binds nothing: one
+/// already bound must fit its column ([`check_var`]), and an unbound one
+/// is left for the range-restriction pass.
 fn check_atom(atom: &Atom, env: &SubtypeEnv, bindings: &Bindings) -> Result<(), ParseError> {
     let typed_args = atom.arguments().iter().zip(declared_columns(atom, env)?);
     for (arg, &col_id) in typed_args {
-        match arg {
-            AtomArg::Var(var) => check_var(var, col_id, atom.span(), env, bindings)?,
-            AtomArg::Pattern(value) => check_variant_args(value, env, bindings)?,
-            AtomArg::Const(_) | AtomArg::Placeholder => {}
+        if let AtomArg::Var(var) = arg {
+            check_var(var, col_id, atom.span(), env, bindings)?;
         }
     }
     Ok(())
@@ -829,15 +787,32 @@ mod tests {
         );
     }
 
-    /// A computed argument of a pattern in a positive atom is a value its
-    /// field equals: the two may hold one value, as a comparison's sides.
+    /// The extreme of an aggregate is a value a pattern's field equals, not
+    /// one it binds: a field of a sibling subtype cannot be equal to it.
     #[test]
-    fn a_computed_argument_of_a_pattern_may_be_what_its_field_is() {
-        let accepted = "Plain(x) :- Plain(x), Owners($User(as(x, UserId))).";
-        checked(&owners_with(accepted)).unwrap();
-        let refused = "Plain(x) :- Plain(x), Owners($User(as(x, ProductId))).";
+    fn an_aggregate_in_a_pattern_of_a_sibling_subtype_is_refused() {
         assert_err!(
-            checked(&owners_with(refused)),
+            checked(&owners_with(
+                "Plain(1) :- Owners($User(min p : { Products(p) }))."
+            )),
+            ParseError::ComparisonSubtypeMismatch { left_ty, right_ty, .. }
+                if left_ty == "userid" && right_ty == "productid"
+        );
+    }
+
+    /// A computed argument of a pattern in a positive atom is a value its
+    /// field equals, so the two are held to what a comparison's sides are.
+    #[test]
+    fn a_computed_argument_of_a_pattern_may_be_of_its_fields_subtype() {
+        let src = owners_with("Plain(x) :- Plain(x), Owners($User(as(x, UserId))).");
+        checked(&src).unwrap();
+    }
+
+    #[test]
+    fn a_computed_argument_of_a_pattern_of_a_sibling_subtype_is_refused() {
+        let src = owners_with("Plain(x) :- Plain(x), Owners($User(as(x, ProductId))).");
+        assert_err!(
+            checked(&src),
             ParseError::ComparisonSubtypeMismatch { left_ty, right_ty, .. }
                 if left_ty == "userid" && right_ty == "productid"
         );

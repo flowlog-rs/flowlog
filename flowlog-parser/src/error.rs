@@ -64,9 +64,9 @@ impl fmt::Display for DirectiveKind {
 pub enum UnsafePredicateKind {
     Negation,
     Comparison,
-    /// A pattern in a positive atom, in an argument that is not a variable
-    /// alone: `x` in `R($B(x + 1))`.
-    Pattern,
+    /// A computed argument of a pattern in a positive atom: `x + 1` in
+    /// `R($B(x + 1))`.
+    PatternArgument,
 }
 
 impl fmt::Display for UnsafePredicateKind {
@@ -74,7 +74,7 @@ impl fmt::Display for UnsafePredicateKind {
         f.write_str(match self {
             Self::Negation => "negated atom",
             Self::Comparison => "comparison",
-            Self::Pattern => "pattern",
+            Self::PatternArgument => "pattern argument",
         })
     }
 }

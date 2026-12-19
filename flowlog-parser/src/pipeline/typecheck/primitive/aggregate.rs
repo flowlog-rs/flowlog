@@ -399,9 +399,8 @@ enum UseSite<'rule> {
     /// A comparison the variable is in.
     Comparison(&'rule ComparisonExpr),
     /// An expression the variable is in, and the type of the place `expr`
-    /// stands in: its column for an argument of the head, its field for an
-    /// argument of a pattern in an atom, none for the target of an
-    /// aggregate or a value that the rule does not read.
+    /// stands in: its column for an argument of the head, none for the
+    /// target of an aggregate or a value that the rule does not read.
     Expr {
         expr: &'rule Arithmetic,
         place: Option<&'rule DataType>,
@@ -447,24 +446,17 @@ fn collect_use_sites<'rule>(
             HeadArg::Var(var) => {
                 sites.entry(var).or_default().push(UseSite::Column(column));
             }
-            HeadArg::Arith(expr) => push_expr_use_sites(expr, Some(column), &mut sites),
+            HeadArg::Arith(expr) => {
+                let place = Some(column);
+                for var in expr.vars_set() {
+                    let site = UseSite::Expr { expr, place };
+                    sites.entry(var).or_default().push(site);
+                }
+            }
         }
     }
     push_use_sites(rule.rhs(), env, &mut sites)?;
     Ok(sites)
-}
-
-/// Pushes onto `sites` the use site that `expr` is for each of its
-/// variables, in a place of type `place` when it stands in a typed one.
-fn push_expr_use_sites<'rule>(
-    expr: &'rule Arithmetic,
-    place: Option<&'rule DataType>,
-    sites: &mut UseSites<'rule>,
-) {
-    for var in expr.vars_set() {
-        let site = UseSite::Expr { expr, place };
-        sites.entry(var).or_default().push(site);
-    }
 }
 
 /// Pushes the use sites in `body` onto `sites`.
@@ -496,7 +488,10 @@ fn push_use_sites<'rule>(
             }
             Predicate::Aggregate(aggregate) => {
                 if let Some(expr) = aggregate.target() {
-                    push_expr_use_sites(expr, None, sites);
+                    for var in expr.vars_set() {
+                        let site = UseSite::Expr { expr, place: None };
+                        sites.entry(var).or_default().push(site);
+                    }
                 }
                 push_use_sites(aggregate.body(), env, sites)?;
             }
@@ -505,18 +500,19 @@ fn push_use_sites<'rule>(
     Ok(())
 }
 
-/// Pushes onto `sites` the use sites in `pattern`, a pattern in an atom:
-/// each argument stands in a place of its field's type, those of the
-/// patterns among the arguments in turn.
+/// Pushes onto `sites` each variable of `pattern`, a pattern in an atom,
+/// as filling a column of its field's type.
 fn push_pattern_use_sites<'rule>(
     pattern: &'rule VariantExpr,
     sites: &mut UseSites<'rule>,
 ) -> Result<(), ParseError> {
     let typed_args = pattern.args().iter().zip(pattern.field_types()?);
-    for (expr, field_type) in typed_args {
-        match expr.as_variant() {
-            Some(inner) => push_pattern_use_sites(inner, sites)?,
-            None => push_expr_use_sites(expr, Some(field_type), sites),
+    for (arg, field_type) in typed_args {
+        if let Some(var) = arg.as_var() {
+            let site = UseSite::Column(field_type);
+            sites.entry(var).or_default().push(site);
+        } else if let Some(inner) = arg.as_variant() {
+            push_pattern_use_sites(inner, sites)?;
         }
     }
     Ok(())
@@ -526,7 +522,13 @@ fn push_pattern_use_sites<'rule>(
 /// typed place, is for its variables.
 fn collect_value_use_sites(value: &Arithmetic) -> UseSites<'_> {
     let mut sites = UseSites::new();
-    push_expr_use_sites(value, None, &mut sites);
+    for var in value.vars_set() {
+        let site = UseSite::Expr {
+            expr: value,
+            place: None,
+        };
+        sites.entry(var).or_default().push(site);
+    }
     sites
 }
 
