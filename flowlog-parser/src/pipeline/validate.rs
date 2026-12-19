@@ -555,6 +555,28 @@ mod tests {
         );
     }
 
+    /// A variable the rule assigns a computed value is fixed outside every
+    /// aggregate that reads it, however many do.
+    // Cases: rule.
+    #[rstest]
+    #[case::in_one("Deg(x, c) :- Node(x), k = x + 1, c = count : Edge(k, _).")]
+    #[case::in_siblings(
+        "Deg(a, b) :- Node(x), k = x + 1, a = count : Edge(k, _), b = count : Edge(_, k)."
+    )]
+    #[case::in_siblings_an_aggregate_holds(
+        "Total(c) :- c = count : \
+         { Node(x), k = x + 1, count : Edge(k, _) > 0, count : Edge(_, k) > 0 }."
+    )]
+    #[case::in_an_aggregate_and_one_it_holds(
+        "Total(c) :- Node(x), k = x + 1, c = count : { Edge(k, _), count : Edge(_, k) > 0 }."
+    )]
+    #[case::in_an_aggregate_and_a_negated_atom(
+        "Deg(x, c) :- Node(x), k = x + 1, !Node(k), c = count : Edge(k, _)."
+    )]
+    fn aggregates_that_read_an_assigned_variable_are_accepted(#[case] rule: &str) {
+        validated(&format!("{AGGREGATE_DECLS}{rule}\n")).unwrap();
+    }
+
     /// A target whose every variable is fixed outside the aggregate has one
     /// value per group, so there is nothing to aggregate over.
     // Cases: rule, target.

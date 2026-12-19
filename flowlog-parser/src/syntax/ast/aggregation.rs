@@ -191,6 +191,29 @@ impl AggregateExpr {
         self.var_type.as_ref()
     }
 
+    /// The variable that stands for `var` in this aggregate's braces alone:
+    /// a [`Variable::Local`] of the user's name. A made-up `var`, which only
+    /// one place names, stands for itself.
+    ///
+    /// Returns an internal error before lowering gives the aggregate its
+    /// [`Self::var`].
+    pub(crate) fn local_var(&self, var: &Variable) -> Result<Variable, ParseError> {
+        let Some(Variable::Aggregate(scope)) = self.var else {
+            return Err(grammar_bug(format!("aggregate `{self}` was not hoisted")));
+        };
+        Ok(match var {
+            Variable::Named(name) | Variable::Local { name, .. } => Variable::Local {
+                name: name.clone(),
+                scope,
+            },
+            Variable::Anonymous(_)
+            | Variable::Pattern(_)
+            | Variable::Aggregate(_)
+            | Variable::AggregateTarget(_)
+            | Variable::EquijoinKey(_) => var.clone(),
+        })
+    }
+
     pub(crate) fn set_var(&mut self, var: Variable) {
         self.var = Some(var);
     }

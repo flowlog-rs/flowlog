@@ -14,7 +14,8 @@
 //           aggregate as a pattern's argument; a pattern over a value the
 //           rule itself wrote, through a variable and in place; a `_` in a
 //           pattern inside an aggregate's braces; a field that guards a
-//           comparison; a field equated with a value over other columns
+//           comparison; a field equated with a value over other columns;
+//           two aggregates over patterns that hold one assigned variable
 // =============================================================================
 
 .type Val = Top {} | Cst { v: number } | Pair { a: number, s: symbol }
@@ -159,3 +160,10 @@ FieldGuarded(n) :- ByNumber(n, $Cst(m)), m != 0, 10 / n > 1.
 .decl Square(m: number)
 Square(m) :- m = n * n, ByNumber(n, $Cst(m)).
 .output Square
+
+// R21: a variable assigned a computed value is an argument of a pattern in
+// two aggregates
+.decl TwoAbove(x: symbol, vals: number, numbers: number)
+TwoAbove(x, a, b) :- Lit(x, n), k = n + 2,
+    a = count : { Vals(y, $Cst(k)) }, b = count : { ByNumber(m, $Cst(k)) }.
+.output TwoAbove
