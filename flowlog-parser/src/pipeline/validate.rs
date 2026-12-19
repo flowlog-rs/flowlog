@@ -718,6 +718,12 @@ mod tests {
         "z"
     )]
     #[case(
+        "Reach(x) :- Edge(x, y), p = (x, y), p = (as(z, int32), y).",
+        UnsafePredicateKind::Comparison,
+        "x = as(z, int32)",
+        "z"
+    )]
+    #[case(
         "Reach(x) :- Edge(x, _), t = z + 1, !Blocked(t).",
         UnsafePredicateKind::Comparison,
         "t = z + 1",
