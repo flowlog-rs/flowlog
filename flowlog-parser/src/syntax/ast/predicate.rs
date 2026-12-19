@@ -10,9 +10,13 @@
 use std::collections::HashSet;
 use std::fmt;
 
+use flowlog_common::Span;
+
 use super::AggregateExpr;
+use super::Arithmetic;
 use super::Atom;
 use super::ComparisonExpr;
+use super::ComparisonOperator;
 use super::Variable;
 use crate::Lexeme;
 use crate::Node;
@@ -36,6 +40,17 @@ pub enum Predicate {
 }
 
 impl Predicate {
+    /// The comparison `left = right`, located at `span`.
+    #[must_use]
+    pub(crate) fn equality(left: Arithmetic, right: Arithmetic, span: Span) -> Self {
+        Self::Compare(ComparisonExpr::new(
+            left,
+            ComparisonOperator::Equal,
+            right,
+            span,
+        ))
+    }
+
     /// Every variable the predicate mentions; for an aggregate, its target's
     /// and its body's, not the variable it binds.
     #[must_use]
@@ -61,6 +76,24 @@ pub(super) fn bound_vars(body: &[Predicate]) -> HashSet<&Variable> {
         }
     }
     bound
+}
+
+/// Variables the assignments of `body` define: the `v` of each comparison
+/// `v = value` whose `value` reads only `bound`
+/// ([`ComparisonExpr::as_assignment`]).
+pub(super) fn assigned_vars<'a>(
+    body: &'a [Predicate],
+    bound: &HashSet<&Variable>,
+) -> HashSet<&'a Variable> {
+    body.iter()
+        .filter_map(|predicate| match predicate {
+            Predicate::Compare(cmp) => cmp.as_assignment(|var| bound.contains(var)),
+            Predicate::PositiveAtom(_) | Predicate::NegativeAtom(_) | Predicate::Aggregate(_) => {
+                None
+            }
+        })
+        .map(|(var, _)| var)
+        .collect()
 }
 
 /// Every atom `body` reads, positive or negated, those inside aggregates
@@ -178,6 +211,18 @@ mod tests {
     use crate::assert_err;
     use crate::test_harness::parse_node;
     use crate::test_harness::parse_pair;
+
+    #[test]
+    fn equality_is_the_comparison_of_its_two_sides_at_its_span() {
+        let left: Arithmetic = parse_node(Rule::arithmetic_expr, "x");
+        let right: Arithmetic = parse_node(Rule::arithmetic_expr, "y + 1");
+        let span = Span::new(FileId::new(0), 3, 9);
+        let Predicate::Compare(equality) = Predicate::equality(left, right, span) else {
+            panic!("an equality is a comparison");
+        };
+        assert_eq!(equality.to_string(), "x = y + 1");
+        assert_eq!(equality.span(), span);
+    }
 
     #[rstest]
     #[case("as(x, 5)")]

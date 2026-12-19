@@ -82,8 +82,8 @@ fn lower_factor(factor: &mut Factor) {
         }
         Factor::TupleProj { tuple, .. } => lower_expr(tuple),
         Factor::VariantRead(read) => lower_expr(read.value_mut()),
-        // Rule construction hoisted every aggregate into a binding and
-        // named every placeholder.
+        // Rule construction hoisted every aggregate into a binding, and
+        // left a placeholder only in an atom, which holds no cast.
         Factor::Placeholder | Factor::Aggregate(_) => {}
         // Drop the cast (`as(as(x, A), B)` collapses to `x`) and re-lower the
         // inner factor, so nested casts unwrap through the recursion.

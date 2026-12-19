@@ -751,7 +751,11 @@ fn lattice_value_use(
                 let mut columns = atom.arguments().iter().enumerate();
                 let uses_value = columns.any(|(column, arg)| {
                     (at, column) != (read_at, read_column)
-                        && matches!(arg, AtomArg::Var(var) if var == value)
+                        && match arg {
+                            AtomArg::Var(var) => var == value,
+                            AtomArg::Pattern(pattern) => pattern.vars().contains(&value),
+                            AtomArg::Const(_) | AtomArg::Placeholder => false,
+                        }
                 });
                 if uses_value {
                     return Some(atom.span());
@@ -1183,6 +1187,16 @@ mod tests {
     #[case::assigned_then_negated(
         "t = d + 1",
         "Near(y, d) :- Near(x, d), Edge(x, y, _), t = d + 1, !Edge(t, _, _)."
+    )]
+    #[case::in_a_pattern(
+        "Held($Cst(d))",
+        ".type Val = Cst { v: int32 }\n.decl Held(v: Val)\nHeld($Cst(x)) :- Edge(x, _, _).\n\
+         Near(y, d) :- Near(x, d), Edge(x, y, _), Held($Cst(d))."
+    )]
+    #[case::in_a_variant_under_a_negation(
+        "$Cst(d)",
+        ".type Val = Cst { v: int32 }\n.decl Held(v: Val)\nHeld($Cst(x)) :- Edge(x, _, _).\n\
+         Near(y, d) :- Near(x, d), Edge(x, y, _), !Held($Cst(d))."
     )]
     #[case::aggregated(
         "count : Edge(d, _, _)",
