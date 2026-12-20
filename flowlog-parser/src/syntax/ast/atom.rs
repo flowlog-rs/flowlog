@@ -186,6 +186,21 @@ impl Atom {
         })
     }
 
+    /// Calls `visit` on every variable [`Self::vars`] returns.
+    pub(crate) fn for_each_var_mut(&mut self, visit: &mut impl FnMut(&mut Variable)) {
+        for arg in &mut self.arguments {
+            match arg {
+                AtomArg::Var(var) => visit(var),
+                AtomArg::Pattern(pattern) => {
+                    for field in pattern.args_mut() {
+                        field.for_each_var_mut(visit);
+                    }
+                }
+                AtomArg::Const(_) | AtomArg::Placeholder => {}
+            }
+        }
+    }
+
     /// Number of arguments.
     #[must_use]
     pub fn arity(&self) -> usize {

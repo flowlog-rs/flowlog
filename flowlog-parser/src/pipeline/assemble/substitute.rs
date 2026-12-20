@@ -577,9 +577,32 @@ fn atom_arg_from_value(value: &Arithmetic) -> Option<AtomArg> {
 }
 
 fn subst_arith(arith: &mut Arithmetic, var: &Variable, value: &Arithmetic) {
-    for factor in arith.factors_mut() {
-        subst_factor(factor, var, value);
-    }
+    arith.for_each_factor_mut(&mut |factor| match factor {
+        Factor::Var(v) if v == var => *factor = value_factor(value),
+        // A field of a tuple the rule itself wrote is that field as
+        // written, so every literal sits where its context can give it a
+        // type, and a projection the type check accepts is only of a
+        // variable an atom binds. A field past the tuple's width, or under
+        // a cast of another shape, stays for the type check to refuse.
+        Factor::TupleProj { tuple, index } => {
+            if let Some(field) = written_field(tuple, *index) {
+                *factor = field;
+            }
+        }
+        // No aggregate is left to look into: rule construction hoists each
+        // into a binding.
+        Factor::Var(_)
+        | Factor::Const(_)
+        | Factor::FnCall(_)
+        | Factor::Builtin(_)
+        | Factor::Cast(_)
+        | Factor::Variant(_)
+        | Factor::Group(_)
+        | Factor::Tuple(_)
+        | Factor::VariantRead(_)
+        | Factor::Placeholder
+        | Factor::Aggregate(_) => {}
+    });
 }
 
 /// Returns field `index` of the tuple `expr` writes out; `None` when it is
@@ -615,51 +638,6 @@ fn written_factor_field(factor: &Factor, index: usize) -> Option<(Factor, usize)
         | Factor::VariantRead(_)
         | Factor::Placeholder
         | Factor::Aggregate(_) => None,
-    }
-}
-
-fn subst_factor(factor: &mut Factor, var: &Variable, value: &Arithmetic) {
-    match factor {
-        Factor::Var(v) if v == var => *factor = value_factor(value),
-        Factor::Var(_) | Factor::Const(_) => {}
-        Factor::FnCall(fc) => {
-            for arg in fc.args_mut() {
-                subst_arith(arg, var, value);
-            }
-        }
-        Factor::Builtin(bc) => {
-            for arg in bc.args_mut() {
-                subst_arith(arg, var, value);
-            }
-        }
-        Factor::Cast(c) => subst_factor(c.inner_mut(), var, value),
-        Factor::Variant(variant) => {
-            for arg in variant.args_mut() {
-                subst_arith(arg, var, value);
-            }
-        }
-        Factor::Group(a) => subst_arith(a, var, value),
-        Factor::Tuple(fields) => {
-            for a in fields {
-                subst_arith(a, var, value);
-            }
-        }
-        Factor::VariantRead(read) => subst_arith(read.value_mut(), var, value),
-        Factor::TupleProj { tuple, index } => {
-            subst_arith(tuple, var, value);
-            // A field of a tuple the rule itself wrote is that field as
-            // written, so every literal sits where its context can give it
-            // a type, and a projection the type check accepts is only of a
-            // variable an atom binds. A field past the tuple's width, or
-            // under a cast of another shape, stays for the type check to
-            // refuse.
-            if let Some(field) = written_field(tuple, *index) {
-                *factor = field;
-            }
-        }
-        // Rule construction hoisted every aggregate into a binding. A
-        // placeholder it left is an argument of a pattern in an atom.
-        Factor::Placeholder | Factor::Aggregate(_) => {}
     }
 }
 

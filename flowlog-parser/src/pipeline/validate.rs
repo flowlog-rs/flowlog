@@ -532,6 +532,24 @@ mod tests {
         validated(&format!("{AGGREGATE_DECLS}{rule}\n")).unwrap();
     }
 
+    /// A name that only sibling aggregates use is a variable of each, which
+    /// each has to bind.
+    // Cases: rule.
+    #[rstest]
+    #[case::in_the_rule(
+        "Deg(x, a) :- Node(x), a = count : Edge(x, y), b = count : Edge(y, x), a = b."
+    )]
+    #[case::in_an_aggregate(
+        "Total(c) :- c = count : { Node(x), count : Edge(x, y) > 1, count : Edge(y, x) > 1 }."
+    )]
+    #[case::as_targets("Total(a) :- a = sum y : Node(y), b = sum y : Edge(_, y), a = b.")]
+    #[case::computed_in_one(
+        "Total(a) :- a = sum y : { Node(x), y = x + 1 }, b = sum y : Edge(_, y), a = b."
+    )]
+    fn a_name_of_sibling_aggregates_is_accepted(#[case] rule: &str) {
+        validated(&format!("{AGGREGATE_DECLS}{rule}\n")).unwrap();
+    }
+
     /// A variable the aggregate shares with the rest of the rule selects
     /// its group, so a body around the aggregate must bind it.
     // Cases: rule, var.
@@ -539,28 +557,20 @@ mod tests {
     #[case("Deg(x, c) :- c = count : { Edge(x, _) }.", "x")]
     #[case("Total(c) :- c = count : { Edge(x, _) }, x > 1.", "x")]
     #[case(
-        "Deg(x, a) :- Node(x), a = count : Edge(x, y), b = count : Edge(y, x), a = b.",
-        "y"
-    )]
-    #[case(
-        "Total(c) :- c = count : { Node(x), count : Edge(x, y) > 1, count : Edge(y, x) > 1 }.",
-        "y"
-    )]
-    #[case(
         "Total(c) :- c = count : { Node(x), count : Edge(x, y) > 1 }, y > 0.",
         "y"
     )]
     #[case::assigned_in_one_of_two(
-        "Deg(a, b) :- Node(x), a = count : { Edge(k, _), k = x + 1 }, b = count : Edge(_, k).",
+        "Deg(a, b) :- Node(x), a = count : { Edge(k, _), k = x + 1 }, b = count : Edge(_, k), \
+         k > 0.",
         "k"
     )]
     #[case::assigned_a_value_of_the_braces(
-        "Deg(a, b) :- a = count : { Edge(k, y), k = y + 1 }, b = count : Edge(_, k).",
+        "Total(a) :- a = count : { Edge(k, y), k = y + 1 }, k > 0.",
         "k"
     )]
-    #[case::cast_in_both(
-        "Deg(a, b) :- Node(x), a = count : { Node(y), x = as(k, int32) }, \
-         b = count : { Node(z), x = as(k, int32) }.",
+    #[case::read_by_a_cast(
+        "Total(a) :- Node(x), a = count : { Node(y), x = as(k, int32) }, k > 0.",
         "k"
     )]
     fn a_shared_variable_bound_only_inside_is_rejected(#[case] rule: &str, #[case] expected: &str) {
@@ -618,6 +628,15 @@ mod tests {
     #[case("Deg(x, c) :- Node(x), c = count : { Edge(x, _), z > 1 }.", "z")]
     #[case("Total(c) :- c = count : { Node(x), count : Edge(x, y) > y }.", "y")]
     #[case("Total(c) :- c = count : { Node(x), sum z : Edge(x, _) > 1 }.", "z")]
+    #[case::bound_by_a_sibling(
+        "Total(a) :- a = count : { Node(x), z > 1 }, b = count : Node(z), a = b.",
+        "z"
+    )]
+    #[case::read_by_a_cast_in_siblings(
+        "Deg(a, b) :- Node(x), a = count : { Node(y), x = as(k, int32) }, \
+         b = count : { Node(z), x = as(k, int32) }.",
+        "k"
+    )]
     fn a_local_variable_no_atom_binds_is_rejected(#[case] rule: &str, #[case] expected: &str) {
         assert_err!(
             validated(&format!("{AGGREGATE_DECLS}{rule}\n")),
@@ -790,17 +809,14 @@ mod tests {
         );
     }
 
-    /// A pattern in an atom binds the variables it names as the atom's
-    /// own arguments do, so one that two sibling aggregates each bind is
-    /// shared and bound outside neither.
+    /// A pattern in an atom binds the variables it names as the atom's own
+    /// arguments do, so a name two sibling aggregates each bind through one
+    /// is a variable of each.
     #[test]
-    fn a_variable_sibling_aggregates_bind_through_patterns_is_rejected() {
+    fn a_name_sibling_aggregates_bind_through_patterns_is_accepted() {
         let rule = "Reach(x) :- Edge(x, _), a = count : { Held($Cst(n)) }, \
                     b = count : { Held($Cst(n)) }, a = b.";
-        assert_err!(
-            validated(&held_program(rule)),
-            ParseError::UngroundedAggregateVariable { var, .. } if var == "n"
-        );
+        validated(&held_program(rule)).unwrap();
     }
 
     /// Positive atoms and aggregates bind, and an assignment of a value over
