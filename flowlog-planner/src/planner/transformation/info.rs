@@ -88,7 +88,9 @@ impl KeyValueLayout {
     /// # Errors
     ///
     /// Returns an internal error if this layout reads a column `producer`
-    /// does not output.
+    /// does not output, or if a computed position reads one the producer
+    /// computes from several factors, which cannot stand as a single term.
+    /// A plain column may read any position.
     pub(crate) fn rebuilt_over(&self, producer: &Self) -> Result<Self, PlanError> {
         let columns = producer.key.iter().chain(&producer.value);
         let positions: Vec<ArithmeticPos> = columns.cloned().collect();
