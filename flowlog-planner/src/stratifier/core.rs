@@ -728,7 +728,8 @@ fn body_mutability(
 /// Returns where `rule` uses `value` outside the places it may go: column
 /// `read_column` of body predicate `read_at`, which reads it, column
 /// `head_lattice` of the head, and a comparison. The use is the head, or
-/// the first atom, aggregate, or assignment for a negated atom of the body.
+/// the first atom, value hoisted out of one, aggregate, or assignment for a
+/// negated atom of the body.
 #[must_use]
 fn lattice_value_use(
     rule: &FlowLogRule,
@@ -768,11 +769,14 @@ fn lattice_value_use(
                     return Some(aggregate.span());
                 }
             }
-            // Substitution keeps an assignment only for a negated atom to
-            // read its variable, so one that reads the value puts it there.
+            // A value hoisted out of an atom is still that atom's, and
+            // substitution keeps an assignment only for a negated atom to
+            // read its variable, so either puts the value it reads there.
             Predicate::Compare(comparison) => {
-                let assignment = comparison.as_assignment(|var| bound.contains(var));
-                if assignment.is_some_and(|(_, assigned)| assigned.vars().contains(&value)) {
+                let for_an_atom = comparison
+                    .as_hoisted_value()
+                    .or_else(|| comparison.as_assignment(|var| bound.contains(var)));
+                if for_an_atom.is_some_and(|(_, assigned)| assigned.vars().contains(&value)) {
                     return Some(comparison.span());
                 }
             }
@@ -1156,9 +1160,9 @@ mod tests {
 
     /// Inside its own recursion a lattice value goes into no column of the
     /// head but a lattice column, no atom of the body but the one that
-    /// reads it, not even a lattice column of one, no aggregate, and no
-    /// negated atom by way of an assignment. The error names the lattice
-    /// relation and points at the use.
+    /// reads it, not even a lattice column or a computed pattern argument
+    /// of one, no aggregate, and no negated atom by way of an assignment.
+    /// The error names the lattice relation and points at the use.
     // Cases: the source the error points at as the use, rules.
     #[rstest]
     #[case::copied(
@@ -1192,6 +1196,16 @@ mod tests {
         "Held($Cst(d))",
         ".type Val = Cst { v: int32 }\n.decl Held(v: Val)\nHeld($Cst(x)) :- Edge(x, _, _).\n\
          Near(y, d) :- Near(x, d), Edge(x, y, _), Held($Cst(d))."
+    )]
+    #[case::in_an_expression_in_a_pattern(
+        "d + 0",
+        ".type Val = Cst { v: int32 }\n.decl Held(v: Val)\nHeld($Cst(x)) :- Edge(x, _, _).\n\
+         Near(y, d) :- Near(x, d), Edge(x, y, _), Held($Cst(d + 0))."
+    )]
+    #[case::in_a_cast_in_a_pattern(
+        "as(d, int32)",
+        ".type Val = Cst { v: int32 }\n.decl Held(v: Val)\nHeld($Cst(x)) :- Edge(x, _, _).\n\
+         Near(y, d) :- Near(x, d), Edge(x, y, _), Held($Cst(as(d, int32)))."
     )]
     #[case::in_a_variant_under_a_negation(
         "$Cst(d)",

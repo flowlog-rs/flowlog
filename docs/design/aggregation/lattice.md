@@ -58,10 +58,11 @@ compared, or be ignored with `_`. The stratifier rejects every other use
 (`LatticeValueUseInRecursion`). Another column of the head would keep
 every value the lattice passed through as a row. Another atom of the body,
 even in a lattice column of its own, would match rows on a value a later
-round beats. An aggregate that mentions the value would carry it on in
-its answer. A variable assigned from the value stands for its expression
-and goes only where the value may: `t = d + 1` may fill the head's lattice
-column, and may not feed a negated atom.
+round beats; what a pattern in the atom computes from the value counts too,
+as in `Held($Cst(d + 1))`. An aggregate that mentions the value would carry
+it on in its answer. A variable assigned from the value stands for its
+expression and goes only where the value may: `t = d + 1` may fill the
+head's lattice column, and may not feed a negated atom.
 
 ```text
 Dist(y, d + w) :- Seen(x, d), Edge(x, y, w).
