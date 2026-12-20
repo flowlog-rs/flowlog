@@ -571,8 +571,8 @@ impl FlowLogRule {
     /// it outside the aggregates that place holds: the rule, in its head or
     /// its body, or else an aggregate, in its target or its braces. The
     /// aggregates held there share the name. In
-    /// `a = count : { N(n) }, b = count : { M(n) }`, as in Souffle, the two
-    /// `n` are thus two variables; with `K(n)` beside them, they are one.
+    /// `a = count : { N(n) }, b = count : { M(n) }` the two `n` are thus two
+    /// variables; with `K(n)` beside them, they are one.
     ///
     /// Runs after [`Self::hoist_aggregates`], which leaves each aggregate in
     /// a predicate of its own, numbered, and after
