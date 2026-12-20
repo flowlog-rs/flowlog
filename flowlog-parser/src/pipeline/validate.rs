@@ -811,6 +811,7 @@ mod tests {
     #[case("Reach(x) :- Edge(x, y), !Blocked(y), y > 5.")]
     #[case("Reach(x) :- Edge(x, _), c = count : Edge(x, _), c > 2.")]
     #[case("Reach(x) :- Edge(x, y), t = x + y, !Blocked(t).")]
+    #[case("Reach(x) :- Edge(x, y), t = as(x, int32), !Blocked(t).")]
     fn variables_bound_by_atoms_aggregates_or_assignments_are_safe(#[case] rule: &str) {
         validated(&format!("{BODY_DECLS}{rule}\n")).unwrap();
     }
