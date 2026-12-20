@@ -61,10 +61,6 @@ fn lower_predicates(predicates: &mut [Predicate]) {
 /// Strips the casts of `side`, one side of an equality, unless it is a cast
 /// of a lone variable. `x = as(z, T)` only reads `z`, while `x = z` gives
 /// `z` the value of `x` in a rule that binds `z` nowhere else.
-///
-/// Souffle's development branch takes `z` as bound by the cast, but gives
-/// it no value and fails to translate such a rule. Its release 2.5 refuses
-/// the rule, as FlowLog does.
 fn lower_equality_side(side: &mut Arithmetic) {
     let mut operand = side.init();
     while let Factor::Cast(cast) = operand {
