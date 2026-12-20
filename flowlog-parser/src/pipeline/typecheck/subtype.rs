@@ -959,6 +959,28 @@ mod tests {
         );
     }
 
+    /// A name two aggregates each use as their own is two variables, so
+    /// each takes the subtype of the column it is read from.
+    #[test]
+    fn a_name_of_sibling_aggregates_has_a_subtype_in_each() {
+        let rule = ".decl Firsts(u: UserId, p: ProductId)\n\
+                    Firsts(a, b) :- a = min n : { Users(n) }, b = min n : { Products(n) }.";
+        checked(&owners_with(rule)).unwrap();
+    }
+
+    /// The subtype a name has in one aggregate does not reach the variable
+    /// of that name in another.
+    #[test]
+    fn a_name_of_sibling_aggregates_does_not_share_its_subtype() {
+        let rule = "Users(m) :- Plain(x), m = min n : { Plain(n), n = x + 1 }, \
+                    c = count : { Users(n), n = x + 2 }, c = 0.";
+        assert_err!(
+            checked(&owners_with(rule)),
+            ParseError::HeadSubtypeMismatch { expected, found, .. }
+                if expected == "userid" && found == "int32"
+        );
+    }
+
     /// `count` computes a new number, which carries no subtype, as
     /// arithmetic does.
     #[test]
