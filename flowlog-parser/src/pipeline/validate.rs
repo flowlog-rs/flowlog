@@ -632,6 +632,11 @@ mod tests {
         "Total(a) :- a = count : { Node(x), z > 1 }, b = count : Node(z), a = b.",
         "z"
     )]
+    #[case::read_by_a_cast_in_siblings(
+        "Deg(a, b) :- Node(x), a = count : { Node(y), x = as(k, int32) }, \
+         b = count : { Node(z), x = as(k, int32) }.",
+        "k"
+    )]
     fn a_local_variable_no_atom_binds_is_rejected(#[case] rule: &str, #[case] expected: &str) {
         assert_err!(
             validated(&format!("{AGGREGATE_DECLS}{rule}\n")),
