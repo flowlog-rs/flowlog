@@ -489,45 +489,75 @@ mod tests {
 
     /// A value two equalities read is one key, whichever atom has it, and
     /// the second equality filters the other atom.
-    // Cases: equalities, filter on `A` (atom 0), filter on `B` (atom 1).
+    // Cases: equalities, keys of `[A, B]`, filters on `[A, B]`.
     #[rstest]
-    #[case::value_of_the_right_atom("z = x, z = y", "[0.0 = 0.1]", "")]
-    #[case::value_of_the_left_atom("x = z, x = w", "", "[1.0 = 1.1]")]
-    #[case::value_of_each_atom("x = z, x = w, y = z", "[0.0 = 0.1]", "[1.0 = 1.1]")]
-    #[case::computed_value("x + 1 = z, x + 1 = w", "", "[1.0 = 1.1]")]
-    #[case::against_computed_values("x = z + 1, x = w + 2", "", "[1.0 + 1 = 1.1 + 2]")]
-    #[case::equality_written_twice("x = z, z = x", "", "")]
+    #[case::value_of_the_right_atom("z = x, z = y", ["0.0", "1.0"], ["[0.0 = 0.1]", ""])]
+    #[case::value_of_the_left_atom("x = z, x = w", ["0.0", "1.0"], ["", "[1.0 = 1.1]"])]
+    #[case::value_of_each_atom(
+        "x = z, x = w, y = z",
+        ["0.0", "1.0"],
+        ["[0.0 = 0.1]", "[1.0 = 1.1]"]
+    )]
+    #[case::computed_value("x + 1 = z, x + 1 = w", ["0.0 + 1", "1.0"], ["", "[1.0 = 1.1]"])]
+    #[case::against_computed_values(
+        "x = z + 1, x = w + 2",
+        ["0.0", "1.0 + 1"],
+        ["", "[1.0 + 1 = 1.1 + 2]"]
+    )]
+    #[case::equality_written_twice("x = z, z = x", ["0.0", "1.0"], ["", ""])]
+    #[case::value_of_the_first_of_two_keys(
+        "x = z, y = w, x = k",
+        ["0.0, 0.1", "1.0, 1.1"],
+        ["", "[1.0 = 1.2]"]
+    )]
+    #[case::value_of_the_second_of_two_keys(
+        "x = z, y = w, y = k",
+        ["0.0, 0.1", "1.0, 1.1"],
+        ["", "[1.1 = 1.2]"]
+    )]
     fn a_value_two_equalities_read_is_one_join_key(
         #[case] equalities: &str,
-        #[case] filter_on_a: &str,
-        #[case] filter_on_b: &str,
+        #[case] expected_keys: [&str; 2],
+        #[case] expected_filters: [&str; 2],
     ) {
         let (mut planner, mut catalog) = rule_planner(&format!(
             "\
             .decl A(x: int32, y: int32)\n\
-            .decl B(z: int32, w: int32)\n\
-            .decl Out(x: int32, y: int32, z: int32, w: int32)\n\
+            .decl B(z: int32, w: int32, k: int32)\n\
+            .decl Out(x: int32, y: int32, z: int32, w: int32, k: int32)\n\
             .input A(IO=\"file\", filename=\"A.csv\", delimiter=\",\")\n\
             .input B(IO=\"file\", filename=\"B.csv\", delimiter=\",\")\n\
             .output Out\n\
-            Out(x, y, z, w) :- A(x, y), B(z, w), {equalities}.\n"
+            Out(x, y, z, w, k) :- A(x, y), B(z, w, k), {equalities}.\n"
         ));
         planner.prepare(&mut catalog).expect("prepare");
         let atom_fps = [0, 1].map(|idx| catalog.positive_atom_fingerprint(idx).expect("an atom"));
         planner.join(&mut catalog, (0, 1)).expect("join");
 
-        let (left, right) = find_join(&planner).input_kv_layout();
-        assert_eq!(left.key().len(), 1);
-        assert_eq!(right.expect("right layout").key().len(), 1);
-        let filters = atom_fps.map(|atom_fp| {
-            let map = planner
+        let maps = atom_fps.map(|atom_fp| {
+            planner
                 .transformation_infos()
                 .iter()
                 .find(|info| info.input_info_fp() == (atom_fp, None))
-                .expect("a map reads the atom");
-            map.kv_predicates().to_string()
+                .expect("a map reads the atom")
         });
-        assert_eq!(filters, [filter_on_a, filter_on_b]);
+        let (left, right) = find_join(&planner).input_kv_layout();
+        let inputs = [left, right.expect("right layout")];
+        // The join keys on columns its inputs already hold, so the map that
+        // writes such a column says what the key is.
+        let keys = [0, 1].map(|side| {
+            let columns = maps[side].output_kv_layout().value();
+            let exprs: Vec<String> = inputs[side]
+                .key()
+                .iter()
+                .map(|key| key.plain_var().expect("a key is a column"))
+                .map(|column| columns[column.argument_id()].to_string())
+                .collect();
+            exprs.join(", ")
+        });
+        assert_eq!(keys, expected_keys);
+        let filters = maps.map(|map| map.kv_predicates().to_string());
+        assert_eq!(filters, expected_filters);
     }
 
     /// No connecting condition at all: the empty-key cross product must be
