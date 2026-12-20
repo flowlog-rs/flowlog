@@ -68,9 +68,10 @@ pub(crate) fn validate(program: &Program) -> Result<(), ParseError> {
 /// Checks each aggregate in `body`, nested ones included: its braces read
 /// a relation or a variable, and its variables are bound. One the
 /// aggregate shares with the rest of the rule is fixed outside it, so a
-/// body around it must bind it: the rule's or an enclosing aggregate's.
-/// One local to the aggregate must be bound by its own body. The target
-/// must read a local variable, else it has one value per group.
+/// body around it must bind it, the rule's or an enclosing aggregate's, or
+/// the braces must assign it a value that such a body fixes. One local to
+/// the aggregate must be bound by its own body. The target must read a
+/// local variable, else it has one value per group.
 ///
 /// `outside_body` holds the variables the rule mentions outside `body`, and
 /// `enclosing` those the bodies around the aggregates bind, `body` included.
@@ -112,13 +113,14 @@ fn check_aggregate_vars_bound(
             }
         }
         let own = aggregate.bound_vars();
+        let assigned = aggregate.assigned_vars(enclosing);
 
         // Sorted so the variable reported does not depend on hash order.
         let mut inside: Vec<&Variable> = inside.into_iter().collect();
         inside.sort_unstable();
         for var in inside {
             if outside.contains(var) {
-                if !enclosing.contains(var) {
+                if !enclosing.contains(var) && !assigned.contains(var) {
                     return Err(ParseError::UngroundedAggregateVariable {
                         span: aggregate.span(),
                         rule_span: rule.span(),
@@ -248,9 +250,17 @@ fn check_body_vars_bound(rule: &FlowLogRule, bound: &HashSet<&Variable>) -> Resu
             Predicate::Compare(cmp) => {
                 let mut vars = cmp.left().vars().into_iter().chain(cmp.right().vars());
                 if let Some(var) = vars.find(|v| !bound.contains(*v)) {
+                    // Rule construction made the comparison of a value in a
+                    // pattern, so the value is what the rule wrote.
+                    let (kind, predicate) = match cmp.as_hoisted_value() {
+                        Some((_, value)) => {
+                            (UnsafePredicateKind::PatternArgument, value.to_string())
+                        }
+                        None => (UnsafePredicateKind::Comparison, cmp.to_string()),
+                    };
                     return Err(ParseError::UnsafeVariable {
-                        kind: UnsafePredicateKind::Comparison,
-                        predicate: cmp.to_string(),
+                        kind,
+                        predicate,
                         predicate_span: cmp.span(),
                         rule_span: rule.span(),
                         var: var.clone(),
@@ -265,10 +275,10 @@ fn check_body_vars_bound(rule: &FlowLogRule, bound: &HashSet<&Variable>) -> Resu
 /// The variant that `var`, an unbound argument of a negated atom, was
 /// written as, and the first variable in it that `bound` lacks. Rule
 /// construction moved the variant out of the atom, into `var = variant`
-/// in `body` ([`as_hoisted_pattern`]). `None` for a variable the rule
+/// in `body` ([`as_hoisted_value`]). `None` for a variable the rule
 /// itself names.
 ///
-/// [`as_hoisted_pattern`]: crate::ComparisonExpr::as_hoisted_pattern
+/// [`as_hoisted_value`]: crate::ComparisonExpr::as_hoisted_value
 fn unbound_in_variant<'rule>(
     body: &'rule [Predicate],
     var: &Variable,
@@ -276,9 +286,9 @@ fn unbound_in_variant<'rule>(
 ) -> Option<(&'rule VariantExpr, &'rule Variable)> {
     let variant = body.iter().find_map(|predicate| match predicate {
         Predicate::Compare(cmp) => cmp
-            .as_hoisted_pattern()
+            .as_hoisted_value()
             .filter(|(hoisted, _)| *hoisted == var)
-            .map(|(_, variant)| variant),
+            .and_then(|(_, value)| value.as_variant()),
         Predicate::PositiveAtom(_) | Predicate::NegativeAtom(_) | Predicate::Aggregate(_) => None,
     })?;
     let unbound = variant.vars().into_iter().find(|v| !bound.contains(*v))?;
@@ -540,11 +550,41 @@ mod tests {
         "Total(c) :- c = count : { Node(x), count : Edge(x, y) > 1 }, y > 0.",
         "y"
     )]
+    #[case::assigned_in_one_of_two(
+        "Deg(a, b) :- Node(x), a = count : { Edge(k, _), k = x + 1 }, b = count : Edge(_, k).",
+        "k"
+    )]
+    #[case::assigned_a_value_of_the_braces(
+        "Deg(a, b) :- a = count : { Edge(k, y), k = y + 1 }, b = count : Edge(_, k).",
+        "k"
+    )]
     fn a_shared_variable_bound_only_inside_is_rejected(#[case] rule: &str, #[case] expected: &str) {
         assert_err!(
             validated(&format!("{AGGREGATE_DECLS}{rule}\n")),
             ParseError::UngroundedAggregateVariable { var, .. } if var == expected
         );
+    }
+
+    /// A variable the rule assigns a computed value is fixed outside every
+    /// aggregate that reads it, however many do.
+    // Cases: rule.
+    #[rstest]
+    #[case::in_one("Deg(x, c) :- Node(x), k = x + 1, c = count : Edge(k, _).")]
+    #[case::in_siblings(
+        "Deg(a, b) :- Node(x), k = x + 1, a = count : Edge(k, _), b = count : Edge(_, k)."
+    )]
+    #[case::in_siblings_an_aggregate_holds(
+        "Total(c) :- c = count : \
+         { Node(x), k = x + 1, count : Edge(k, _) > 0, count : Edge(_, k) > 0 }."
+    )]
+    #[case::in_an_aggregate_and_one_it_holds(
+        "Total(c) :- Node(x), k = x + 1, c = count : { Edge(k, _), count : Edge(_, k) > 0 }."
+    )]
+    #[case::in_an_aggregate_and_a_negated_atom(
+        "Deg(x, c) :- Node(x), k = x + 1, !Node(k), c = count : Edge(k, _)."
+    )]
+    fn aggregates_that_read_an_assigned_variable_are_accepted(#[case] rule: &str) {
+        validated(&format!("{AGGREGATE_DECLS}{rule}\n")).unwrap();
     }
 
     /// A target whose every variable is fixed outside the aggregate has one
@@ -685,6 +725,17 @@ mod tests {
         );
     }
 
+    /// The program of `BODY_DECLS` with `Held`, a relation of `Val`s,
+    /// that ends in `rule`.
+    fn held_program(rule: &str) -> String {
+        format!(
+            ".type Val = Top {{}} | Cst {{ v: int32 }}\n\
+             .decl Held(v: Val)\n\
+             Held($Cst(x)) :- Edge(x, _).\n\
+             {BODY_DECLS}{rule}\n"
+        )
+    }
+
     /// A variant in a negated atom is a value to look up, so a `_` or a
     /// variable in it that nothing binds is reported as the rule wrote it,
     /// not as the variable that took the variant's place.
@@ -697,16 +748,37 @@ mod tests {
         #[case] expected_variant: &str,
         #[case] expected_var: Variable,
     ) {
-        let src = format!(
-            ".type Val = Top {{}} | Cst {{ v: int32 }}\n\
-             .decl Held(v: Val)\n\
-             Held($Cst(x)) :- Edge(x, _).\n\
-             {BODY_DECLS}Reach(x) :- Edge(x, _), {negated}.\n"
-        );
+        let src = held_program(&format!("Reach(x) :- Edge(x, _), {negated}."));
         assert_err!(
             validated(&src),
             ParseError::UnboundNegatedVariant { variant, var, .. }
                 if variant == expected_variant && *var == expected_var
+        );
+    }
+
+    /// A variable inside a computed argument of a pattern is read, not
+    /// bound, so something else must bind it.
+    #[test]
+    fn an_unbound_variable_a_pattern_only_reads_is_rejected() {
+        assert_err!(
+            validated(&held_program("Reach(x) :- Edge(x, _), Held($Cst(z + 1)).")),
+            ParseError::UnsafeVariable { kind, predicate, var, .. }
+                if *kind == UnsafePredicateKind::PatternArgument
+                    && predicate == "z + 1"
+                    && var == "z"
+        );
+    }
+
+    /// A pattern in an atom binds the variables it names as the atom's
+    /// own arguments do, so one that two sibling aggregates each bind is
+    /// shared and bound outside neither.
+    #[test]
+    fn a_variable_sibling_aggregates_bind_through_patterns_is_rejected() {
+        let rule = "Reach(x) :- Edge(x, _), a = count : { Held($Cst(n)) }, \
+                    b = count : { Held($Cst(n)) }, a = b.";
+        assert_err!(
+            validated(&held_program(rule)),
+            ParseError::UngroundedAggregateVariable { var, .. } if var == "n"
         );
     }
 

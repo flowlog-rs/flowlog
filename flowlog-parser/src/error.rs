@@ -58,12 +58,15 @@ impl fmt::Display for DirectiveKind {
     }
 }
 
-/// Which body predicate carried an unsafe variable. Only affects the
-/// rendered wording; both kinds share the same range-restriction rule.
+/// Where in a rule's body an unsafe variable stands. Only affects the
+/// rendered wording; every kind shares the same range-restriction rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnsafePredicateKind {
     Negation,
     Comparison,
+    /// A computed argument of a pattern in a positive atom: `x + 1` in
+    /// `R($B(x + 1))`.
+    PatternArgument,
 }
 
 impl fmt::Display for UnsafePredicateKind {
@@ -71,6 +74,7 @@ impl fmt::Display for UnsafePredicateKind {
         f.write_str(match self {
             Self::Negation => "negated atom",
             Self::Comparison => "comparison",
+            Self::PatternArgument => "pattern argument",
         })
     }
 }
@@ -324,12 +328,6 @@ pub enum ParseError {
         expected: usize,
         found: usize,
     },
-
-    /// `count : { R($B(_)) }`: a pattern written as an atom's argument
-    /// inside an aggregate's braces holds a `_`. The value the pattern
-    /// faces has no name, so the `_` would tell two matches apart.
-    #[error("pattern `{pattern}` in an aggregate's braces holds a `_`")]
-    PlaceholderInBracePattern { span: Span, pattern: String },
 
     /// `v = $B(x)` or `R($B(x))` where the value matched against the
     /// variant `B` is not of the type that declares it.
@@ -813,10 +811,10 @@ pub enum ParseError {
         var: Variable,
     },
 
-    /// A variable in a negated atom or a comparison (UDF filters included)
-    /// is bound by no positive body atom and no aggregate, nor assigned a
-    /// value over variables they bind, breaking the range-restriction rule
-    /// of Datalog with negation.
+    /// A variable in a negated atom, in a comparison (UDF filters included)
+    /// or in a computed argument of a pattern is bound by no positive body
+    /// atom and no aggregate, nor assigned a value over variables they
+    /// bind, breaking the range-restriction rule of Datalog with negation.
     #[error("unsafe variable `{var}` in {kind} `{predicate}`")]
     UnsafeVariable {
         kind: UnsafePredicateKind,
@@ -1233,18 +1231,6 @@ impl Diagnostic for ParseError {
                 .with_labels(primary_only(*span))
                 .with_notes(vec![
                     "fill the relation from rules of the program instead".into(),
-                ]),
-
-            ParseError::PlaceholderInBracePattern { span, .. } => base
-                .with_labels(primary_only(*span))
-                .with_notes(vec![
-                    "an aggregate takes each distinct binding of the variables its braces name \
-                     once, and two values that differ only where the `_` stands would be taken \
-                     twice"
-                        .into(),
-                    "name the field to take each of its values, or match in a rule of its own \
-                     and aggregate over that rule's relation"
-                        .into(),
                 ]),
 
             ParseError::VariantPatternType {

@@ -11,13 +11,13 @@ use std::fmt;
 pub enum Variable {
     /// Named by the user.
     Named(String),
-    /// What the `n`th `_` in a tuple literal of its rule became: a
-    /// variable nothing else names, so it takes whatever value the field
-    /// it faces has. Displays as `_`.
+    /// What the `n`th `_` in a tuple literal or a variant of its rule
+    /// became: a variable nothing else names, so it takes whatever value
+    /// the field it faces has. Displays as `_`.
     Anonymous(usize),
-    /// Stands for the atom argument the `n`th variant pattern of its rule
-    /// was written as: `R($Cst(x))` reads `R(@pat_0)` beside
-    /// `@pat_0 = $Cst(x)`. Displays as `@pat_n`.
+    /// Stands for the `n`th value hoisted out of its rule's atoms: a
+    /// computed argument of a pattern, or a variant under a negation.
+    /// Displays as `@pat_n`.
     Pattern(usize),
     /// Stands for the answer of the `n`th aggregate hoisted out of its
     /// rule's expressions. Displays as `@agg_n`, which no identifier can

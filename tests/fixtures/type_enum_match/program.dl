@@ -12,7 +12,10 @@
 //           patterns over one relation; a pattern in a recursive rule; a
 //           pattern's test before a comparison written after it; an
 //           aggregate as a pattern's argument; a pattern over a value the
-//           rule itself wrote, through a variable and in place
+//           rule itself wrote, through a variable and in place; a `_` in a
+//           pattern inside an aggregate's braces; a field that guards a
+//           comparison; a field equated with a value over other columns;
+//           two aggregates over patterns that hold one assigned variable
 // =============================================================================
 
 .type Val = Top {} | Cst { v: number } | Pair { a: number, s: symbol }
@@ -130,3 +133,40 @@ Known(x, m) :- Lit(x, n), v = $Pair(n + 1, x), v = $Pair(m, _), m > 2.
 .decl Direct(x: symbol, m: number)
 Direct(x, m) :- Lit(x, n), $W($Cst(n)) = $W($Cst(m)), m < 1.
 .output Direct
+
+// R18: in an aggregate's braces a `_` in a pattern names nothing: the
+// matches are the distinct values of the fields the pattern names, so the
+// number two pairs share is taken once; with none named there is one match
+// where a row has the variant
+.decl Paired(v: Val)
+Paired($Pair(n, x)) :- Lit(x, n).
+.decl Distinct(t: number)
+Distinct(t) :- t = sum n : { Paired($Pair(n, _)) }.
+.output Distinct
+.decl PairsOf(x: symbol, c: number)
+PairsOf(x, c) :- Lit(x, _), c = count : { Vals(x, $Pair(_, _)) }.
+.output PairsOf
+.decl AnyPair(c: number)
+AnyPair(c) :- c = count : { Paired($Pair(_, _)) }.
+.output AnyPair
+
+// R19: a comparison over a field keeps its place before one that fails on
+// the rows it rejects
+.decl ByNumber(n: number, v: Val)
+ByNumber(n, $Cst(n)) :- Lit(_, n).
+.decl FieldGuarded(n: number)
+FieldGuarded(n) :- ByNumber(n, $Cst(m)), m != 0, 10 / n > 1.
+.output FieldGuarded
+
+// R20: a field equated with a value over the same atom's columns, written
+// before the atom, is tested
+.decl Square(m: number)
+Square(m) :- m = n * n, ByNumber(n, $Cst(m)).
+.output Square
+
+// R21: a variable assigned a computed value is an argument of a pattern in
+// two aggregates
+.decl TwoAbove(x: symbol, vals: number, numbers: number)
+TwoAbove(x, a, b) :- Lit(x, n), k = n + 2,
+    a = count : { Vals(y, $Cst(k)) }, b = count : { ByNumber(m, $Cst(k)) }.
+.output TwoAbove

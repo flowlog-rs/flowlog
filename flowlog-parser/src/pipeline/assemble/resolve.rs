@@ -18,6 +18,7 @@ use crate::HeadArg;
 use crate::Predicate;
 use crate::TypeId;
 use crate::TypeRegistry;
+use crate::VariantExpr;
 use crate::ast::CastTarget;
 use crate::ast::FlowLogRule;
 use crate::declaration::InputDirective;
@@ -277,9 +278,8 @@ fn resolve_predicate_names(
                 for arg in atom.arguments_mut() {
                     match arg {
                         AtomArg::Const(constant) => constant.resolve_variant(registry, span)?,
-                        // Rule construction moved every pattern into a
-                        // comparison.
-                        AtomArg::Var(_) | AtomArg::Placeholder | AtomArg::Pattern(_) => {}
+                        AtomArg::Pattern(pattern) => resolve_variant_names(pattern, registry)?,
+                        AtomArg::Var(_) | AtomArg::Placeholder => {}
                     }
                 }
             }
@@ -330,8 +330,8 @@ fn resolve_factor_names(
     registry: &TypeRegistry,
 ) -> Result<(), ParseError> {
     match f {
-        // Rule construction hoisted every aggregate into a binding and named
-        // every placeholder.
+        // Rule construction hoisted every aggregate into a binding. A
+        // placeholder it left is an argument of a pattern in an atom.
         Factor::Var(_) | Factor::Placeholder | Factor::Aggregate(_) => Ok(()),
         Factor::Const(constant) => constant.resolve_variant(registry, span),
         Factor::FnCall(fc) => fc
@@ -353,31 +353,7 @@ fn resolve_factor_names(
             c.set_target(cast_target(id, registry));
             resolve_factor_names(c.inner_mut(), span, registry)
         }
-        Factor::Variant(variant) => {
-            let adt =
-                registry
-                    .variant_adt(variant.name())
-                    .ok_or_else(|| ParseError::UnknownVariant {
-                        span: variant.span(),
-                        variant: variant.name().to_string(),
-                    })?;
-            variant.set_adt(adt);
-            // Checked before assignment substitution, which drops a value
-            // nothing reads, so that such a value is checked too.
-            let declared = variant.field_types()?.len();
-            if variant.args().len() != declared {
-                return Err(ParseError::VariantArity {
-                    span: variant.span(),
-                    variant: variant.name().to_string(),
-                    expected: declared,
-                    found: variant.args().len(),
-                });
-            }
-            variant
-                .args_mut()
-                .iter_mut()
-                .try_for_each(|a| resolve_arith_names(a, registry))
-        }
+        Factor::Variant(variant) => resolve_variant_names(variant, registry),
         Factor::Group(a) => resolve_arith_names(a, registry),
         Factor::Tuple(fields) => fields
             .iter_mut()
@@ -385,6 +361,37 @@ fn resolve_factor_names(
         Factor::TupleProj { tuple, .. } => resolve_arith_names(tuple, registry),
         Factor::VariantRead(read) => resolve_arith_names(read.value_mut(), registry),
     }
+}
+
+/// Resolves `variant` to the algebraic data type that declares it, checks
+/// that it has one argument per field, and resolves the names in its
+/// arguments.
+fn resolve_variant_names(
+    variant: &mut VariantExpr,
+    registry: &TypeRegistry,
+) -> Result<(), ParseError> {
+    let adt = registry
+        .variant_adt(variant.name())
+        .ok_or_else(|| ParseError::UnknownVariant {
+            span: variant.span(),
+            variant: variant.name().to_string(),
+        })?;
+    variant.set_adt(adt);
+    // Checked before assignment substitution, which drops a value nothing
+    // reads, so that such a value is checked too.
+    let declared = variant.field_types()?.len();
+    if variant.args().len() != declared {
+        return Err(ParseError::VariantArity {
+            span: variant.span(),
+            variant: variant.name().to_string(),
+            expected: declared,
+            found: variant.args().len(),
+        });
+    }
+    variant
+        .args_mut()
+        .iter_mut()
+        .try_for_each(|a| resolve_arith_names(a, registry))
 }
 
 /// Replace the `.` in every dotted, inliner-produced relation name with

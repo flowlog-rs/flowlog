@@ -98,6 +98,8 @@ pub(super) fn infer_factor(
             }
             Some(DataType::FixedTuple(types))
         }
+        // Rule construction leaves a `_` only as an argument of a pattern
+        // in an atom, which `infer_variant` passes over.
         Factor::Placeholder => {
             return Err(grammar_bug("`_` was not named by rule construction"));
         }
@@ -253,10 +255,11 @@ fn infer_variant_read(
 }
 
 /// Type-checks a variant expression against the fields its variant
-/// declares: each argument is of its field's type. There are as many
-/// arguments as fields in a program whose names resolved. The expression
-/// has the variant's algebraic data type.
-fn infer_variant(
+/// declares: each argument is of its field's type, and a `_`, which a
+/// pattern in an atom holds for a field it does not read, is of any. There
+/// are as many arguments as fields in a program whose names resolved. The
+/// expression has the variant's algebraic data type.
+pub(super) fn infer_variant(
     variant: &VariantExpr,
     bindings: &Bindings,
     udfs: &UdfSigs,
@@ -264,6 +267,9 @@ fn infer_variant(
     let field_types = variant.field_types()?;
     let typed_args = variant.args().iter().zip(field_types).enumerate();
     for (index, (arg, expected)) in typed_args {
+        if arg.is_placeholder() {
+            continue;
+        }
         // An unbound variable is reported by the range-restriction pass.
         let Some(kind) = infer_expr(arg, bindings, udfs)? else {
             continue;
@@ -341,16 +347,7 @@ fn pin_factor(
             let root = cast.target()?.root().clone();
             pin_factor(cast.inner_mut(), &root, span, bindings, udfs)
         }
-        // An argument's literals take the width the variant declares for
-        // its field, whatever the enclosing context asks of the whole value.
-        Factor::Variant(variant) => {
-            let field_types = variant.field_types()?.to_vec();
-            let typed_args = variant.args_mut().iter_mut().zip(&field_types);
-            for (arg, field_type) in typed_args {
-                pin_expr(arg, field_type, bindings, udfs)?;
-            }
-            Ok(())
-        }
+        Factor::Variant(variant) => pin_variant(variant, bindings, udfs),
         Factor::Group(expr) => pin_expr(expr, target, bindings, udfs),
         // Tuple construct: pin each field against its declared field type.
         Factor::Tuple(fields) => {
@@ -374,6 +371,24 @@ fn pin_factor(
             "aggregate `{aggregate}` was not hoisted out of its expression"
         ))),
     }
+}
+
+/// Pins the literals in each argument of `variant` to the width the
+/// variant declares for its field, whatever the enclosing context asks of
+/// the whole value. A `_`, which a pattern in an atom holds, has none.
+pub(super) fn pin_variant(
+    variant: &mut VariantExpr,
+    bindings: &Bindings,
+    udfs: &UdfSigs,
+) -> Result<(), ParseError> {
+    let field_types = variant.field_types()?.to_vec();
+    let typed_args = variant.args_mut().iter_mut().zip(&field_types);
+    for (arg, field_type) in typed_args {
+        if !arg.is_placeholder() {
+            pin_expr(arg, field_type, bindings, udfs)?;
+        }
+    }
+    Ok(())
 }
 
 /// Pins polymorphic literals in a built-in call. Every arg is pinned to its own
@@ -496,6 +511,7 @@ mod tests {
 
     use super::*;
     use crate::ArithmeticOperator;
+    use crate::AtomArg;
     use crate::Constant;
     use crate::DataType;
     use crate::Factor;
@@ -521,9 +537,14 @@ mod tests {
 
     // --- Variant expressions ---
 
-    /// A program over the type `Val` whose rule derives `Out(<head>)` from
+    /// [`val_rule_program`] whose rule derives `head` from
     /// `In(x: int32, s: string)`.
     fn val_program(head: &str) -> String {
+        val_rule_program(&format!("{head} :- In(x, s)."))
+    }
+
+    /// A program over the type `Val` whose one rule is `rule`.
+    fn val_rule_program(rule: &str) -> String {
         format!(
             ".type Val = Top {{}} | Cst {{ v: int64 }} | Pair {{ a: int32, s: string }}\n\
              .type Wrap = W {{ inner: Val }}\n\
@@ -533,7 +554,7 @@ mod tests {
              .input In(IO=\"file\", filename=\"In.csv\", delimiter=\",\")\n\
              .output Out\n\
              .output Wrapped\n\
-             {head} :- In(x, s).\n"
+             {rule}\n"
         )
     }
 
@@ -565,7 +586,7 @@ mod tests {
     /// `int64` of `Cst`, which the `int32` field of `Pair` refuses.
     #[test]
     fn a_pattern_binds_a_variable_of_its_fields_type() {
-        let rule = |head: &str| val_program(head).replace("In(x, s).", "Out($Cst(n)).");
+        let rule = |head: &str| val_rule_program(&format!("{head} :- Out($Cst(n))."));
         checked(&rule("Out($Cst(n + 1))")).unwrap();
         assert_err!(
             checked(&rule("Out($Pair(n, \"a\"))")),
@@ -573,9 +594,32 @@ mod tests {
         );
     }
 
+    /// A literal argument of a pattern in an atom takes the width of its
+    /// field, as one of a variant the rule writes does.
+    #[test]
+    fn a_literal_in_a_pattern_in_an_atom_takes_the_width_its_field_declares() {
+        let source = val_rule_program("Out($Top()) :- Out($Cst(7)).");
+        let program = checked(&source).unwrap();
+        let atom = program.rules()[0].body_atoms()[0];
+        let AtomArg::Pattern(pattern) = &atom.arguments()[0] else {
+            panic!("expected a pattern as the argument of {atom}");
+        };
+        assert_eq!(
+            pattern.args()[0].init(),
+            &Factor::Const(Constant::new(DataType::Int64, "7"))
+        );
+    }
+
+    /// A `_` in a pattern in an atom faces a field of any type.
+    #[test]
+    fn a_placeholder_in_a_pattern_in_an_atom_type_checks() {
+        let rule = "Out($Top()) :- Out($Pair(_, _)), Wrapped($W($Cst(_))).";
+        checked(&val_rule_program(rule)).unwrap();
+    }
+
     #[test]
     fn a_pattern_over_a_value_of_another_type_is_rejected() {
-        let source = val_program("Out($Top())").replace("In(x, s).", "In($Cst(n), _).");
+        let source = val_rule_program("Out($Top()) :- In($Cst(n), _).");
         assert_err!(
             checked(&source),
             ParseError::VariantPatternType { variant, expected, found, .. }
