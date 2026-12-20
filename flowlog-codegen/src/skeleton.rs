@@ -98,7 +98,13 @@ impl Codegen {
                 }
             }
         } else {
-            quote! { while worker.step() { #periodic_flush } }
+            // A fully pruned program has no dataflow to wake a parked worker.
+            quote! {
+                while worker.has_dataflows() {
+                    worker.step_or_park(None);
+                    #periodic_flush
+                }
+            }
         };
         // Only a dataflow names `Ts`.
         let outer_time = (!dataflow.is_empty()).then(|| self.outer_time_tokens());
@@ -263,7 +269,9 @@ mod tests {
         ".decl E(x: int32)\n.input E\n.decl P(x: int32)\nP(x) :- E(x).\n.output P\n",
         false,
         quote! {
-            while worker.step() {}
+            while worker.has_dataflows() {
+                worker.step_or_park(None);
+            }
             local_emitter_p.publish();
         },
     )]
@@ -271,7 +279,8 @@ mod tests {
         ".decl E(x: int32)\n.input E\n.decl P(x: int32)\nP(x) :- E(x).\n.output P\n",
         true,
         quote! {
-            while worker.step() {
+            while worker.has_dataflows() {
+                worker.step_or_park(None);
                 profiler.flush_if_due(0);
             }
             profiler.end_transaction(0);
