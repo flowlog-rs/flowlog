@@ -455,7 +455,7 @@ fn hoist_body_values(body: Vec<Predicate>, next_var: &mut usize) -> Vec<Predicat
                             let span = variant.span();
                             let factor = Factor::Variant(variant);
                             let value = Arithmetic::new_with_span(factor, vec![], span);
-                            AtomArg::Var(equate_fresh(value, span, next_var, &mut comparisons))
+                            AtomArg::Var(equate_fresh(value, next_var, &mut comparisons))
                         }
                         other @ (AtomArg::Var(_) | AtomArg::Const(_) | AtomArg::Placeholder) => {
                             other
@@ -483,7 +483,6 @@ fn hoist_pattern_values(
     next_var: &mut usize,
     comparisons: &mut Vec<Predicate>,
 ) {
-    let span = pattern.span();
     for arg in pattern.args_mut() {
         if let Some(inner) = arg.as_variant_mut() {
             hoist_pattern_values(inner, next_var, comparisons);
@@ -494,21 +493,21 @@ fn hoist_pattern_values(
             continue;
         }
         let value = std::mem::replace(arg, Arithmetic::new(Factor::Placeholder, vec![]));
-        *arg = Arithmetic::var(equate_fresh(value, span, next_var, comparisons));
+        *arg = Arithmetic::var(equate_fresh(value, next_var, comparisons));
     }
 }
 
 /// Pushes onto `comparisons` the equality of the next fresh variable,
-/// `@pat_<next_var>`, and `value`, located at `span`, and returns that
-/// variable.
+/// `@pat_<next_var>`, and `value`, located where `value` is, and returns
+/// that variable.
 fn equate_fresh(
     value: Arithmetic,
-    span: Span,
     next_var: &mut usize,
     comparisons: &mut Vec<Predicate>,
 ) -> Variable {
     let var = Variable::Pattern(*next_var);
     *next_var += 1;
+    let span = value.span();
     comparisons.push(Predicate::equality(
         Arithmetic::var(var.clone()),
         value,
@@ -1245,6 +1244,22 @@ mod tests {
     )]
     fn a_value_in_a_pattern_moves_out_of_the_atom(#[case] rule: &str, #[case] expected: &str) {
         assert_eq!(parse_rule(rule).to_string(), expected);
+    }
+
+    /// The comparison that holds a hoisted value is located at that value,
+    /// for an error in it to point there.
+    // Cases: rule, source the comparison is located at.
+    #[rstest]
+    #[case::arithmetic("H(x) :- A(x, $Pair(_, x + 1)).", "x + 1")]
+    #[case::an_aggregate("H(x) :- A(x, $Cst(count : { B(y) })).", "count : { B(y) }")]
+    #[case::in_a_pattern_in_the_pattern("H(x) :- A(x, $Two($Cst(x + 1), _)).", "x + 1")]
+    #[case::a_variant_in_a_negated_atom("H(y) :- B(y), !A($Pair(3, y)).", "$Pair(3, y)")]
+    fn a_hoisted_value_keeps_its_location(#[case] rule: &str, #[case] expected: &str) {
+        let parsed = parse_rule(rule);
+        let Some(Predicate::Compare(comparison)) = parsed.rhs().last() else {
+            panic!("expected a comparison at the end of {parsed}");
+        };
+        assert_eq!(&rule[comparison.span().range()], expected);
     }
 
     /// Under a negation a variant is a value to look up: all of it leaves
