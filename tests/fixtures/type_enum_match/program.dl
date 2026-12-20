@@ -146,6 +146,9 @@ Distinct(t) :- t = sum n : { Paired($Pair(n, _)) }.
 .decl PairsOf(x: symbol, c: number)
 PairsOf(x, c) :- Lit(x, _), c = count : { Vals(x, $Pair(_, _)) }.
 .output PairsOf
+.decl AnyPair(c: number)
+AnyPair(c) :- c = count : { Paired($Pair(_, _)) }.
+.output AnyPair
 
 // R19: a comparison over a field keeps its place before one that fails on
 // the rows it rejects
