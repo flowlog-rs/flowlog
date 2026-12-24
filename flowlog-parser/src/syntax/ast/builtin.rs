@@ -34,6 +34,16 @@ pub enum BuiltinOperator {
 }
 
 impl BuiltinOperator {
+    /// Every built-in, once.
+    pub(crate) const ALL: [BuiltinOperator; 6] = [
+        BuiltinOperator::Strlen,
+        BuiltinOperator::Substr,
+        BuiltinOperator::Ord,
+        BuiltinOperator::ToString,
+        BuiltinOperator::ToNumber,
+        BuiltinOperator::Cat,
+    ];
+
     /// Name a call uses in `.dl` source.
     #[must_use]
     pub fn keyword(self) -> &'static str {
@@ -53,15 +63,7 @@ impl BuiltinOperator {
     /// resolves to a UDF, which the typechecker validates against `.extern fn`.
     #[must_use]
     pub(crate) fn from_keyword(name: &str) -> Option<Self> {
-        const VALUE_BUILTINS: [BuiltinOperator; 6] = [
-            BuiltinOperator::Strlen,
-            BuiltinOperator::Substr,
-            BuiltinOperator::Ord,
-            BuiltinOperator::ToString,
-            BuiltinOperator::ToNumber,
-            BuiltinOperator::Cat,
-        ];
-        VALUE_BUILTINS.into_iter().find(|op| op.keyword() == name)
+        Self::ALL.into_iter().find(|op| op.keyword() == name)
     }
 
     /// Declared arity (number of arguments). Derived from

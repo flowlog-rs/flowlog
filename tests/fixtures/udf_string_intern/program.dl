@@ -1,8 +1,8 @@
-// ════════════════════════════════════════════════════════════════════════════
+// =============================================================================
 // Suite   : udf_string_intern
-// Feature : UDFs with string params/returns — exercises Spur↔String bridging
+// Feature : UDFs with string params/returns: exercises Spur<->String bridging
 //           when --str-intern is enabled. Each rule covers a distinct edge case.
-// ════════════════════════════════════════════════════════════════════════════
+// =============================================================================
 
 .extern fn upper(s: string) -> string
 .extern fn reverse(s: string) -> string
@@ -17,12 +17,12 @@
 .decl Person(id: int32, name: string, dept: string, level: string)
 .input Person(IO="file", filename="Person.csv", delimiter=",")
 
-// string→string (single string param, string return)
+// string->string (single string param, string return)
 .decl UpperName(id: int32, uname: string)
 UpperName(id, upper(name)) :- Person(id, name, _, _).
 .output UpperName
 
-// nested string→string→string (Spur→String→String→Spur chain)
+// nested string->string->string (Spur->String->String->Spur chain)
 .decl ReverseUpper(id: int32, ru: string)
 ReverseUpper(id, reverse(upper(name))) :- Person(id, name, _, _).
 .output ReverseUpper
@@ -32,12 +32,12 @@ ReverseUpper(id, reverse(upper(name))) :- Person(id, name, _, _).
 NameAtDept(id, join_str(name, " @ ", dept)) :- Person(id, name, dept, _).
 .output NameAtDept
 
-// string→int with comparison filter (Spur arg, int return in predicate)
+// string->int with comparison filter (Spur arg, int return in predicate)
 .decl LongName(id: int32, name: string)
 LongName(id, name) :- Person(id, name, _, _), byte_len(name) > 4.
 .output LongName
 
-// arithmetic on string→int results (two UDF calls in one expression)
+// arithmetic on string->int results (two UDF calls in one expression)
 .decl NameDeptLen(id: int32, total: int32)
 NameDeptLen(id, byte_len(name) + byte_len(dept)) :- Person(id, name, dept, _).
 .output NameDeptLen
@@ -47,7 +47,7 @@ NameDeptLen(id, byte_len(name) + byte_len(dept)) :- Person(id, name, dept, _).
 ShortName(id, take_n(name, 3)) :- Person(id, name, _, _).
 .output ShortName
 
-// deep nesting 3 levels: string→string→string→string
+// deep nesting 3 levels: string->string->string->string
 .decl DeepNested(id: int32, dn: string)
 DeepNested(id, reverse(upper(take_n(name, 3)))) :- Person(id, name, _, _).
 .output DeepNested
@@ -67,7 +67,7 @@ Greeting(id, cat("Hello, ", cat(upper(name), "!"))) :- Person(id, name, _, _).
 DeptFixed(id, replace_str(dept, "engineering", "eng")) :- Person(id, _, dept, _).
 .output DeptFixed
 
-// nested UDFs as args to multi-param UDF (complex Spur↔String nesting)
+// nested UDFs as args to multi-param UDF (complex Spur<->String nesting)
 .decl Fancy(id: int32, f: string)
 Fancy(id, join_str(upper(name), "-", reverse(dept))) :- Person(id, name, dept, _).
 .output Fancy

@@ -1,8 +1,8 @@
-// ════════════════════════════════════════════════════════════════════════════
+// =============================================================================
 // Suite   : udf_types
-// Feature : UDFs with different param/return types — string→int, int→string,
+// Feature : UDFs with different param/return types: string->int, int->string,
 //           mixed params, nested type changes, type validation
-// ════════════════════════════════════════════════════════════════════════════
+// =============================================================================
 
 .extern fn byte_len(s: string) -> int32
 .extern fn to_label(n: int32) -> string
@@ -14,22 +14,22 @@
 .decl Item(id: int32, name: string, price: int32, qty: int32)
 .input Item(IO="file", filename="Item.csv", delimiter=",")
 
-// R1: string → int (UDF consuming string, producing int)
+// R1: string -> int (UDF consuming string, producing int)
 .decl NameLen(id: int32, len: int32)
 NameLen(id, byte_len(name)) :- Item(id, name, _, _).
 .output NameLen
 
-// R2: int → string (UDF consuming int, producing string)
+// R2: int -> string (UDF consuming int, producing string)
 .decl Labeled(id: int32, label: string)
 Labeled(id, to_label(price)) :- Item(id, _, price, _).
 .output Labeled
 
-// R3: (int, string) → string (mixed param types)
+// R3: (int, string) -> string (mixed param types)
 .decl Tagged(id: int32, t: string)
 Tagged(id, tag(id, name)) :- Item(id, name, _, _).
 .output Tagged
 
-// R4: (string, int) → int (mixed param types, reversed)
+// R4: (string, int) -> int (mixed param types, reversed)
 .decl Scored(id: int32, s: int32)
 Scored(id, score(name, price)) :- Item(id, name, price, _).
 .output Scored
@@ -49,7 +49,7 @@ Combined(id, byte_len(name) + price) :- Item(id, name, price, _).
 LongName(id, name) :- Item(id, name, _, _), byte_len(name) > 5.
 .output LongName
 
-// R8: nested mixed types — score(to_label(price), qty): int→string then (string,int)→int
+// R8: nested mixed types: score(to_label(price), qty): int->string then (string,int)->int
 .decl NestedMixed(id: int32, s: int32)
 NestedMixed(id, score(to_label(price), qty)) :- Item(id, _, price, qty).
 .output NestedMixed

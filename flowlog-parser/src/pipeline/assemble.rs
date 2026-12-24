@@ -356,13 +356,27 @@ mod tests {
     }
 
     /// Every call by a built-in's name reaches the built-in, so an
-    /// `.extern fn` of that name could never run.
+    /// `.extern fn` of that name could never run. Walks the built-ins, so
+    /// one added later is refused too.
     #[test]
-    fn rejects_extern_fn_named_after_a_built_in() {
-        assert_err!(
-            assemble(".extern fn strlen(s: string) -> int32\n", FileId::new(0)),
-            ParseError::ReservedExternFnName { name, .. } if name == "strlen"
-        );
+    fn rejects_extern_fn_named_after_any_built_in() {
+        for op in BuiltinOperator::ALL {
+            let builtin = op.keyword();
+            let source = format!(".extern fn {builtin}(s: string) -> int32\n");
+            assert_err!(
+                assemble(&source, FileId::new(0)),
+                ParseError::ReservedExternFnName { name, .. } if name == builtin
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_extern_fn_named_like_no_built_in() {
+        assemble(
+            ".extern fn byte_len(s: string) -> int32\n.decl A(x: int32)\n.output A\n",
+            FileId::new(0),
+        )
+        .expect("`byte_len` is free");
     }
 
     #[rstest]
