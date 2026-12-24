@@ -136,3 +136,46 @@ fn collect(
     let combined_file = sm.add_combined(path, combined);
     assemble::assemble(sm.text(combined_file), combined_file)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use flowlog_common::FileId;
+    use flowlog_common::Span;
+    use tempfile::tempdir;
+
+    use super::*;
+
+    /// A program's spans point into the combined source, which is
+    /// registered so that each maps back to the file it was written in:
+    /// the root loads as file 0 and `lib.dl` as file 1. Each `.decl` ends
+    /// its file, so its span ends at its last token whatever follows it in
+    /// the combined source.
+    #[test]
+    fn a_span_of_the_program_maps_back_to_the_file_it_was_written_in() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("root.dl");
+        fs::write(
+            &root,
+            ".include \"lib.dl\"\n.output Out\n.decl Out(x: int32)",
+        )
+        .unwrap();
+        fs::write(dir.path().join("lib.dl"), "# lib\n.decl Lib(x: int32)").unwrap();
+        let mut sm = SourceMap::new();
+        let program =
+            parse_syntactic_file(root.to_str().unwrap(), &[], &mut sm).expect("a valid program");
+        let written_at: Vec<Span> = program
+            .relations()
+            .iter()
+            .map(|relation| sm.original_span(relation.span()))
+            .collect();
+        assert_eq!(
+            written_at,
+            [
+                Span::new(FileId::new(1), 6, 25),
+                Span::new(FileId::new(0), 30, 49),
+            ]
+        );
+    }
+}
