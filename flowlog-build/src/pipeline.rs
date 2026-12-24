@@ -61,7 +61,8 @@ impl Pipeline {
         let mut plan_graph = config
             .profiling_enabled()
             .then(|| PlanGraph::new(program.is_incremental()));
-        let program_planner = ProgramPlanner::from_program(&program, &mut plan_graph)?;
+        let program_planner =
+            ProgramPlanner::plan(&program, &mut plan_graph, config.join_references)?;
 
         let mut cg = Codegen::new(config.clone(), program.clone());
         let skeleton = cg.generate(&program_planner, &mut plan_graph)?;
@@ -97,6 +98,7 @@ fn build_config(builder: &Builder, program: &str) -> Config {
         program: program.to_string(),
         profile: builder.profile,
         str_intern: builder.string_intern,
+        join_references: builder.join_references,
         udf_file: builder
             .udf_file
             .as_ref()

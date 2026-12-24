@@ -32,8 +32,11 @@ use crate::stratifier::Stratum;
 
 mod binding;
 mod dedup;
+mod leaf;
 
 pub use binding::RelationBinding;
+pub use leaf::LeafColumn;
+pub use leaf::LeafJoin;
 
 /// Each relation's rule head outputs, in concatenation order, while
 /// sharing may still merge or replace them; they become its binding's
@@ -52,6 +55,10 @@ type RuleHeadOutputs = BTreeMap<u64, Vec<Arc<Collection>>>;
 pub struct StratumPlanner {
     /// One planner per rule; these own the raw transformation infos.
     rule_planners: Vec<RulePlanner>,
+
+    /// Static leaf counts by relation and contributor position. Layout
+    /// search preserves these positions even when it rewrites the head.
+    leaf_counts: BTreeMap<(u64, usize), usize>,
 
     /// Whether the stratum is recursive.
     is_recursive: bool,
@@ -237,14 +244,27 @@ impl StratumPlanner {
         };
         stratum_planner.dedup_transformations(preludes, &mut rule_head_outputs)?;
 
-        // Profiling: record each rule as written (not its unit-reading
-        // rewrite) with the transformations that produce its head after
-        // sharing. Recorded before, a rule would name collections sharing
-        // removed, which no plan node carries; recorded later, the
-        // transformations would be partitioned away by phase 7.
+        // Sharing can merge heads. Save the position of the surviving
+        // contributor before layout search rewrites its columns.
+        for ((rule, catalog), head) in stratum_planner
+            .rule_planners
+            .iter()
+            .zip(&catalogs)
+            .zip(&heads)
+        {
+            if rule.output_leaves > 0 {
+                let relation = catalog.head_idb_fingerprint();
+                let (index, _) = Self::standing_for(&rule_head_outputs, relation, head);
+                stratum_planner
+                    .leaf_counts
+                    .insert((relation, index), rule.output_leaves);
+            }
+        }
+
+        // Record the shared producers before phase 7 partitions them.
         with_plan_graph(plan_graph, |plan_graph| {
             for ((rule, catalog), head) in stratum.iter().zip(&catalogs).zip(&heads) {
-                let head =
+                let (_, head) =
                     Self::standing_for(&rule_head_outputs, catalog.head_idb_fingerprint(), head);
                 let plan = stratum_planner.producers_of(head, preludes);
                 plan_graph.insert_rule(rule.to_string(), plan);
@@ -309,7 +329,7 @@ impl StratumPlanner {
         preludes.iter().chain(&self.transformations)
     }
 
-    /// The fingerprint of the collection standing for `head`'s output
+    /// The position and fingerprint of the collection standing for `head`'s output
     /// after sharing, among `relation`'s rule head outputs: its own when
     /// it was kept, else the one `merge_equal` made it. Those outputs are
     /// all rows, and `merge_equal` leaves one collection of each form and
@@ -318,7 +338,7 @@ impl StratumPlanner {
         rule_head_outputs: &RuleHeadOutputs,
         relation: u64,
         head: &Transformation,
-    ) -> u64 {
+    ) -> (usize, u64) {
         // Searched among the relation's head outputs, not the whole
         // pipeline: an identity map over an unkeyed server has the
         // server's form and shape too (`cover_bodies`), and the server
@@ -328,10 +348,11 @@ impl StratumPlanner {
             .and_then(|outputs| {
                 outputs
                     .iter()
-                    .find(|output| output.canonical() == head.output().canonical())
+                    .enumerate()
+                    .find(|(_, output)| output.canonical() == head.output().canonical())
+                    .map(|(index, output)| (index, output.fingerprint()))
             })
             .expect("a relation's head outputs hold every head of its rules, merged or kept")
-            .fingerprint()
     }
 
     /// The transformations producing `collection`, transitively: its

@@ -148,6 +148,25 @@ impl PlanGraph {
         );
     }
 
+    /// Registers static batch sharing and union. Only a pair of leaves
+    /// needs a separate step to expand its prefixes.
+    pub fn expand_union_operator(
+        &mut self,
+        name: String,
+        inputs: Vec<String>,
+        output: String,
+        fingerprint: u64,
+        prefixes: bool,
+    ) {
+        self.push_node(
+            name,
+            inputs,
+            Some(output),
+            2 + u32::from(prefixes),
+            Some(fingerprint),
+        );
+    }
+
     pub fn map_join_arrange_operator(
         &mut self,
         name: String,

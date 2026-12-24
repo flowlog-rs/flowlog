@@ -8,6 +8,7 @@
 
 mod absent;
 mod found;
+mod reference;
 
 use differential_dataflow::trace::BatchCursor;
 use differential_dataflow::trace::Navigable;
@@ -22,6 +23,14 @@ pub(crate) use self::absent::lookup_absent;
 pub use self::found::Outer;
 pub use self::found::lookup;
 pub use self::found::lookup_range;
+pub use self::reference::Leaf;
+pub use self::reference::References;
+pub use self::reference::arrange_leaf;
+pub use self::reference::expand_join;
+pub use self::reference::expand_union;
+pub use self::reference::reference_groups;
+pub use self::reference::reference_join;
+pub use self::reference::transpose_expand;
 use crate::time::TotalClock;
 
 // =============================================================================

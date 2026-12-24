@@ -111,6 +111,7 @@ pub fn compile<P: AsRef<Path>>(program_path: P) -> io::Result<()> {
 #[derive(Default)]
 pub struct Builder {
     pub(crate) string_intern: bool,
+    pub(crate) join_references: bool,
     pub(crate) profile: bool,
     pub(crate) include_dirs: Vec<PathBuf>,
     pub(crate) udf_file: Option<PathBuf>,
@@ -122,6 +123,15 @@ impl Builder {
     /// interning is applied at `insert_<rel>` / drain.
     pub fn string_intern(mut self, enabled: bool) -> Self {
         self.string_intern = enabled;
+        self
+    }
+
+    /// Defer static leaves and merge overlapping matches in eligible
+    /// recursive rules.
+    /// Disabled by default.
+    #[must_use]
+    pub fn join_references(mut self, enabled: bool) -> Self {
+        self.join_references = enabled;
         self
     }
 

@@ -45,6 +45,11 @@ pub struct Cli {
     #[arg(long)]
     pub str_intern: bool,
 
+    /// Defer static leaves and merge overlapping matches in eligible
+    /// recursive rules.
+    #[arg(long)]
+    pub join_references: bool,
+
     /// Path to a Rust source file containing UDF implementations.
     /// Functions declared with `.extern fn` in the Datalog
     /// program must be defined in this file.
@@ -81,6 +86,7 @@ impl Cli {
             program: self.program.clone(),
             profile: self.profile,
             str_intern: self.str_intern,
+            join_references: self.join_references,
             udf_file: self.udf_file.clone(),
             include_dirs: self.include_dirs.clone(),
             output_to_stdout: self.output_dir.as_deref() == Some("-"),

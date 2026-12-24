@@ -31,7 +31,6 @@ use super::Operator;
 use super::arranged_input;
 use super::keyed_output;
 use super::map::flat_map_body_tokens;
-use super::register_arrangement;
 use crate::Codegen;
 use crate::CodegenError;
 use crate::expr::aggregation::aggregation_kind;
@@ -169,7 +168,8 @@ impl Codegen {
         // The merge sees the answer as a scalar; the projection reads it
         // as the answer row's one value column.
         let rebind = (v.to_string() == "v").then(|| quote! { let v = (v,); });
-        let arrange_stmt = register_arrangement(arranged_map, output, &out, arrange.as_deref());
+        let arrange_stmt =
+            self.register_arrangement(arranged_map, output, &out, arrange.as_deref());
         let step = match pred {
             None => quote! {
                 let #out = #aggregate(

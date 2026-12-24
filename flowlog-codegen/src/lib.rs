@@ -36,6 +36,7 @@ mod test_harness;
 mod ty;
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 
 pub use adt::gen_adt_types;
 pub use error::CodegenError;
@@ -44,6 +45,7 @@ use flowlog_common::Config;
 use flowlog_parser::DataType;
 use flowlog_parser::Mutability;
 use flowlog_parser::Program;
+use flowlog_planner::planner::LeafJoin;
 use flowlog_planner::planner::ProgramPlanner;
 use flowlog_profiler::PlanGraph;
 pub use ident::input_field_ident;
@@ -78,6 +80,10 @@ pub struct Codegen {
     /// across strata so a later stratum can reuse an arrangement built by an
     /// earlier stratum's prelude. Reset at the start of every `generate`.
     pub(crate) outer_fp_to_arrangement: HashMap<u64, Ident>,
+    /// Planned before any prelude runs so a shared leaf gets one
+    /// arrangement, even when an earlier stratum builds it.
+    leaf_sources: HashSet<u64>,
+    leaf_joins: HashMap<u64, LeafJoin>,
 
     /// Fingerprint -> mutability of each emitted collection, a relation's
     /// incomplete bindings among them: each binding of a relation has its own
@@ -102,6 +108,8 @@ impl Codegen {
             global_fp_to_ident: HashMap::new(),
             global_fp_to_type: HashMap::new(),
             outer_fp_to_arrangement: HashMap::new(),
+            leaf_sources: HashSet::new(),
+            leaf_joins: HashMap::new(),
             global_fp_to_mutability: HashMap::new(),
             incomplete_fp_to_relation: HashMap::new(),
             incomplete_inputs: HashMap::new(),
@@ -123,6 +131,15 @@ impl Codegen {
         self.seed_incomplete_bindings(program_planner);
         self.seed_input_types(program_planner)?;
         self.outer_fp_to_arrangement.clear();
+        self.leaf_joins.clear();
+        self.leaf_sources.clear();
+        if self.config.join_references {
+            for stratum in program_planner.strata() {
+                self.leaf_joins.extend(stratum.leaf_joins());
+            }
+            self.leaf_sources
+                .extend(self.leaf_joins.values().map(|join| join.arrangement));
+        }
         self.global_fp_to_mutability = self
             .program
             .edbs()
