@@ -251,7 +251,8 @@ impl Codegen {
     {
         let args: &[ArithmeticArgument; N] = operands(op, args)?;
         let mut texts: [TokenStream; N] = std::array::from_fn(|_| TokenStream::new());
-        for (text, arg) in texts.iter_mut().zip(args) {
+        let slots = texts.iter_mut().zip(args);
+        for (text, arg) in slots {
             *text = self.str_operand(arg, string_intern, resolve_var)?;
         }
         Ok(texts)
