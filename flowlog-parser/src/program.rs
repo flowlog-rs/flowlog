@@ -26,6 +26,7 @@ use crate::declaration::Mutability;
 use crate::declaration::Relation;
 use crate::types::AdtType;
 use crate::types::TypeRegistry;
+use crate::warning::ParseWarning;
 
 // =============================================================================
 // Program
@@ -50,6 +51,8 @@ pub struct Program {
     /// Type declarations (aliases, subtypes, tuples). Compile-time only;
     /// not needed to evaluate the program.
     pub(crate) type_registry: TypeRegistry,
+    /// See [`Self::warnings`].
+    pub(crate) warnings: Vec<ParseWarning>,
 }
 
 // =============================================================================
@@ -265,6 +268,16 @@ impl Program {
     #[inline]
     pub fn udfs(&self) -> &[ExternFn] {
         &self.udfs
+    }
+
+    // --- Warnings ---
+
+    /// What the pipeline warned about on the way to this program, in the
+    /// order its stages found them. None of them stopped it.
+    #[must_use]
+    #[inline]
+    pub fn warnings(&self) -> &[ParseWarning] {
+        &self.warnings
     }
 
     // --- Internal ---

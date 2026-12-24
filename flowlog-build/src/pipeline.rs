@@ -16,7 +16,9 @@ use flowlog_codegen::Skeleton;
 use flowlog_codegen::gen_relations;
 use flowlog_common::BoxError;
 use flowlog_common::Config;
+use flowlog_common::Diagnostic;
 use flowlog_common::SourceMap;
+use flowlog_common::emit;
 use flowlog_parser::Program;
 use flowlog_planner::planner::ProgramPlanner;
 use flowlog_profiler::PlanGraph;
@@ -55,6 +57,9 @@ impl Pipeline {
         // stripped), so the catalog and dataflow never see polymorphic literals
         // or constant sub-expressions.
         let program = parse(&mut config, &builder.include_dirs, sm)?;
+        for warning in program.warnings() {
+            print_cargo_warning(warning, sm);
+        }
         // The generated library API mirrors relation names verbatim; reject
         // the rare names it cannot represent before codegen runs.
         validate_api_surface(&program)?;
@@ -62,6 +67,9 @@ impl Pipeline {
             .profiling_enabled()
             .then(|| PlanGraph::new(program.is_incremental()));
         let program_planner = ProgramPlanner::from_program(&program, &mut plan_graph)?;
+        for warning in program_planner.warnings() {
+            print_cargo_warning(warning, sm);
+        }
 
         let mut cg = Codegen::new(config.clone(), program.clone());
         let skeleton = cg.generate(&program_planner, &mut plan_graph)?;
@@ -74,6 +82,31 @@ impl Pipeline {
             relations,
         })
     }
+}
+
+/// Prints `warning` for cargo to show under the crate being built. Cargo
+/// hides what a build script prints, except the lines that start with
+/// `cargo:warning=`.
+fn print_cargo_warning(warning: &dyn Diagnostic, sm: &SourceMap) {
+    for line in cargo_warning_lines(warning, sm) {
+        println!("cargo:warning={line}");
+    }
+}
+
+/// Returns `warning` rendered against its source, a line per element.
+/// Cargo starts each line it shows with `warning:`, so the rendering's own
+/// is cut, and so are its blank lines.
+#[must_use]
+fn cargo_warning_lines(warning: &dyn Diagnostic, sm: &SourceMap) -> Vec<String> {
+    let mut rendered = Vec::new();
+    // Writing to a `Vec` cannot fail.
+    let _ = emit(warning, sm, &mut rendered);
+    String::from_utf8_lossy(&rendered)
+        .lines()
+        .map(|line| line.strip_prefix("warning: ").unwrap_or(line))
+        .filter(|line| !line.trim().is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// Returns the program `config` names, parsed and typechecked.
@@ -109,5 +142,41 @@ fn build_config(builder: &Builder, program: &str) -> Config {
         output_to_stdout: false,
         serialize_load: false,
         metrics_flush_interval_ms: builder.metrics_flush_interval_ms,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use flowlog_parser::test_harness::parse;
+
+    use super::*;
+
+    /// The lines cargo is handed for a pruned relation: the message without
+    /// codespan's own `warning:`, then the source it points at, with no
+    /// blank line between.
+    #[test]
+    fn a_warning_is_rendered_a_line_per_cargo_warning() {
+        let mut sm = SourceMap::new();
+        let program = parse(
+            ".decl Edge(x: int32)\n.input Edge\n.output Edge\n\
+             .decl Unused(x: int32)\n.input Unused\n",
+            &mut sm,
+            &mut Config::default(),
+        )
+        .expect("parses");
+        let [warning] = program.warnings() else {
+            panic!("expected one warning, got {:?}", program.warnings());
+        };
+        let lines = cargo_warning_lines(warning, &sm);
+        assert_eq!(lines[0], "pruned dead components");
+        assert!(lines[1].ends_with("<test>:4:1"), "{lines:?}");
+        assert!(
+            lines.last().unwrap().ends_with("no output needs `Unused`"),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|line| !line.trim().is_empty()),
+            "{lines:?}"
+        );
     }
 }

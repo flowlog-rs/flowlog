@@ -18,6 +18,7 @@ use crate::Lexeme;
 use crate::Rule;
 use crate::error::ParseError;
 use crate::error::grammar_bug;
+use crate::span_of;
 
 /// One node of the pest parse tree: a parsed pair plus the [`FileId`] its
 /// spans anchor to. The input to lowering, not an AST node;
@@ -34,11 +35,9 @@ pub(crate) struct Node<'a> {
 
 impl<'a> Node<'a> {
     pub(crate) fn new(pair: Pair<'a, Rule>, file: FileId) -> Self {
-        let r = pair.as_rule();
-        let s = pair.as_span();
         Self {
-            rule: r,
-            span: Span::new(file, s.start() as u32, s.end() as u32),
+            rule: pair.as_rule(),
+            span: span_of(&pair, file),
             file,
             pair,
         }

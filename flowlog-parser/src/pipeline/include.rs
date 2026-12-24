@@ -1,7 +1,7 @@
 //! `.include "path"` resolution.
 //!
 //! [`resolve_includes`] inlines every `.include` in a file (and its includes,
-//! transitively) and returns the combined source.
+//! transitively) and returns the combined source with what it warned about.
 
 use std::collections::HashSet;
 use std::fs;
@@ -13,7 +13,6 @@ use flowlog_common::SourceMap;
 use flowlog_common::Span;
 use pest::Parser;
 use tracing::debug;
-use tracing::warn;
 
 use crate::FlowLogParser;
 use crate::Rule;
@@ -21,16 +20,26 @@ use crate::decode_string;
 use crate::error::ParseError;
 use crate::error::grammar_bug;
 use crate::span_of;
+use crate::warning::ParseWarning;
+
+/// The combined source of a file and its includes, and what resolving
+/// them warned about.
+#[derive(Debug)]
+pub(super) struct Included {
+    pub(super) source: String,
+    pub(super) warnings: Vec<ParseWarning>,
+}
 
 /// Resolve every `.include "path"` in the file at `root_path` (and its
 /// includes, transitively), returning the combined source. A cyclic include is
 /// a [`ParseError::CircularInclude`]; a file reached twice (a diamond include)
-/// is inlined only once.
+/// is inlined only once, and each later `.include` of it is a
+/// [`ParseWarning::DuplicateInclude`].
 pub(super) fn resolve_includes(
     root_path: &Path,
     include_dirs: &[&Path],
     sm: &mut SourceMap,
-) -> Result<String, ParseError> {
+) -> Result<Included, ParseError> {
     let root_file = sm.load(root_path).map_err(|source| ParseError::IncludeIo {
         span: Span::DUMMY,
         path: root_path.to_path_buf(),
@@ -46,7 +55,7 @@ pub(super) fn resolve_includes_of(
     root_path: &Path,
     include_dirs: &[&Path],
     sm: &mut SourceMap,
-) -> Result<String, ParseError> {
+) -> Result<Included, ParseError> {
     // Relative includes resolve against the root file's own directory.
     let base_dir = root_path
         .parent()
@@ -54,31 +63,42 @@ pub(super) fn resolve_includes_of(
         .unwrap_or_else(|| PathBuf::from("."));
     // Seed the DFS stack with the root so an include pointing back at it is
     // caught as a cycle; `completed` then dedups diamond includes.
-    let mut in_progress = HashSet::new();
-    in_progress.insert(fs::canonicalize(root_path).unwrap_or_else(|_| root_path.to_path_buf()));
-    let mut completed = HashSet::new();
-    inline_includes(
+    let mut walk = Walk::default();
+    walk.in_progress
+        .insert(fs::canonicalize(root_path).unwrap_or_else(|_| root_path.to_path_buf()));
+    let source = inline_includes(
         sm.text(root_file).to_string(),
         root_file,
         &base_dir,
         include_dirs,
-        &mut in_progress,
-        &mut completed,
+        &mut walk,
         sm,
-    )
+    )?;
+    Ok(Included {
+        source,
+        warnings: walk.warnings,
+    })
+}
+
+/// What one [`resolve_includes`] call has seen so far, by canonical path.
+#[derive(Default)]
+struct Walk {
+    /// The current DFS stack: a file reached again while on it is a cycle.
+    in_progress: HashSet<PathBuf>,
+    /// The files already inlined: a file reached again is skipped.
+    completed: HashSet<PathBuf>,
+    /// One warning for each `.include` skipped.
+    warnings: Vec<ParseWarning>,
 }
 
 /// Recursive worker for [`resolve_includes`]: inline the `.include`s in
 /// `source` (parsed as file `source_file`) into the returned combined string.
-/// `in_progress` is the current DFS stack (a re-encounter is a cycle);
-/// `completed` holds already-inlined files (a re-encounter is skipped).
 fn inline_includes(
     source: String,
     source_file: FileId,
     base_dir: &Path,
     include_dirs: &[&Path],
-    in_progress: &mut HashSet<PathBuf>,
-    completed: &mut HashSet<PathBuf>,
+    walk: &mut Walk,
     sm: &mut SourceMap,
 ) -> Result<String, ParseError> {
     // Find `.include` directives via pest (not a raw text scan) so occurrences
@@ -115,15 +135,18 @@ fn inline_includes(
         let full_path = resolve_one_include(&raw, base_dir, include_dirs);
         let canonical = fs::canonicalize(&full_path).unwrap_or_else(|_| full_path.clone());
 
-        if in_progress.contains(&canonical) {
+        if walk.in_progress.contains(&canonical) {
             return Err(ParseError::CircularInclude {
                 span: directive_span,
                 path: full_path.clone(),
-                chain: in_progress.iter().cloned().collect(),
+                chain: walk.in_progress.iter().cloned().collect(),
             });
         }
-        if completed.contains(&canonical) {
-            warn!("Skipping duplicate include '{}'.", full_path.display());
+        if walk.completed.contains(&canonical) {
+            walk.warnings.push(ParseWarning::DuplicateInclude {
+                span: directive_span,
+                path: full_path,
+            });
             continue;
         }
 
@@ -141,18 +164,17 @@ fn inline_includes(
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
 
-        in_progress.insert(canonical.clone());
+        walk.in_progress.insert(canonical.clone());
         let inlined = inline_includes(
             included_source,
             included_file,
             &included_base,
             include_dirs,
-            in_progress,
-            completed,
+            walk,
             sm,
         )?;
-        in_progress.remove(&canonical);
-        completed.insert(canonical);
+        walk.in_progress.remove(&canonical);
+        walk.completed.insert(canonical);
 
         // Keep the inlined block newline-separated from its surroundings so a
         // directive flush mid-line can't glue two statements together.
@@ -216,14 +238,14 @@ mod tests {
         let inc = tempdir().unwrap();
         fs::write(base.path().join("root.dl"), ".include \"lib.dl\"\n").unwrap();
         fs::write(inc.path().join("lib.dl"), ".decl lib_rel(x: number)\n").unwrap();
-        let combined = resolve_includes(
+        let included = resolve_includes(
             &base.path().join("root.dl"),
             &[inc.path()],
             &mut SourceMap::new(),
         )
         .expect("include should resolve via the include dir");
         assert!(
-            combined.contains(".decl lib_rel"),
+            included.source.contains(".decl lib_rel"),
             "lib.dl (only in the include dir) must be inlined"
         );
     }
@@ -245,8 +267,7 @@ mod tests {
     /// Diamond include: `root` includes `left` and `right`, both include
     /// `leaf`. The `completed` set must inline `leaf.dl` exactly once;
     /// otherwise `.decl leaf_rel` would appear twice in the combined source
-    /// and later fail with `DuplicateDecl`. Guards the warn-and-skip branch
-    /// at the `completed.contains` check.
+    /// and later fail with `DuplicateDecl`.
     #[test]
     fn diamond_include_dedups_leaf() {
         let dir = tempdir().unwrap();
@@ -258,12 +279,44 @@ mod tests {
         fs::write(dir.path().join("leaf.dl"), ".decl leaf_rel(x: number)\n").unwrap();
         fs::write(dir.path().join("left.dl"), ".include \"leaf.dl\"\n").unwrap();
         fs::write(dir.path().join("right.dl"), ".include \"leaf.dl\"\n").unwrap();
-        let combined = resolve_includes(&dir.path().join("root.dl"), &[], &mut SourceMap::new())
+        let included = resolve_includes(&dir.path().join("root.dl"), &[], &mut SourceMap::new())
             .expect("diamond include should dedup");
         assert_eq!(
-            combined.matches(".decl leaf_rel").count(),
+            included.source.matches(".decl leaf_rel").count(),
             1,
             "leaf.dl must be inlined exactly once"
         );
+    }
+
+    /// The second `.include` of a file is skipped with a warning that names
+    /// the file; the first is not warned about.
+    #[test]
+    fn a_file_included_again_is_warned_about_once() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("root.dl"),
+            ".include \"leaf.dl\"\n.include \"leaf.dl\"\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("leaf.dl"), ".decl leaf_rel(x: number)\n").unwrap();
+        let included = resolve_includes(&dir.path().join("root.dl"), &[], &mut SourceMap::new())
+            .expect("resolves");
+        let [ParseWarning::DuplicateInclude { path, .. }] = included.warnings.as_slice() else {
+            panic!(
+                "expected one duplicate include, got {:?}",
+                included.warnings
+            );
+        };
+        assert_eq!(path, &dir.path().join("leaf.dl"));
+    }
+
+    #[test]
+    fn a_file_included_once_is_not_warned_about() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("root.dl"), ".include \"leaf.dl\"\n").unwrap();
+        fs::write(dir.path().join("leaf.dl"), ".decl leaf_rel(x: number)\n").unwrap();
+        let included = resolve_includes(&dir.path().join("root.dl"), &[], &mut SourceMap::new())
+            .expect("resolves");
+        assert_eq!(included.warnings, []);
     }
 }

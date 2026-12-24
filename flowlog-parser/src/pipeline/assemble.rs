@@ -251,6 +251,7 @@ impl Assembler {
             udfs: self.udfs,
             facts,
             type_registry,
+            warnings: Vec::new(),
         })
     }
 }

@@ -20,10 +20,62 @@ use crate::error::ParseError;
 #[grammar = "grammar.pest"]
 pub(crate) struct FlowLogParser;
 
-/// Build a [`Span`] from a Pest `Span`, anchored to the given [`FileId`].
+/// Returns the [`Span`] of `pair` in `file`, from its first token to its
+/// last: no whitespace or comment after it is covered.
 pub(crate) fn span_of(pair: &Pair<Rule>, file: FileId) -> Span {
-    let s = pair.as_span();
-    Span::new(file, s.start() as u32, s.end() as u32)
+    let start = pair.as_span().start();
+    Span::new(file, start as u32, token_end(pair) as u32)
+}
+
+/// Returns the offset just past the last token of `pair`.
+#[must_use]
+fn token_end(pair: &Pair<Rule>) -> usize {
+    // Pest's own end can run past the last token: `a ~ b?` skips the
+    // whitespace and comments before `b` and keeps them when `b` is absent.
+    // A `.decl` with no mutability, or a rule with no `.plan`, would reach
+    // the start of the next item, and a diagnostic would underline both.
+    let span = pair.as_span();
+    // What pest skips and keeps is whitespace, or a comment that runs to
+    // the end of the input. Every other pair ends at its last token
+    // already, and most pairs are of that kind.
+    let ends_in_skipped =
+        span.as_str().ends_with(char::is_whitespace) || span.end() == span.get_input().len();
+    if !ends_in_skipped {
+        return span.end();
+    }
+
+    // The pairs that end where `pair` does, from `pair` inward. A loop, not
+    // a recursion: a deeply nested expression is as deep here.
+    let mut enclosing = Vec::new();
+    let mut innermost = pair.clone();
+    while let Some(last_child) = innermost.clone().into_inner().next_back() {
+        enclosing.push(innermost);
+        innermost = last_child;
+    }
+
+    // `innermost` has no child, so it is one token and ends where pest
+    // says: its text is not scanned, since a string may hold `//` or `#`.
+    let input = span.get_input();
+    let mut end = innermost.as_span().end();
+    let outward = enclosing.iter().rev();
+    for parent in outward {
+        // After a rule's last child come only its closing punctuation and
+        // what pest skipped, so a `#` or `//` there starts a comment.
+        let tail_start = end;
+        let tail = &input[tail_start..parent.as_span().end().max(tail_start)];
+        let mut rest = tail;
+        while let Some(first) = rest.chars().next() {
+            if rest.starts_with('#') || rest.starts_with("//") {
+                rest = rest.find('\n').map_or("", |newline| &rest[newline..]);
+            } else {
+                rest = &rest[first.len_utf8()..];
+                if !first.is_whitespace() {
+                    end = tail_start + (tail.len() - rest.len());
+                }
+            }
+        }
+    }
+    end
 }
 
 /// Decodes a `string` token (quotes and any `r`/`#` framing included)
@@ -51,6 +103,38 @@ mod tests {
 
     use super::*;
     use crate::assert_err;
+    use crate::test_harness::parse_pair;
+
+    // Cases: source, the text its first item's span covers.
+    #[rstest]
+    #[case::a_decl_before_a_newline(".decl A(x: int32)\n.output A\n", ".decl A(x: int32)")]
+    #[case::a_decl_before_a_comment(
+        ".decl A(x: int32) // note\n# more\n.output A\n",
+        ".decl A(x: int32)"
+    )]
+    #[case::a_decl_before_a_comment_that_ends_the_input(
+        ".decl A(x: int32) // note",
+        ".decl A(x: int32)"
+    )]
+    #[case::a_decl_with_a_mutability(
+        ".decl A(x: int32) static\n.output A\n",
+        ".decl A(x: int32) static"
+    )]
+    #[case::a_rule_before_a_newline("A(x) :- B(x).\n\nC(x) :- B(x).\n", "A(x) :- B(x).")]
+    #[case::a_rule_with_a_plan(
+        "A(x) :- B(x), C(x). .plan(2, 1)\nD(1).\n",
+        "A(x) :- B(x), C(x). .plan(2, 1)"
+    )]
+    #[case::a_string_holding_comment_marks(
+        ".input A(filename=\"a//b#c\")\n.output A\n",
+        ".input A(filename=\"a//b#c\")"
+    )]
+    fn a_span_ends_at_the_last_token(#[case] source: &str, #[case] covered: &str) {
+        let program = parse_pair(Rule::main_grammar, source);
+        let item = program.into_inner().next().expect("one item");
+        let span = span_of(&item, FileId::new(0));
+        assert_eq!(&source[span.range()], covered);
+    }
 
     #[rstest]
     #[case("as")]
