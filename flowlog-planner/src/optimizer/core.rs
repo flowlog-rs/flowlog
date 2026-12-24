@@ -20,6 +20,7 @@ pub(crate) enum PlanDecision {
 
 #[derive(Debug, Default)]
 pub struct Optimizer {
+    pub(crate) join_references: bool,
     relation_cardinality: HashMap<u64, u64>, // future: temporary use u64
 }
 
@@ -27,6 +28,7 @@ impl Optimizer {
     /// Create an empty optimizer instance.
     pub fn new() -> Self {
         Self {
+            join_references: false,
             relation_cardinality: HashMap::new(),
         }
     }

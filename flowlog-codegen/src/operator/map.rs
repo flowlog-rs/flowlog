@@ -18,7 +18,6 @@ use quote::quote;
 
 use super::Operator;
 use super::keyed_output;
-use super::register_arrangement;
 use crate::Codegen;
 use crate::CodegenError;
 use crate::expr::constraint::kv_constraint_predicate;
@@ -218,7 +217,8 @@ impl Codegen {
                 );
             }
         };
-        let arrange_stmt = register_arrangement(arranged_map, output, &out, arrange.as_deref());
+        let arrange_stmt =
+            self.register_arrangement(arranged_map, output, &out, arrange.as_deref());
         Ok(quote! {
             #map_stmt
             #arrange_stmt
@@ -273,7 +273,8 @@ impl Codegen {
 
         let closure_param = kv_closure_param(input, flow);
         let body = flat_map_body_tokens(pred, out_expr);
-        let arrange_stmt = register_arrangement(arranged_map, output, &out, arrange.as_deref());
+        let arrange_stmt =
+            self.register_arrangement(arranged_map, output, &out, arrange.as_deref());
         Ok(quote! {
             let #out = ::flowlog_runtime::operators::map(
                 #inp.clone(),

@@ -26,6 +26,8 @@ pub use rule_planner::End;
 pub use rule_planner::Range;
 pub(crate) use rule_planner::RulePlanner;
 pub use rule_planner::Side;
+pub use stratum_planner::LeafColumn;
+pub use stratum_planner::LeafJoin;
 pub use stratum_planner::RelationBinding;
 pub use stratum_planner::StratumPlanner;
 pub(crate) use transformation::KeyValueLayout;

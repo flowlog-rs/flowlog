@@ -134,6 +134,67 @@ pub(crate) fn next_join(keys: &AtomKeys) -> Option<(usize, usize)> {
     Some(linked.unwrap_or((0, 1)))
 }
 
+/// Marks each static output leaf by one private head variable. The
+/// variable survives renumbering when a join also folds a semijoin.
+/// A leaf must attach by a nonempty separator to one remaining atom.
+pub(crate) fn output_leaves(
+    atoms: &[BTreeSet<Variable>],
+    recursive: &[bool],
+    head: &BTreeSet<Variable>,
+) -> BTreeSet<Variable> {
+    let mut uses = HashMap::new();
+    for variable in atoms.iter().flatten() {
+        *uses.entry(variable).or_insert(0usize) += 1;
+    }
+    let mut candidates = HashMap::new();
+    for (i, atom) in atoms.iter().enumerate() {
+        if recursive[i] {
+            continue;
+        }
+        let mut private = atom.iter().filter(|v| uses[*v] == 1);
+        let Some(marker) = private.next() else {
+            continue;
+        };
+        if !head.contains(marker) || !private.all(|v| head.contains(v)) {
+            continue;
+        }
+        let shared = atom.iter().filter(|v| uses[*v] > 1).collect::<Vec<_>>();
+        if shared.is_empty() {
+            continue;
+        }
+        let parents: Vec<_> = (0..atoms.len())
+            .filter(|&j| i != j && shared.iter().all(|v| atoms[j].contains(*v)))
+            .collect();
+        if !parents.is_empty() {
+            candidates.insert(i, (marker, parents));
+        }
+    }
+    // Two leaves with the same separator can appear to parent each
+    // other even when the core cannot supply all their keys.
+    candidates
+        .values()
+        .filter(|(_, parents)| {
+            parents
+                .iter()
+                .any(|parent| !candidates.contains_key(parent))
+        })
+        .map(|(marker, _)| (*marker).clone())
+        .collect()
+}
+
+/// Applies the usual join strategy to the remaining positive atoms,
+/// keeping the catalog positions of the selected pair. An output leaf
+/// cannot connect disconnected components.
+pub(crate) fn core_join(atoms: &[BTreeSet<Variable>], core: &[usize]) -> Option<(usize, usize)> {
+    let keys = core
+        .iter()
+        .map(|&i| atoms[i].iter().cloned().map(JoinKey::Variable).collect())
+        .collect();
+    let (a, b) = next_join(&AtomKeys::new(keys, HashMap::new()))?;
+    let pair = (core[a], core[b]);
+    (!atoms[pair.0].is_disjoint(&atoms[pair.1])).then_some(pair)
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
@@ -203,6 +264,37 @@ mod tests {
         assert_eq!(keys.shared(0, 1), 1);
         assert_eq!(keys.shared(0, 2), 1);
         assert_eq!(keys.shared(1, 2), 1);
+    }
+
+    // Each marker uniquely identifies a leaf even if two atoms read the same relation.
+    #[rstest]
+    #[case::delta_in_middle(&["a x","a b","b w"], &[1], "x w", "x w")]
+    #[case::connector_in_head(&["a x","a b","b d","d w"], &[1], "x d w", "x w")]
+    #[case::composite_separator(&["a b x","a b c","c w"], &[1], "x w", "x w")]
+    #[case::cycle_with_leaves(&["a b","b c","c a","a x","b w"], &[0], "x w", "x w")]
+    #[case::multiple_feedbacks(&["a x","a b","b c","c w"], &[1,2], "x w", "x w")]
+    #[case::recursive_leaf(&["a x","a b","b w"], &[0,1], "x w", "w")]
+    #[case::split_separator(&["a x b","a c","c b"], &[1], "x", "")]
+    #[case::mutual_parents(&["a b x","a b y","a c"], &[2], "x y", "")]
+    #[case::shared_parent(&["a b x","a b y","a b c"], &[2], "x y", "x y")]
+    #[case::cross_product(&["a x","a b","c w"], &[1], "x w", "x")]
+    fn only_static_leaves_can_defer_their_private_columns(
+        #[case] lists: &[&str],
+        #[case] feedback: &[usize],
+        #[case] head: &str,
+        #[case] expected: &str,
+    ) {
+        let vars = |s: &str| {
+            s.split_whitespace()
+                .map(Variable::from)
+                .collect::<BTreeSet<_>>()
+        };
+        let body: Vec<_> = lists.iter().map(|list| vars(list)).collect();
+        let recursive: Vec<_> = (0..lists.len()).map(|i| feedback.contains(&i)).collect();
+        assert_eq!(
+            output_leaves(&body, &recursive, &vars(head)),
+            vars(expected)
+        );
     }
 
     // Cases: atoms, next join.

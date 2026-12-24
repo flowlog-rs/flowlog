@@ -31,7 +31,7 @@ rusqlite = { version = "0.44", features = ["bundled"], optional = true }
 rustc-hash.workspace = true
 # History stays in memory, so persistent history support is unnecessary.
 rustyline = { version = "19", default-features = false, optional = true }
-serde = { workspace = true }
+serde = { workspace = true, features = ["rc"] }
 tempfile.workspace = true
 thiserror.workspace = true
 timely.workspace = true

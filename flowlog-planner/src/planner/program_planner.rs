@@ -64,7 +64,21 @@ impl ProgramPlanner {
         program: &Program,
         plan_graph: &mut Option<PlanGraph>,
     ) -> Result<Self, BoxError> {
-        let mut plan = Self::before_layout_search(program, plan_graph)?;
+        Self::plan(program, plan_graph, /* join_references */ false)
+    }
+
+    /// Plans a program as in [`Self::from_program`], optionally joining
+    /// static output leaves last in each eligible recursive rule.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same planning errors as [`Self::from_program`].
+    pub fn plan(
+        program: &Program,
+        plan_graph: &mut Option<PlanGraph>,
+        join_references: bool,
+    ) -> Result<Self, BoxError> {
+        let mut plan = Self::plan_strata(program, plan_graph, join_references)?;
         physical_layout::optimize_layouts(
             &mut plan.strata,
             program,
@@ -87,9 +101,18 @@ impl ProgramPlanner {
     /// # Errors
     ///
     /// Returns errors from stratification, rule planning or sharing.
+    #[cfg(test)]
     pub(crate) fn before_layout_search(
         program: &Program,
         plan_graph: &mut Option<PlanGraph>,
+    ) -> Result<Self, BoxError> {
+        Self::plan_strata(program, plan_graph, /* join_references */ false)
+    }
+
+    fn plan_strata(
+        program: &Program,
+        plan_graph: &mut Option<PlanGraph>,
+        join_references: bool,
     ) -> Result<Self, BoxError> {
         // Index once because a relation can contribute to several strata.
         let declarations: HashMap<u64, &Relation> = program
@@ -109,6 +132,14 @@ impl ProgramPlanner {
             .map(|(relation, loaded)| (relation.fingerprint(), Arc::clone(loaded)))
             .collect();
         for stratum in stratifier.strata() {
+            optimizer.join_references = join_references
+                && stratum.is_recursive()
+                && stratum.recursive_relations().iter().all(|fp| {
+                    stratum
+                        .mutabilities()
+                        .get(fp)
+                        .is_some_and(|m| m.is_static())
+                });
             let planned = StratumPlanner::from_stratum(
                 program,
                 stratum,
