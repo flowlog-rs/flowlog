@@ -38,7 +38,7 @@ use crate::warning::ParseWarning;
 /// [`parse_str`](crate::parse_str); there is deliberately no `Default`,
 /// so parsing is the only way to build a `Program`, and the library
 /// otherwise exposes it read-only.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Program {
     /// All relation declarations (`.decl`), in source order.
     pub(crate) relations: Vec<Relation>,
@@ -54,6 +54,30 @@ pub struct Program {
     /// See [`Self::warnings`].
     pub(crate) warnings: Vec<ParseWarning>,
 }
+
+impl PartialEq for Program {
+    /// Equality of the programs themselves: what parsing warned about is
+    /// not compared. A warning holds spans, which nothing else compared
+    /// here does, so one source parsed twice stays equal to itself.
+    fn eq(&self, other: &Self) -> bool {
+        // Destructured so that a new field must be placed here.
+        let Self {
+            relations,
+            rules,
+            udfs,
+            facts,
+            type_registry,
+            warnings: _,
+        } = self;
+        *relations == other.relations
+            && *rules == other.rules
+            && *udfs == other.udfs
+            && *facts == other.facts
+            && *type_registry == other.type_registry
+    }
+}
+
+impl Eq for Program {}
 
 // =============================================================================
 // Public API
@@ -297,6 +321,23 @@ mod tests {
     use crate::Relation;
     use crate::test_harness::assembled;
     use crate::test_harness::pruned;
+
+    #[test]
+    fn equality_ignores_warnings() {
+        let program = pruned(
+            "
+            .decl Src(x: int32)
+            .decl Unused(x: int32)
+            Src(1).
+            .output Src
+            ",
+        )
+        .expect("valid program");
+        assert!(!program.warnings().is_empty());
+        let mut unwarned = program.clone();
+        unwarned.warnings.clear();
+        assert_eq!(program, unwarned);
+    }
 
     #[test]
     fn rules_are_returned_in_source_order() {

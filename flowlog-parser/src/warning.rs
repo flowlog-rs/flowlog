@@ -73,3 +73,81 @@ impl Diagnostic for ParseWarning {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use codespan_reporting::diagnostic::Label;
+
+    use super::*;
+
+    fn pruned(name: &str, span: Span) -> PrunedRelation {
+        PrunedRelation {
+            name: name.to_string(),
+            span,
+        }
+    }
+
+    /// Each label of `warning`, as its byte range and message.
+    fn labels_of(warning: &ParseWarning) -> Vec<(std::ops::Range<usize>, String)> {
+        let labels: Vec<Label<FileId>> = warning.to_diagnostic().labels;
+        labels
+            .into_iter()
+            .map(|label| (label.range, label.message))
+            .collect()
+    }
+
+    #[test]
+    fn empty_outputs_labels_each_relation_in_order() {
+        let file = FileId::new(0);
+        let warning = ParseWarning::EmptyOutputs {
+            relations: vec![
+                pruned("A", Span::new(file, 0, 17)),
+                pruned("B", Span::new(file, 18, 35)),
+            ],
+        };
+        assert_eq!(
+            warning.to_diagnostic().message,
+            "pruned outputs that are always empty"
+        );
+        assert_eq!(
+            labels_of(&warning),
+            [
+                (0..17, "no rule, fact, or input fills `A`".to_string()),
+                (18..35, "no rule, fact, or input fills `B`".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn dead_components_labels_relations_before_rules() {
+        let file = FileId::new(0);
+        let warning = ParseWarning::DeadComponents {
+            relations: vec![pruned("Unused", Span::new(file, 40, 62))],
+            rules: vec![Span::new(file, 0, 20)],
+        };
+        assert_eq!(warning.to_diagnostic().message, "pruned dead components");
+        assert_eq!(
+            labels_of(&warning),
+            [
+                (40..62, "no output needs `Unused`".to_string()),
+                (0..20, "no output needs this rule".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn duplicate_include_names_the_file_and_labels_the_directive() {
+        let warning = ParseWarning::DuplicateInclude {
+            span: Span::new(FileId::new(0), 5, 23),
+            path: PathBuf::from("lib.dl"),
+        };
+        assert_eq!(
+            warning.to_diagnostic().message,
+            "`lib.dl` is already included; this `.include` is skipped"
+        );
+        assert_eq!(
+            labels_of(&warning),
+            [(5..23, "included again here".to_string())]
+        );
+    }
+}
