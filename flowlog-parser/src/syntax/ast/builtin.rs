@@ -1,8 +1,7 @@
 //! Built-in value functions for FlowLog Datalog programs.
 //!
-//! - [`BuiltinOperator`]: the intrinsic operators (`strlen`, `substr`,
-//!   `ord`, `to_string`, `to_number`, `cat`, `lower`, `upper`, `trim`,
-//!   `index_of`).
+//! - [`BuiltinOperator`]: the functions a call can name without an
+//!   `.extern fn`, one variant each.
 //! - [`BuiltinCall`]: an operator applied to argument expressions.
 
 use std::fmt;
