@@ -14,7 +14,8 @@ use super::Variable;
 use crate::error::ParseError;
 use crate::types::DataType;
 
-/// Built-in operator kinds; one per reserved keyword in `grammar.pest`.
+/// Built-in value functions. Each name is reserved: a call by it reaches
+/// the built-in, and no `.extern fn` may take it.
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub enum BuiltinOperator {
     /// `strlen(s) -> int32`: character count.
@@ -33,7 +34,17 @@ pub enum BuiltinOperator {
 }
 
 impl BuiltinOperator {
-    /// Surface keyword used in `.dl` source; matches the grammar token.
+    /// Every built-in, once.
+    pub(crate) const ALL: [BuiltinOperator; 6] = [
+        BuiltinOperator::Strlen,
+        BuiltinOperator::Substr,
+        BuiltinOperator::Ord,
+        BuiltinOperator::ToString,
+        BuiltinOperator::ToNumber,
+        BuiltinOperator::Cat,
+    ];
+
+    /// Name a call uses in `.dl` source.
     #[must_use]
     pub fn keyword(self) -> &'static str {
         match self {
@@ -52,15 +63,7 @@ impl BuiltinOperator {
     /// resolves to a UDF, which the typechecker validates against `.extern fn`.
     #[must_use]
     pub(crate) fn from_keyword(name: &str) -> Option<Self> {
-        const VALUE_BUILTINS: [BuiltinOperator; 6] = [
-            BuiltinOperator::Strlen,
-            BuiltinOperator::Substr,
-            BuiltinOperator::Ord,
-            BuiltinOperator::ToString,
-            BuiltinOperator::ToNumber,
-            BuiltinOperator::Cat,
-        ];
-        VALUE_BUILTINS.into_iter().find(|op| op.keyword() == name)
+        Self::ALL.into_iter().find(|op| op.keyword() == name)
     }
 
     /// Declared arity (number of arguments). Derived from
