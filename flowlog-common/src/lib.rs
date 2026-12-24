@@ -27,6 +27,7 @@ pub use limits::MAX_INSTANTIATION_DEPTH;
 pub use limits::MAX_ROW_WIDTH;
 pub use rust_ident::is_plain_rust_ident;
 pub use rust_ident::is_rust_primitive_type;
+pub use source::CombinedSource;
 pub use source::FileId;
 pub use source::SourceMap;
 pub use source::Span;

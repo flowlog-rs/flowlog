@@ -19,6 +19,7 @@
 use std::path::Path;
 use std::path::PathBuf;
 
+use flowlog_common::CombinedSource;
 use flowlog_common::Config;
 use flowlog_common::SourceMap;
 use include::resolve_includes;
@@ -105,7 +106,7 @@ pub(crate) fn parse_syntactic_file(
 ) -> Result<Program, ParseError> {
     let file_path = PathBuf::from(path);
 
-    // Stage 1: resolve `.include`s into one combined source string.
+    // Stage 1: resolve `.include`s into one combined source.
     let combined = resolve_includes(&file_path, include_dirs, sm)?;
     collect(file_path, combined, sm)
 }
@@ -124,9 +125,14 @@ pub(crate) fn parse_syntactic_str(
 }
 
 /// Stage 2: parses and assembles the combined source into a `Program`.
-fn collect(path: PathBuf, combined: String, sm: &mut SourceMap) -> Result<Program, ParseError> {
+fn collect(
+    path: PathBuf,
+    combined: CombinedSource,
+    sm: &mut SourceMap,
+) -> Result<Program, ParseError> {
     // Register the combined text as the authoritative "file": Pest spans point
-    // into it, while the individual include files stay in `sm` for I/O errors.
-    let combined_file = sm.add(path, combined);
+    // into it, and `SourceMap::original_span` maps each back to the file its
+    // text was written in.
+    let combined_file = sm.add_combined(path, combined);
     assemble::assemble(sm.text(combined_file), combined_file)
 }
