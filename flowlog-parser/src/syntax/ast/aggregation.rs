@@ -164,16 +164,51 @@ impl AggregateExpr {
             .iter()
             .flat_map(|target| target.vars())
             .collect();
-        for predicate in &self.body {
-            match predicate {
-                Predicate::PositiveAtom(atom) | Predicate::NegativeAtom(atom) => {
-                    vars.extend(atom.vars());
-                }
-                Predicate::Compare(comparison) => vars.extend(comparison.vars_set()),
-                Predicate::Aggregate(nested) => vars.extend(nested.vars()),
+        vars.extend(self.body.iter().flat_map(Predicate::vars));
+        vars
+    }
+
+    /// Calls `visit` on every variable [`Self::vars`] collects, each time
+    /// it occurs.
+    pub(crate) fn for_each_var_mut(&mut self, visit: &mut impl FnMut(&mut Variable)) {
+        if let Some(target) = &mut self.target {
+            target.for_each_var_mut(visit);
+        }
+        for predicate in &mut self.body {
+            predicate.for_each_var_mut(visit);
+        }
+    }
+
+    /// Makes each name the aggregate uses outside the aggregates it holds
+    /// its own, a [`Variable::Local`], also where those share the name, and
+    /// then does the same for each of them. Names in `of_rule` belong to the
+    /// rule and stay.
+    ///
+    /// Returns an internal error before lowering gives the aggregate its
+    /// [`Self::var`].
+    pub(crate) fn name_locals(&mut self, of_rule: &HashSet<Variable>) -> Result<(), ParseError> {
+        let Some(Variable::Aggregate(scope)) = self.var else {
+            return Err(grammar_bug(format!("aggregate `{self}` was not hoisted")));
+        };
+        let mut own = predicate::own_vars(&self.body);
+        own.extend(self.target.iter().flat_map(Arithmetic::vars));
+        let own: HashSet<Variable> = own.into_iter().cloned().collect();
+        self.for_each_var_mut(&mut |var| {
+            // A name local to an aggregate around this one is shared with it.
+            if let Variable::Named(name) = &*var
+                && own.contains(var)
+                && !of_rule.contains(var)
+            {
+                let name = name.clone();
+                *var = Variable::Local { name, scope };
+            }
+        });
+        for predicate in &mut self.body {
+            if let Predicate::Aggregate(inner) = predicate {
+                inner.name_locals(of_rule)?;
             }
         }
-        vars
+        Ok(())
     }
 
     /// Variables the body binds: those of its positive atoms and each
@@ -182,6 +217,16 @@ impl AggregateExpr {
     #[must_use]
     pub fn bound_vars(&self) -> HashSet<&Variable> {
         predicate::bound_vars(&self.body)
+    }
+
+    /// Variables the assignments in the braces define, each from
+    /// `enclosing`, the variables bound around the braces. Substitution
+    /// leaves one wherever an atom in braces reads a variable that a body
+    /// around them assigns a computed value: the atom cannot hold the value,
+    /// so it keeps the variable and the braces gain the assignment.
+    #[must_use]
+    pub(crate) fn assigned_vars(&self, enclosing: &HashSet<&Variable>) -> HashSet<&Variable> {
+        predicate::assigned_vars(&self.body, enclosing)
     }
 
     /// The variable this aggregate binds: `Some` once lowering has hoisted

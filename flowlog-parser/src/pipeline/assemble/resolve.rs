@@ -18,6 +18,7 @@ use crate::HeadArg;
 use crate::Predicate;
 use crate::TypeId;
 use crate::TypeRegistry;
+use crate::VariantExpr;
 use crate::ast::CastTarget;
 use crate::ast::FlowLogRule;
 use crate::declaration::InputDirective;
@@ -277,6 +278,7 @@ fn resolve_predicate_names(
                 for arg in atom.arguments_mut() {
                     match arg {
                         AtomArg::Const(constant) => constant.resolve_variant(registry, span)?,
+                        AtomArg::Pattern(pattern) => resolve_variant_names(pattern, registry)?,
                         AtomArg::Var(_) | AtomArg::Placeholder => {}
                     }
                 }
@@ -328,8 +330,8 @@ fn resolve_factor_names(
     registry: &TypeRegistry,
 ) -> Result<(), ParseError> {
     match f {
-        // Rule construction hoisted every aggregate into a binding and named
-        // every placeholder.
+        // Rule construction hoisted every aggregate into a binding. A
+        // placeholder it left is an argument of a pattern in an atom.
         Factor::Var(_) | Factor::Placeholder | Factor::Aggregate(_) => Ok(()),
         Factor::Const(constant) => constant.resolve_variant(registry, span),
         Factor::FnCall(fc) => fc
@@ -351,12 +353,45 @@ fn resolve_factor_names(
             c.set_target(cast_target(id, registry));
             resolve_factor_names(c.inner_mut(), span, registry)
         }
+        Factor::Variant(variant) => resolve_variant_names(variant, registry),
         Factor::Group(a) => resolve_arith_names(a, registry),
         Factor::Tuple(fields) => fields
             .iter_mut()
             .try_for_each(|a| resolve_arith_names(a, registry)),
         Factor::TupleProj { tuple, .. } => resolve_arith_names(tuple, registry),
+        Factor::VariantRead(read) => resolve_arith_names(read.value_mut(), registry),
     }
+}
+
+/// Resolves `variant` to the algebraic data type that declares it, checks
+/// that it has one argument per field, and resolves the names in its
+/// arguments.
+fn resolve_variant_names(
+    variant: &mut VariantExpr,
+    registry: &TypeRegistry,
+) -> Result<(), ParseError> {
+    let adt = registry
+        .variant_adt(variant.name())
+        .ok_or_else(|| ParseError::UnknownVariant {
+            span: variant.span(),
+            variant: variant.name().to_string(),
+        })?;
+    variant.set_adt(adt);
+    // Checked before assignment substitution, which drops a value nothing
+    // reads, so that such a value is checked too.
+    let declared = variant.field_types()?.len();
+    if variant.args().len() != declared {
+        return Err(ParseError::VariantArity {
+            span: variant.span(),
+            variant: variant.name().to_string(),
+            expected: declared,
+            found: variant.args().len(),
+        });
+    }
+    variant
+        .args_mut()
+        .iter_mut()
+        .try_for_each(|a| resolve_arith_names(a, registry))
 }
 
 /// Replace the `.` in every dotted, inliner-produced relation name with
@@ -611,7 +646,9 @@ mod tests {
     fn sign_program(clause: &str) -> String {
         format!(
             ".type Sign = Neg {{}} | Pos {{}}\n\
+             .type Wrap = W {{ inner: Sign }}\n\
              .decl K(x: int32, s: Sign)\n\
+             .decl W(w: Wrap)\n\
              .decl O(x: int32, s: Sign)\n\
              .input K(IO=\"file\", filename=\"K.csv\", delimiter=\",\")\n\
              .output O\n\
@@ -628,8 +665,7 @@ mod tests {
         let Factor::Const(constant) = arith.init() else {
             panic!("expected a constant, got {arith}");
         };
-        let variants = vec!["Neg".to_string(), "Pos".to_string()];
-        let sign = DataType::Adt(Arc::new(AdtType::new("Sign".to_string(), variants)));
+        let sign = DataType::Adt(Arc::new(AdtType::fieldless("Sign", &["Neg", "Pos"])));
         assert_eq!(constant, &Constant::new(sign, "Pos"));
     }
 
@@ -645,10 +681,32 @@ mod tests {
     #[case::comparison("O(x, s) :- K(x, s), s != $Nope().")]
     #[case::tuple_field("O(x, s) :- K(x, s), (s, x) = ($Nope(), 1).")]
     #[case::aggregate_body("O(n, s) :- K(_, s), n = count : { K(_, $Nope()) }.")]
+    #[case::variant_expr("O(x, s) :- K(x, s), s != $Nope(x).")]
+    #[case::variant_expr_argument("O(x, s) :- K(x, s), W(w), w != $W($Nope()).")]
     fn an_undeclared_variant_is_rejected(#[case] clause: &str) {
         assert_err!(
             assembled(&sign_program(clause)),
             ParseError::UnknownVariant { variant, .. } if variant == "Nope"
+        );
+    }
+
+    // Cases: clause, the variant, its number of fields, the number given.
+    #[rstest]
+    #[case::too_many("O(x, s) :- K(x, s), W(w), w != $W(s, s).", "W", 1, 2)]
+    #[case::some_for_a_variant_without_fields("O(x, $Pos(x)) :- K(x, _).", "Pos", 0, 1)]
+    #[case::none_for_a_variant_with_fields("O(x, s) :- K(x, s), W(w), w != $W().", "W", 1, 0)]
+    #[case::in_a_value_nothing_reads("O(x, s) :- K(x, s), unread = $W(s, s).", "W", 1, 2)]
+    #[case::in_a_pattern("O(x, s) :- K(x, s), W($W(s, s)).", "W", 1, 2)]
+    fn a_variant_given_another_number_of_arguments_is_rejected(
+        #[case] clause: &str,
+        #[case] of: &str,
+        #[case] declared: usize,
+        #[case] given: usize,
+    ) {
+        assert_err!(
+            assembled(&sign_program(clause)),
+            ParseError::VariantArity { variant, expected, found, .. }
+                if variant == of && *expected == declared && *found == given
         );
     }
 }

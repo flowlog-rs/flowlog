@@ -10,9 +10,13 @@
 use std::collections::HashSet;
 use std::fmt;
 
+use flowlog_common::Span;
+
 use super::AggregateExpr;
+use super::Arithmetic;
 use super::Atom;
 use super::ComparisonExpr;
+use super::ComparisonOperator;
 use super::Variable;
 use crate::Lexeme;
 use crate::Node;
@@ -35,6 +39,57 @@ pub enum Predicate {
     Aggregate(AggregateExpr),
 }
 
+impl Predicate {
+    /// The comparison `left = right`, located at `span`.
+    #[must_use]
+    pub(crate) fn equality(left: Arithmetic, right: Arithmetic, span: Span) -> Self {
+        Self::Compare(ComparisonExpr::new(
+            left,
+            ComparisonOperator::Equal,
+            right,
+            span,
+        ))
+    }
+
+    /// Every variable the predicate mentions; for an aggregate, its target's
+    /// and its body's, not the variable it binds.
+    #[must_use]
+    pub fn vars(&self) -> HashSet<&Variable> {
+        match self {
+            Self::PositiveAtom(atom) | Self::NegativeAtom(atom) => atom.vars().collect(),
+            Self::Compare(comparison) => comparison.vars_set(),
+            Self::Aggregate(aggregate) => aggregate.vars(),
+        }
+    }
+
+    /// Calls `visit` on every variable [`Self::vars`] collects, each time it
+    /// occurs.
+    pub(crate) fn for_each_var_mut(&mut self, visit: &mut impl FnMut(&mut Variable)) {
+        match self {
+            Self::PositiveAtom(atom) | Self::NegativeAtom(atom) => atom.for_each_var_mut(visit),
+            Self::Compare(comparison) => {
+                comparison.left_mut().for_each_var_mut(visit);
+                comparison.right_mut().for_each_var_mut(visit);
+            }
+            Self::Aggregate(aggregate) => aggregate.for_each_var_mut(visit),
+        }
+    }
+}
+
+/// Variables `body` names outside its aggregates' targets and braces.
+pub(super) fn own_vars(body: &[Predicate]) -> HashSet<&Variable> {
+    let mut vars = HashSet::new();
+    for predicate in body {
+        match predicate {
+            Predicate::PositiveAtom(_) | Predicate::NegativeAtom(_) | Predicate::Compare(_) => {
+                vars.extend(predicate.vars());
+            }
+            Predicate::Aggregate(_) => {}
+        }
+    }
+    vars
+}
+
 /// Variables `body` binds: those of its positive atoms and each aggregate's
 /// variable. Variables of the aggregates' own bodies are bound there, not
 /// here.
@@ -48,6 +103,24 @@ pub(super) fn bound_vars(body: &[Predicate]) -> HashSet<&Variable> {
         }
     }
     bound
+}
+
+/// Variables the assignments of `body` define: the `v` of each comparison
+/// `v = value` whose `value` reads only `bound`
+/// ([`ComparisonExpr::as_assignment`]).
+pub(super) fn assigned_vars<'a>(
+    body: &'a [Predicate],
+    bound: &HashSet<&Variable>,
+) -> HashSet<&'a Variable> {
+    body.iter()
+        .filter_map(|predicate| match predicate {
+            Predicate::Compare(cmp) => cmp.as_assignment(|var| bound.contains(var)),
+            Predicate::PositiveAtom(_) | Predicate::NegativeAtom(_) | Predicate::Aggregate(_) => {
+                None
+            }
+        })
+        .map(|(var, _)| var)
+        .collect()
 }
 
 /// Every atom `body` reads, positive or negated, those inside aggregates
@@ -165,6 +238,18 @@ mod tests {
     use crate::assert_err;
     use crate::test_harness::parse_node;
     use crate::test_harness::parse_pair;
+
+    #[test]
+    fn equality_is_the_comparison_of_its_two_sides_at_its_span() {
+        let left: Arithmetic = parse_node(Rule::arithmetic_expr, "x");
+        let right: Arithmetic = parse_node(Rule::arithmetic_expr, "y + 1");
+        let span = Span::new(FileId::new(0), 3, 9);
+        let Predicate::Compare(equality) = Predicate::equality(left, right, span) else {
+            panic!("an equality is a comparison");
+        };
+        assert_eq!(equality.to_string(), "x = y + 1");
+        assert_eq!(equality.span(), span);
+    }
 
     #[rstest]
     #[case("as(x, 5)")]

@@ -46,8 +46,8 @@ impl Codegen {
         loop_time: Option<LoopTime>,
         plan_graph: &mut Option<PlanGraph>,
     ) -> Result<TokenStream, CodegenError> {
-        let idb_fp = binding.output().fingerprint();
-        let name = self.display_name(idb_fp);
+        let output_fp = binding.output().fingerprint();
+        let name = self.display_name(output_fp);
         let Some((first, rest)) = parts.split_first() else {
             return Err(CodegenError::internal(format!(
                 "relation `{name}` has no collections to union"
@@ -113,7 +113,7 @@ impl Codegen {
                         name.to_string(),
                         output.to_string(),
                         output.to_string(),
-                        idb_fp,
+                        output_fp,
                         mutability,
                         order,
                     );
@@ -129,7 +129,7 @@ impl Codegen {
                         name.to_string(),
                         output.to_string(),
                         output.to_string(),
-                        idb_fp,
+                        output_fp,
                         mutability,
                         order,
                     );
@@ -145,9 +145,7 @@ impl Codegen {
     /// rows into the output, and for a keyed output the arrangement,
     /// recorded in the program-wide outer-scope cache for the joins that
     /// read it. A mapped relation is registered with the flow's type, which
-    /// every reader past this point sees. Either way an earlier binding's
-    /// arrangement of the relation is dropped from that cache, as it no
-    /// longer holds the relation's rows.
+    /// every reader past this point sees.
     ///
     /// # Errors
     ///
@@ -159,7 +157,6 @@ impl Codegen {
         plan_graph: &mut Option<PlanGraph>,
     ) -> Result<TokenStream, CodegenError> {
         let (collapse, output) = (binding.collapse(), binding.output());
-        self.outer_fp_to_arrangement.remove(&output.fingerprint());
         if collapse.fingerprint() == output.fingerprint() {
             return Ok(TokenStream::new());
         }
@@ -189,6 +186,7 @@ impl Codegen {
             looked_up: None,
             name: label,
             loop_time: None,
+            settled: None,
             si: self.config.str_intern_enabled(),
             local_fp_to_ident: &local_fp_to_ident,
         };
@@ -469,11 +467,32 @@ mod tests {
         "#,
         );
         let plan = ProgramPlanner::from_program(&codegen.program, &mut None).expect("plans");
-        let binding = binding_of(&plan, "r");
+        let RelationBinding::Lattice {
+            input_contributors,
+            lattice,
+            collapse,
+            flow,
+            output,
+            ..
+        } = binding_of(&plan, "r")
+        else {
+            panic!("R merges its lattice column");
+        };
+        // The layout search puts the merge column last, where a merge that
+        // appended it would look the same; merge the middle column instead.
+        let binding = RelationBinding::Lattice {
+            input_seed: None,
+            input_contributors: input_contributors.clone(),
+            merge_index: 1,
+            lattice: *lattice,
+            collapse: Arc::clone(collapse),
+            flow: flow.clone(),
+            output: Arc::clone(output),
+        };
         let rows = codegen
             .gen_relation_binding(
                 &[part("rows", Mutability::Static)],
-                binding,
+                &binding,
                 &ident("r"),
                 None,
                 &mut None,
@@ -568,21 +587,6 @@ mod tests {
             .gen_binding_export(binding_of(&plan, "s"), &mut None)
             .unwrap();
         assert!(stmts.is_empty(), "{stmts}");
-    }
-
-    /// The relation's rows change at its binding, so a later join must
-    /// not read an arrangement an earlier binding left.
-    #[test]
-    fn an_export_drops_the_relations_earlier_arrangement() {
-        let mut codegen = codegen(TWO_COLUMNS);
-        let plan = ProgramPlanner::from_program(&codegen.program, &mut None).expect("plans");
-        codegen
-            .outer_fp_to_arrangement
-            .insert(compute_fp("s"), ident("earlier_arr"));
-        codegen
-            .gen_binding_export(binding_of(&plan, "s"), &mut None)
-            .unwrap();
-        assert!(codegen.outer_fp_to_arrangement.is_empty());
     }
 
     /// A reordering flow maps the collapsed rows into the relation's

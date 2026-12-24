@@ -38,7 +38,8 @@ impl Compiler {
         } else {
             quote! {}
         };
-        let adt_types = flowlog_codegen::gen_adt_types(&self.program);
+        let adt_types =
+            flowlog_codegen::gen_adt_types(&self.program, self.config.str_intern_enabled());
         let adt_rs = adt_types.map(|types| {
             flowlog_common::pretty_print(quote! {
                 // A type and its variants keep the names the program gives

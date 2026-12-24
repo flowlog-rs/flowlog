@@ -239,6 +239,22 @@ print_summary() {
 # Output comparison
 ###############################################################################
 
+# Prints the flags in the fixture's `compile_flags`, one per line; nothing
+# without the file. The file is split as a shell would split it, so a flag
+# can be quoted, and `#` starts a comment.
+fixture_compile_flags() {
+    local test_dir="$1"
+    [[ -f "$test_dir/compile_flags" ]] || return 0
+    sed 's/#.*//' "$test_dir/compile_flags" | xargs -n1 2>/dev/null || true
+}
+
+# Succeeds when the fixture's `compile_flags` lists `flag`.
+fixture_has_compile_flag() {
+    local test_dir="$1" flag="$2" flags
+    flags=$(fixture_compile_flags "$test_dir")
+    grep -Fxq -- "$flag" <<< "$flags"
+}
+
 # Diff every `expected/<name>` against `<output_dir>/<name>`. `use_sort`
 # compares as sorted lines, for outputs whose row order is not pinned.
 # `skip_names` (space-separated) leaves expectations one mode cannot

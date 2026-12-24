@@ -55,6 +55,20 @@ impl ComparisonExprArgument {
     pub fn right(&self) -> &ArithmeticArgument {
         &self.right
     }
+
+    /// Keeps the comparison operator and replaces both operands.
+    #[must_use]
+    pub(super) fn with_operands(
+        &self,
+        left: ArithmeticArgument,
+        right: ArithmeticArgument,
+    ) -> Self {
+        Self {
+            left,
+            operator: self.operator.clone(),
+            right,
+        }
+    }
 }
 
 impl fmt::Display for ComparisonExprArgument {

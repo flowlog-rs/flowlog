@@ -264,6 +264,12 @@ impl fmt::Display for AggregateForm {
 // Construction
 // =============================================================================
 impl CanonicalForm {
+    /// The key columns' expressions, in column order.
+    #[must_use]
+    pub(super) fn key(&self) -> &[ArithmeticPos] {
+        &self.key
+    }
+
     /// The value columns' expressions, in column order.
     #[must_use]
     pub(super) fn value(&self) -> &[ArithmeticPos] {
@@ -830,6 +836,20 @@ impl CanonicalForm {
             ..self.clone()
         }
     }
+
+    /// Keeps the query body and replaces its selected output columns.
+    #[must_use]
+    pub(super) fn with_output_columns(
+        &self,
+        key: Vec<ArithmeticPos>,
+        value: Vec<ArithmeticPos>,
+    ) -> Self {
+        Self {
+            key,
+            value,
+            ..self.clone()
+        }
+    }
 }
 
 // =============================================================================
@@ -1169,8 +1189,10 @@ impl CanonicalForm {
                 | FactorPos::Const(_)
                 | FactorPos::FnCall { .. }
                 | FactorPos::Builtin { .. }
+                | FactorPos::Variant { .. }
                 | FactorPos::Tuple { .. }
-                | FactorPos::TupleProj { .. } => None,
+                | FactorPos::TupleProj { .. }
+                | FactorPos::VariantRead { .. } => None,
             })
         };
         let filters = self
@@ -1423,6 +1445,20 @@ mod tests {
             CanonicalForm::relation("r", 2).to_string(),
             "atoms(r) not() eq() where() key() value(0.0, 0.1)"
         );
+    }
+
+    #[test]
+    fn with_output_columns_replaces_the_columns_and_keeps_the_body() {
+        let relation = CanonicalForm::relation("r", 3);
+
+        let reordered =
+            relation.with_output_columns(vec![column(0, 2)], vec![column(0, 0), column(0, 1)]);
+
+        assert_eq!(
+            reordered.to_string(),
+            "atoms(r) not() eq() where() key(0.2) value(0.0, 0.1)"
+        );
+        assert!(reordered.same_body(&relation));
     }
 
     #[test]

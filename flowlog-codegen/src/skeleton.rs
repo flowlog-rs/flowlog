@@ -173,6 +173,36 @@ mod tests {
         assert!(!dataflow.contains("arrange_by_self ()"), "{dataflow}");
     }
 
+    /// `R` is loaded, derived by a first stratum, and derived again by a
+    /// second that `Aux` holds back: each of the three bindings has an
+    /// ident of its own, so none shadows another.
+    #[test]
+    fn each_binding_of_a_relation_binds_under_its_own_ident() {
+        let mut codegen = codegen(
+            ".decl E(x: int32)\n.input E\n\
+             .decl Aux(x: int32)\n\
+             .decl R(x: int32)\n.input R\n.output R\n\
+             Aux(x) :- E(x).\nR(x) :- E(x).\nR(x) :- Aux(x).\n",
+        );
+        let planner = ProgramPlanner::from_program(&codegen.program, &mut None).expect("plans");
+        let dataflow = codegen
+            .generate(&planner, &mut None)
+            .expect("generates")
+            .dataflow
+            .to_string();
+        for binding in [
+            "let rel_2_r_input =",
+            "let rel_2_r_stratum_0 =",
+            "let rel_2_r =",
+        ] {
+            assert_eq!(
+                dataflow.matches(binding).count(),
+                1,
+                "{binding}\n{dataflow}"
+            );
+        }
+    }
+
     /// A program whose every output was pruned has nothing to build, so it
     /// gets no dataflow, nor the `Ts` only a dataflow names. A program with
     /// no input but a derived output still builds one.

@@ -29,6 +29,23 @@ impl PlanGraph {
         self.rules.push(Rule::new(rule_text, plan_tree_info));
     }
 
+    /// Replaces a recorded rule's transformation DAG, preserving its text.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error if `rule` has not been recorded.
+    pub fn replace_rule_plan(
+        &mut self,
+        rule: usize,
+        plan_tree_info: Vec<((u64, Option<u64>), u64)>,
+    ) -> Result<(), ProfilerError> {
+        let recorded = self.rules.get_mut(rule).ok_or_else(|| {
+            ProfilerError::internal(format!("cannot replace unrecorded rule {rule}"))
+        })?;
+        *recorded = Rule::new(std::mem::take(&mut recorded.text), plan_tree_info);
+        Ok(())
+    }
+
     /// Switch to the input block.
     pub fn update_input_block(&mut self) {
         self.node_manager.update_input_block();
@@ -144,6 +161,28 @@ impl PlanGraph {
             input_variable_names,
             Some(output_variable_name),
             1 + steps::arrange(is_key_only),
+            Some(fingerprint),
+        );
+    }
+
+    /// Registers a join on no key run as a range lookup that produces the
+    /// collection `fingerprint`, its rows `copied` out of their
+    /// arrangement or read as they are streamed; then the arrangement of a
+    /// keyed output, `arrange` saying whether it is key-only.
+    pub fn range_lookup_operator(
+        &mut self,
+        name: String,
+        input_variable_names: Vec<String>,
+        output_variable_name: String,
+        fingerprint: u64,
+        copied: bool,
+        arrange: Option<bool>,
+    ) {
+        self.push_node(
+            name,
+            input_variable_names,
+            Some(output_variable_name),
+            steps::range_lookup(copied) + arrange.map_or(0, steps::arrange),
             Some(fingerprint),
         );
     }

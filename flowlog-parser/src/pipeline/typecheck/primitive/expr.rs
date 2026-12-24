@@ -1,5 +1,7 @@
 //! Infer and pin an expression (`Arithmetic`/`Factor`).
 
+use std::sync::Arc;
+
 use flowlog_common::Span;
 
 use crate::Arithmetic;
@@ -9,6 +11,9 @@ use crate::DataType;
 use crate::Factor;
 use crate::FnCall;
 use crate::ParseError;
+use crate::VariantExpr;
+use crate::VariantPart;
+use crate::VariantRead;
 use crate::error::grammar_bug;
 use crate::pipeline::typecheck::env::UdfSigs;
 use crate::pipeline::typecheck::primitive::Bindings;
@@ -55,51 +60,37 @@ pub(super) fn infer_factor(
         Factor::Const(constant) => Some(constant.ty().clone()),
         Factor::FnCall(call) => Some(infer_fn_call(call, bindings, udfs)?),
         Factor::Builtin(call) => Some(infer_builtin_call(call, bindings, udfs)?),
-        // A cast is a runtime no-op, so its scalar operand must already have
-        // the target's primitive, or the cast would be silently dropped. A
-        // polymorphic literal takes it, so the cast, not the expression
-        // around it, fixes the literal's width. A tuple construct's literal
-        // fields are defaulted when inferred, so a tuple keeps its own type
-        // under a cast to a tuple type as wide, and any other target is
-        // illegal; the `subtype` pass checks a tuple variable bound by an
-        // atom against the target's fields.
+        // A cast is a runtime no-op, so its operand must already have the
+        // target's primitive, or the cast would be silently dropped: a
+        // scalar the target's root, a tuple one field by field. A
+        // polymorphic literal takes it, a field of a written tuple included,
+        // so the cast, not the expression around it, fixes the literal's
+        // width.
         Factor::Cast(cast) => match infer_factor(cast.inner(), bindings, udfs)? {
-            Some(scalar) if !scalar.is_tuple() => {
+            Some(operand) => {
                 let root = cast.target()?.root();
-                if !scalar.fits(root) {
+                if !operand.fits(root) {
                     return Err(ParseError::IllegalCast {
                         span: cast.span(),
-                        from: scalar.to_string(),
+                        from: operand.to_string(),
                         to: cast.target_type().to_string(),
                     });
                 }
                 Some(root.clone())
             }
-            Some(tuple) => {
-                let as_wide = matches!(
-                    (&tuple, cast.target()?.root()),
-                    (DataType::FixedTuple(fields), DataType::FixedTuple(targets))
-                        if fields.len() == targets.len()
-                );
-                if !as_wide {
-                    return Err(ParseError::IllegalCast {
-                        span: cast.span(),
-                        from: tuple.to_string(),
-                        to: cast.target_type().to_string(),
-                    });
-                }
-                Some(tuple)
-            }
             None => None,
         },
+        Factor::Variant(variant) => Some(infer_variant(variant, bindings, udfs)?),
+        Factor::VariantRead(read) => Some(infer_variant_read(read, bindings, udfs)?),
         Factor::Group(expr) => infer_expr(expr, bindings, udfs)?,
         // Tuple construct `(e0, ...)`: the type is the fixed tuple of the
-        // fields' concrete types.
+        // fields' types. A literal field keeps its literal type, for what
+        // the tuple is compared with or flows into to fix its width.
         Factor::Tuple(fields) => {
             let mut types = Vec::with_capacity(fields.len());
             for field in fields {
                 match infer_expr(field, bindings, udfs)? {
-                    Some(kind) => types.push(kind.defaulted()),
+                    Some(kind) => types.push(kind),
                     // A field is unbound: the range-restriction pass reports
                     // it; we can't determine the tuple type yet.
                     None => return Ok(None),
@@ -107,6 +98,8 @@ pub(super) fn infer_factor(
             }
             Some(DataType::FixedTuple(types))
         }
+        // Rule construction leaves a `_` only as an argument of a pattern
+        // in an atom, which `infer_variant` passes over.
         Factor::Placeholder => {
             return Err(grammar_bug("`_` was not named by rule construction"));
         }
@@ -230,6 +223,70 @@ fn infer_fn_call(
     Ok(ret_ty.clone())
 }
 
+/// Type-checks what a pattern reads of a value: the value is of the
+/// pattern's algebraic data type. Whether it is the variant is a boolean,
+/// and a field has the type the variant declares for it.
+fn infer_variant_read(
+    read: &VariantRead,
+    bindings: &Bindings,
+    udfs: &UdfSigs,
+) -> Result<DataType, ParseError> {
+    let adt = DataType::Adt(Arc::clone(read.adt()));
+    // An unbound variable is reported by the range-restriction pass.
+    if let Some(found) = infer_expr(read.value(), bindings, udfs)?
+        && !found.fits(&adt)
+    {
+        return Err(ParseError::VariantPatternType {
+            span: read.span(),
+            variant: read.name().to_string(),
+            expected: adt,
+            found: found.defaulted(),
+        });
+    }
+    match read.part() {
+        VariantPart::Is => Ok(DataType::Bool),
+        VariantPart::Field(index) => read
+            .adt()
+            .variant(read.name())
+            .and_then(|variant| variant.fields().get(index))
+            .cloned()
+            .ok_or_else(|| grammar_bug(format!("`{read}` reads a field its variant lacks"))),
+    }
+}
+
+/// Type-checks a variant expression against the fields its variant
+/// declares: each argument is of its field's type, and a `_`, which a
+/// pattern in an atom holds for a field it does not read, is of any. There
+/// are as many arguments as fields in a program whose names resolved. The
+/// expression has the variant's algebraic data type.
+pub(super) fn infer_variant(
+    variant: &VariantExpr,
+    bindings: &Bindings,
+    udfs: &UdfSigs,
+) -> Result<DataType, ParseError> {
+    let field_types = variant.field_types()?;
+    let typed_args = variant.args().iter().zip(field_types).enumerate();
+    for (index, (arg, expected)) in typed_args {
+        if arg.is_placeholder() {
+            continue;
+        }
+        // An unbound variable is reported by the range-restriction pass.
+        let Some(kind) = infer_expr(arg, bindings, udfs)? else {
+            continue;
+        };
+        if !kind.fits(expected) {
+            return Err(ParseError::VariantFieldType {
+                span: arg.span(),
+                variant: variant.name().to_string(),
+                index,
+                expected: expected.clone(),
+                found: kind.defaulted(),
+            });
+        }
+    }
+    Ok(DataType::Adt(Arc::clone(variant.adt()?)))
+}
+
 /// Numeric ops (`+`, `-`, `*`, `/`, `%`, `^`) require numeric factors;
 /// the bitwise ops require integer factors. String / bool / tuple
 /// factors can't appear in arithmetic.
@@ -284,11 +341,13 @@ fn pin_factor(
         Factor::Var(_) => Ok(()),
         Factor::FnCall(call) => pin_fn_call(call, bindings, udfs),
         Factor::Builtin(call) => pin_builtin_call(call, bindings, udfs),
-        // The enclosing context pinned this expression to the type
-        // `infer_factor` gave the cast: its target's root for a scalar
-        // operand, the tuple's own type for a tuple. Either way `target` is
-        // the width the operand's literals take.
-        Factor::Cast(cast) => pin_factor(cast.inner_mut(), target, span, bindings, udfs),
+        // The cast, not the expression around it, fixes the width of the
+        // literals in its operand.
+        Factor::Cast(cast) => {
+            let root = cast.target()?.root().clone();
+            pin_factor(cast.inner_mut(), &root, span, bindings, udfs)
+        }
+        Factor::Variant(variant) => pin_variant(variant, bindings, udfs),
         Factor::Group(expr) => pin_expr(expr, target, bindings, udfs),
         // Tuple construct: pin each field against its declared field type.
         Factor::Tuple(fields) => {
@@ -303,10 +362,33 @@ fn pin_factor(
         Factor::Placeholder => Err(grammar_bug("`_` was not named by rule construction")),
         // Projection's base is a synthesized bound variable: no literals.
         Factor::TupleProj { .. } => Ok(()),
+        // The value read is of the variant's type, whichever part is read.
+        Factor::VariantRead(read) => {
+            let adt = DataType::Adt(Arc::clone(read.adt()));
+            pin_expr(read.value_mut(), &adt, bindings, udfs)
+        }
         Factor::Aggregate(aggregate) => Err(grammar_bug(format!(
             "aggregate `{aggregate}` was not hoisted out of its expression"
         ))),
     }
+}
+
+/// Pins the literals in each argument of `variant` to the width the
+/// variant declares for its field, whatever the enclosing context asks of
+/// the whole value. A `_`, which a pattern in an atom holds, has none.
+pub(super) fn pin_variant(
+    variant: &mut VariantExpr,
+    bindings: &Bindings,
+    udfs: &UdfSigs,
+) -> Result<(), ParseError> {
+    let field_types = variant.field_types()?.to_vec();
+    let typed_args = variant.args_mut().iter_mut().zip(&field_types);
+    for (arg, field_type) in typed_args {
+        if !arg.is_placeholder() {
+            pin_expr(arg, field_type, bindings, udfs)?;
+        }
+    }
+    Ok(())
 }
 
 /// Pins polymorphic literals in a built-in call. Every arg is pinned to its own
@@ -334,7 +416,7 @@ fn pin_builtin_call(
 }
 
 /// Pins `operand`, an expression a built-in numbers, to its own type: a
-/// tuple field by field, through a cast over it.
+/// written tuple field by field.
 ///
 /// # Errors
 ///
@@ -344,17 +426,22 @@ fn pin_builtin_call(
 // tuple among those of its type. A width picked by default here could
 // differ from the one the same tuple takes in a column and number it
 // apart, silently, so the program states the width instead. The fields are
-// walked because a tuple's inferred type already holds the defaults.
+// walked so that the error points at the one without a width. A tuple
+// under a cast is not: the cast gives each field its width. Nor is a
+// projection: substitution leaves a projection only of a variable, or of a
+// written tuple that has no such field or sits under a cast of another
+// shape, and inference refuses both of those.
 fn pin_numbered(
     operand: &mut Arithmetic,
     bindings: &Bindings,
     udfs: &UdfSigs,
 ) -> Result<(), ParseError> {
-    if operand.rest().is_empty() && holds_tuple(operand.init()) {
-        for factor in operand.factors_mut() {
-            pin_numbered_tuple(factor, bindings, udfs)?;
-        }
-        return Ok(());
+    if operand.rest().is_empty()
+        && let Factor::Tuple(fields) = operand.init_mut()
+    {
+        return fields
+            .iter_mut()
+            .try_for_each(|field| pin_numbered(field, bindings, udfs));
     }
     match infer_expr(operand, bindings, udfs)? {
         Some(kind) if kind.is_literal() => Err(ParseError::OrdLiteralWidth {
@@ -366,45 +453,38 @@ fn pin_numbered(
     }
 }
 
-/// Returns `true` if `factor` is a tuple written out, or a cast over one.
-/// A projection is not one: substitution leaves a projection only of a
-/// variable, or of a written tuple that has no such field or sits under a
-/// cast of another shape, and inference refuses both of those.
-#[must_use]
-fn holds_tuple(factor: &Factor) -> bool {
-    match factor {
-        Factor::Tuple(_) => true,
-        Factor::Cast(cast) => holds_tuple(cast.inner()),
-        Factor::Var(_)
-        | Factor::Const(_)
-        | Factor::FnCall(_)
-        | Factor::Builtin(_)
-        | Factor::Group(_)
-        | Factor::TupleProj { .. }
-        | Factor::Placeholder
-        | Factor::Aggregate(_) => false,
-    }
-}
-
-/// [`pin_numbered`] for `factor`, which [`holds_tuple`].
-fn pin_numbered_tuple(
-    factor: &mut Factor,
+/// Checks `value`, an expression that no place gives a type: the types in
+/// it, and each literal of a part that has a width against that width. The
+/// parts are the value, or for a written tuple its fields, as one field may
+/// have a width and another none. A part without a width is held to none.
+///
+/// A part has a width when it has one in `asked`, the types before the
+/// aggregates took their defaults: what would read `c + 3000000000` could
+/// give the count `c` a width that holds the literal. Its literals are
+/// checked in `bindings`, the types after, as a call in it reads an
+/// aggregate that nothing asked a width of at its default: `ord((c,))`.
+pub(super) fn check_own_widths(
+    value: &Arithmetic,
+    asked: &Bindings,
     bindings: &Bindings,
     udfs: &UdfSigs,
 ) -> Result<(), ParseError> {
-    match factor {
-        Factor::Tuple(fields) => fields
-            .iter_mut()
-            .try_for_each(|field| pin_numbered(field, bindings, udfs)),
-        Factor::Cast(cast) => pin_numbered_tuple(cast.inner_mut(), bindings, udfs),
-        Factor::Var(_)
-        | Factor::Const(_)
-        | Factor::FnCall(_)
-        | Factor::Builtin(_)
-        | Factor::Group(_)
-        | Factor::TupleProj { .. }
-        | Factor::Placeholder
-        | Factor::Aggregate(_) => Ok(()),
+    if value.rest().is_empty()
+        && let Factor::Tuple(fields) = value.init()
+    {
+        return fields
+            .iter()
+            .try_for_each(|field| check_own_widths(field, asked, bindings, udfs));
+    }
+    let has_width = infer_expr(value, asked, udfs)?.is_some_and(|kind| !kind.is_literal());
+    if !has_width {
+        return Ok(());
+    }
+    match infer_expr(value, bindings, udfs)? {
+        // Pinned in a copy, as pinning is what finds a literal out of range.
+        Some(width) => pin_expr(&mut value.clone(), &width, bindings, udfs),
+        // An unbound variable is reported by the range-restriction pass.
+        None => Ok(()),
     }
 }
 
@@ -431,6 +511,7 @@ mod tests {
 
     use super::*;
     use crate::ArithmeticOperator;
+    use crate::AtomArg;
     use crate::Constant;
     use crate::DataType;
     use crate::Factor;
@@ -452,6 +533,115 @@ mod tests {
             .output Out\n\
             Out(pts + 5.0) :- Score(pts).\n";
         assert_err!(checked(src), ParseError::ArithmeticTypeMismatch { .. });
+    }
+
+    // --- Variant expressions ---
+
+    /// [`val_rule_program`] whose rule derives `head` from
+    /// `In(x: int32, s: string)`.
+    fn val_program(head: &str) -> String {
+        val_rule_program(&format!("{head} :- In(x, s)."))
+    }
+
+    /// A program over the type `Val` whose one rule is `rule`.
+    fn val_rule_program(rule: &str) -> String {
+        format!(
+            ".type Val = Top {{}} | Cst {{ v: int64 }} | Pair {{ a: int32, s: string }}\n\
+             .type Wrap = W {{ inner: Val }}\n\
+             .decl In(x: int32, s: string)\n\
+             .decl Out(v: Val)\n\
+             .decl Wrapped(w: Wrap)\n\
+             .input In(IO=\"file\", filename=\"In.csv\", delimiter=\",\")\n\
+             .output Out\n\
+             .output Wrapped\n\
+             {rule}\n"
+        )
+    }
+
+    #[rstest]
+    #[case::fields_of_its_own("Out($Pair(x + 1, s))")]
+    #[case::a_field_of_another_adt("Wrapped($W($Top()))")]
+    fn a_variant_expr_of_its_fields_types_checks(#[case] head: &str) {
+        checked(&val_program(head)).unwrap();
+    }
+
+    /// A literal has no width of its own: the field's declared type gives
+    /// it one, whatever the type of the column the value goes to.
+    #[test]
+    fn a_literal_argument_takes_the_width_its_field_declares() {
+        let program = checked(&val_program("Out($Cst(7))")).unwrap();
+        let HeadArg::Arith(arith) = &program.rules()[0].head().head_arguments()[0] else {
+            panic!("expected an expression as the head's argument");
+        };
+        let Factor::Variant(variant) = arith.init() else {
+            panic!("expected a variant expression, got {arith}");
+        };
+        assert_eq!(
+            variant.args()[0].init(),
+            &Factor::Const(Constant::new(DataType::Int64, "7"))
+        );
+    }
+
+    /// A variable a pattern binds has its field's type: `n` is the
+    /// `int64` of `Cst`, which the `int32` field of `Pair` refuses.
+    #[test]
+    fn a_pattern_binds_a_variable_of_its_fields_type() {
+        let rule = |head: &str| val_rule_program(&format!("{head} :- Out($Cst(n))."));
+        checked(&rule("Out($Cst(n + 1))")).unwrap();
+        assert_err!(
+            checked(&rule("Out($Pair(n, \"a\"))")),
+            ParseError::VariantFieldType { index: 0, found, .. } if found == &DataType::Int64
+        );
+    }
+
+    /// A literal argument of a pattern in an atom takes the width of its
+    /// field, as one of a variant the rule writes does.
+    #[test]
+    fn a_literal_in_a_pattern_in_an_atom_takes_the_width_its_field_declares() {
+        let source = val_rule_program("Out($Top()) :- Out($Cst(7)).");
+        let program = checked(&source).unwrap();
+        let atom = program.rules()[0].body_atoms()[0];
+        let AtomArg::Pattern(pattern) = &atom.arguments()[0] else {
+            panic!("expected a pattern as the argument of {atom}");
+        };
+        assert_eq!(
+            pattern.args()[0].init(),
+            &Factor::Const(Constant::new(DataType::Int64, "7"))
+        );
+    }
+
+    /// A `_` in a pattern in an atom faces a field of any type.
+    #[test]
+    fn a_placeholder_in_a_pattern_in_an_atom_type_checks() {
+        let rule = "Out($Top()) :- Out($Pair(_, _)), Wrapped($W($Cst(_))).";
+        checked(&val_rule_program(rule)).unwrap();
+    }
+
+    #[test]
+    fn a_pattern_over_a_value_of_another_type_is_rejected() {
+        let source = val_rule_program("Out($Top()) :- In($Cst(n), _).");
+        assert_err!(
+            checked(&source),
+            ParseError::VariantPatternType { variant, expected, found, .. }
+                if variant == "Cst" && expected.to_string() == "Val" && found == &DataType::Int32
+        );
+    }
+
+    // Cases: head, the field's position, its declared type.
+    #[rstest]
+    #[case::another_integer_width("Out($Cst(x))", 0, "int64")]
+    #[case::the_second_field("Out($Pair(x, x))", 1, "string")]
+    #[case::another_adt("Wrapped($W($W($Top())))", 0, "Val")]
+    fn an_argument_of_another_type_than_its_field_is_rejected(
+        #[case] head: &str,
+        #[case] at: usize,
+        #[case] declared: &str,
+    ) {
+        assert_err!(
+            checked(&val_program(head)),
+            ParseError::VariantFieldType { index, expected, .. }
+                if *index == at && expected.to_string() == declared
+        );
     }
 
     /// A call to a function with no `.extern fn` declaration is rejected.
@@ -627,11 +817,15 @@ mod tests {
     fn filtered_by(comparison: &str) -> String {
         format!(
             ".type Big <: int64\n\
+             .type One = ( v: int32 )\n\
+             .type Byte = ( v: int8 )\n\
              .decl K(x: int32)\n\
+             .decl T(p: One)\n\
              .decl O(x: int32)\n\
              .input K(IO=\"file\", filename=\"K.csv\", delimiter=\",\")\n\
              .output O\n\
-             O(x) :- K(x), {comparison}.\n"
+             O(x) :- K(x), {comparison}.\n\
+             T((x,)) :- K(x).\n"
         )
     }
 
@@ -661,9 +855,10 @@ mod tests {
         assert_eq!(cmp.left().init(), &Factor::Const(literal));
     }
 
-    /// `as()` is a runtime no-op, not a conversion, so a scalar operand of
-    /// another primitive root is rejected. The error names a literal's family
-    /// and any other operand's type, a count's once a use fixed it.
+    /// `as()` is a runtime no-op, not a conversion, so an operand of another
+    /// primitive root is rejected, a tuple with such a field included. The
+    /// error names a literal's family and any other operand's type, a
+    /// count's once a use fixed it.
     // Cases: comparison, from, to.
     #[rstest]
     #[case::literal("as(1, f64) > 0.5", "integer literal", "f64")]
@@ -674,6 +869,9 @@ mod tests {
         "int32",
         "int64"
     )]
+    #[case::tuple_field("as((x,), Byte) != (1,)", "(int32)", "Byte")]
+    #[case::tuple_literal_field("as((1.5,), Byte) != (1,)", "(float literal)", "Byte")]
+    #[case::tuple_variable("T(p), as(p, Byte) != (1,)", "(int32)", "Byte")]
     fn cast_across_primitive_roots_rejected(
         #[case] comparison: &str,
         #[case] expected_from: &str,
@@ -683,6 +881,32 @@ mod tests {
             checked(&filtered_by(comparison)),
             ParseError::IllegalCast { from, to, .. }
                 if from == expected_from && to == expected_to
+        );
+    }
+
+    /// A cast over a written tuple fixes the width of a literal field, as a
+    /// cast of the literal would: compared only with literals, `300` is held
+    /// to the `int8` its field declares rather than the default `int32`.
+    #[test]
+    fn tuple_cast_fixes_the_width_of_a_literal_field() {
+        assert_err!(
+            checked(&filtered_by("as((300,), Byte) != (1,)")),
+            ParseError::LiteralOutOfRange {
+                target: DataType::Int8,
+                ..
+            }
+        );
+    }
+
+    /// A tuple under a cast has the type the cast names, and what it is
+    /// compared with gives its literal field no other width.
+    #[test]
+    fn tuple_cast_is_not_sized_by_the_other_side() {
+        assert_err!(
+            checked(&filtered_by("as((3,), Byte) != (x,)")),
+            ParseError::ComparisonTypeMismatch { left, right, .. }
+                if *left == DataType::FixedTuple(vec![DataType::Int8])
+                    && *right == DataType::FixedTuple(vec![DataType::Int32])
         );
     }
 

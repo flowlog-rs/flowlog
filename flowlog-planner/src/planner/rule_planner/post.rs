@@ -48,7 +48,10 @@ impl RulePlanner {
 }
 
 impl RulePlanner {
-    /// Aligns an existing producer's output with the logical head.
+    /// Aligns an existing producer's output with the logical head: the
+    /// head's values, over the columns of the planned atom, are rebuilt
+    /// over what the producer outputs for each column, which is a column
+    /// of its input or a value computed from them.
     fn update_last_transformation_layout(
         &mut self,
         catalog: &Catalog,
@@ -58,10 +61,11 @@ impl RulePlanner {
             PlanError::internal("post: no transformations available before post phase")
         })?;
 
-        let name_to_sig = Self::build_name_to_output_signatures_from_last_tx(catalog, last_tx)?;
-        let output_values = Self::resolve_head_arguments(catalog, &name_to_sig, head_args)?;
+        let name_to_sig = Self::build_name_to_output_signatures_from_atom(catalog)?;
+        let head_values = Self::resolve_head_arguments(catalog, &name_to_sig, head_args)?;
+        let head_layout = KeyValueLayout::new(Vec::new(), head_values);
+        let new_layout = head_layout.rebuilt_over(last_tx.output_kv_layout())?;
 
-        let new_layout = KeyValueLayout::new(Vec::new(), output_values);
         last_tx.update_row_output(true);
         last_tx.update_output_key_value_layout(new_layout);
         last_tx.refresh_output_fp();
@@ -118,43 +122,8 @@ impl RulePlanner {
 // Small Utilities (private)
 // =========================================================================
 impl RulePlanner {
-    /// Build a mapping from variable names to their argument signatures as they
-    /// appear in the current (last) output layout.
-    ///
-    /// Respects any reordering performed by previous transformations.
-    fn build_name_to_output_signatures_from_last_tx(
-        catalog: &Catalog,
-        last_tx: &TransformationInfo,
-    ) -> Result<HashMap<Variable, AtomArgumentSignature>, PlanError> {
-        // Pre-head layouts hold only variable positions; anything else
-        // means an earlier planning phase produced a broken layout.
-        let as_var = |pos: &ArithmeticPos| -> Result<AtomArgumentSignature, PlanError> {
-            pos.init().as_var_signature().copied().ok_or_else(|| {
-                PlanError::internal(format!(
-                    "post: output layout of rule `{}` holds a non-variable \
-                     position before head alignment",
-                    catalog.rule()
-                ))
-            })
-        };
-        let output_layout = last_tx.output_kv_layout();
-        let all_positions = output_layout
-            .key()
-            .iter()
-            .map(as_var)
-            .chain(output_layout.value().iter().map(as_var));
-        let atom_sigs = catalog.positive_atom_argument_signature(0)?;
-
-        atom_sigs
-            .iter()
-            .zip(all_positions)
-            .map(|(sig, pos)| Ok((catalog.signature_to_variable(sig)?.clone(), pos?)))
-            .collect()
-    }
-
-    /// Build a mapping from variable names to their argument signatures
-    /// straight from the first positive atom, with no transformation
-    /// reordering applied.
+    /// Build a mapping from variable names to their argument signatures in
+    /// the planned body's one atom.
     fn build_name_to_output_signatures_from_atom(
         catalog: &Catalog,
     ) -> Result<HashMap<Variable, AtomArgumentSignature>, PlanError> {
@@ -206,9 +175,12 @@ impl RulePlanner {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use flowlog_parser::Variable;
 
     use crate::test_harness::rule_planner;
+    use crate::test_harness::shown;
 
     /// `Out(y, x) :- A(x, y).`: post must reorder the final layout so
     /// output values map to head order, not source order. A no-op post
@@ -225,7 +197,7 @@ mod tests {
         );
         planner.prepare(&mut catalog).expect("prepare");
         planner
-            .fuse(catalog.original_atom_fingerprints())
+            .fuse(catalog.original_atom_fingerprints(), &HashMap::new())
             .expect("fuse");
         planner.post(&mut catalog).expect("post");
 
@@ -263,7 +235,7 @@ mod tests {
         );
         planner.prepare(&mut catalog).expect("prepare");
         planner
-            .fuse(catalog.original_atom_fingerprints())
+            .fuse(catalog.original_atom_fingerprints(), &HashMap::new())
             .expect("fuse");
         planner.post(&mut catalog).expect("post");
 
@@ -286,7 +258,7 @@ mod tests {
         );
         planner.prepare(&mut catalog).expect("prepare");
         planner
-            .fuse(catalog.original_atom_fingerprints())
+            .fuse(catalog.original_atom_fingerprints(), &HashMap::new())
             .expect("fuse");
         planner.post(&mut catalog).expect("post");
 
@@ -299,6 +271,35 @@ mod tests {
         assert!(
             !values[0].rest().is_empty(),
             "head arithmetic `x + 1` collapsed to bare var"
+        );
+    }
+
+    /// `Out(n, 100 / n) :- Vals(_, $Cst(n)).`: `n` is no column of `Vals`
+    /// but a field, which the last step reads out of one. Post writes the
+    /// head over what that step reads.
+    #[test]
+    fn post_writes_the_head_over_a_column_the_last_step_computes() {
+        let (mut planner, mut catalog) = rule_planner(
+            "\
+            .type Val = Top {} | Cst { v: int32 }\n\
+            .decl In(x: int32)\n\
+            .decl Vals(x: int32, v: Val)\n\
+            .decl Out(n: int32, q: int32)\n\
+            .input In(IO=\"file\", filename=\"In.csv\", delimiter=\",\")\n\
+            .output Out\n\
+            Out(n, 100 / n) :- Vals(_, $Cst(n)).\n\
+            Vals(x, $Cst(x)) :- In(x).\n",
+        );
+        planner.prepare(&mut catalog).expect("prepare");
+        planner
+            .fuse(catalog.original_atom_fingerprints(), &HashMap::new())
+            .expect("fuse");
+        planner.post(&mut catalog).expect("post");
+
+        let last = planner.transformation_infos().last().expect("a step");
+        assert_eq!(
+            shown(last.output_kv_layout().value()),
+            ["(0.1).$Cst.0", "100 / (0.1).$Cst.0"]
         );
     }
 }
