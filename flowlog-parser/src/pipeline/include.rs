@@ -283,6 +283,43 @@ mod tests {
         );
     }
 
+    /// An include inside an include keeps its own file: `root.dl`
+    /// includes `b.dl`, which includes `c.dl`, and they load as files 0,
+    /// 1, and 2.
+    // Cases: a declaration, the file it was written in, its span there.
+    #[rstest]
+    #[case::in_the_root(".decl A(x: int32)", 0, 16..33)]
+    #[case::in_the_middle_file(".decl B(x: int32)", 1, 0..17)]
+    #[case::in_the_innermost_file(".decl C(x: int32)", 2, 4..21)]
+    #[case::in_the_middle_file_after_its_include(".decl B2(x: int32)", 1, 34..52)]
+    fn nested_includes_map_back_to_the_file_each_was_written_in(
+        #[case] declaration: &str,
+        #[case] file: u32,
+        #[case] written_at: Range<u32>,
+    ) {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("root.dl");
+        fs::write(&root, ".include \"b.dl\"\n.decl A(x: int32)\n").unwrap();
+        fs::write(
+            dir.path().join("b.dl"),
+            ".decl B(x: int32)\n.include \"c.dl\"\n.decl B2(x: int32)\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("c.dl"), "# c\n.decl C(x: int32)\n").unwrap();
+        let mut sm = SourceMap::new();
+        let combined = resolve_includes(&root, &[], &mut sm).expect("both files exist");
+        let start = combined.text().find(declaration).expect("copied through") as u32;
+        let combined_file = sm.add_combined(root, combined);
+        assert_eq!(
+            sm.original_span(Span::new(
+                combined_file,
+                start,
+                start + declaration.len() as u32
+            )),
+            Span::new(FileId::new(file), written_at.start, written_at.end)
+        );
+    }
+
     /// Diamond include: `root` includes `left` and `right`, both include
     /// `leaf`. The `completed` set must inline `leaf.dl` exactly once;
     /// otherwise `.decl leaf_rel` would appear twice in the combined source

@@ -110,7 +110,10 @@ impl CombinedSource {
         &self.text
     }
 
-    /// Appends `text`, which starts at byte `file_start` of `file`.
+    /// Appends `text`, which starts at byte `file_start` of `file`. `file`
+    /// holds text as it was written: to add text that is itself combined,
+    /// [`Self::append`] its `CombinedSource`, which keeps each piece's own
+    /// file.
     pub fn push(&mut self, file: FileId, file_start: usize, text: &str) {
         if !text.is_empty() {
             self.pieces.push(Piece {
