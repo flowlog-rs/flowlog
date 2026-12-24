@@ -1,7 +1,8 @@
 // =============================================================================
 // Suite   : udf_string_intern
 // Feature : UDFs with string params/returns: exercises Spur<->String bridging
-//           when --str-intern is enabled. Each rule covers a distinct edge case.
+//           when --str-intern is enabled. Each rule covers a distinct edge
+//           case.
 // =============================================================================
 
 .extern fn upper(s: string) -> string
@@ -62,7 +63,8 @@ StartsWithE(id, name) :- Person(id, name, _, _), starts_with(name, "e") = 1.
 Greeting(id, cat("Hello, ", cat(upper(name), "!"))) :- Person(id, name, _, _).
 .output Greeting
 
-// 3 string params with string constants (tests resolve on both var and const args)
+// 3 string params with string constants (tests resolve on both var and
+// const args)
 .decl DeptFixed(id: int32, fixed: string)
 DeptFixed(id, replace_str(dept, "engineering", "eng")) :- Person(id, _, dept, _).
 .output DeptFixed
