@@ -14,7 +14,7 @@ use flowlog_common::secondary_label;
 use thiserror::Error;
 
 /// Warnings raised while planning a FlowLog program.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Error)]
 pub enum PlanWarning {
     /// The rule at `negating` negates a relation that the rule at
     /// `negated` derives, and both run in one recursion. The two are the

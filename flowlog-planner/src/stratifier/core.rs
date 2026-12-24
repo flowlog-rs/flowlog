@@ -255,7 +255,8 @@ impl Stratifier {
     // --- Negation warnings ---
 
     /// Returns a warning for each negative dependency edge that closes a
-    /// recursive cycle.
+    /// recursive cycle. Rules made from one clause, by several heads or a
+    /// disjunction, share its span, so their edges are one warning.
     fn negations_in_recursion(
         dep_graph: &DependencyGraph,
         rules: &[FlowLogRule],
@@ -269,6 +270,7 @@ impl Stratifier {
                 negating: rules[src].span(),
                 negated: rules[dst].span(),
             })
+            .unique()
             .collect()
     }
 
@@ -1124,6 +1126,30 @@ mod tests {
             [PlanWarning::NegationInRecursion {
                 negating: rule,
                 negated: rule,
+            }]
+        );
+    }
+
+    /// A clause with two heads is two rules of one span, and each negating
+    /// both heads is four edges. They are the one negation the user wrote.
+    #[test]
+    fn warns_once_for_a_clause_with_two_heads() {
+        let src = "\
+            .decl Edge(a: int32, b: int32)\n\
+            .decl A(a: int32, b: int32)\n\
+            .decl B(a: int32, b: int32)\n\
+            .input Edge(IO=\"file\", filename=\"Edge.csv\", delimiter=\",\")\n\
+            A(x, y), B(x, y) :- Edge(x, y), !A(x, y), !B(x, y).\n\
+            .output A\n\
+            .output B\n";
+        let program = program(src);
+        let s = Stratifier::from_program(&program).expect("stratifies");
+        let clause = program.rules()[0].span();
+        assert_eq!(
+            s.into_warnings(),
+            [PlanWarning::NegationInRecursion {
+                negating: clause,
+                negated: clause,
             }]
         );
     }

@@ -137,10 +137,12 @@ fn prune_dead_components(program: &mut Program) {
         name: relation.raw_name().to_string(),
         span: relation.span(),
     };
+    // A rule kept for another output may still read an output nothing
+    // fills: that one stays, so it is not listed as pruned.
     let empty_outputs: Vec<PrunedRelation> = program
         .relations
         .iter()
-        .filter(|d| underived.contains(d.name()))
+        .filter(|d| underived.contains(d.name()) && !needed_preds.contains(d.name()))
         .map(pruned)
         .collect();
     let dead_relations: Vec<PrunedRelation> = program
@@ -149,12 +151,21 @@ fn prune_dead_components(program: &mut Program) {
         .filter(|d| !needed_preds.contains(d.name()) && !underived.contains(d.name()))
         .map(pruned)
         .collect();
-    let dead_rules: Vec<Span> = program
+    // A clause with several heads or a disjunction is several rules of one
+    // span. It is dead only when all of them are, and is listed once.
+    let live_clauses: HashSet<Span> = program
         .rules
         .iter()
         .enumerate()
-        .filter(|(i, _)| !needed_rules.contains(i))
+        .filter(|(i, _)| needed_rules.contains(i))
         .map(|(_, r)| r.span())
+        .collect();
+    let mut listed: HashSet<Span> = HashSet::new();
+    let dead_rules: Vec<Span> = program
+        .rules
+        .iter()
+        .map(|r| r.span())
+        .filter(|span| !live_clauses.contains(span) && listed.insert(*span))
         .collect();
 
     if !empty_outputs.is_empty() {
@@ -265,6 +276,77 @@ mod tests {
         };
         assert_eq!(names(relations), ["Unused"]);
         assert_eq!(rules.len(), 1);
+    }
+
+    /// A clause with two heads is two rules of one span. With one head
+    /// needed the clause is not dead, though the other head's relation is.
+    #[test]
+    fn a_clause_with_a_needed_head_is_not_a_dead_rule() {
+        let program = pruned(
+            "
+            .decl Src(x: int32)
+            .decl Out(x: int32)
+            .decl Unused(x: int32)
+            Src(1).
+            Out(x), Unused(x) :- Src(x).
+            .output Out
+            ",
+        )
+        .expect("valid program");
+        let [ParseWarning::DeadComponents { relations, rules }] = program.warnings() else {
+            panic!("expected one warning, got {:?}", program.warnings());
+        };
+        assert_eq!(names(relations), ["Unused"]);
+        assert!(rules.is_empty(), "{rules:?}");
+    }
+
+    /// A dead clause with two heads is two rules, listed as the one clause
+    /// the user wrote.
+    #[test]
+    fn a_dead_clause_with_two_heads_is_listed_once() {
+        let program = pruned(
+            "
+            .decl Src(x: int32)
+            .decl Out(x: int32)
+            .decl A(x: int32)
+            .decl B(x: int32)
+            Src(1).
+            Out(x) :- Src(x).
+            A(x), B(x) :- Src(x).
+            .output Out
+            ",
+        )
+        .expect("valid program");
+        let [ParseWarning::DeadComponents { relations, rules }] = program.warnings() else {
+            panic!("expected one warning, got {:?}", program.warnings());
+        };
+        assert_eq!(names(relations), ["A", "B"]);
+        assert_eq!(rules.len(), 1);
+    }
+
+    /// An output nothing fills stays when a rule kept for another output
+    /// reads it, so it is not reported as pruned.
+    #[test]
+    fn an_empty_output_a_kept_rule_reads_is_not_warned_about() {
+        let program = pruned(
+            "
+            .decl Empty(x: int32)
+            .decl Out(x: int32)
+            Out(x) :- Empty(x).
+            .output Empty
+            .output Out
+            ",
+        )
+        .expect("valid program");
+        assert_eq!(program.warnings(), []);
+        assert_eq!(
+            program
+                .relations()
+                .iter()
+                .map(|r| r.raw_name())
+                .collect::<Vec<_>>(),
+            ["Empty", "Out"]
+        );
     }
 
     /// An output nothing fills is its own warning, not a dead component.
