@@ -1,0 +1,15 @@
+// ============================================================================
+// Suite   : line_end_cr_delta
+// Feature : a data file's lines end as the binary's reader ends them, in
+//           the preload and in a transaction's file load
+// Covers  : _t1 preloads Word.csv, and _t2 loads MoreWords.csv with
+//           `insert word @MoreWords.csv`; each file ends in a bare \r with
+//           no final \n, which is dropped, not kept in the last word.
+// ============================================================================
+
+.decl Word(id: int32, text: string) mutable
+.input Word(IO="file", filename="Word.csv", delimiter=",")
+
+.decl Length(id: int32, len: int32)
+Length(id, strlen(text)) :- Word(id, text).
+.output Length

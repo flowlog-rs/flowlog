@@ -47,7 +47,6 @@ timely = "0.32"
 toml_edit = "0.25"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tracing-test = "0.2"
 
 # Internal crates.
 flowlog-codegen = { path = "flowlog-codegen", version = "0.2.1" }

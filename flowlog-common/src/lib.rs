@@ -16,6 +16,7 @@ pub use diag::Diagnostic;
 pub use diag::InternalError;
 pub use diag::emit;
 pub use diag::emit_and_exit;
+pub use diag::emit_to_stderr;
 pub use diag::labels;
 pub use diag::primary_label;
 pub use diag::secondary_label;

@@ -19,6 +19,7 @@ use crate::FlowLogParser;
 use crate::Item;
 use crate::Node;
 use crate::Rule;
+use crate::ast::BuiltinOperator;
 use crate::ast::FlowLogRule;
 use crate::declaration::CompDecl;
 use crate::declaration::ExternFn;
@@ -162,7 +163,7 @@ impl Assembler {
     ///
     /// Errors if the item is an `.init`, a `.comp`, or an `.override`,
     /// which component expansion must have removed, or an `.extern fn` of
-    /// a name already declared.
+    /// a built-in's name or of a name already declared.
     fn add(&mut self, item: Item) -> Result<(), ParseError> {
         match item {
             Item::Type(decl) => self.types.push(decl),
@@ -173,6 +174,12 @@ impl Assembler {
             Item::Output(directive) => self.output_directives.push(directive),
             Item::Printsize(directive) => self.printsize_directives.push(directive),
             Item::ExternFn(ext) => {
+                if BuiltinOperator::from_keyword(ext.name()).is_some() {
+                    return Err(ParseError::ReservedExternFnName {
+                        span: ext.span(),
+                        name: ext.name().to_string(),
+                    });
+                }
                 if let Some(prior) = self.udfs.iter().find(|udf| udf.name() == ext.name()) {
                     return Err(ParseError::DuplicateExternFn {
                         span: ext.span(),
@@ -251,6 +258,7 @@ impl Assembler {
             udfs: self.udfs,
             facts,
             type_registry,
+            warnings: Vec::new(),
         })
     }
 }
@@ -346,6 +354,30 @@ mod tests {
             ),
             ParseError::DuplicateExternFn { .. }
         );
+    }
+
+    /// Every call by a built-in's name reaches the built-in, so an
+    /// `.extern fn` of that name could never run. Walks the built-ins, so
+    /// one added later is refused too.
+    #[test]
+    fn rejects_extern_fn_named_after_any_built_in() {
+        for op in BuiltinOperator::ALL {
+            let builtin = op.keyword();
+            let source = format!(".extern fn {builtin}(s: string) -> int32\n");
+            assert_err!(
+                assemble(&source, FileId::new(0)),
+                ParseError::ReservedExternFnName { name, .. } if name == builtin
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_extern_fn_named_like_no_built_in() {
+        assemble(
+            ".extern fn byte_len(s: string) -> int32\n.decl A(x: int32)\n.output A\n",
+            FileId::new(0),
+        )
+        .expect("`byte_len` is free");
     }
 
     #[rstest]

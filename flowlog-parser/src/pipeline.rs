@@ -19,9 +19,9 @@
 use std::path::Path;
 use std::path::PathBuf;
 
-use flowlog_common::CombinedSource;
 use flowlog_common::Config;
 use flowlog_common::SourceMap;
+use include::Included;
 use include::resolve_includes;
 use tracing::debug;
 use tracing::info;
@@ -49,7 +49,8 @@ mod validate;
 /// `config` supplies config-gated builtins (e.g. `--str-intern`).
 ///
 /// Errors from any stage surface as a single [`ParseError`]; a type
-/// error is just another variant.
+/// error is just another variant. What the stages warned about without
+/// stopping is on the program: [`Program::warnings`].
 pub fn parse_file(
     path: &str,
     include_dirs: &[&Path],
@@ -107,8 +108,8 @@ pub(crate) fn parse_syntactic_file(
     let file_path = PathBuf::from(path);
 
     // Stage 1: resolve `.include`s into one combined source.
-    let combined = resolve_includes(&file_path, include_dirs, sm)?;
-    collect(file_path, combined, sm)
+    let included = resolve_includes(&file_path, include_dirs, sm)?;
+    collect(file_path, included, sm)
 }
 
 /// [`parse_syntactic_file`] for a program held in memory; see [`parse_str`].
@@ -120,21 +121,20 @@ pub(crate) fn parse_syntactic_str(
 ) -> Result<Program, ParseError> {
     let path = PathBuf::from(name);
     let root_file = sm.add(path.clone(), source.to_string());
-    let combined = include::resolve_includes_of(root_file, &path, include_dirs, sm)?;
-    collect(path, combined, sm)
+    let included = include::resolve_includes_of(root_file, &path, include_dirs, sm)?;
+    collect(path, included, sm)
 }
 
-/// Stage 2: parses and assembles the combined source into a `Program`.
-fn collect(
-    path: PathBuf,
-    combined: CombinedSource,
-    sm: &mut SourceMap,
-) -> Result<Program, ParseError> {
+/// Stage 2: parses and assembles the combined source into a `Program`,
+/// which starts with the warnings of stage 1.
+fn collect(path: PathBuf, included: Included, sm: &mut SourceMap) -> Result<Program, ParseError> {
     // Register the combined text as the authoritative "file": Pest spans point
     // into it, and `SourceMap::original_span` maps each back to the file its
     // text was written in.
-    let combined_file = sm.add_combined(path, combined);
-    assemble::assemble(sm.text(combined_file), combined_file)
+    let combined_file = sm.add_combined(path, included.source);
+    let mut program = assemble::assemble(sm.text(combined_file), combined_file)?;
+    program.warnings = included.warnings;
+    Ok(program)
 }
 
 #[cfg(test)]

@@ -5,6 +5,7 @@
 use clap::Parser;
 use flowlog_common::SourceMap;
 use flowlog_common::emit_and_exit;
+use flowlog_common::emit_to_stderr;
 use flowlog_compiler::Cli;
 use flowlog_compiler::Compiler;
 use flowlog_planner::planner::ProgramPlanner;
@@ -12,7 +13,8 @@ use flowlog_profiler::PlanGraph;
 use tracing_subscriber::EnvFilter;
 
 fn main() {
-    // Tracing: silent on success; errors surface via codespan diagnostics.
+    // Tracing is for whoever debugs the compiler: errors and warnings reach
+    // the user as codespan diagnostics, never through a log line.
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
     tracing_subscriber::fmt()
         .without_time()
@@ -37,6 +39,9 @@ fn main() {
     let include_refs: Vec<&std::path::Path> = include_dirs.iter().map(|p| p.as_path()).collect();
     let program = flowlog_parser::parse_file(&program_path, &include_refs, &mut sm, &mut config)
         .unwrap_or_else(|err| emit_and_exit(err, &sm));
+    for warning in program.warnings() {
+        emit_to_stderr(warning, &sm);
+    }
 
     // Plan into the relational intermediate representation.
     let mut plan_graph = config
@@ -44,6 +49,9 @@ fn main() {
         .then(|| PlanGraph::new(program.is_incremental()));
     let program_planner = ProgramPlanner::from_program(&program, &mut plan_graph)
         .unwrap_or_else(|err| emit_and_exit(err, &sm));
+    for warning in program_planner.warnings() {
+        emit_to_stderr(warning, &sm);
+    }
 
     // Compile into a Rust executable.
     let mut compiler = Compiler::new(config, options, program);
