@@ -1,0 +1,20 @@
+// ============================================================================
+// Suite   : mutual_recursion_limit_error
+// Feature : two relations of one loop that err at a recursion limit of 3
+//           iterations. `Left` and `Right` each derive their 10 rows from
+//           the other in 10 iterations, so both still change in the last,
+//           and the run fails with an error for each, in order of relation,
+//           whichever worker reports first, and exits 1.
+// ============================================================================
+
+.decl Seed(n: int32)
+.input Seed(IO="file", filename="Seed.csv", delimiter=",")
+
+.decl Left(n: int32)
+.decl Right(n: int32)
+Left(n) :- Seed(n).
+Right(n) :- Seed(n).
+Left(n + 1) :- Right(n), n < 9.
+Right(n + 1) :- Left(n), n < 9.
+.output Left
+.output Right
