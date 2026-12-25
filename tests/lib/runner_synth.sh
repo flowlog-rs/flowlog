@@ -13,7 +13,6 @@
 #
 #   # Optional Builder knobs; unset = default (off). Set to 1 to enable.
 #   LIB_RUNNER_STR_INTERN=1
-#   LIB_RUNNER_OPTIMIZE_LAYOUTS=1
 #
 #   source "${ROOT_DIR}/tests/lib/runner_synth.sh"
 #
@@ -326,9 +325,11 @@ dl_to_rust_type_deep() {
     fi
 }
 
-# Rust expression that parses `cell` (an expr for a trimmed `&str`, like
-# `cols[0].trim()`) as an input column declared `dltype`. A value of an
-# algebraic data type is read as output writes it, `$` and its variant's name.
+# Rust expression that parses `cell` (an expr for an untrimmed `&str`, like
+# `cols[0]`) as an input column declared `dltype`, by the binary's white
+# space rules: a string is the cell as written, and any other value ignores
+# surrounding white space. A value of an algebraic data type is read as
+# output writes it, `$` and its variant's name.
 parse_col_expr() {
     local dl_file="$1"
     local cell="$2"
@@ -338,10 +339,10 @@ parse_col_expr() {
     if [[ "$rust_ty" == "String" ]]; then
         printf '%s.to_string()' "$cell"
     elif [[ "$rust_ty" == prog::adt::* ]]; then
-        printf '<%s as ::flowlog_runtime::adt::Adt>::from_variant(%s.strip_prefix(%s).expect("bad col")).expect("bad col")' \
+        printf '<%s as ::flowlog_runtime::adt::Adt>::from_variant(%s.trim().strip_prefix(%s).expect("bad col")).expect("bad col")' \
             "$rust_ty" "$cell" "'\$'"
     else
-        printf '%s.parse::<%s>().expect("bad col")' "$cell" "$rust_ty"
+        printf '%s.trim().parse::<%s>().expect("bad col")' "$cell" "$rust_ty"
     fi
 }
 
@@ -383,8 +384,7 @@ EOF
 ###############################################################################
 #
 # Honors optional globals:
-#   LIB_RUNNER_STR_INTERN=1        -> Builder::string_intern(true)
-#   LIB_RUNNER_OPTIMIZE_LAYOUTS=1  -> Builder::optimize_layouts(true)
+#   LIB_RUNNER_STR_INTERN=1  -> Builder::string_intern(true)
 #
 # `test_dir` may be empty when called for a warm-up build.
 write_build_rs() {
@@ -404,7 +404,6 @@ write_build_rs() {
 
     local knob_setters=""
     (( ${LIB_RUNNER_STR_INTERN:-0} )) && knob_setters+=$'        .string_intern(true)\n'
-    (( ${LIB_RUNNER_OPTIMIZE_LAYOUTS:-0} )) && knob_setters+=$'        .optimize_layouts(true)\n'
 
     local udf_setter=""
     (( has_udf )) && udf_setter=$'        .udf_file("udf.rs")\n'
@@ -480,7 +479,7 @@ gen_csv_loader() {
     for pair in $typed_fields; do
         local dltype="${pair#*:}"
         local expr
-        expr=$(parse_col_expr "$dl_file" "cols.next().unwrap().trim()" "$dltype")
+        expr=$(parse_col_expr "$dl_file" "cols.next().unwrap()" "$dltype")
         if (( first )); then
             tuple_exprs="${expr}"
             first=0
@@ -514,13 +513,18 @@ EOF
     local delim
     delim=$(input_delimiter_for "$dl_file" "$lower_name")
 
+    # Rows split as the binary's reader splits them: a line ends at `\n` and
+    # drops one `\r` before it, or at the end of the file, where
+    # `str::lines` would keep it. An empty line is skipped, but a line of
+    # white space is a row.
     cat <<EOF
     {
         let __src = std::fs::read_to_string("data/${csv}")
             .expect("read data/${csv}");
         let __items: Vec<${pascal}> = __src
-            .lines()
-            .filter(|l| !l.trim().is_empty())
+            .split_terminator('\n')
+            .map(|l| l.strip_suffix('\r').unwrap_or(l))
+            .filter(|l| !l.is_empty())
             .map(|l| {
                 let mut cols = l.split('${delim}');
                 $(_row_ctor "$arity")(${tuple_exprs})
@@ -775,7 +779,7 @@ _inc_put_arm_nonnullary() {
     for pair in $typed_fields; do
         local dltype="${pair#*:}"
         local parse_expr
-        parse_expr=$(parse_col_expr "$dl_file" "cols[${i}].trim()" "$dltype")
+        parse_expr=$(parse_col_expr "$dl_file" "cols[${i}]" "$dltype")
         (( arity > 0 )) && parse_lines+=$'\n'
         parse_lines+="                        ${parse_expr},"
         arity=$((arity + 1))
@@ -837,7 +841,7 @@ EOF
 }
 
 # Match arm for `insert <rel> @<path>` / `delete <rel> @<path>` on a
-# relation of positive arity.
+# relation of positive arity, its rows split as `gen_csv_loader` splits them.
 _inc_file_arm_nonnullary() {
     local dl_file="$1" rel="$2"
     local typed_fields arity=0 parse_lines=""
@@ -846,7 +850,7 @@ _inc_file_arm_nonnullary() {
     for pair in $typed_fields; do
         local dltype="${pair#*:}"
         local parse_expr
-        parse_expr=$(parse_col_expr "$dl_file" "cols[${i}].trim()" "$dltype")
+        parse_expr=$(parse_col_expr "$dl_file" "cols[${i}]" "$dltype")
         (( arity > 0 )) && parse_lines+=$'\n'
         parse_lines+="                                ${parse_expr},"
         arity=$((arity + 1))
@@ -858,8 +862,9 @@ _inc_file_arm_nonnullary() {
     cat <<EOF
                     "${rel}" => {
                         let items: Vec<${tuple_ty}> = content
-                            .lines()
-                            .filter(|l| !l.trim().is_empty())
+                            .split_terminator('\n')
+                            .map(|l| l.strip_suffix('\r').unwrap_or(l))
+                            .filter(|l| !l.is_empty())
                             .map(|l| {
                                 let cols: Vec<&str> = l.split(',').collect();
                                 $(_row_ctor "$arity")(
@@ -1100,7 +1105,7 @@ EOF
         for pair in $typed_fields; do
             local dltype="${pair#*:}"
             local parse_expr
-            parse_expr=$(parse_col_expr "$dl_file" "cols[${i}].trim()" "$dltype")
+            parse_expr=$(parse_col_expr "$dl_file" "cols[${i}]" "$dltype")
             (( i > 0 )) && parse_lines+=$'\n'
             parse_lines+="                    ${parse_expr},"
             i=$((i + 1))
@@ -1110,8 +1115,9 @@ EOF
         preload_inserts+=$(cat <<EOF
         if let Ok(content) = std::fs::read_to_string("${fname}") {
             let items: Vec<${tuple_ty}> = content
-                .lines()
-                .filter(|l| !l.trim().is_empty())
+                .split_terminator('\n')
+                .map(|l| l.strip_suffix('\r').unwrap_or(l))
+                .filter(|l| !l.is_empty())
                 .map(|l| {
                     let cols: Vec<&str> = l.split(',').collect();
                     $(_row_ctor "$i")(

@@ -1,12 +1,15 @@
 //! Arithmetic expression signatures for FlowLog Datalog programs.
 
 use std::fmt;
+use std::sync::Arc;
 
+use flowlog_parser::AdtType;
 use flowlog_parser::Arithmetic;
 use flowlog_parser::ArithmeticOperator;
 use flowlog_parser::BuiltinOperator;
 use flowlog_parser::Constant;
 use flowlog_parser::Factor;
+use flowlog_parser::VariantPart;
 
 use crate::catalog::AtomArgumentSignature;
 use crate::catalog::CatalogError;
@@ -27,6 +30,13 @@ pub(crate) enum FactorPos {
         op: BuiltinOperator,
         args: Vec<ArithmeticPos>,
     },
+    /// Construction of the value of `adt` whose variant is `name`, from
+    /// one argument per field (`$Name(e0, ...)`).
+    Variant {
+        adt: Arc<AdtType>,
+        name: String,
+        args: Vec<ArithmeticPos>,
+    },
     /// Parenthesised sub-expression, preserving its grouping.
     Group(Box<ArithmeticPos>),
     /// Tuple construction `(e0, e1, ...)` (one column). Only constructs
@@ -39,6 +49,14 @@ pub(crate) enum FactorPos {
         tuple: Box<ArithmeticPos>,
         index: usize,
     },
+    /// What a pattern reads of `value`, a value of `adt`: whether it is
+    /// the variant `name`, or one field of it as that variant.
+    VariantRead {
+        value: Box<ArithmeticPos>,
+        adt: Arc<AdtType>,
+        name: String,
+        part: VariantPart,
+    },
 }
 
 impl FactorPos {
@@ -49,24 +67,28 @@ impl FactorPos {
             FactorPos::Const(_)
             | FactorPos::FnCall { .. }
             | FactorPos::Builtin { .. }
+            | FactorPos::Variant { .. }
             | FactorPos::Group(_)
             | FactorPos::Tuple { .. }
-            | FactorPos::TupleProj { .. } => None,
+            | FactorPos::TupleProj { .. }
+            | FactorPos::VariantRead { .. } => None,
         }
     }
 
     /// Returns all argument signatures referenced in this factor
-    /// (including nested in FnCall / Builtin / Tuple / TupleProj args).
+    /// (including nested in FnCall / Builtin / Variant / Tuple / TupleProj
+    /// args).
     pub(crate) fn signatures(&self) -> Vec<&AtomArgumentSignature> {
         match self {
             FactorPos::Var(sig) => vec![sig],
             FactorPos::Const(_) => vec![],
-            FactorPos::FnCall { args, .. } | FactorPos::Builtin { args, .. } => {
-                args.iter().flat_map(|a| a.signatures()).collect()
-            }
+            FactorPos::FnCall { args, .. }
+            | FactorPos::Builtin { args, .. }
+            | FactorPos::Variant { args, .. } => args.iter().flat_map(|a| a.signatures()).collect(),
             FactorPos::Group(a) => a.signatures(),
             FactorPos::Tuple { fields } => fields.iter().flat_map(|a| a.signatures()).collect(),
             FactorPos::TupleProj { tuple, .. } => tuple.signatures(),
+            FactorPos::VariantRead { value, .. } => value.signatures(),
         }
     }
 
@@ -87,6 +109,11 @@ impl FactorPos {
                 op: *op,
                 args: args.iter().map(|a| a.map_factors(f)).collect(),
             },
+            FactorPos::Variant { adt, name, args } => FactorPos::Variant {
+                adt: Arc::clone(adt),
+                name: name.clone(),
+                args: args.iter().map(|a| a.map_factors(f)).collect(),
+            },
             FactorPos::Group(a) => FactorPos::Group(Box::new(a.map_factors(f))),
             FactorPos::Tuple { fields } => FactorPos::Tuple {
                 fields: fields.iter().map(|a| a.map_factors(f)).collect(),
@@ -95,11 +122,22 @@ impl FactorPos {
                 tuple: Box::new(tuple.map_factors(f)),
                 index: *index,
             },
+            FactorPos::VariantRead {
+                value,
+                adt,
+                name,
+                part,
+            } => FactorPos::VariantRead {
+                value: Box::new(value.map_factors(f)),
+                adt: Arc::clone(adt),
+                name: name.clone(),
+                part: *part,
+            },
         }
     }
 
     /// Transforms every variable in this factor using `f`, recursing into
-    /// FnCall / Builtin / Tuple / TupleProj args.
+    /// FnCall / Builtin / Variant / Tuple / TupleProj args.
     pub(crate) fn map_vars(&self, f: &impl Fn(&AtomArgumentSignature) -> FactorPos) -> FactorPos {
         match self {
             FactorPos::Var(sig) => f(sig),
@@ -112,6 +150,11 @@ impl FactorPos {
                 op: *op,
                 args: args.iter().map(|a| a.map_vars(f)).collect(),
             },
+            FactorPos::Variant { adt, name, args } => FactorPos::Variant {
+                adt: Arc::clone(adt),
+                name: name.clone(),
+                args: args.iter().map(|a| a.map_vars(f)).collect(),
+            },
             FactorPos::Group(a) => FactorPos::Group(Box::new(a.map_vars(f))),
             FactorPos::Tuple { fields } => FactorPos::Tuple {
                 fields: fields.iter().map(|a| a.map_vars(f)).collect(),
@@ -119,6 +162,17 @@ impl FactorPos {
             FactorPos::TupleProj { tuple, index } => FactorPos::TupleProj {
                 tuple: Box::new(tuple.map_vars(f)),
                 index: *index,
+            },
+            FactorPos::VariantRead {
+                value,
+                adt,
+                name,
+                part,
+            } => FactorPos::VariantRead {
+                value: Box::new(value.map_vars(f)),
+                adt: Arc::clone(adt),
+                name: name.clone(),
+                part: *part,
             },
         }
     }
@@ -145,6 +199,14 @@ impl fmt::Display for FactorPos {
                     .join(", ");
                 write!(f, "{op}({args_str})")
             }
+            FactorPos::Variant { name, args, .. } => {
+                let args_str = args
+                    .iter()
+                    .map(ArithmeticPos::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(f, "${name}({args_str})")
+            }
             FactorPos::Group(a) => write!(f, "({a})"),
             FactorPos::Tuple { fields } => {
                 let inner = fields
@@ -155,6 +217,12 @@ impl fmt::Display for FactorPos {
                 write!(f, "[{inner}]")
             }
             FactorPos::TupleProj { tuple, index } => write!(f, "({tuple}).{index}"),
+            FactorPos::VariantRead {
+                value, name, part, ..
+            } => match part {
+                VariantPart::Is => write!(f, "({value}) is ${name}"),
+                VariantPart::Field(index) => write!(f, "({value}).${name}.{index}"),
+            },
         }
     }
 }
@@ -218,9 +286,9 @@ impl ArithmeticPos {
             var_signatures: &[AtomArgumentSignature],
             var_id: &mut usize,
         ) -> Result<FactorPos, CatalogError> {
-            // Both `FnCall` and `Builtin` carry their args as
+            // `FnCall`, `Builtin` and `Variant` carry their args as
             // `Vec<Arithmetic>` and consume `num_vars` signatures per arg
-            // in source order. Walk once, reuse for both arms.
+            // in source order. Walk once, reuse for each arm.
             let map_call_args = |args: &[Arithmetic],
                                  var_id: &mut usize|
              -> Result<Vec<ArithmeticPos>, CatalogError> {
@@ -252,6 +320,18 @@ impl ArithmeticPos {
                     op: bc.op(),
                     args: map_call_args(bc.args(), var_id)?,
                 },
+                Factor::Variant(variant) => {
+                    let adt = variant.adt().map_err(|unresolved| {
+                        CatalogError::internal(format!(
+                            "variant `{variant}` reached planning without its type: {unresolved}"
+                        ))
+                    })?;
+                    FactorPos::Variant {
+                        adt: Arc::clone(adt),
+                        name: variant.name().to_string(),
+                        args: map_call_args(variant.args(), var_id)?,
+                    }
+                }
                 // Cast is identity at runtime: strip the wrapper and
                 // map the inner factor directly. The typechecker has
                 // already validated subtype compatibility by this point.
@@ -285,6 +365,16 @@ impl ArithmeticPos {
                     FactorPos::TupleProj {
                         tuple: Box::new(ArithmeticPos::from_arithmetic(tuple, sigs)?),
                         index: *index,
+                    }
+                }
+                Factor::VariantRead(read) => {
+                    let num_vars = read.value().vars().len();
+                    let sigs = take_signatures(var_signatures, var_id, num_vars)?;
+                    FactorPos::VariantRead {
+                        value: Box::new(ArithmeticPos::from_arithmetic(read.value(), sigs)?),
+                        adt: Arc::clone(read.adt()),
+                        name: read.name().to_string(),
+                        part: read.part(),
                     }
                 }
             })
@@ -370,6 +460,30 @@ impl ArithmeticPos {
             .collect();
         ArithmeticPos::new(init, rest)
     }
+
+    /// Returns this expression with each column it reads replaced by the
+    /// position `positions` holds for it, counted by argument id. The
+    /// position has to be a single factor, to stand as a term here.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error for a column past `positions`, or one
+    /// whose position is not a single factor.
+    pub(crate) fn remap(&self, positions: &[ArithmeticPos]) -> Result<Self, CatalogError> {
+        for sig in self.signatures() {
+            let id = sig.argument_id();
+            let pos = positions.get(id).ok_or_else(|| {
+                CatalogError::internal(format!("remap: missing argument id {id} in positions"))
+            })?;
+            if !pos.rest().is_empty() {
+                return Err(CatalogError::internal(format!(
+                    "remap: expected single-factor position for argument id {id}, got compound \
+                     expression"
+                )));
+            }
+        }
+        Ok(self.map_vars(&|sig| positions[sig.argument_id()].init().clone()))
+    }
 }
 
 impl fmt::Display for ArithmeticPos {
@@ -391,7 +505,8 @@ mod tests {
     use super::*;
     use crate::catalog::AtomSignature;
 
-    fn parsed_left_arithmetic(left: &str) -> Arithmetic {
+    /// The left side of `comparison`, over the columns `x`, `y` and `z`.
+    fn parsed_left_arithmetic(comparison: &str) -> Arithmetic {
         // Arithmetic constructors are private to flowlog-parser, so use its
         // public pipeline to obtain a checked expression.
         let source = format!(
@@ -401,7 +516,7 @@ mod tests {
 .decl Out()
 .input A(IO=\"file\", filename=\"A.csv\", delimiter=\",\")
 .output Out
-Out() :- A(x, y, z), {left} > 0.
+Out() :- A(x, y, z), {comparison}.
 "
         );
         rule(&source)
@@ -418,7 +533,7 @@ Out() :- A(x, y, z), {left} > 0.
 
     #[test]
     fn from_arithmetic_consumes_nested_variables_in_source_order() {
-        let arithmetic = parsed_left_arithmetic("combine(x, y + z)");
+        let arithmetic = parsed_left_arithmetic("combine(x, y + z) > 0");
         let atom = AtomSignature::new(true, 0);
         let x = AtomArgumentSignature::new(atom, 0);
         let y = AtomArgumentSignature::new(atom, 1);
@@ -445,9 +560,23 @@ Out() :- A(x, y, z), {left} > 0.
         );
     }
 
+    /// A cast converts nothing at run time, so one that type checking left
+    /// maps as its operand does.
+    #[test]
+    fn from_arithmetic_maps_a_cast_as_its_operand() {
+        let arithmetic = parsed_left_arithmetic("as(x, int32) = y");
+        assert_eq!(arithmetic.to_string(), "as(x, int32)");
+        let x = AtomArgumentSignature::new(AtomSignature::new(true, 0), 0);
+
+        let positional =
+            ArithmeticPos::from_arithmetic(&arithmetic, &[x]).expect("matching signatures");
+
+        assert_eq!(positional, ArithmeticPos::from_var_signature(x));
+    }
+
     #[test]
     fn from_arithmetic_rejects_signature_count_mismatch_in_both_directions() {
-        let arithmetic = parsed_left_arithmetic("combine(x, y + z)");
+        let arithmetic = parsed_left_arithmetic("combine(x, y + z) > 0");
         let atom = AtomSignature::new(true, 0);
         let signatures = [
             AtomArgumentSignature::new(atom, 0),
@@ -581,6 +710,54 @@ Out() :- A(x, y, z), {left} > 0.
                 },
                 vec![(ArithmeticOperator::Plus, FactorPos::Var(target_2))],
             )
+        );
+    }
+
+    /// Column `id` of the first atom.
+    fn column(id: usize) -> AtomArgumentSignature {
+        AtomArgumentSignature::new(AtomSignature::new(true, 0), id)
+    }
+
+    /// `left + right`, each a column of the first atom.
+    fn sum_of_columns(left: usize, right: usize) -> ArithmeticPos {
+        ArithmeticPos::new(
+            FactorPos::Var(column(left)),
+            vec![(ArithmeticOperator::Plus, FactorPos::Var(column(right)))],
+        )
+    }
+
+    #[test]
+    fn remap_takes_each_column_from_its_position() {
+        let positions = [
+            ArithmeticPos::from_var_signature(column(5)),
+            ArithmeticPos::from_var_signature(column(3)),
+        ];
+        let remapped = sum_of_columns(1, 0).remap(&positions).unwrap();
+        assert_eq!(remapped.to_string(), "0.3 + 0.5");
+    }
+
+    #[test]
+    fn remap_rejects_a_column_past_the_positions() {
+        let error = sum_of_columns(0, 0).remap(&[]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "internal compiler error at stage `catalog`: remap: missing argument id 0 in positions"
+        );
+    }
+
+    /// A position of several factors cannot stand as one term of the
+    /// expression that reads its column.
+    #[test]
+    fn remap_rejects_a_position_of_several_factors() {
+        let positions = [
+            ArithmeticPos::from_var_signature(column(5)),
+            sum_of_columns(3, 4),
+        ];
+        let error = sum_of_columns(0, 1).remap(&positions).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "internal compiler error at stage `catalog`: remap: expected single-factor position \
+             for argument id 1, got compound expression"
         );
     }
 }

@@ -467,11 +467,32 @@ mod tests {
         "#,
         );
         let plan = ProgramPlanner::from_program(&codegen.program, &mut None).expect("plans");
-        let binding = binding_of(&plan, "r");
+        let RelationBinding::Lattice {
+            input_contributors,
+            lattice,
+            collapse,
+            flow,
+            output,
+            ..
+        } = binding_of(&plan, "r")
+        else {
+            panic!("R merges its lattice column");
+        };
+        // The layout search puts the merge column last, where a merge that
+        // appended it would look the same; merge the middle column instead.
+        let binding = RelationBinding::Lattice {
+            input_seed: None,
+            input_contributors: input_contributors.clone(),
+            merge_index: 1,
+            lattice: *lattice,
+            collapse: Arc::clone(collapse),
+            flow: flow.clone(),
+            output: Arc::clone(output),
+        };
         let rows = codegen
             .gen_relation_binding(
                 &[part("rows", Mutability::Static)],
-                binding,
+                &binding,
                 &ident("r"),
                 None,
                 &mut None,

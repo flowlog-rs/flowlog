@@ -1,0 +1,35 @@
+// ============================================================================
+// Suite   : ord_symbol_delta
+// Feature : `ord` of a symbol across epochs under --str-intern
+// Covers  : a symbol loaded in the first epoch is numbered before any a rule
+//           builds; a symbol loaded after a rule built the same text shares
+//           its ordinal; distinct symbols never share one. The ordinals rules
+//           give follow the plan, so no output shows them.
+// ============================================================================
+
+.decl Edge(src: int32, dst: int32) mutable
+.input Edge(IO="command", delimiter=",")
+
+.decl Source(name: symbol) mutable
+.input Source(IO="command", delimiter=",")
+
+.decl First(name: symbol) mutable
+.input First(IO="command", delimiter=",")
+
+.decl Built(s: symbol)
+Built(cat(to_string(a), to_string(c))) :- Edge(a, b), Edge(b, c).
+
+.decl FirstOrd(s: symbol, n: int32)
+FirstOrd(s, ord(s)) :- First(s).
+.output FirstOrd
+
+.decl Shared(s: symbol, t: symbol)
+Shared(s, t) :- Source(s), Built(t), ord(s) = ord(t).
+.output Shared
+
+// Distinct symbols with one ordinal: expected empty.
+.decl Clash(s: symbol, t: symbol)
+Clash(s, t) :- Source(s), Built(t), ord(s) = ord(t), s != t.
+Clash(s, t) :- Source(s), Source(t), ord(s) = ord(t), s != t.
+Clash(s, t) :- First(s), Built(t), ord(s) = ord(t), s != t.
+.output Clash

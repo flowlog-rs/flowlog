@@ -143,12 +143,15 @@ fn factor(
         FactorArgument::Const(_) => {}
         FactorArgument::FnCall { args, .. }
         | FactorArgument::Builtin { args, .. }
+        | FactorArgument::Variant { args, .. }
         | FactorArgument::Tuple { fields: args } => {
             for argument in args {
                 arithmetic(argument, remap)?;
             }
         }
-        FactorArgument::Group(inner) | FactorArgument::TupleProj { tuple: inner, .. } => {
+        FactorArgument::Group(inner)
+        | FactorArgument::TupleProj { tuple: inner, .. }
+        | FactorArgument::VariantRead { value: inner, .. } => {
             arithmetic(inner, remap)?;
         }
     }
@@ -157,9 +160,12 @@ fn factor(
 
 #[cfg(test)]
 mod tests {
+    use flowlog_parser::AdtType;
     use flowlog_parser::ArithmeticOperator;
     use flowlog_parser::Constant;
     use flowlog_parser::DataType;
+    use flowlog_parser::VariantPart;
+    use flowlog_parser::test_harness::program;
     use rstest::rstest;
 
     use super::*;
@@ -184,8 +190,40 @@ mod tests {
         }
     }
 
-    /// Calls, tuples, and tuple projections reach a rewrite only through a
-    /// whole planned rule, so the traversal is pinned on `arithmetic` itself.
+    /// Returns the algebraic data type `Val`. Only a parsed program holds
+    /// one, so it is read off a column.
+    fn val() -> Arc<AdtType> {
+        let program = program(
+            ".type Val = Top {} | Cst { n: int32 }\n.decl R(v: Val)\nR($Top()).\n.output R\n",
+        );
+        let DataType::Adt(adt) = program.relations()[0].data_type().remove(0) else {
+            panic!("`R`'s column is an algebraic data type");
+        };
+        adt
+    }
+
+    /// Returns the variant expression `$Cst(...)` of `args`.
+    fn variant(args: Vec<ArithmeticArgument>) -> FactorArgument {
+        FactorArgument::Variant {
+            adt: val(),
+            name: "Cst".to_string(),
+            args,
+        }
+    }
+
+    /// Returns the read of `value`'s field as a `Cst`.
+    fn variant_read(value: ArithmeticArgument) -> FactorArgument {
+        FactorArgument::VariantRead {
+            value: Box::new(value),
+            adt: val(),
+            name: "Cst".to_string(),
+            part: VariantPart::Field(0),
+        }
+    }
+
+    /// Calls, variants and their reads, tuples, and tuple projections reach
+    /// a rewrite only through a whole planned rule, so the traversal is
+    /// pinned on `arithmetic` itself.
     // Cases: expression, the same expression with each slot ten higher.
     #[rstest]
     #[case::operand(
@@ -199,6 +237,8 @@ mod tests {
         }
     )]
     #[case::call(bare(call(vec![slot(0), slot(1)])), bare(call(vec![slot(10), slot(11)])))]
+    #[case::variant(bare(variant(vec![slot(6)])), bare(variant(vec![slot(16)])))]
+    #[case::variant_read(bare(variant_read(slot(7))), bare(variant_read(slot(17))))]
     #[case::tuple(
         bare(FactorArgument::Tuple { fields: vec![slot(2)] }),
         bare(FactorArgument::Tuple { fields: vec![slot(12)] })

@@ -191,8 +191,7 @@ mod tests {
     }
 
     fn sign() -> DataType {
-        let variants = vec!["Neg".to_string(), "Pos".to_string()];
-        DataType::Adt(Arc::new(AdtType::new("Sign".to_string(), variants)))
+        DataType::Adt(Arc::new(AdtType::fieldless("Sign", &["Neg", "Pos"])))
     }
 
     #[rstest]

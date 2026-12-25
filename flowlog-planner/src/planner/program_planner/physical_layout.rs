@@ -201,7 +201,7 @@ mod tests {
     fn an_output_no_reader_selects_the_order_of_has_an_untaken_arrangement() {
         let program = flowlog_parser::test_harness::program(JOIN);
         let mut graph = None;
-        let mut plan = crate::planner::ProgramPlanner::from_program(&program, &mut graph)
+        let mut plan = crate::planner::ProgramPlanner::before_layout_search(&program, &mut graph)
             .unwrap()
             .into_strata();
         let join = plan[0]

@@ -148,6 +148,42 @@ mod tests {
         }
     }
 
+    /// A literal field of a written tuple takes the width of the field it
+    /// faces, or under a cast the one the cast's target declares, and not a
+    /// default one.
+    // Cases: written tuple.
+    #[rstest]
+    #[case::bare("(1, x)")]
+    #[case::under_a_cast("as((1, x), Pair)")]
+    fn a_literal_tuple_field_is_pinned_to_the_field_it_faces(#[case] written: &str) {
+        let src = format!(
+            ".type Pair = (a: int64, b: int32)\n\
+             .decl Item(x: int32)\n\
+             .decl P(p: Pair)\n\
+             .decl Out(x: int32)\n\
+             .input Item(IO=\"file\", filename=\"Item.csv\", delimiter=\",\")\n\
+             .output Out\n\
+             Out(x) :- P(p), Item(x), p != {written}.\n\
+             P((2, x)) :- Item(x).\n"
+        );
+        let program = checked(&src).expect("the tuples agree field by field");
+        let cmp = match &program.rules()[0].rhs()[2] {
+            Predicate::Compare(c) => c,
+            other => panic!("expected comparison, got {other:?}"),
+        };
+        let tuple = match cmp.right().init() {
+            Factor::Cast(cast) => cast.inner(),
+            bare => bare,
+        };
+        match tuple {
+            Factor::Tuple(fields) => assert_eq!(
+                fields[0].init(),
+                &Factor::Const(Constant::new(DataType::Int64, "1"))
+            ),
+            other => panic!("expected tuple, got {other:?}"),
+        }
+    }
+
     /// A string constraint pins the literals inside its operands as any
     /// other comparison does: the `1` in `substr(s, i, i + 1)` becomes an
     /// `int32`. Left polymorphic, it would reach codegen as an internal

@@ -48,8 +48,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 usage() {
     cat <<EOF
 Usage:
-  $(basename "$0") [-m MODE] [-j N] [--shard I/N] [--profile] [--optimize-layouts]
-      [test_name ...]
+  $(basename "$0") [-m MODE] [-j N] [--shard I/N] [--profile] [test_name ...]
 
 Run the FlowLog fixtures under tests/fixtures/<name>/ through the compiler
 and library lowering paths, and diff their outputs against expected/.
@@ -65,10 +64,6 @@ Options:
   --profile       Compiler mode only: compile with -P, and fail a fixture
                   whose profile does not match its plan (flowlog-visualizer
                   reads it back).
-  --optimize-layouts
-                  Compile every fixture with layout optimization on. Rows
-                  then arrive in another order, so only an output that
-                  declares order_by is compared in order.
 
 Examples:
   $(basename "$0")                     # everything, one task at a time
@@ -76,7 +71,6 @@ Examples:
   $(basename "$0") -m lib agg_sum      # one fixture, library mode only
   $(basename "$0") --shard 1/8         # first of 8 shards, both modes
   $(basename "$0") -m compiler --profile -j 8   # profiler drift check
-  $(basename "$0") --optimize-layouts -j 8      # with optimized layouts
 EOF
 }
 

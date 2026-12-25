@@ -3,10 +3,13 @@
 //! input collection.
 
 use std::fmt;
+use std::sync::Arc;
 
+use flowlog_parser::AdtType;
 use flowlog_parser::ArithmeticOperator;
 use flowlog_parser::BuiltinOperator;
 use flowlog_parser::Constant;
+use flowlog_parser::VariantPart;
 
 use crate::catalog::ArithmeticPos;
 use crate::catalog::AtomArgumentSignature;
@@ -34,6 +37,14 @@ pub enum FactorArgument {
         args: Vec<ArithmeticArgument>,
     },
 
+    /// Construction of the value of `adt` whose variant is `name`, from
+    /// one argument per field (`$Name(e0, ...)`).
+    Variant {
+        adt: Arc<AdtType>,
+        name: String,
+        args: Vec<ArithmeticArgument>,
+    },
+
     /// Parenthesised sub-expression, preserving its grouping.
     Group(Box<ArithmeticArgument>),
 
@@ -44,6 +55,16 @@ pub enum FactorArgument {
     TupleProj {
         tuple: Box<ArithmeticArgument>,
         index: usize,
+    },
+
+    /// What a pattern reads of `value`, a value of `adt`: whether it is
+    /// the variant `name`, a boolean, or one field of it as that variant.
+    /// A field is read only of a row whose value is the variant.
+    VariantRead {
+        value: Box<ArithmeticArgument>,
+        adt: Arc<AdtType>,
+        name: String,
+        part: VariantPart,
     },
 }
 
@@ -70,6 +91,15 @@ impl FactorArgument {
                 op: *op,
                 args: args(inner)?,
             },
+            FactorPos::Variant {
+                adt,
+                name,
+                args: inner,
+            } => Self::Variant {
+                adt: Arc::clone(adt),
+                name: name.clone(),
+                args: args(inner)?,
+            },
             FactorPos::Group(inner) => Self::Group(Box::new(
                 ArithmeticArgument::from_arithmetic_pos(inner, column)?,
             )),
@@ -80,25 +110,38 @@ impl FactorArgument {
                 tuple: Box::new(ArithmeticArgument::from_arithmetic_pos(tuple, column)?),
                 index: *index,
             },
+            FactorPos::VariantRead {
+                value,
+                adt,
+                name,
+                part,
+            } => Self::VariantRead {
+                value: Box::new(ArithmeticArgument::from_arithmetic_pos(value, column)?),
+                adt: Arc::clone(adt),
+                name: name.clone(),
+                part: *part,
+            },
         })
     }
 
     /// Returns all transformation arguments referenced in this factor
-    /// (including nested in FnCall / Builtin args).
+    /// (including nested in FnCall / Builtin / Variant / Tuple args).
     pub fn transformation_arguments(&self) -> Vec<&TransformationArgument> {
         match self {
             Self::Var(arg) => vec![arg],
             Self::Const(_) => vec![],
-            Self::FnCall { args, .. } | Self::Builtin { args, .. } => args
-                .iter()
-                .flat_map(|a| a.transformation_arguments())
-                .collect(),
+            Self::FnCall { args, .. } | Self::Builtin { args, .. } | Self::Variant { args, .. } => {
+                args.iter()
+                    .flat_map(|a| a.transformation_arguments())
+                    .collect()
+            }
             Self::Group(a) => a.transformation_arguments(),
             Self::Tuple { fields } => fields
                 .iter()
                 .flat_map(|a| a.transformation_arguments())
                 .collect(),
             Self::TupleProj { tuple, .. } => tuple.transformation_arguments(),
+            Self::VariantRead { value, .. } => value.transformation_arguments(),
         }
     }
 }
@@ -116,9 +159,16 @@ impl fmt::Display for FactorArgument {
             Self::Const(constant) => write!(f, "{constant}"),
             Self::FnCall { name, args } => write!(f, "{name}({})", list(args)),
             Self::Builtin { op, args } => write!(f, "{op}({})", list(args)),
+            Self::Variant { name, args, .. } => write!(f, "${name}({})", list(args)),
             Self::Group(inner) => write!(f, "({inner})"),
             Self::Tuple { fields } => write!(f, "[{}]", list(fields)),
             Self::TupleProj { tuple, index } => write!(f, "({tuple}).{index}"),
+            Self::VariantRead {
+                value, name, part, ..
+            } => match part {
+                VariantPart::Is => write!(f, "({value}) is ${name}"),
+                VariantPart::Field(index) => write!(f, "({value}).${name}.{index}"),
+            },
         }
     }
 }
