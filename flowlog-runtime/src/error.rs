@@ -133,8 +133,9 @@ pub enum RuntimeError {
     #[error("worker index {index} requires nonzero peers and index < peers, got {peers} peers")]
     InvalidWorker { peers: usize, index: usize },
 
-    /// A run whose `workers` threads did not all start, for the reason
-    /// timely gives in `message`.
+    /// A run whose `workers` threads did not all start. Timely gives the
+    /// reason only as text, the `Debug` form of the `io::Error`, so
+    /// `message` holds that and a caller cannot match its kind.
     #[error("cannot start {workers} worker threads: {message}")]
     CannotStart { workers: usize, message: String },
 

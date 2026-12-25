@@ -206,9 +206,10 @@ fn gen_run_body(
 
         #emitters
 
-        // Only spawning a thread can fail. Timely then drops the builders of
-        // the workers it has not started, so each worker it has started
-        // panics on its own thread, finding their channels closed. See
+        // With `Config::process`, `execute` fails only when the operating
+        // system refuses a thread. Timely then drops the builders of the
+        // workers it has not started, so each worker it has started panics
+        // on its own thread, finding a channel to one of them closed. See
         // `communication/src/allocator/process.rs` in timely 0.32.0,
         // https://github.com/TimelyDataflow/timely-dataflow/tree/da506a1
         let guards = ::flowlog_runtime::timely::execute(::flowlog_runtime::timely::Config::process(workers), {
