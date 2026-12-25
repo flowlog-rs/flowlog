@@ -70,11 +70,26 @@ pub(crate) fn gen_lib_engine(
             ///
             /// # Errors
             ///
+            /// Returns `RuntimeError::CannotStart` if the operating system
+            /// refuses a worker thread. The workers already started then
+            /// panic on their own threads, which aborts a host built with
+            /// `panic = "abort"`.
+            ///
             /// Returns `RuntimeError::RunFailed` if a loop fails at its
             /// recursion limit, still changing in its last iteration under
             /// `RecursionLimit::error_at`: it needs more iterations to
             /// reach its fixpoint, or never reaches one. Its `errors` hold
             /// a `RuntimeError::RecursionLimit` for each such relation.
+            ///
+            /// # Panics
+            ///
+            /// Panics if a worker thread panics. With more than one worker,
+            /// `run` may never return instead: timely tells the other
+            /// workers nothing of the panic, so they wait on it forever.
+            ///
+            /// Panics if `workers` is too large for a `Vec` of that many
+            /// channels, as `usize::MAX` is: timely allocates one before
+            /// it starts any worker.
             pub fn run(self) -> Result<BatchResults, ::flowlog_runtime::RuntimeError> {
                 #run_body
             }
@@ -195,7 +210,13 @@ fn gen_run_body(
 
         #emitters
 
-        ::flowlog_runtime::timely::execute(::flowlog_runtime::timely::Config::process(workers), {
+        // With `Config::process`, `execute` fails only when the operating
+        // system refuses a thread. Timely then drops the builders of the
+        // workers it has not started, so each worker it has started panics
+        // on its own thread, finding a channel to one of them closed. See
+        // `communication/src/allocator/process.rs` in timely 0.32.0,
+        // https://github.com/TimelyDataflow/timely-dataflow/tree/da506a1
+        let guards = ::flowlog_runtime::timely::execute(::flowlog_runtime::timely::Config::process(workers), {
             #capture_loops
             #emitter_captures
 
@@ -214,7 +235,9 @@ fn gen_run_body(
                 #step_and_publish
             }
         })
-        .expect("timely::execute failed");
+        .map_err(|message| ::flowlog_runtime::RuntimeError::CannotStart { workers, message })?;
+        // Joins the workers in order, panicking at the first that panicked.
+        drop(guards);
 
         failure.check()?;
 
