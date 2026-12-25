@@ -193,7 +193,9 @@ fn gen_run_body(
 
         #emitters
 
-        ::flowlog_runtime::timely::execute(::flowlog_runtime::timely::Config::process(workers), {
+        let mut config = ::flowlog_runtime::timely::Config::process(workers);
+        config.worker = config.worker.idle_spin(::std::time::Duration::from_millis(1));
+        ::flowlog_runtime::timely::execute(config, {
             #capture_loops
             #emitter_captures
 

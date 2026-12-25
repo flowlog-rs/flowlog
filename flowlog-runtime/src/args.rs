@@ -149,7 +149,7 @@ struct TimelyArgs {
     progress_mode: Option<String>,
 
     /// Microseconds an idle worker polls before parking.
-    #[arg(long, value_name = "MICROS")]
+    #[arg(long, value_name = "MICROS", default_value = "1000")]
     idle_spin: Option<String>,
 }
 
