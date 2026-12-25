@@ -23,9 +23,8 @@ use flowlog_parser::Mutability;
 // =============================================================================
 
 /// A combinator that builds a single timely operator: a `unary`, Map,
-/// Inspect, Concatenate, Join, Probe, a `to_stream` source, an
-/// arrangement's AsCollection, or `arrange_keys`, which pairs each key
-/// with `()` in the arrangement's batcher.
+/// Inspect, Concatenate, Join, Probe, a `to_stream` source, or an
+/// arrangement's AsCollection.
 const ONE: u32 = 1;
 
 /// `.consolidate()`: FlatMap + Consolidate + AsCollection.
@@ -35,8 +34,11 @@ const CONSOLIDATE: u32 = 3;
 const THRESHOLD: u32 = 4;
 
 /// `.threshold_semigroup(...)` or `.threshold_total(...)` on keys arranged
-/// by `arrange_keys`: Arrange: ThresholdTotal + ThresholdTotal.
-/// `first_occurrences` (Arrange: Dedup + Dedup) counts the same.
+/// by `arrange_keys`: Arrange: ThresholdTotal + ThresholdTotal. A dedup's
+/// other paths count the same, each an arrangement by self and the
+/// operator that reads it: `first_occurrences` (Arrange: Dedup + Dedup),
+/// and at the time `()` a presence (Consolidate + AsCollection) and a
+/// signed collection (ArrangeBySelf + Dedup).
 const THRESHOLD_TOTAL: u32 = 2;
 
 // =============================================================================

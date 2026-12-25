@@ -172,8 +172,13 @@ where
 // =============================================================================
 
 /// Arranges `keys` by themselves, as differential's `arrange_by_self`
-/// does: each key, paired with `()`, goes to the worker its hash picks,
-/// where `batcher` receives it.
+/// does: each key goes to the worker its hash picks, where the batcher
+/// that `batcher` builds receives it paired with `()`.
+///
+/// `name` names the operator in timely's log. Where the arrangement
+/// stands in for one that a differential operator such as
+/// `threshold_total` builds for itself, pass the name differential gives
+/// it, so a profile reads the same either way.
 ///
 /// Differential pairs the keys in a `map` of its own before arranging
 /// them, which is an operator of its own. Pairing them in the batcher
