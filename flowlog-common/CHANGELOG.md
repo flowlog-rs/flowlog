@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/flowlog-rs/flowlog/compare/flowlog-common-v0.4.2...flowlog-common-v0.5.0) - 2026-12-25
+
+### Added
+
+- [**breaking**] return compile warnings as values, and show them in cargo build ([#768](https://github.com/flowlog-rs/flowlog/pull/768))
+- *(planner)* always plan with optimized layouts ([#745](https://github.com/flowlog-rs/flowlog/pull/745))
+- *(planner)* enable native physical layout optimization ([#702](https://github.com/flowlog-rs/flowlog/pull/702))
+- compile algebraic data types with fieldless variants ([#705](https://github.com/flowlog-rs/flowlog/pull/705))
+
+### Fixed
+
+- *(parser)* show a diagnostic in the file its text was written in ([#770](https://github.com/flowlog-rs/flowlog/pull/770))
+- *(parser)* refuse component instances nested past a limit ([#683](https://github.com/flowlog-rs/flowlog/pull/683))
+
 ## [0.4.2](https://github.com/flowlog-rs/flowlog/compare/flowlog-common-v0.4.1...flowlog-common-v0.4.2) - 2026-11-23
 
 ### Added
