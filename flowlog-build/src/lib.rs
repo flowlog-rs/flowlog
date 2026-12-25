@@ -26,9 +26,10 @@
 //!
 //! A loop runs until its rows stop changing, and fails the run if it still
 //! changes after `RecursionLimit::MAX` iterations: `run` or `commit`
-//! returns `RuntimeError::Run`, naming the relation. Pass a lower limit to
-//! fail sooner, or to return what its iterations derive, with a warning for
-//! each relation still changing when its loop stopped:
+//! returns `RuntimeError::RunFailed`, whose `errors` hold a
+//! `RuntimeError::RecursionLimit` for each relation still changing. Pass a
+//! lower limit to fail sooner, or to return what its iterations derive,
+//! with a warning for each such relation instead:
 //!
 //! ```ignore
 //! use std::num::NonZero;

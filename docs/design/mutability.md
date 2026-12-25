@@ -785,10 +785,9 @@ and never in silence.
   or prints each warning on stderr, after the outputs it qualifies. An
   incremental one keeps the outputs of earlier epochs; a failed epoch
   writes none, and every epoch from a warned one on repeats the warning. A
-  library engine returns the error as `RuntimeError::Run`, from `run` or
-  from `commit`, or the warnings in its results' `warnings`. An
-  incremental engine stays failed, so every later commit returns the error
-  alike.
+  library engine returns the error, from `run` or from `commit`, or the
+  warnings in its results' `warnings`. An incremental engine stays failed,
+  so every later commit returns the error alike.
 
 ## Static prelude
 

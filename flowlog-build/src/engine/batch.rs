@@ -70,10 +70,11 @@ pub(crate) fn gen_lib_engine(
             ///
             /// # Errors
             ///
-            /// Returns `RuntimeError::Run` if a loop fails at its recursion
-            /// limit, still changing in its last iteration under
+            /// Returns `RuntimeError::RunFailed` if a loop fails at its
+            /// recursion limit, still changing in its last iteration under
             /// `RecursionLimit::error_at`: it needs more iterations to
-            /// reach its fixpoint, or never reaches one.
+            /// reach its fixpoint, or never reaches one. Its `errors` hold
+            /// a `RuntimeError::RecursionLimit` for each such relation.
             pub fn run(self) -> Result<BatchResults, ::flowlog_runtime::RuntimeError> {
                 #run_body
             }

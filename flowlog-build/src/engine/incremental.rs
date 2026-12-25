@@ -107,11 +107,14 @@ pub(crate) fn gen_lib_incremental_engine(
             ///
             /// # Errors
             ///
-            /// Returns `RuntimeError::Run` if a loop fails at its recursion
-            /// limit, still changing in its last iteration under
+            /// Returns `RuntimeError::RunFailed` if a loop fails at its
+            /// recursion limit, still changing in its last iteration under
             /// `RecursionLimit::error_at`: it needs more iterations to
-            /// reach its fixpoint, or never reaches one. The engine stays
-            /// failed, and every later commit returns the error alike.
+            /// reach its fixpoint, or never reaches one. Its `errors` hold
+            /// a `RuntimeError::RecursionLimit` for each such relation. The
+            /// engine stays failed, and every later commit returns the
+            /// error alike; dropping the engine frees the rows of the epoch
+            /// that failed.
             ///
             /// # Panics
             ///
@@ -540,10 +543,6 @@ fn gen_commit_body(
         quote! { *self.#slots.lock().expect("slot poisoned") = Arc::new(Vec::new()); }
     });
 
-    let discards = program.idbs().into_iter().map(|rel| {
-        let emitter = output_emitter_ident(rel.name());
-        quote! { self.#emitter.discard(); }
-    });
     let drain_blocks = gen_drain_blocks(program);
     let result_field_names = gen_result_field_names(program);
     let warnings = warnings_field_ident();
@@ -562,13 +561,8 @@ fn gen_commit_body(
         #(#release_rows)*
 
         // A loop that failed at its recursion limit, in this epoch or an
-        // earlier one, ended the session: no result is right. Workers
-        // publish a failed epoch's rows too; drop them unread, so an engine
-        // its host keeps after a failure holds no rows between commits.
-        if let Err(error) = self.failure.check() {
-            #(#discards)*
-            return Err(error);
-        }
+        // earlier one, ended the session: no result is right.
+        self.failure.check()?;
 
         #(#drain_blocks)*
 
@@ -818,9 +812,14 @@ mod tests {
 
     use super::*;
 
-    /// The engine generated for `source` around a skeleton whose one step
-    /// is `skeleton_step_and_publish()`.
-    fn generated(source: &str) -> String {
+    /// A worker closes the static inputs before its first step loop, which
+    /// waits for the static outputs that only closed inputs complete.
+    #[test]
+    fn static_inputs_close_before_the_first_step_loop() {
+        let program = program(
+            ".decl S(x: int32)\n.input S\n.decl M(x: int32) mutable\n.input M\n\
+             .decl Out(x: int32)\nOut(x) :- S(x), M(x).\n.output Out\n",
+        );
         let skeleton = Skeleton {
             declarations: TokenStream::new(),
             emitters: TokenStream::new(),
@@ -830,45 +829,12 @@ mod tests {
             has_loops: false,
             step_and_publish: quote! { skeleton_step_and_publish(); },
         };
-        gen_lib_incremental_engine(&program(source), /* uses_ord */ false, &skeleton).to_string()
-    }
-
-    /// A worker closes the static inputs before its first step loop, which
-    /// waits for the static outputs that only closed inputs complete.
-    #[test]
-    fn static_inputs_close_before_the_first_step_loop() {
-        let engine = generated(
-            ".decl S(x: int32)\n.input S\n.decl M(x: int32) mutable\n.input M\n\
-             .decl Out(x: int32)\nOut(x) :- S(x), M(x).\n.output Out\n",
-        );
+        let engine =
+            gen_lib_incremental_engine(&program, /* uses_ord */ false, &skeleton).to_string();
         let close = engine
             .find("inputs . close_static ()")
             .expect("closes the static inputs");
         let step = engine.find("skeleton_step_and_publish ()").expect("steps");
         assert!(close < step, "{engine}");
-    }
-
-    /// Workers publish a failed epoch's rows too: a failed commit drops
-    /// every output's rows unread, and only a commit that succeeds reads
-    /// them.
-    #[test]
-    fn a_failed_commit_discards_its_outputs_unread() {
-        let engine = generated(
-            ".decl E(x: int32)\n.input E\n.decl Out(x: int32)\nOut(x) :- E(x).\n.output Out\n\
-             .decl Size(x: int32)\nSize(x) :- E(x).\n.printsize Size\n",
-        );
-        let check = engine
-            .find("failure . check ()")
-            .expect("checks for failure");
-        let read = engine.find("emit_host").expect("reads the output");
-        let discards: Vec<usize> = engine
-            .match_indices(". discard ()")
-            .map(|(at, _)| at)
-            .collect();
-        assert_eq!(discards.len(), 2, "{engine}");
-        assert!(
-            discards.iter().all(|&at| check < at && at < read),
-            "{engine}"
-        );
     }
 }

@@ -40,7 +40,8 @@ pins; a fixture without that file fails on any warning
 `recursion_limit_delta` pin theirs). A run that fails, as a loop that errs
 at its recursion limit does, exits 1; its fixture passes only if
 `expected/errors` pins the lines it prints on stderr, warnings aside
-(`recursion_limit_error`, `append_recursion_limit_error`, and
+(`recursion_limit_error`, `mutual_recursion_limit_error`,
+`append_recursion_limit_error`, and
 `append_preload_recursion_limit_error` pin theirs). Library mode reads on
 past a commit that fails, the preload included: each later commit must
 fail with the same error, and the engine must then drop.

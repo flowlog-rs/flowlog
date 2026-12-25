@@ -97,15 +97,6 @@ impl<R: Relation, T> Emitter<R, T> {
         self.take_size().max(0) as usize
     }
 
-    /// Drops the published rows, the spare buffers and the count change
-    /// unread, for an epoch whose results are refused.
-    pub fn discard(&self) {
-        let mut shared = self.shared();
-        shared.published = Vec::new();
-        shared.spare = Vec::new();
-        shared.size = 0;
-    }
-
     /// Takes the count change and writes it on stdout as the change at
     /// `time`, the epoch whose updates were recorded.
     pub fn emit_size(&self, time: &T) -> io::Result<()>
@@ -652,31 +643,6 @@ mod tests {
         assert_eq!(shared.size, -4);
         assert_eq!(shared.published.capacity(), 0);
         assert_eq!(shared.spare.capacity(), 0);
-    }
-
-    /// A refused epoch leaves no rows, no buffer to reuse and no count
-    /// change behind.
-    #[test]
-    fn discarding_drops_rows_spare_buffers_and_the_count_change() {
-        let emitter = Emitter::<Numbers, u32>::new();
-        let (first, second) = (emitter.worker(), emitter.worker());
-        for worker in [&first, &second] {
-            worker.record(&(1,), &0, 1);
-            worker.publish();
-        }
-        assert_eq!(emitter.emit_host::<true, Vec<_>>().len(), 2);
-        first.record(&(2,), &1, 1);
-        first.publish();
-        emitter.record_size(1);
-        {
-            let shared = emitter.shared();
-            assert_eq!((shared.published.len(), shared.spare.len()), (1, 1));
-        }
-        emitter.discard();
-        let shared = emitter.shared();
-        assert_eq!(shared.published.capacity(), 0);
-        assert_eq!(shared.spare.capacity(), 0);
-        assert_eq!(shared.size, 0);
     }
 
     /// An epoch's count change is the sum of what it recorded, and taking

@@ -425,7 +425,8 @@ mod tests {
         let error = read::<Rows>(&path, &["value"], 1, 0, false, |_| {}).unwrap_err();
         assert!(matches!(
             error,
-            RuntimeError::Sqlite(rusqlite::Error::SqliteFailure(_, _))
+            RuntimeError::Sqlite(source)
+                if matches!(*source, rusqlite::Error::SqliteFailure(_, _))
         ));
         assert!(!path.exists());
     }
