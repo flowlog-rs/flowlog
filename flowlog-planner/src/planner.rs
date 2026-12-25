@@ -9,6 +9,7 @@ mod program_planner;
 mod rule_planner;
 mod stratum_planner;
 mod transformation;
+mod warning;
 
 // External API: the planner entry point plus the plan types that
 // flowlog-codegen reads.
@@ -33,5 +34,6 @@ pub use transformation::Operation;
 pub use transformation::Transformation;
 pub use transformation::TransformationFlow;
 pub(crate) use transformation::TransformationInfo;
+pub use warning::PlanWarning;
 
 pub use crate::stratifier::aggregate_mutability;

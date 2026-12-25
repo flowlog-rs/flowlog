@@ -75,10 +75,11 @@ pub(crate) fn gen_lib_engine(
             /// panic on their own threads, which aborts a host built with
             /// `panic = "abort"`.
             ///
-            /// Returns `RuntimeError::Run` if a loop fails at its recursion
-            /// limit, still changing in its last iteration under
+            /// Returns `RuntimeError::RunFailed` if a loop fails at its
+            /// recursion limit, still changing in its last iteration under
             /// `RecursionLimit::error_at`: it needs more iterations to
-            /// reach its fixpoint, or never reaches one.
+            /// reach its fixpoint, or never reaches one. Its `errors` hold
+            /// a `RuntimeError::RecursionLimit` for each such relation.
             ///
             /// # Panics
             ///

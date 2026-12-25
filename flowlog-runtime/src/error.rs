@@ -5,13 +5,17 @@
 
 use std::fmt;
 use std::io;
+use std::num::NonZero;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[cfg(feature = "sqlite")]
 use rusqlite::Error as DatabaseError;
 
 #[cfg(feature = "sqlite")]
 use crate::intern::dictionary::TABLE;
+use crate::recursion::ran;
+use crate::time::Iteration;
 
 // =============================================================================
 // Position
@@ -83,12 +87,19 @@ impl fmt::Display for Origin {
 ///
 /// Non-exhaustive so a new failure is not a breaking release downstream;
 /// in-crate matches stay exhaustive.
-#[derive(Debug, thiserror::Error)]
+///
+/// A failed run returns its errors to every check
+/// ([`crate::Failure::check`]), so an error is `Clone`. `io::Error` and
+/// SQLite's error are not, so each sits in an `Arc`: a copy of its text
+/// would lose the kind or the code a caller matches on. The cost is that
+/// the `source` of a [`RuntimeError::CannotOpen`] downcasts to the `Arc`,
+/// not to the `io::Error` in it.
+#[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
 pub enum RuntimeError {
     #[cfg(feature = "sqlite")]
     #[error(transparent)]
-    Sqlite(#[from] DatabaseError),
+    Sqlite(Arc<DatabaseError>),
 
     #[cfg(feature = "sqlite")]
     #[error("SQLite database '{}': {source}", path.display())]
@@ -147,18 +158,34 @@ pub enum RuntimeError {
     #[error("relation `{relation}` is append and accepts no deletion")]
     AppendRelation { relation: &'static str },
 
-    /// A run that failed, with the messages [`crate::Failure`] recorded:
-    /// each once, sorted, one per line.
-    #[error("{}", messages.join("\n"))]
-    Run { messages: Vec<String> },
+    /// A loop through `relation` still changing in the last of the
+    /// `iterations` it ran: the run's recursion `limit`, or fewer for a
+    /// loop that cannot count that far.
+    #[error(
+        "recursion through `{relation}` did not reach a fixpoint within {}",
+        ran(*iterations, *limit)
+    )]
+    RecursionLimit {
+        relation: &'static str,
+        iterations: NonZero<Iteration>,
+        limit: NonZero<Iteration>,
+    },
+
+    #[error("a worker thread panicked")]
+    WorkerPanicked,
+
+    /// A run that failed: each error that failed it, once, in order of
+    /// message. It reads as its errors do, one per line.
+    #[error("{}", lines(errors))]
+    RunFailed { errors: Vec<RuntimeError> },
 
     /// A failed `std::io` call. The caller adds relation or path context.
     #[error(transparent)]
-    Io(#[from] io::Error),
+    Io(Arc<io::Error>),
 
     /// An input file that could not be opened.
     #[error("cannot open: {0}")]
-    CannotOpen(#[source] io::Error),
+    CannotOpen(#[source] Arc<io::Error>),
 
     /// A failure loading `relation` from `origin`.
     #[error("relation `{relation}` from {origin}: {source}")]
@@ -190,6 +217,26 @@ pub enum RuntimeError {
         value: String,
         expected: &'static str,
     },
+}
+
+/// Returns the messages of `errors`, one per line.
+fn lines(errors: &[RuntimeError]) -> String {
+    let messages: Vec<String> = errors.iter().map(ToString::to_string).collect();
+    messages.join("\n")
+}
+
+// Written out: `#[from]` would convert from the `Arc`, which no `?` holds.
+impl From<io::Error> for RuntimeError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(Arc::new(error))
+    }
+}
+
+#[cfg(feature = "sqlite")]
+impl From<DatabaseError> for RuntimeError {
+    fn from(error: DatabaseError) -> Self {
+        Self::Sqlite(Arc::new(error))
+    }
 }
 
 // =============================================================================
@@ -252,6 +299,21 @@ mod tests {
             error.to_string(),
             "cannot start 4 worker threads: Os { code: 11, kind: WouldBlock, \
              message: \"Resource temporarily unavailable\" }"
+        );
+    }
+
+    #[test]
+    fn a_failed_run_renders_its_errors_one_per_line() {
+        let error = RuntimeError::RunFailed {
+            errors: vec![
+                RuntimeError::AppendRelation { relation: "A" },
+                RuntimeError::WorkerPanicked,
+            ],
+        };
+        assert_eq!(
+            error.to_string(),
+            "relation `A` is append and accepts no deletion\n\
+             a worker thread panicked"
         );
     }
 }

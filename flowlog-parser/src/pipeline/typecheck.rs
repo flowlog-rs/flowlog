@@ -23,9 +23,10 @@
 //! - A constant whose family doesn't match the column (`5.0` into `Int32`,
 //!   `"x"` into `Bool`), or whose value doesn't fit the width its context
 //!   pins it to (`300` into an `Int8` column).
-//! - A scalar operand cast to another primitive root (`as(1, f64)`, or
-//!   `as(strlen(s), int64)` as `strlen` gives `Int32`): `as()` converts
-//!   nothing at runtime.
+//! - An operand cast to another primitive root (`as(1, f64)`,
+//!   `as(strlen(s), int64)` as `strlen` gives `Int32`, or `as((x,), T)` for
+//!   an `Int32` `x` and an `Int64` field): `as()` converts nothing at
+//!   runtime.
 //! - UDF calls that are undeclared, wrong-arity, or of the wrong arg family.
 //! - `ord(s)` used without `--str-intern`.
 //! - `sum`/`mean`/`min`/`max` over a non-numeric input, or an output type that
@@ -40,20 +41,25 @@
 //!   `x: ProductId`, both `<: number`).
 //! - Narrowing parent -> subtype in a head without `as()` (a `number` into a
 //!   `UserId` column).
-//! - `as(e, T)` where `e` is a tuple variable whose primitive root differs
-//!   from `T`'s; Pass 1 rejects a scalar `e`. Assembly already rejected an
-//!   undeclared `T`.
+//! - `as(e, T)` where `e` is a variable or a cast whose primitive root
+//!   differs from `T`'s, in an expression Pass 1 gave no type. Assembly
+//!   already rejected an undeclared `T`.
+//!
+//! Pass 1 also checks the value of an assignment whose variable a rule does
+//! not read, against the body of that rule. Nothing computes such a value,
+//! so it never changes a type the program computes with.
 //!
 //! # What we allow
 //!
 //! - Integer literals fit any integer column (`Int8`..`UInt64`), floats any
 //!   float column; the width is fixed by context, such as a column or a cast
-//!   (`as(1, int64)` is an `Int64` literal), and written back by
+//!   (`as(1, int64)` is an `Int64` literal, as is the field of
+//!   `as((1,), T)` for an `Int64` field), and written back by
 //!   [`Constant::pin`](crate::Constant::pin).
 //! - Implicit widening subtype -> parent in a head column, no `as()` needed
 //!   (`UserId` into a `number` column).
 //! - `as(e, T)` between types sharing a primitive root (two `<: number`
-//!   subtypes); the cast is stripped after checking.
+//!   subtypes).
 //! - Unbound variables in negated atoms, comparisons, or UDF calls: reported
 //!   separately by the range-restriction pass, not here.
 
@@ -74,14 +80,18 @@ use crate::Program;
 /// fully concrete and subtype rules have been enforced.
 ///
 /// Runs two passes: Pass 1 (`primitive`) checks primitive `DataType`s and
-/// pins literals; Pass 2 (`subtype`) enforces subtype rules. `as()` casts
-/// are then stripped (`lower`), having nothing left to say. `config` gates
+/// pins literals; Pass 2 (`subtype`) enforces subtype rules. What then has
+/// nothing left to say is dropped: the values that nothing reads, and every
+/// `as()` cast that no equality needs (`lower`). `config` gates
 /// config-dependent builtins (`ord`) and is updated with `ord`'s
 /// serial-load requirement.
 pub fn check_program(program: &mut Program, config: &mut Config) -> Result<(), ParseError> {
     let env = PrimitiveEnv::from_program(program);
     primitive::check_and_pin(program, &env, config)?;
     subtype::check(program.rules(), &SubtypeEnv::from_program(program))?;
+    for rule in program.rules_mut() {
+        rule.set_unread_values(Vec::new());
+    }
     lower::lower_casts(program);
     Ok(())
 }
@@ -94,10 +104,10 @@ pub fn check_program(program: &mut Program, config: &mut Config) -> Result<(), P
 mod tests {
     use crate::test_harness::checked;
 
-    /// A program that type-checks holds no `as()`: each cast is stripped
-    /// once the subtype pass has read it.
+    /// The subtype pass is the last to read the type a cast names, so the
+    /// cast goes once it has.
     #[test]
-    fn a_checked_program_holds_no_cast() {
+    fn a_checked_cast_is_stripped() {
         let src = "\
             .type UserId <: number\n\
             .decl Plain(x: number)\n.input Plain\n\
@@ -105,5 +115,17 @@ mod tests {
             OnlyUsers(as(x, UserId)) :- Plain(x).\n";
         let program = checked(src).expect("type-checks");
         assert_eq!(program.rules()[0].to_string(), "onlyusers(x) :- Plain(x).");
+    }
+
+    /// An unread value may hold a literal without a width, which no later
+    /// stage accepts.
+    #[test]
+    fn a_checked_program_holds_no_unread_value() {
+        let src = "\
+            .decl Plain(x: number)\n.input Plain\n\
+            .decl Out(x: number)\n.output Out\n\
+            Out(x) :- Plain(x), t = 1.\n";
+        let program = checked(src).expect("type-checks");
+        assert!(program.rules()[0].unread_values().is_empty());
     }
 }

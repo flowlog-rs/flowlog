@@ -5,10 +5,13 @@
 //!   planner, and storage work in those exclusively.
 //! - [`AdtType`]: an algebraic data type, which a [`DataType`] carries
 //!   whole, as it has no registry downstream to look its variants up in.
+//! - [`Variant`]: one variant of such a type.
 
+use std::cmp::Ordering;
 use std::fmt;
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::ptr;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -131,46 +134,103 @@ impl DataType {
     }
 
     /// Returns `true` if `pred` holds for any scalar in this type: the
-    /// type itself if it is a scalar, or any scalar reached through
-    /// (possibly nested) tuple fields.
+    /// type itself if it is a scalar, any scalar reached through
+    /// (possibly nested) tuple fields, and, for an algebraic data type,
+    /// any scalar reached through a field of one of its variants.
     pub fn any_scalar(&self, pred: &impl Fn(&DataType) -> bool) -> bool {
+        self.any_unseen_scalar(pred, &mut Vec::new())
+    }
+
+    /// [`Self::any_scalar`], looking into each algebraic data type once:
+    /// `seen` names those already looked into, which several variants or
+    /// types may hold.
+    // A type reaches few others, so their names are scanned, not hashed.
+    fn any_unseen_scalar<'a>(
+        &'a self,
+        pred: &impl Fn(&DataType) -> bool,
+        seen: &mut Vec<&'a str>,
+    ) -> bool {
         match self {
-            DataType::FixedTuple(fields) => fields.iter().any(|f| f.any_scalar(pred)),
-            other => pred(other),
+            DataType::FixedTuple(fields) => fields.iter().any(|f| f.any_unseen_scalar(pred, seen)),
+            DataType::Adt(adt) => {
+                if seen.contains(&adt.name()) {
+                    return false;
+                }
+                seen.push(adt.name());
+                let mut fields = adt.variants().iter().flat_map(Variant::fields);
+                pred(self) || fields.any(|field| field.any_unseen_scalar(pred, seen))
+            }
+            DataType::IntLit
+            | DataType::FloatLit
+            | DataType::VariantLit
+            | DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::String
+            | DataType::Bool => pred(self),
         }
     }
 
-    /// Combines two operand types across an arithmetic operator: equal
-    /// types combine to themselves, and a polymorphic literal family
-    /// adopts a concrete partner of the same family. `None` on any other
-    /// pairing (cross-family, or two different concrete widths).
+    /// Combines two types that have to be one: equal types combine to
+    /// themselves, a polymorphic literal family adopts a concrete partner
+    /// of the same family, and two tuples as wide combine field by field.
+    /// `None` on any other pairing (cross-family, or two different concrete
+    /// widths).
+    #[must_use]
     pub(crate) fn merge(&self, other: &Self) -> Option<Self> {
         match (self, other) {
             (x, y) if x == y => Some(x.clone()),
             (Self::IntLit, t) | (t, Self::IntLit) if t.is_integer() => Some(t.clone()),
             (Self::FloatLit, t) | (t, Self::FloatLit) if t.is_float() => Some(t.clone()),
+            (Self::FixedTuple(left), Self::FixedTuple(right)) if left.len() == right.len() => {
+                let fields = left.iter().zip(right);
+                let merged: Option<Vec<DataType>> =
+                    fields.map(|(left, right)| left.merge(right)).collect();
+                merged.map(Self::FixedTuple)
+            }
             _ => None,
         }
     }
 
     /// Returns `true` if a value of this type can inhabit a column of
     /// type `expected`: a polymorphic literal family fits any concrete
-    /// width of its family; anything else must match exactly.
+    /// width of its family, and a tuple a tuple whose fields its own fit;
+    /// anything else must match exactly.
+    #[must_use]
     pub(crate) fn fits(&self, expected: &DataType) -> bool {
-        match self {
-            Self::IntLit => expected.is_integer(),
-            Self::FloatLit => expected.is_float(),
-            t => t == expected,
+        match (self, expected) {
+            (Self::IntLit, _) => expected.is_integer(),
+            (Self::FloatLit, _) => expected.is_float(),
+            (Self::FixedTuple(fields), Self::FixedTuple(expected)) => {
+                fields.len() == expected.len()
+                    && fields
+                        .iter()
+                        .zip(expected)
+                        .all(|(field, expected)| field.fits(expected))
+            }
+            (t, _) => t == expected,
         }
     }
 
-    /// This type with a polymorphic literal family replaced by its
-    /// representative width: `IntLit` becomes `Int32`, `FloatLit` becomes
-    /// `Float32`; concrete types return themselves.
+    /// This type with each polymorphic literal family in it, a tuple's
+    /// fields included, replaced by its representative width: `IntLit`
+    /// becomes `Int32`, `FloatLit` becomes `Float32`; concrete types return
+    /// themselves.
+    #[must_use]
     pub(crate) fn defaulted(&self) -> DataType {
         match self {
             Self::IntLit => DataType::Int32,
             Self::FloatLit => DataType::Float32,
+            Self::FixedTuple(fields) => {
+                DataType::FixedTuple(fields.iter().map(DataType::defaulted).collect())
+            }
             t => t.clone(),
         }
     }
@@ -241,20 +301,26 @@ impl fmt::Display for DataType {
 // AdtType
 // =============================================================================
 
-/// An algebraic data type, `.type Sign = Neg {} | Zer {} | Pos {}`: its
+/// An algebraic data type, `.type Val = Top {} | Cst { v: number }`: its
 /// name and its variants, each as written and in declaration order.
-///
-/// A variant has no fields yet, so a value of the type is one variant's
-/// name.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AdtType {
     name: String,
-    variants: Vec<String>,
+    variants: Vec<Variant>,
 }
 
 impl AdtType {
-    pub(crate) fn new(name: String, variants: Vec<String>) -> Self {
+    pub(crate) fn new(name: String, variants: Vec<Variant>) -> Self {
         Self { name, variants }
+    }
+
+    /// The type `name` whose variants, spelled `variants`, have no fields.
+    #[cfg(test)]
+    pub(crate) fn fieldless(name: &str, variants: &[&str]) -> Self {
+        let variants = variants
+            .iter()
+            .map(|variant| Variant::new(variant.to_string(), Vec::new()));
+        Self::new(name.to_string(), variants.collect())
     }
 
     #[must_use]
@@ -265,8 +331,24 @@ impl AdtType {
 
     #[must_use]
     #[inline]
-    pub fn variants(&self) -> &[String] {
+    pub fn variants(&self) -> &[Variant] {
         &self.variants
+    }
+
+    /// The variant spelled `name`, or `None` if the type declares none of
+    /// that exact spelling.
+    #[must_use]
+    pub fn variant(&self, name: &str) -> Option<&Variant> {
+        self.variants.iter().find(|variant| variant.name == name)
+    }
+
+    /// Returns `true` if a value of the type is a variant's name alone:
+    /// no variant has a field.
+    #[must_use]
+    pub fn is_fieldless(&self) -> bool {
+        self.variants
+            .iter()
+            .all(|variant| variant.fields.is_empty())
     }
 }
 
@@ -279,11 +361,63 @@ impl Hash for AdtType {
     }
 }
 
+impl Ord for AdtType {
+    /// Orders by name, then by the variants in turn. A type equals itself
+    /// without a look at its variants: the derived order would compare a
+    /// type that several variants hold once along every path to it.
+    fn cmp(&self, other: &Self) -> Ordering {
+        if ptr::eq(self, other) {
+            return Ordering::Equal;
+        }
+        let by_name = self.name.cmp(&other.name);
+        by_name.then_with(|| self.variants.cmp(&other.variants))
+    }
+}
+
+impl PartialOrd for AdtType {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 impl fmt::Debug for AdtType {
     /// Prints the name, which is the type's identity. The derived output
     /// would list every variant at each mention of the type.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.name)
+    }
+}
+
+// =============================================================================
+// Variant
+// =============================================================================
+
+/// One variant of an algebraic data type, `Cst { v: number }`: its name as
+/// written and the type of each field in declaration order. A field's
+/// name is not kept: a value gives its fields by position, `$Cst(1)`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Variant {
+    name: String,
+    fields: Vec<DataType>,
+}
+
+impl Variant {
+    pub(crate) fn new(name: String, fields: Vec<DataType>) -> Self {
+        Self { name, fields }
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The type of each field; a field is never a tuple, nor the type the
+    /// variant belongs to.
+    #[must_use]
+    #[inline]
+    pub fn fields(&self) -> &[DataType] {
+        &self.fields
     }
 }
 
@@ -369,7 +503,7 @@ mod tests {
     #[case(DataType::Bool, (false, false, false, false, false, false))]
     #[case(DataType::FixedTuple(vec![DataType::Int32]), (false, false, false, false, true, false))]
     #[case(
-        DataType::Adt(Arc::new(AdtType::new("Sign".to_string(), vec!["Neg".to_string()]))),
+        DataType::Adt(Arc::new(AdtType::fieldless("Sign", &["Neg"]))),
         (false, false, false, false, false, false)
     )]
     // The public predicates answer for concrete types only; the lit
@@ -393,10 +527,7 @@ mod tests {
     /// one, and of no other type, whatever its variants are called.
     #[test]
     fn an_adt_fits_itself_and_no_other_type() {
-        let adt = |name: &str| {
-            let variants = vec!["Neg".to_string(), "Pos".to_string()];
-            DataType::Adt(Arc::new(AdtType::new(name.to_string(), variants)))
-        };
+        let adt = |name: &str| DataType::Adt(Arc::new(AdtType::fieldless(name, &["Neg", "Pos"])));
         assert!(adt("Sign").fits(&adt("Sign")));
         assert!(!adt("Sign").fits(&adt("Charge")));
         assert!(!adt("Sign").fits(&DataType::Int32));
@@ -408,9 +539,8 @@ mod tests {
     #[test]
     fn an_adt_hashes_by_its_name_alone() {
         let hash = |name: &str, variants: &[&str]| {
-            let variants = variants.iter().map(|variant| variant.to_string()).collect();
             let mut hasher = DefaultHasher::new();
-            AdtType::new(name.to_string(), variants).hash(&mut hasher);
+            AdtType::fieldless(name, variants).hash(&mut hasher);
             hasher.finish()
         };
         assert_eq!(hash("Sign", &["Neg", "Pos"]), hash("Sign", &["Neg"]));
@@ -419,10 +549,47 @@ mod tests {
 
     #[test]
     fn an_adt_is_printed_by_its_name_as_written() {
-        let variants = vec!["Neg".to_string(), "Pos".to_string()];
-        let sign = DataType::Adt(Arc::new(AdtType::new("Sign".to_string(), variants)));
+        let sign = DataType::Adt(Arc::new(AdtType::fieldless("Sign", &["Neg", "Pos"])));
         assert_eq!(sign.to_string(), "Sign");
         assert_eq!(format!("{sign:?}"), "Adt(Sign)");
+    }
+
+    /// Returns the last of `types` algebraic data types, each of which
+    /// holds the one before it twice, and the first two numbers.
+    fn chain_of_shared_adts(types: usize) -> DataType {
+        let mut held = DataType::Int32;
+        for depth in 0..types {
+            let variants = ["L", "R"]
+                .map(|side| Variant::new(side.to_string(), vec![held.clone()]))
+                .to_vec();
+            held = DataType::Adt(Arc::new(AdtType::new(format!("T{depth}"), variants)));
+        }
+        held
+    }
+
+    /// A type several variants hold is looked into once: a chain of 21
+    /// types asks of 21 types and of the first one's two numbers, where a
+    /// walk of every path would ask over four million times.
+    #[test]
+    fn any_scalar_looks_into_a_shared_adt_once() {
+        let held = chain_of_shared_adts(21);
+        let asked = std::cell::Cell::new(0);
+        let found = held.any_scalar(&|_| {
+            asked.set(asked.get() + 1);
+            false
+        });
+        assert!(!found);
+        assert_eq!(asked.get(), 23);
+    }
+
+    /// A type is ordered against itself without a walk of its variants:
+    /// the last of 64 chained types reaches the first along 2^63 paths,
+    /// each of which the derived order would compare.
+    #[test]
+    fn an_adt_is_ordered_against_itself_without_a_walk() {
+        let held = chain_of_shared_adts(64);
+        let again = held.clone();
+        assert_eq!(held.cmp(&again), Ordering::Equal);
     }
 
     #[test]
@@ -473,10 +640,15 @@ mod tests {
         assert_eq!(Int32.merge(&Float32), None);
         assert_eq!(Bool.merge(&IntLit), None);
 
-        // Tuples (reachable via tuple-typed variables in comparisons):
-        // structural equality merges, anything else rejects.
+        // Tuples (reachable via tuple-typed variables in comparisons) merge
+        // field by field, each literal field with the one it faces.
         let pair = FixedTuple(vec![Int32, String]);
         assert_eq!(pair.merge(&pair), Some(pair.clone()));
+        assert_eq!(
+            FixedTuple(vec![IntLit, Int64]).merge(&FixedTuple(vec![Int8, IntLit])),
+            Some(FixedTuple(vec![Int8, Int64]))
+        );
+        assert_eq!(pair.merge(&FixedTuple(vec![Int64, String])), None);
         assert_eq!(pair.merge(&FixedTuple(vec![Int32])), None);
         assert_eq!(pair.merge(&Int32), None);
     }
@@ -491,6 +663,18 @@ mod tests {
         assert!(!String.fits(&Bool));
     }
 
+    /// Each field fits on its own, at any depth, and the widths of the two
+    /// tuples are the same.
+    #[test]
+    fn a_tuple_fits_a_tuple_field_by_field() {
+        use DataType::*;
+        let written = FixedTuple(vec![IntLit, FixedTuple(vec![String])]);
+        assert!(written.fits(&FixedTuple(vec![Int64, FixedTuple(vec![String])])));
+        assert!(!written.fits(&FixedTuple(vec![Float64, FixedTuple(vec![String])])));
+        assert!(!written.fits(&FixedTuple(vec![Int64])));
+        assert!(!written.fits(&Int64));
+    }
+
     /// A changed default would silently repin every orphan all-literal
     /// expression (`5 > 10` with no variables) to a different width.
     #[test]
@@ -498,6 +682,13 @@ mod tests {
         assert_eq!(DataType::IntLit.defaulted(), DataType::Int32);
         assert_eq!(DataType::FloatLit.defaulted(), DataType::Float32);
         assert_eq!(DataType::Bool.defaulted(), DataType::Bool);
+    }
+
+    #[test]
+    fn defaulted_reaches_the_literal_fields_of_a_tuple() {
+        let written = DataType::FixedTuple(vec![DataType::IntLit, DataType::Int64]);
+        let defaulted = DataType::FixedTuple(vec![DataType::Int32, DataType::Int64]);
+        assert_eq!(written.defaulted(), defaulted);
     }
 
     /// The lit families have no grammar spelling; they render as prose

@@ -141,7 +141,8 @@ impl ReadSqlite for Symbol {
 }
 
 /// A value of an algebraic data type is the text SQLite output stores
-/// for it, `$` and its variant's name, under either layout.
+/// for one without fields, `$` and its variant's name, under either
+/// layout.
 impl<A: Adt> ReadSqlite for A {
     const COLUMNS: usize = 1;
     fn read<const DICTIONARY: bool>(
@@ -349,9 +350,11 @@ mod tests {
 
         let error = i64::read::<false>(row, &mut column).unwrap_err();
 
-        assert!(
-            matches!(error, RuntimeError::Sqlite(rusqlite::Error::InvalidColumnIndex(actual)) if actual == index)
-        );
+        assert!(matches!(
+            error,
+            RuntimeError::Sqlite(source)
+                if matches!(*source, rusqlite::Error::InvalidColumnIndex(actual) if actual == index)
+        ));
         assert_eq!(column, index);
     }
 

@@ -1,1 +1,5 @@
 absolute-paths-max-segments = 3
+disallowed-macros = [
+    { path = "tracing::warn", reason = "a warning for the user is a value on what the stage returns; see docs/dev/errors.md. `debug!` and `trace!` are for whoever debugs FlowLog" },
+    { path = "tracing::error", reason = "an error for the user is a returned diagnostic; see docs/dev/errors.md. `debug!` and `trace!` are for whoever debugs FlowLog" },
+]

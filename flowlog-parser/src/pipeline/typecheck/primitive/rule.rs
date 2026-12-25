@@ -4,53 +4,93 @@ use std::collections::HashMap;
 
 use flowlog_common::Span;
 
-use crate::AggregateExpr;
 use crate::AggregationOperator;
 use crate::Arithmetic;
 use crate::DataType;
 use crate::Factor;
 use crate::FlowLogRule;
-use crate::Head;
 use crate::HeadArg;
 use crate::ParseError;
 use crate::Predicate;
 use crate::Program;
-use crate::Variable;
 use crate::error::grammar_bug;
 use crate::pipeline::typecheck::env::DeclTypes;
 use crate::pipeline::typecheck::env::PrimitiveEnv;
 use crate::pipeline::typecheck::env::UdfSigs;
 use crate::pipeline::typecheck::primitive::Bindings;
+use crate::pipeline::typecheck::primitive::aggregate::bind_aggregate_vars;
+use crate::pipeline::typecheck::primitive::aggregate::bind_aggregate_vars_for_value;
 use crate::pipeline::typecheck::primitive::atom::bind_atom;
 use crate::pipeline::typecheck::primitive::atom::bind_negated_atom;
 use crate::pipeline::typecheck::primitive::atom::check_atom;
 use crate::pipeline::typecheck::primitive::atom::pin_atom;
 use crate::pipeline::typecheck::primitive::compare::check_and_pin_comparison;
+use crate::pipeline::typecheck::primitive::expr::check_own_widths;
 use crate::pipeline::typecheck::primitive::expr::infer_expr;
-use crate::pipeline::typecheck::primitive::expr::infer_factor;
 use crate::pipeline::typecheck::primitive::expr::pin_expr;
 
 /// Checks and pins every rule (plain and loop-internal) against the
-/// primitive type environment. Per rule: binds variables from positive
-/// atoms, then those assignments define, first (so out-of-order body
-/// predicates resolve), then checks and pins each predicate, then the head.
+/// primitive type environment, and checks each value that a rule does not
+/// read ([`FlowLogRule::unread_values`]) against the body of that rule.
 pub(super) fn check_and_pin_rules(
     program: &mut Program,
     env: &PrimitiveEnv,
 ) -> Result<(), ParseError> {
     for rule in program.rules_mut() {
-        let mut bindings: Bindings = HashMap::new();
-        // Inside an aggregate a variable keeps its rule-wide name: one that
-        // also occurs outside is the same variable, so its atoms bind it
-        // like any other.
-        bind_positive_atoms(rule.rhs(), &env.decls, &mut bindings)?;
-        bind_assigned_vars(rule, &env.decls, &mut bindings)?;
-        let head = rule.head().clone();
-        bind_aggregate_vars(rule.rhs_mut(), Some(&head), env, &mut bindings)?;
-        check_and_pin_predicates(rule.rhs_mut(), env, &bindings)?;
-        check_and_pin_head(rule, env, &bindings)?;
+        // A value is checked against the body as written: a literal the
+        // rule's own check has pinned would ask its width of an aggregate
+        // beside it. The rule goes first, so that its own mistakes are
+        // reported as if the values were not there.
+        let written = (!rule.unread_values().is_empty()).then(|| rule.clone());
+        check_and_pin_rule(rule, env)?;
+        if let Some(written) = written {
+            for value in written.unread_values() {
+                check_unread_value(&written, value, env)?;
+            }
+        }
     }
     Ok(())
+}
+
+/// Checks and pins `rule`. Binds variables from positive atoms, then those
+/// assignments define, then those of aggregates, first (so out-of-order
+/// body predicates resolve), then checks and pins each predicate, then the
+/// head.
+fn check_and_pin_rule(rule: &mut FlowLogRule, env: &PrimitiveEnv) -> Result<(), ParseError> {
+    let mut bindings = bind_body_vars(rule, &env.decls)?;
+    bind_aggregate_vars(rule, env, &mut bindings)?;
+    check_and_pin_predicates(rule.rhs_mut(), env, &bindings)?;
+    check_and_pin_head(rule, env, &bindings)
+}
+
+/// Checks `value`, the value of an assignment whose variable `rule` does
+/// not read, as if one more head of the rule read it: against the body
+/// alone. The head of `rule` has no say in a value it does not read, so the
+/// check does not depend on which heads the rule was written with, and the
+/// types it settles never reach the rule.
+///
+/// The body is not checked again at the widths `value` asks: it may hold a
+/// literal that only fits the width the head asks.
+fn check_unread_value(
+    rule: &FlowLogRule,
+    value: &Arithmetic,
+    env: &PrimitiveEnv,
+) -> Result<(), ParseError> {
+    let mut bindings = bind_body_vars(rule, &env.decls)?;
+    let asked = bind_aggregate_vars_for_value(rule.rhs(), value, env, &mut bindings)?;
+    check_own_widths(value, &asked, &bindings, &env.udfs)
+}
+
+/// The types of the variables that the positive atoms of `rule`'s body
+/// bind, and of those its assignments define.
+fn bind_body_vars(rule: &FlowLogRule, decls: &DeclTypes) -> Result<Bindings, ParseError> {
+    let mut bindings: Bindings = HashMap::new();
+    // Inside an aggregate a variable keeps its rule-wide name: one that
+    // also occurs outside is the same variable, so its atoms bind it
+    // like any other.
+    bind_positive_atoms(rule.rhs(), decls, &mut bindings)?;
+    bind_assigned_vars(rule, decls, &mut bindings)?;
+    Ok(bindings)
 }
 
 /// Binds the variables of every positive atom in `predicates`, those in
@@ -74,9 +114,7 @@ fn bind_positive_atoms(
 
 /// Binds each variable an assignment of `rule`'s body defines
 /// ([`FlowLogRule::assigned_vars`]) to the type of a negated-atom column it
-/// fills. Before the aggregates, like a positive atom's variables: a
-/// comparison of an aggregate's variable with it asks the aggregate's
-/// width.
+/// fills.
 fn bind_assigned_vars(
     rule: &FlowLogRule,
     decls: &DeclTypes,
@@ -92,7 +130,8 @@ fn bind_assigned_vars(
 }
 
 /// Checks and pins every predicate in `predicates` against `bindings`,
-/// aggregates included.
+/// aggregates included, and records on each aggregate the type `bindings`
+/// holds for its variable.
 fn check_and_pin_predicates(
     predicates: &mut [Predicate],
     env: &PrimitiveEnv,
@@ -100,385 +139,44 @@ fn check_and_pin_predicates(
 ) -> Result<(), ParseError> {
     for predicate in predicates {
         match predicate {
-            Predicate::PositiveAtom(atom) => pin_atom(atom, &env.decls)?,
-            Predicate::NegativeAtom(atom) => {
-                check_atom(atom, &env.decls, bindings)?;
-                pin_atom(atom, &env.decls)?;
+            Predicate::PositiveAtom(atom) | Predicate::NegativeAtom(atom) => {
+                check_atom(atom, &env.decls, bindings, &env.udfs)?;
+                pin_atom(atom, &env.decls, bindings, &env.udfs)?;
             }
             Predicate::Compare(comparison) => {
                 check_and_pin_comparison(comparison, bindings, &env.udfs)?
             }
             Predicate::Aggregate(aggregate) => {
-                // `bind_aggregate_vars` pinned the variable, and an unbound
-                // target left it unpinned for validation to report.
                 let op = aggregate.operator();
-                let var_type = aggregate.var_type().cloned();
-                if let (Some(var_type), Some(target)) = (var_type, aggregate.target_mut()) {
-                    let target_type = match infer_expr(target, bindings, &env.udfs)? {
-                        // A mean's input is independent of its float
-                        // result; the other operators answer in the input's
-                        // type.
-                        Some(kind) if op == AggregationOperator::Mean => kind.defaulted(),
-                        Some(_) | None => var_type,
-                    };
-                    pin_expr(target, &target_type, bindings, &env.udfs)?;
+                let var_type = aggregate
+                    .var()
+                    .and_then(|var| bindings.get(var))
+                    .map(|(ty, _)| ty.clone());
+                // Unbound when the target has no type, for validation to
+                // report.
+                if let Some(var_type) = var_type {
+                    if let Some(target) = aggregate.target_mut() {
+                        // A mean's input is independent of its float result;
+                        // the other operators answer in the input's type.
+                        let mean_input: Option<DataType> = match op {
+                            AggregationOperator::Mean => {
+                                infer_expr(target, bindings, &env.udfs)?.map(|ty| ty.defaulted())
+                            }
+                            AggregationOperator::Count
+                            | AggregationOperator::Sum
+                            | AggregationOperator::Min
+                            | AggregationOperator::Max => None,
+                        };
+                        let target_type = mean_input.as_ref().unwrap_or(&var_type);
+                        pin_expr(target, target_type, bindings, &env.udfs)?;
+                    }
+                    aggregate.set_var_type(var_type);
                 }
                 check_and_pin_predicates(aggregate.body_mut(), env, bindings)?;
             }
         }
     }
     Ok(())
-}
-
-/// Binds the variable of each aggregate in `body` to the type of its value
-/// and records that type on the binding. `count` answers an integer and
-/// `mean` a float, each of a width its uses pick, like a literal; the other
-/// operators answer in their target's type, which is that of a literal when
-/// the target is one. The uses are those of `head`, for the rule's body, or
-/// of the enclosing aggregate's target, for its body (`head` is `None`).
-///
-/// Bound in body order, so a later aggregate may read an earlier one's
-/// variable, and an aggregate's nested ones first, since its target may read
-/// them. A nested variable of a literal kind that its body asks no width of
-/// keeps the literal kind, for the enclosing aggregate to pin
-/// ([`pin_nested_literals`]).
-fn bind_aggregate_vars(
-    body: &mut [Predicate],
-    head: Option<&Head>,
-    env: &PrimitiveEnv,
-    bindings: &mut Bindings,
-) -> Result<(), ParseError> {
-    for i in 0..body.len() {
-        let Predicate::Aggregate(aggregate) = &mut body[i] else {
-            continue;
-        };
-        bind_aggregate_vars(aggregate.body_mut(), None, env, bindings)?;
-        let op = aggregate.operator();
-        let span = aggregate.span();
-        let kind = match (op, aggregate.target()) {
-            (AggregationOperator::Count, _) => DataType::IntLit,
-            (_, Some(target)) => {
-                let Some(kind) = infer_expr(target, bindings, &env.udfs)? else {
-                    continue;
-                };
-                if !kind.defaulted().is_numeric() {
-                    return Err(ParseError::AggregationInputNotNumeric {
-                        span,
-                        op,
-                        ty: kind.defaulted(),
-                    });
-                }
-                if op == AggregationOperator::Mean {
-                    DataType::FloatLit
-                } else {
-                    kind
-                }
-            }
-            (_, None) => {
-                return Err(grammar_bug(format!(
-                    "`{op}` aggregate without a target survived lowering"
-                )));
-            }
-        };
-        let Some(var) = aggregate.var().cloned() else {
-            return Err(grammar_bug(format!(
-                "aggregate `{aggregate}` in a rule body binds no variable"
-            )));
-        };
-        let ty = if kind.is_literal() {
-            bindings.insert(var.clone(), (kind.clone(), span));
-            match first_concrete_use(head, body, &var, &kind, env, bindings)? {
-                Some(used) => used,
-                None if head.is_none() => continue,
-                None => default_aggregate_type(op, &kind),
-            }
-        } else {
-            kind
-        };
-        bindings.insert(var, (ty.clone(), span));
-        if let Predicate::Aggregate(aggregate) = &mut body[i] {
-            aggregate.set_var_type(ty.clone());
-            pin_nested_literals(aggregate, &ty, env, bindings)?;
-        }
-    }
-    Ok(())
-}
-
-/// Pins each variable of a nested aggregate that `aggregate`'s body left at
-/// a literal kind: to the width a cast or parameter in `aggregate`'s target
-/// asks of it ([`first_operand_use`]), else to `ty`, the enclosing
-/// aggregate's type, when its target reads the variable and the kind fits
-/// `ty`, otherwise to the operator's default. Then pins the literals that
-/// each of those holds, likewise.
-fn pin_nested_literals(
-    aggregate: &mut AggregateExpr,
-    ty: &DataType,
-    env: &PrimitiveEnv,
-    bindings: &mut Bindings,
-) -> Result<(), ParseError> {
-    // Cloned, as the loop below borrows the body mutably. Finding every
-    // nested variable's operand use first, then pinning, would avoid the
-    // clone but read stale types: an operand use reads the types of the
-    // siblings pinned before it, as `as((c + d), int64)` reads `c`'s for `d`.
-    let target: Option<Arithmetic> = aggregate.target().cloned();
-    for predicate in aggregate.body_mut() {
-        let Predicate::Aggregate(nested) = predicate else {
-            continue;
-        };
-        let Some(var) = nested.var().cloned() else {
-            continue;
-        };
-        let Some((kind, span)) = bindings.get(&var).cloned() else {
-            continue;
-        };
-        if nested.var_type().is_some() || !kind.is_literal() {
-            continue;
-        }
-        let (read, operand_use) = match &target {
-            Some(target) => (
-                target.vars().contains(&&var),
-                first_operand_use(target, &var, &env.udfs, bindings)?,
-            ),
-            None => (false, None),
-        };
-        let nested_ty = match operand_use {
-            Some(asked) if kind.fits(&asked) => asked,
-            Some(_) | None if read && kind.fits(ty) => ty.clone(),
-            Some(_) | None => default_aggregate_type(nested.operator(), &kind),
-        };
-        bindings.insert(var, (nested_ty.clone(), span));
-        nested.set_var_type(nested_ty.clone());
-        pin_nested_literals(nested, &nested_ty, env, bindings)?;
-    }
-    Ok(())
-}
-
-/// The type of an aggregate of literal `kind` that no use asks a width of:
-/// a `mean` is `float64`, every other operator the kind's default.
-#[must_use]
-fn default_aggregate_type(op: AggregationOperator, kind: &DataType) -> DataType {
-    match op {
-        AggregationOperator::Mean => DataType::Float64,
-        AggregationOperator::Count
-        | AggregationOperator::Sum
-        | AggregationOperator::Min
-        | AggregationOperator::Max => kind.defaulted(),
-    }
-}
-
-/// The first concrete type of `kind`'s family that a use of `var` asks of
-/// it, with `var` bound to `kind`: a column of `head` it fills or an
-/// expression of one, then a comparison or aggregate target of `body` it
-/// takes part in, those inside aggregates included. An expression asks its
-/// type of `var` only when `var` is one of its terms; a call or tuple
-/// holding `var` has a type of its own. Within a use, a cast or parameter
-/// that takes the type of `var` asks first ([`first_operand_use`]). `None`
-/// when every use accepts any width. A use asking another family is
-/// skipped here and reported where it is checked.
-fn first_concrete_use(
-    head: Option<&Head>,
-    body: &[Predicate],
-    var: &Variable,
-    kind: &DataType,
-    env: &PrimitiveEnv,
-    bindings: &Bindings,
-) -> Result<Option<DataType>, ParseError> {
-    let reads = |vars: Vec<&Variable>| vars.contains(&var);
-    if let Some(head) = head
-        && let Some(col_types) = env.decls.get(head.name())
-    {
-        let typed_args = head.head_arguments().iter().zip(col_types);
-        for (arg, col_type) in typed_args {
-            let asked = match arg {
-                HeadArg::Var(head_var) if head_var == var => col_type.clone(),
-                HeadArg::Arith(expr) if reads(expr.vars()) => {
-                    match first_operand_use(expr, var, &env.udfs, bindings)? {
-                        Some(asked) => asked,
-                        None if expr_takes_type_of(expr, var) => {
-                            match infer_expr(expr, bindings, &env.udfs)? {
-                                Some(found) if !found.is_literal() => found,
-                                Some(_) | None => col_type.clone(),
-                            }
-                        }
-                        None => continue,
-                    }
-                }
-                HeadArg::Var(_) | HeadArg::Arith(_) => continue,
-            };
-            if kind.fits(&asked) {
-                return Ok(Some(asked));
-            }
-        }
-    }
-    for predicate in body {
-        let asked = match predicate {
-            Predicate::Compare(comparison) => {
-                if !(reads(comparison.left().vars()) || reads(comparison.right().vars())) {
-                    continue;
-                }
-                let operand_use =
-                    match first_operand_use(comparison.left(), var, &env.udfs, bindings)? {
-                        None => first_operand_use(comparison.right(), var, &env.udfs, bindings)?,
-                        found => found,
-                    };
-                if operand_use.is_some() {
-                    operand_use
-                } else if comparison.operator().is_string_constraint()
-                    || !(expr_takes_type_of(comparison.left(), var)
-                        || expr_takes_type_of(comparison.right(), var))
-                {
-                    continue;
-                } else {
-                    let left = infer_expr(comparison.left(), bindings, &env.udfs)?;
-                    let right = infer_expr(comparison.right(), bindings, &env.udfs)?;
-                    match (left, right) {
-                        (Some(left), Some(right)) => left.merge(&right),
-                        (Some(kind), None) | (None, Some(kind)) => Some(kind),
-                        (None, None) => None,
-                    }
-                }
-            }
-            Predicate::Aggregate(aggregate) => {
-                let target = aggregate.target().filter(|target| reads(target.vars()));
-                let from_target = match target {
-                    Some(target) => match first_operand_use(target, var, &env.udfs, bindings)? {
-                        None if expr_takes_type_of(target, var) => {
-                            infer_expr(target, bindings, &env.udfs)?
-                        }
-                        None => None,
-                        found => found,
-                    },
-                    None => None,
-                };
-                match from_target {
-                    Some(asked) if !asked.is_literal() => Some(asked),
-                    Some(_) | None => {
-                        first_concrete_use(None, aggregate.body(), var, kind, env, bindings)?
-                    }
-                }
-            }
-            Predicate::PositiveAtom(_) | Predicate::NegativeAtom(_) => continue,
-        };
-        if let Some(asked) = asked
-            && !asked.is_literal()
-            && kind.fits(&asked)
-        {
-            return Ok(Some(asked));
-        }
-    }
-    Ok(None)
-}
-
-/// The type that the first cast or parameter in `expr` taking the type of
-/// `var` asks of it, with `var` bound to a literal kind: the width another
-/// term of the operand fixes, else the cast's target primitive or the
-/// parameter's type. A parameter is a function's, or a built-in's that
-/// accepts one type. A cast or parameter takes the type of `var` when `var`
-/// is a term of its operand ([`takes_type_of`]), and is found anywhere in
-/// `expr`, inside calls and tuples too. `None` when none takes the type of
-/// `var`.
-fn first_operand_use(
-    expr: &Arithmetic,
-    var: &Variable,
-    udfs: &UdfSigs,
-    bindings: &Bindings,
-) -> Result<Option<DataType>, ParseError> {
-    for factor in expr.factors() {
-        if let Some(asked) = factor_operand_use(factor, var, udfs, bindings)? {
-            return Ok(Some(asked));
-        }
-    }
-    Ok(None)
-}
-
-/// [`first_operand_use`] for a single factor.
-fn factor_operand_use(
-    factor: &Factor,
-    var: &Variable,
-    udfs: &UdfSigs,
-    bindings: &Bindings,
-) -> Result<Option<DataType>, ParseError> {
-    // The expressions `factor` holds and, for a call, the type each
-    // parameter fixes for its argument. A built-in parameter that accepts
-    // several types fixes none, and neither does a tuple's field.
-    let (nested, params): (&[Arithmetic], Vec<Option<&DataType>>) = match factor {
-        Factor::Cast(cast) if takes_type_of(cast.inner(), var) => {
-            return Ok(match infer_factor(cast.inner(), bindings, udfs)? {
-                Some(fixed) if !fixed.is_literal() => Some(fixed),
-                Some(_) | None => Some(cast.target()?.root().clone()),
-            });
-        }
-        Factor::Cast(cast) => return factor_operand_use(cast.inner(), var, udfs, bindings),
-        Factor::Group(expr) | Factor::TupleProj { tuple: expr, .. } => {
-            (std::slice::from_ref(expr.as_ref()), Vec::new())
-        }
-        Factor::FnCall(call) => {
-            // An undeclared function is reported where the call is checked.
-            let params = udfs
-                .get(call.name())
-                .map(|(params, _)| params.iter().map(|(_, ty)| Some(ty)).collect())
-                .unwrap_or_default();
-            (call.args(), params)
-        }
-        Factor::Builtin(call) => {
-            let params = call
-                .op()
-                .param_allowed_types()
-                .iter()
-                .map(|allowed| match *allowed {
-                    [only] => Some(only),
-                    _ => None,
-                })
-                .collect();
-            (call.args(), params)
-        }
-        Factor::Tuple(fields) => (fields, Vec::new()),
-        Factor::Var(_) | Factor::Const(_) | Factor::Placeholder | Factor::Aggregate(_) => {
-            (&[], Vec::new())
-        }
-    };
-    let operands = nested.iter().enumerate();
-    for (index, expr) in operands {
-        if let Some(Some(param)) = params.get(index)
-            && expr_takes_type_of(expr, var)
-        {
-            return Ok(match infer_expr(expr, bindings, udfs)? {
-                Some(fixed) if !fixed.is_literal() => Some(fixed),
-                Some(_) | None => Some((*param).clone()),
-            });
-        }
-        if let Some(asked) = first_operand_use(expr, var, udfs, bindings)? {
-            return Ok(Some(asked));
-        }
-    }
-    Ok(None)
-}
-
-/// Returns `true` if `expr` has the type of `var` because `var` is one of its
-/// terms ([`takes_type_of`]), so the type a use asks of `expr` it asks of
-/// `var`.
-#[must_use]
-fn expr_takes_type_of(expr: &Arithmetic, var: &Variable) -> bool {
-    expr.factors().any(|factor| takes_type_of(factor, var))
-}
-
-/// Returns `true` if `factor` has the type of `var` because `var` is one of
-/// its terms, inside parentheses or not: arithmetic gives all its terms one
-/// type, while a call, cast, or tuple has a type of its own.
-#[must_use]
-fn takes_type_of(factor: &Factor, var: &Variable) -> bool {
-    match factor {
-        Factor::Var(other) => other == var,
-        Factor::Group(expr) => expr.factors().any(|inner| takes_type_of(inner, var)),
-        Factor::Const(_)
-        | Factor::FnCall(_)
-        | Factor::Builtin(_)
-        | Factor::Cast(_)
-        | Factor::Tuple(_)
-        | Factor::TupleProj { .. }
-        | Factor::Placeholder
-        | Factor::Aggregate(_) => false,
-    }
 }
 
 /// Checks the head's arity against its `.decl`, then each column against its
@@ -532,10 +230,7 @@ fn check_and_pin_head(
             }
             HeadArg::Arith(expr) => {
                 // A bare tuple construct against a tuple column is checked
-                // field-wise (so a polymorphic literal fits any same-family
-                // field width, exactly as it would in a scalar column) and
-                // pinned per field, avoiding the eager width-collapse that
-                // `infer_factor`'s Tuple arm does for the general case.
+                // field by field, so that the error names the field.
                 if expr.rest().is_empty()
                     && matches!(expr.init(), Factor::Tuple(_))
                     && let DataType::FixedTuple(field_types) = &expected
@@ -568,9 +263,8 @@ fn check_and_pin_head(
 /// Checks and pins, field-wise, a tuple construct `(e0, ...)`, the fields of
 /// the literal at `span`, against a declared tuple column type. Each field
 /// is checked like a scalar column (a polymorphic literal fits any
-/// same-family width) and then pinned to its field type, avoiding the eager
-/// width-collapse `infer_factor` does when it builds a single
-/// `Concrete(FixedTuple(..))`. Recurses for nested tuple-literal fields.
+/// same-family width) and then pinned to its field type. Recurses for nested
+/// tuple-literal fields.
 fn check_and_pin_tuple(
     fields: &mut [Arithmetic],
     span: Span,
@@ -591,8 +285,7 @@ fn check_and_pin_tuple(
     let typed_fields = fields.iter_mut().zip(expected_fields.iter());
     for (field, field_type) in typed_fields {
         let field_span = field.span();
-        // Nested tuple literal: recurse so its fields get the same
-        // literal-width leniency.
+        // Nested tuple literal: recurse, so that the error names its field.
         if field.rest().is_empty()
             && let Factor::Tuple(inner) = field.init_mut()
         {
@@ -652,13 +345,8 @@ fn head_or_literal_mismatch(
 mod tests {
     use rstest::rstest;
 
-    use crate::AggregationOperator;
+    use super::*;
     use crate::Constant;
-    use crate::DataType;
-    use crate::Factor;
-    use crate::ParseError;
-    use crate::Predicate;
-    use crate::Program;
     use crate::assert_err;
     use crate::test_harness::checked;
 
@@ -743,287 +431,15 @@ mod tests {
         checked(src).expect("an int literal in an int64 tuple field must be accepted");
     }
 
-    // --- Aggregate variable types ---
-
-    /// The type pinned on each aggregate variable of the first rule, in the
-    /// order of the variables.
-    fn var_types(decls: &str, rule: &str) -> Result<Vec<Option<DataType>>, ParseError> {
-        let src = format!(
-            ".decl Node(x: int16)\n\
-             .decl Edge(x: int16, y: int16)\n\
-             .decl Name(x: int16, s: symbol)\n\
-             .input Node(IO=\"file\", filename=\"Node.csv\", delimiter=\",\")\n\
-             .input Edge(IO=\"file\", filename=\"Edge.csv\", delimiter=\",\")\n\
-             .input Name(IO=\"file\", filename=\"Name.csv\", delimiter=\",\")\n\
-             {decls}\n.output Out\n{rule}\n"
-        );
-        let program = checked(&src)?;
-        let mut types = Vec::new();
-        collect_var_types(program.rules()[0].rhs(), &mut types);
-        Ok(types)
-    }
-
-    /// Pushes the type pinned on each aggregate in `body`, an outer one
-    /// before those it holds: the order of their variables.
-    fn collect_var_types(body: &[Predicate], out: &mut Vec<Option<DataType>>) {
-        for predicate in body {
-            if let Predicate::Aggregate(aggregate) = predicate {
-                out.push(aggregate.var_type().cloned());
-                collect_var_types(aggregate.body(), out);
-            }
-        }
-    }
-
-    /// `count` and `mean` take the width their first use asks for, like
-    /// a literal, and default when no use asks; the other operators answer
-    /// in their target's type.
-    // Cases: declaration of Out, rule, variable type.
-    #[rstest]
-    #[case(
-        ".decl Out(x: int16, c: int64)",
-        "Out(x, c) :- Node(x), c = count : Edge(x, _).",
-        DataType::Int64
-    )]
-    #[case(
-        ".decl Out(x: int16)",
-        "Out(x) :- Node(x), count : Edge(x, _) > 3.",
-        DataType::Int32
-    )]
-    #[case(
-        ".decl Out(x: int16)",
-        "Out(x) :- Node(x), count : Edge(x, _) > x.",
-        DataType::Int16
-    )]
-    #[case(
-        ".decl Out(x: int16, a: float)",
-        "Out(x, a) :- Node(x), a = mean y : Edge(x, y).",
-        DataType::Float32
-    )]
-    #[case(
-        ".decl Out(x: int16)",
-        "Out(x) :- Node(x), mean y : Edge(x, y) > 1.5.",
-        DataType::Float64
-    )]
-    #[case(
-        ".decl Out(x: int16, s: int16)",
-        "Out(x, s) :- Node(x), s = sum y : Edge(x, y).",
-        DataType::Int16
-    )]
-    #[case(
-        ".decl Out(x: int16)",
-        "Out(x) :- Node(x), min y : Edge(x, y) > 0.",
-        DataType::Int16
-    )]
-    fn aggregate_variables_take_the_type_their_operator_and_uses_give(
-        #[case] decls: &str,
-        #[case] rule: &str,
-        #[case] expected: DataType,
-    ) {
-        assert_eq!(var_types(decls, rule).unwrap(), [Some(expected)]);
-    }
-
-    /// A nested aggregate's variable takes the width its comparisons ask
-    /// for, else the enclosing aggregate's type when the target reads it,
-    /// else its default.
-    // Cases: declaration of Out, rule, outer type, nested type.
-    #[rstest]
-    #[case(
-        ".decl Out(x: int16, s: int64)",
-        "Out(x, s) :- Node(x), s = sum count : Edge(y, _) : Edge(x, y).",
-        DataType::Int64,
-        DataType::Int64
-    )]
-    #[case(
-        ".decl Out(x: int16, c: int64)",
-        "Out(x, c) :- Node(x), c = count : { Edge(x, y), count : Edge(y, _) > y }.",
-        DataType::Int64,
-        DataType::Int16
-    )]
-    #[case(
-        ".decl Out(x: int16, c: int64)",
-        "Out(x, c) :- Node(x), c = count : { Edge(x, y), count : Edge(y, _) > 2 }.",
-        DataType::Int64,
-        DataType::Int32
-    )]
-    #[case(
-        ".decl Out(x: int16, a: float)",
-        "Out(x, a) :- Node(x), a = mean count : Edge(y, _) : Edge(x, y).",
-        DataType::Float32,
-        DataType::Int32
-    )]
-    fn nested_aggregate_variables_take_the_type_their_uses_give(
-        #[case] decls: &str,
-        #[case] rule: &str,
-        #[case] outer: DataType,
-        #[case] nested: DataType,
-    ) {
-        assert_eq!(var_types(decls, rule).unwrap(), [Some(outer), Some(nested)]);
-    }
-
-    /// A use inside another aggregate's braces or target asks a width like
-    /// any other.
-    // Cases: declaration of Out, rule, first type, second type.
-    #[rstest]
-    #[case(
-        ".decl Out(x: int16)",
-        "Out(x) :- Node(x), c = count : Edge(x, _), count : { Edge(x, y), y > c } > 0.",
-        DataType::Int16,
-        DataType::Int32
-    )]
-    #[case(
-        ".decl Out(x: int16, s: int16)",
-        "Out(x, s) :- Node(x), c = count : Edge(x, _), s = sum y + c : Edge(x, y).",
-        DataType::Int16,
-        DataType::Int16
-    )]
-    fn an_aggregate_variable_used_inside_another_aggregate_takes_that_width(
-        #[case] decls: &str,
-        #[case] rule: &str,
-        #[case] first: DataType,
-        #[case] second: DataType,
-    ) {
-        assert_eq!(var_types(decls, rule).unwrap(), [Some(first), Some(second)]);
-    }
-
-    /// A cast picks the width of an aggregate variable in its operand, even
-    /// inside a call or string constraint, whose own type says nothing of
-    /// that width.
-    // Cases: declaration of Out, rule, variable types.
-    #[rstest]
-    #[case::in_a_call(
-        ".decl Out(x: int16, s: symbol)",
-        "Out(x, to_string(as(c, int64))) :- Node(x), c = count : Edge(x, _).",
-        vec![DataType::Int64]
-    )]
-    #[case::in_a_comparison(
-        ".decl Out(x: int16)",
-        "Out(x) :- Node(x), c = count : Edge(x, _), as(c, int64) bshl 31 > 0.",
-        vec![DataType::Int64]
-    )]
-    #[case::in_a_string_constraint(
-        ".decl Out(x: int16)",
-        "Out(x) :- Node(x), c = count : Edge(x, _), \
-         contains(\"1\", to_string(as(c, int64))).",
-        vec![DataType::Int64]
-    )]
-    #[case::two_counts_in_one_operand(
-        ".decl Out(x: int16, s: symbol)",
-        "Out(x, to_string(as((c + d), int64))) :- Node(x), \
-         c = count : Edge(x, _), d = count : Edge(_, x).",
-        vec![DataType::Int64, DataType::Int64]
-    )]
-    #[case::nested_in_the_enclosing_target(
-        ".decl Out(x: int16, s: int32)",
-        "Out(x, s) :- Node(x), \
-         s = sum strlen(to_string(as(count : Edge(y, _), int64))) : Edge(x, y).",
-        vec![DataType::Int32, DataType::Int64]
-    )]
-    fn a_cast_picks_the_width_of_an_aggregate_variable_in_its_operand(
-        #[case] decls: &str,
-        #[case] rule: &str,
-        #[case] expected: Vec<DataType>,
-    ) {
-        let expected: Vec<Option<DataType>> = expected.into_iter().map(Some).collect();
-        assert_eq!(var_types(decls, rule).unwrap(), expected);
-    }
-
-    /// A function's parameter picks the width of an aggregate variable passed
-    /// to it, wherever the call sits; the call's own type says nothing of
-    /// that width.
-    // Cases: declaration of Out, rule, variable types.
-    #[rstest]
-    #[case::in_the_head(
-        ".decl Out(x: int16, w: int8)",
-        "Out(x, narrow(c)) :- Node(x), c = count : Edge(x, _).",
-        vec![DataType::Int64]
-    )]
-    #[case::in_a_comparison(
-        ".decl Out(x: int16)",
-        "Out(x) :- Node(x), c = count : Edge(x, _), narrow(c) > 0.",
-        vec![DataType::Int64]
-    )]
-    #[case::in_an_aggregate_target(
-        ".decl Out(x: int16, s: int8)",
-        "Out(x, s) :- Node(x), c = count : Edge(x, _), s = sum narrow(c) : Edge(x, y).",
-        vec![DataType::Int64, DataType::Int8]
-    )]
-    #[case::nested_in_the_enclosing_target(
-        ".decl Out(x: int16, s: int8)",
-        "Out(x, s) :- Node(x), s = sum narrow(count : Edge(y, _)) : Edge(x, y).",
-        vec![DataType::Int8, DataType::Int64]
-    )]
-    fn a_parameter_picks_the_width_of_an_aggregate_variable_passed_to_it(
-        #[case] decls: &str,
-        #[case] rule: &str,
-        #[case] expected: Vec<DataType>,
-    ) {
-        let decls = format!(".extern fn narrow(a: int64) -> int8\n{decls}");
-        let expected: Vec<Option<DataType>> = expected.into_iter().map(Some).collect();
-        assert_eq!(var_types(&decls, rule).unwrap(), expected);
-    }
-
-    /// A built-in's parameter of one type picks the width of a nested count
-    /// passed to it, which would otherwise take its enclosing aggregate's
-    /// `int64` and be refused as `substr`'s `int32` index.
-    #[test]
-    fn a_builtin_parameter_of_one_type_picks_the_width_of_a_nested_count() {
-        let types = var_types(
-            ".extern fn widen(a: int32) -> int64\n.decl Out(x: int16, s: int64)",
-            "Out(x, s) :- Node(x), \
-             s = sum widen(strlen(substr(\"abc\", count : Edge(y, _), 1))) : Edge(x, y).",
-        );
-        assert_eq!(
-            types.unwrap(),
-            [Some(DataType::Int64), Some(DataType::Int32)]
-        );
-    }
-
-    /// A cast over a call has the call's type, not the type of a variable in
-    /// the call's arguments, so that variable takes the width the call's
-    /// parameter asks, not the cast's.
-    #[test]
-    fn a_cast_over_a_call_leaves_an_aggregate_variable_to_the_calls_parameter() {
-        let types = var_types(
-            ".extern fn widen(a: int16) -> int64\n.decl Out(x: int16, s: symbol)",
-            "Out(x, to_string(as(widen(c), int64))) :- Node(x), c = count : Edge(x, _).",
-        );
-        assert_eq!(types.unwrap(), [Some(DataType::Int16)]);
-    }
-
-    /// A `count` answer flowing into a column of another family is a head
-    /// type error, not a silent conversion.
-    #[test]
-    fn a_count_into_a_string_column_is_rejected() {
-        assert_err!(
-            var_types(
-                ".decl Out(x: int16, c: symbol)",
-                "Out(x, c) :- Node(x), c = count : Edge(x, _).",
-            ),
-            ParseError::HeadColumnType { .. }
-        );
-    }
-
-    #[test]
-    fn a_sum_over_strings_is_rejected() {
-        assert_err!(
-            var_types(
-                ".decl Out(x: int16)",
-                "Out(x) :- Node(x), sum s : Name(x, s) > 0.",
-            ),
-            ParseError::AggregationInputNotNumeric {
-                op: AggregationOperator::Sum,
-                ..
-            }
-        );
-    }
-
     // --- Assigned variable types ---
 
     /// `rule` over declarations for the assigned variable tests,
     /// type-checked.
     fn assigned(rule: &str) -> Result<Program, ParseError> {
         checked(&format!(
-            ".decl Item(x: int16)\n\
+            ".type Pair = (a: int16, b: int64)\n\
+             .type Val = Cst {{ v: int16 }}\n\
+             .decl Item(x: int16)\n\
              .decl Narrow(v: int16)\n\
              .decl Wide(v: int64)\n\
              .decl Name(s: symbol)\n\
@@ -1067,6 +483,317 @@ mod tests {
         assert_err!(
             assigned("Out(x) :- Item(x), t = x + 1, !Narrow(t), !Wide(t)."),
             ParseError::TypeMismatch { var, .. } if var == "t"
+        );
+    }
+
+    // --- Assigned values that nothing reads ---
+
+    // Cases: rule.
+    #[rstest]
+    #[case::in_the_body("Out(x) :- Item(x), t = \"a\" + 1.")]
+    #[case::in_braces("Out(x) :- Item(x), count : { Narrow(v), t = \"a\" + 1 } > 0.")]
+    #[case::in_one_alternative("Out(x) :- Item(x), (t = x, t > 0 ; t = \"a\" + 1).")]
+    #[case::in_the_alternative_that_does_not_read_it(
+        "Out(x) :- Item(x), u = t + 1, (t = \"a\", Narrow(x) ; t = x, Wide(v), u > 0)."
+    )]
+    #[case::behind_an_assignment_that_one_alternative_reads(
+        "Out(x) :- Item(x), u = t, (t = 1, u > 0 ; t = \"a\" + 1)."
+    )]
+    #[case::beside_a_count("Out(x) :- Item(x), c = count : Narrow(_), t = c + \"a\".")]
+    #[case::in_a_rule_left_without_a_body("Out(1) :- t = \"a\" + 1.")]
+    fn an_ill_typed_value_is_rejected_though_nothing_reads_it(#[case] rule: &str) {
+        assert_err!(assigned(rule), ParseError::ArithmeticTypeMismatch { .. });
+    }
+
+    /// `x`, or the field a cast over the value declares, gives the literal
+    /// the width `int16`, which 40000 exceeds.
+    // Cases: value.
+    #[rstest]
+    #[case::scalar("x + 40000")]
+    #[case::tuple_field("(x + 40000, 1)")]
+    #[case::nested_tuple_field("((1, x + 40000), 1)")]
+    #[case::field_under_a_cast("as((x + 40000, 1), Pair)")]
+    #[case::literal_field_under_a_cast("as((40000, 1), Pair)")]
+    fn an_unread_literal_beyond_the_width_of_its_value_is_rejected(#[case] value: &str) {
+        assert_err!(
+            assigned(&format!("Out(x) :- Item(x), t = {value}.")),
+            ParseError::LiteralOutOfRange {
+                target: DataType::Int16,
+                ..
+            }
+        );
+    }
+
+    /// A count beside the literal leaves the width that the parameter or cast
+    /// gives it.
+    // Cases: value.
+    #[rstest]
+    #[case::of_a_parameter("substr(\"abc\", c, 3000000000)")]
+    #[case::of_a_cast("as((c + 3000000000), int32)")]
+    fn an_unread_literal_beyond_the_width_of_its_place_is_rejected(#[case] value: &str) {
+        assert_err!(
+            assigned(&format!(
+                "Out(x) :- Item(x), c = count : Narrow(_), t = {value}."
+            )),
+            ParseError::LiteralOutOfRange {
+                target: DataType::Int32,
+                ..
+            }
+        );
+    }
+
+    /// What would read the value could give the literal a width that holds
+    /// it.
+    // Cases: value.
+    #[rstest]
+    #[case::scalar("3000000000")]
+    #[case::tuple_field("(x, 3000000000)")]
+    #[case::beside_a_count_without_a_width("(count : Narrow(_)) + 3000000000")]
+    fn an_unread_literal_without_a_width_is_accepted(#[case] value: &str) {
+        assigned(&format!("Out(x) :- Item(x), t = {value}."))
+            .expect("nothing gives the literal a width");
+    }
+
+    /// The program computes with the default width of an aggregate, whatever
+    /// width an unread value would ask of it.
+    // Cases: the rule's body after `Item(x)`.
+    #[rstest]
+    #[case::beside_a_narrower_term("s = sum 100 : Narrow(_), t = s + x")]
+    #[case::under_a_cast("s = sum 100 : Narrow(_), t = as(s, int64)")]
+    fn an_unread_value_leaves_the_width_of_an_aggregate(#[case] body: &str) {
+        let program = assigned(&format!("Out(x) :- Item(x), {body}.")).unwrap();
+        let Predicate::Aggregate(sum) = &program.rules()[0].rhs()[1] else {
+            panic!("expected the sum second");
+        };
+        assert_eq!(sum.var_type(), Some(&DataType::Int32));
+        let literal = Factor::Const(Constant::new(DataType::Int32, "100"));
+        assert_eq!(sum.target().map(Arithmetic::init), Some(&literal));
+    }
+
+    /// The head has no say in a value it does not read: its column holds the
+    /// count as an `int16`, and the cast asks an `int64` of it.
+    // Cases: rule.
+    #[rstest]
+    #[case::the_head("Out(c) :- c = count : Item(_), t = as(c, int64).")]
+    #[case::each_of_two_heads("Out(c), Narrow(c) :- c = count : Item(_), t = as(c, int64).")]
+    #[case::a_head_beside_the_one_that_reads_it(
+        "Out(c), Wide(t) :- c = count : Item(_), t = as(c, int64)."
+    )]
+    #[case::the_head_through_the_aggregate_around_it(
+        "Out(k) :- k = max c : { c = count : Item(_), t = as(c, int64) }."
+    )]
+    fn an_unread_value_is_checked_whatever_the_head_asks_of_its_aggregate(#[case] rule: &str) {
+        assigned(rule).expect("the cast gives the count its width");
+    }
+
+    /// The body is what every head of the rule shares: the comparison holds
+    /// the count to the `int16` of `x`.
+    #[test]
+    fn an_unread_value_at_another_width_than_the_body_asks_is_rejected() {
+        assert_err!(
+            assigned("Out(x) :- Item(x), c = count : Item(_), c > x, t = as(c, int64)."),
+            ParseError::IllegalCast { from, to, .. } if from == "int16" && to == "int64"
+        );
+    }
+
+    /// The body holds the count to an `int16` through an aggregate that the
+    /// value does not read.
+    #[rstest]
+    #[case::compared_with_it(
+        "Out(x) :- Item(x), Wide(w), c = count : Item(_), m = max y : Item(y), c < m, t = c + w."
+    )]
+    #[case::compared_with_one_that_is(
+        "Out(x) :- Item(x), Wide(w), c = count : Item(_), d = count : Item(_), \
+         m = max y : Item(y), c < d, d < m, t = c + w."
+    )]
+    #[case::read_by_its_target(
+        "Out(x) :- Item(x), Wide(w), \
+         s = sum c : { Item(y), c = count : Narrow(y), c > x }, t = s + w."
+    )]
+    #[case::reading_it_in_its_target(
+        "Out(x) :- Item(x), Narrow(s), \
+         s = sum c : { Item(y), Wide(w), c = count : Narrow(y), t = c + w }."
+    )]
+    fn an_unread_value_is_held_to_what_the_body_asks_through_another_aggregate(#[case] rule: &str) {
+        assert_err!(
+            assigned(rule),
+            ParseError::ArithmeticTypeMismatch {
+                left: DataType::Int16,
+                right: DataType::Int64,
+                ..
+            }
+        );
+    }
+
+    /// A variant's field holds its argument to its type in a value that
+    /// nothing reads, as in one that is read.
+    #[test]
+    fn an_unread_variant_given_another_type_than_its_field_is_rejected() {
+        assert_err!(
+            assigned("Out(x) :- Item(x), Name(s), t = $Cst(s)."),
+            ParseError::VariantFieldType {
+                index: 0,
+                expected: DataType::Int16,
+                found: DataType::String,
+                ..
+            }
+        );
+    }
+
+    /// The field, not the value around it, gives the literal its width.
+    #[test]
+    fn an_unread_variant_given_a_literal_beyond_its_fields_width_is_rejected() {
+        assert_err!(
+            assigned("Out(x) :- Item(x), t = $Cst(40000)."),
+            ParseError::LiteralOutOfRange {
+                target: DataType::Int16,
+                ..
+            }
+        );
+    }
+
+    /// Each could be meant for a head of its own.
+    #[test]
+    fn two_unread_values_may_ask_an_aggregate_different_widths() {
+        assigned("Out(x) :- Item(x), c = count : Item(_), s = c + x, t = as(c, int64).")
+            .expect("each value is checked by itself");
+    }
+
+    /// Neither the body nor the value asks the count a width, so the value
+    /// holds it at its default, though the head asks an `int64`.
+    #[test]
+    fn an_unread_value_holds_an_aggregate_only_the_head_asks_at_its_default() {
+        assert_err!(
+            assigned("Wide(c) :- c = count : Item(_), t = to_string(c + 3000000000)."),
+            ParseError::LiteralOutOfRange {
+                target: DataType::Int32,
+                ..
+            }
+        );
+    }
+
+    /// The body may hold a literal that only fits the width the head asks,
+    /// so it is not checked again at the default the value is checked at.
+    #[test]
+    fn the_body_is_not_checked_again_for_an_unread_value() {
+        assigned("Wide(c) :- c = count : Item(_), c > 3000000000, t = 1.")
+            .expect("the literal fits the width the head asks");
+    }
+
+    /// A cast over a tuple that nothing reads holds each field to the type
+    /// its target declares for it.
+    #[test]
+    fn an_unread_tuple_cast_across_primitive_roots_is_rejected() {
+        assert_err!(
+            assigned("Out(x) :- Item(x), t = as((1, x), Pair)."),
+            ParseError::IllegalCast { from, to, .. }
+                if from == "(integer literal, int16)" && to == "Pair"
+        );
+    }
+
+    /// A field taken out of a tuple under a cast keeps the width the target
+    /// declares for it, though the rule reads only the other field. The
+    /// error has a location: that of the tuple the pattern takes apart.
+    #[test]
+    fn an_unread_field_of_a_tuple_cast_beyond_its_width_is_rejected() {
+        assert_err!(
+            assigned("Out(x) :- Item(x), Wide(w), p = as((40000, w), Pair), p = (a, b), b > 0."),
+            ParseError::LiteralOutOfRange {
+                target: DataType::Int16,
+                span,
+                ..
+            } if *span != Span::DUMMY
+        );
+    }
+
+    /// Such a field keeps the primitive the target declares for it as well.
+    #[test]
+    fn an_unread_field_of_a_tuple_cast_across_primitive_roots_is_rejected() {
+        assert_err!(
+            assigned("Out(x) :- Item(x), Wide(w), p = as((w, w), Pair), p = (a, b), b > 0."),
+            ParseError::IllegalCast { from, to, .. } if from == "int64" && to == "int16"
+        );
+    }
+
+    /// Each alternative is a rule of its own, and checks a value written
+    /// outside the parentheses against its own body, whatever another
+    /// alternative does with it: `v` is an `int16` in the second.
+    // Cases: the first alternative.
+    #[rstest]
+    #[case::does_not_read_it("Wide(v)")]
+    #[case::reads_it("Wide(v), t > 0")]
+    #[case::tests_it("Wide(v), Wide(t)")]
+    fn an_unread_value_ill_typed_in_one_alternative_is_rejected(#[case] first: &str) {
+        assert_err!(
+            assigned(&format!("Out(1) :- t = v + 40000, ({first} ; Narrow(v)).")),
+            ParseError::LiteralOutOfRange {
+                target: DataType::Int16,
+                ..
+            }
+        );
+    }
+
+    #[test]
+    fn a_value_written_in_the_alternative_that_reads_it_is_unchecked_in_the_other() {
+        assigned("Out(1) :- (Wide(v), t = v + 40000, Wide(t) ; Narrow(v)).")
+            .expect("the second alternative does not hold the assignment");
+    }
+
+    /// `inits` after a component whose rule gives `value` to `B` alone, and
+    /// one that inherits it and overrides `B`, type-checked.
+    fn with_an_overridden_reader(value: &str, inits: &str) -> Result<Program, ParseError> {
+        checked(&format!(
+            ".decl R(x: int32)\n\
+             .input R(IO=\"file\", filename=\"R.csv\", delimiter=\",\")\n\
+             .comp Keeps {{\n\
+                 .decl A(x: int32)\n\
+                 .decl B(x: int64) overridable\n\
+                 .output A\n\
+                 A(c), B(t) :- c = count : R(_), t = {value}.\n\
+             }}\n\
+             .comp Overrides : Keeps {{\n\
+                 .override B\n\
+                 B(1).\n\
+             }}\n\
+             {inits}\n"
+        ))
+    }
+
+    /// An instance that overrides `B` keeps the rule of `A`, which does not
+    /// read the value. It is checked there as in any rule, whether or not
+    /// another instance keeps the rule that reads it.
+    // Cases: inits.
+    #[rstest]
+    #[case::alone(".init o = Overrides")]
+    #[case::beside_an_instance_that_reads_it(".init o = Overrides\n.init k = Keeps")]
+    fn a_value_is_accepted_in_an_instance_that_overrides_its_reader(#[case] inits: &str) {
+        with_an_overridden_reader("as(c, int64)", inits).expect("the cast gives the count a width");
+    }
+
+    // Cases: inits.
+    #[rstest]
+    #[case::alone(".init o = Overrides")]
+    #[case::beside_an_instance_that_reads_it(".init o = Overrides\n.init k = Keeps")]
+    fn an_ill_typed_value_is_rejected_in_an_instance_that_overrides_its_reader(
+        #[case] inits: &str,
+    ) {
+        assert_err!(
+            with_an_overridden_reader("\"a\" + 1", inits),
+            ParseError::ArithmeticTypeMismatch { .. }
+        );
+    }
+
+    /// The projection is of a tuple the rule binds, so the error has a
+    /// location.
+    #[test]
+    fn a_pattern_wider_than_its_tuple_is_rejected_though_nothing_reads_it() {
+        assert_err!(
+            assigned(
+                "Out(x) :- Item(x), P(p), (a, b, c) = p.\n\
+                 .decl P(p: Pair)\n\
+                 P((x, 1)) :- Item(x)."
+            ),
+            ParseError::TupleDestructure { span, .. } if *span != Span::DUMMY
         );
     }
 }

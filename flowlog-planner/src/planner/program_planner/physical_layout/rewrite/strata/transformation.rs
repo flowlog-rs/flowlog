@@ -2,68 +2,22 @@
 
 use std::sync::Arc;
 
-use super::LayoutPermutation;
-use super::expression_rewrite;
+use super::Reordered;
+use super::expression;
 use crate::planner::Collection;
-use crate::planner::Operation;
 use crate::planner::PlanError;
 use crate::planner::Transformation;
 use crate::planner::TransformationArgument;
 use crate::planner::TransformationFlow;
-
-/// The collection a step reads in place of one of its inputs, with the
-/// permutation that lists the original input's positions in the
-/// replacement's column order.
-///
-/// The replacement must be the original input reordered by that permutation,
-/// at the same mutability, and its producer must emit that order in the
-/// representation the reader expects: a layout with no key columns describes
-/// rows and an arrangement keyed by the empty tuple alike. The fingerprint is
-/// not compared, because a relation whose producer and readers all adopt the
-/// new order keeps the one it had.
-#[derive(Clone, Debug)]
-pub(in crate::planner::program_planner::physical_layout) struct InputRewrite {
-    collection: Arc<Collection>,
-    permutation: LayoutPermutation,
-}
-
-impl InputRewrite {
-    /// Pairs a replacement input with the permutation that produced it.
-    ///
-    /// # Errors
-    ///
-    /// Returns an internal error when their arities differ.
-    pub(in crate::planner::program_planner::physical_layout) fn try_new(
-        collection: Arc<Collection>,
-        permutation: LayoutPermutation,
-    ) -> Result<Self, PlanError> {
-        if collection.arity() != permutation.arity() {
-            return Err(PlanError::internal(format!(
-                "input {collection} has arity {:?}, but its slot permutation has {:?}",
-                collection.arity(),
-                permutation.arity(),
-            )));
-        }
-        Ok(Self {
-            collection,
-            permutation,
-        })
-    }
-
-    #[must_use]
-    pub(in crate::planner::program_planner::physical_layout) fn collection(
-        &self,
-    ) -> &Arc<Collection> {
-        &self.collection
-    }
-}
+use crate::planner::program_planner::physical_layout::column_order::ColumnOrder;
+use crate::planner::program_planner::physical_layout::column_order::shown_arity;
+use crate::planner::program_planner::physical_layout::column_order::shown_columns;
 
 /// Whether a rewritten step reads its inputs on the sides it had. Only an
 /// ordinary join can exchange them; an antijoin, an aggregate, or a unary
 /// step cannot.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(in crate::planner::program_planner::physical_layout) enum JoinOrientation {
-    #[default]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum JoinOrientation {
     Original,
     Swapped,
 }
@@ -72,34 +26,42 @@ pub(in crate::planner::program_planner::physical_layout) enum JoinOrientation {
 /// output columns in `output`'s order, with the same operation and query
 /// body. `left` and `right` are given on the original's sides even when
 /// `orientation` exchanges them. Output expressions, filters, output
-/// metadata, and the content fingerprint change together; `original` is
-/// left as it was.
+/// metadata, and the content fingerprint change together.
+///
+/// Each replacement input must be the original input reordered by its
+/// order, at the same mutability, in the representation the step expects:
+/// a layout with no key columns describes rows and an arrangement keyed by
+/// the empty tuple alike. The fingerprint is not compared, because a
+/// relation whose producer and readers all adopt the new order keeps the
+/// one it had.
 ///
 /// # Errors
 ///
 /// Returns an internal error for an incompatible shape, a replacement input
-/// that changes mutability or disagrees with its permutation, mismatched key
+/// that changes mutability or disagrees with its order, mismatched key
 /// orders, an unsupported side exchange, or an expression referring to an
 /// absent slot.
-pub(in crate::planner::program_planner::physical_layout) fn rewrite(
+pub(super) fn rewrite(
     original: &Transformation,
-    left: &InputRewrite,
-    right: Option<&InputRewrite>,
-    output: &LayoutPermutation,
+    left: &Reordered,
+    right: Option<&Reordered>,
+    output: &ColumnOrder,
     orientation: JoinOrientation,
 ) -> Result<Transformation, PlanError> {
     validate(original, left, right, output, orientation)?;
     let remap = |argument| match argument {
         TransformationArgument::KV((is_key, index)) => Ok(TransformationArgument::KV((
             is_key,
-            left.permutation.remap_slot(is_key, index)?,
+            left.order.remap_slot(is_key, index)?,
         ))),
         TransformationArgument::Jn((is_left, is_key, index)) => {
             let input = if is_left {
                 left
             } else {
                 right.ok_or_else(|| {
-                    PlanError::internal("join expression reads an absent right input")
+                    PlanError::internal(format!(
+                        "{original} reads {argument}, a slot of a right input it does not have"
+                    ))
                 })?
             };
             Ok(TransformationArgument::Jn((
@@ -109,20 +71,20 @@ pub(in crate::planner::program_planner::physical_layout) fn rewrite(
                     is_left
                 },
                 is_key,
-                input.permutation.remap_slot(is_key, index)?,
+                input.order.remap_slot(is_key, index)?,
             )))
         }
     };
     let mut flow = original.flow().clone();
     match &mut flow {
         TransformationFlow::KVToKV { .. } => {
-            expression_rewrite::kv_flow(&mut flow, output, &remap)?;
+            expression::kv_flow(&mut flow, output, &remap)?;
         }
         TransformationFlow::JnToKV {
             key,
             value,
             compares,
-        } => expression_rewrite::output(key, value, compares, output, &remap)?,
+        } => expression::output(key, value, compares, output, &remap)?,
         TransformationFlow::Aggregate {
             target,
             key,
@@ -138,14 +100,14 @@ pub(in crate::planner::program_planner::physical_layout) fn rewrite(
             let remap_answer = |argument| match argument {
                 TransformationArgument::KV((true, index)) => Ok(TransformationArgument::KV((
                     true,
-                    left.permutation.remap_slot(/* is_key */ true, index)?,
+                    left.order.remap_slot(/* is_key */ true, index)?,
                 ))),
                 TransformationArgument::KV((false, 0)) => Ok(argument),
                 TransformationArgument::KV((false, _)) | TransformationArgument::Jn(_) => Err(
                     PlanError::internal(format!("invalid aggregate answer slot {argument}")),
                 ),
             };
-            expression_rewrite::output(key, value, compares, output, &remap_answer)?;
+            expression::output(key, value, compares, output, &remap_answer)?;
         }
     }
     let new_output = Arc::new(output.apply(original.output())?);
@@ -153,7 +115,9 @@ pub(in crate::planner::program_planner::physical_layout) fn rewrite(
     let mut new_right = right.map(|input| Arc::clone(&input.collection));
     if orientation == JoinOrientation::Swapped {
         let Some(new_right) = &mut new_right else {
-            return Err(PlanError::internal("cannot swap a unary transformation"));
+            return Err(PlanError::internal(format!(
+                "{original} has one input and cannot exchange its inputs"
+            )));
         };
         std::mem::swap(&mut new_left, new_right);
     }
@@ -162,46 +126,58 @@ pub(in crate::planner::program_planner::physical_layout) fn rewrite(
 
 /// Checks everything [`rewrite`] requires of its arguments except the slots
 /// the flow reads.
+///
+/// # Errors
+///
+/// As [`rewrite`], except for an expression that reads an absent slot.
 fn validate(
     original: &Transformation,
-    left: &InputRewrite,
-    right: Option<&InputRewrite>,
-    output: &LayoutPermutation,
+    left: &Reordered,
+    right: Option<&Reordered>,
+    output: &ColumnOrder,
     orientation: JoinOrientation,
 ) -> Result<(), PlanError> {
     let (old_left, old_right) = original.inputs();
-    let expected_inputs = (old_left.arity(), old_right.map(|input| input.arity()));
-    let supplied_inputs = (
-        left.permutation.arity(),
-        right.map(|input| input.permutation.arity()),
-    );
-    if expected_inputs != supplied_inputs {
+    if old_right.is_some() != right.is_some() {
         return Err(PlanError::internal(format!(
-            "layout rewrite of {original} reads inputs of arity {expected_inputs:?}, but their \
-             permutations have arity {supplied_inputs:?}",
+            "layout rewrite of {original} is given {} replacement inputs",
+            if right.is_some() { "two" } else { "one" },
         )));
+    }
+    let inputs: Vec<(&Arc<Collection>, &Reordered)> = std::iter::once((old_left, left))
+        .chain(old_right.zip(right))
+        .collect();
+    for (original_input, rewritten_input) in &inputs {
+        if original_input.arity() != rewritten_input.order.arity() {
+            return Err(PlanError::internal(format!(
+                "layout rewrite of {original} reads {original_input} of arity {}, but its column \
+                 order has arity {}",
+                shown_arity(original_input.arity()),
+                shown_arity(rewritten_input.order.arity()),
+            )));
+        }
     }
     let output_arity = original.output().arity();
     if output_arity != output.arity() {
         return Err(PlanError::internal(format!(
-            "layout rewrite of {original} has output arity {output_arity:?}, but its output \
-             permutation has arity {:?}",
-            output.arity(),
+            "layout rewrite of {original} has output arity {}, but its output order has arity {}",
+            shown_arity(output_arity),
+            shown_arity(output.arity()),
         )));
     }
     let flow_arity = (original.flow().key().len(), original.flow().value().len());
     if output_arity != flow_arity {
         return Err(PlanError::internal(format!(
-            "layout rewrite of {original} has output arity {output_arity:?}, but its flow emits \
-             {flow_arity:?}",
+            "layout rewrite of {original} has output arity {}, but its flow emits {}",
+            shown_arity(output_arity),
+            shown_arity(flow_arity),
         )));
     }
-    let inputs = std::iter::once((old_left, left)).chain(old_right.zip(right));
     for (original_input, rewritten_input) in inputs {
-        let expected = rewritten_input.permutation.apply(original_input)?;
+        let expected = rewritten_input.order.apply(original_input)?;
         if rewritten_input.collection.canonical() != expected.canonical() {
             return Err(PlanError::internal(format!(
-                "layout rewrite input {} has canonical form {}, but its declared permutation \
+                "layout rewrite input {} has canonical form {}, but its declared order \
                  requires {}",
                 rewritten_input.collection,
                 rewritten_input.collection.canonical(),
@@ -210,7 +186,7 @@ fn validate(
         }
         if rewritten_input.collection.kv_layout() != expected.kv_layout() {
             return Err(PlanError::internal(format!(
-                "layout rewrite input {} has physical layout {}, but its declared permutation \
+                "layout rewrite input {} has physical layout {}, but its declared order \
                  requires {}",
                 rewritten_input.collection,
                 rewritten_input.collection.kv_layout(),
@@ -227,31 +203,20 @@ fn validate(
             )));
         }
     }
-    let is_join = match original.operation() {
-        Operation::JoinToRow | Operation::JoinToKv => true,
-        Operation::RowToRow
-        | Operation::RowToKv
-        | Operation::KvToRow
-        | Operation::KvToKv
-        | Operation::AntiJoinToRow
-        | Operation::AntiJoinToKv
-        | Operation::AggregateToRow
-        | Operation::AggregateToKv => false,
-    };
-    if orientation == JoinOrientation::Swapped && !is_join {
+    if orientation == JoinOrientation::Swapped && !original.operation().is_join() {
         return Err(PlanError::internal(format!(
             "{} cannot exchange its inputs",
             original.operation(),
         )));
     }
     if let Some(right) = right
-        && left.permutation.key() != right.permutation.key()
+        && left.order.key() != right.order.key()
     {
         return Err(PlanError::internal(format!(
-            "{} key permutations disagree: {:?} and {:?}",
+            "{} key orders disagree: {} and {}",
             original.operation(),
-            left.permutation.key(),
-            right.permutation.key(),
+            shown_columns(left.order.key()),
+            shown_columns(right.order.key()),
         )));
     }
     Ok(())
@@ -281,6 +246,7 @@ mod tests {
     use crate::planner::CanonicalForm;
     use crate::planner::KeyValueLayout;
     use crate::planner::TransformationInfo;
+    use crate::test_harness::shown;
 
     fn column(atom: usize, column: usize) -> ArithmeticPos {
         ArithmeticPos::from_var_signature(AtomArgumentSignature::new(
@@ -416,22 +382,14 @@ mod tests {
 
     /// `input` with its columns in the given orders, as a replacement for
     /// it.
-    fn reordered(input: &Collection, key: Vec<usize>, value: Vec<usize>) -> InputRewrite {
-        let permutation = LayoutPermutation::try_new(key, value).unwrap();
-        let collection = Arc::new(permutation.apply(input).unwrap());
-        InputRewrite::try_new(collection, permutation).unwrap()
+    fn reordered(input: &Collection, key: Vec<usize>, value: Vec<usize>) -> Reordered {
+        let order = ColumnOrder::try_new(key, value).unwrap();
+        let collection = Arc::new(order.apply(input).unwrap());
+        Reordered::try_new(collection, order).unwrap()
     }
 
-    fn unchanged(input: &Arc<Collection>) -> InputRewrite {
-        InputRewrite::try_new(
-            Arc::clone(input),
-            LayoutPermutation::identity(input.arity()),
-        )
-        .unwrap()
-    }
-
-    fn rendered<T: ToString>(expressions: &[T]) -> Vec<String> {
-        expressions.iter().map(ToString::to_string).collect()
+    fn unchanged(input: &Arc<Collection>) -> Reordered {
+        Reordered::try_new(Arc::clone(input), ColumnOrder::identity(input.arity())).unwrap()
     }
 
     /// A projection of `R` to its third and first columns, and the same step
@@ -443,7 +401,7 @@ mod tests {
             &original,
             &input,
             None,
-            &LayoutPermutation::try_new(vec![], vec![1, 0]).unwrap(),
+            &ColumnOrder::try_new(vec![], vec![1, 0]).unwrap(),
             JoinOrientation::Original,
         )
         .unwrap();
@@ -453,7 +411,7 @@ mod tests {
     #[test]
     fn projection_uses_inverse_input_slots_without_restoring_dropped_columns() {
         let (_, rewritten) = reordered_projection();
-        assert_eq!(rendered(rewritten.flow().value()), ["V1", "V0"]);
+        assert_eq!(shown(rewritten.flow().value()), ["V1", "V0"]);
         assert_eq!(
             rewritten.output().kv_layout().value(),
             [column(0, 0), column(0, 2)]
@@ -485,21 +443,21 @@ mod tests {
     }
 
     #[test]
-    fn rejects_matching_canonical_form_with_unpermuted_physical_columns() {
+    fn rejects_a_replacement_whose_physical_columns_are_not_reordered() {
         let original = row_step(&[0], KvPredicates::default());
         let old_input = original.unary_input();
-        let permutation = LayoutPermutation::try_new(vec![], vec![2, 0, 1]).unwrap();
+        let order = ColumnOrder::try_new(vec![], vec![2, 0, 1]).unwrap();
         let replacement = old_input.with_columns(
             old_input.kv_layout().clone(),
-            permutation.apply(old_input).unwrap().canonical().clone(),
+            order.apply(old_input).unwrap().canonical().clone(),
         );
-        let input = InputRewrite::try_new(Arc::new(replacement), permutation).unwrap();
+        let input = Reordered::try_new(Arc::new(replacement), order).unwrap();
 
         let error = rewrite(
             &original,
             &input,
             None,
-            &LayoutPermutation::identity((0, 1)),
+            &ColumnOrder::identity((0, 1)),
             JoinOrientation::Original,
         )
         .unwrap_err();
@@ -516,14 +474,13 @@ mod tests {
             CanonicalForm::relation("S", 3),
         );
         let input =
-            InputRewrite::try_new(Arc::new(replacement), LayoutPermutation::identity((0, 3)))
-                .unwrap();
+            Reordered::try_new(Arc::new(replacement), ColumnOrder::identity((0, 3))).unwrap();
 
         let error = rewrite(
             &original,
             &input,
             None,
-            &LayoutPermutation::identity((0, 1)),
+            &ColumnOrder::identity((0, 1)),
             JoinOrientation::Original,
         )
         .unwrap_err();
@@ -543,14 +500,13 @@ mod tests {
             Mutability::Mutable,
         );
         let input =
-            InputRewrite::try_new(Arc::new(replacement), LayoutPermutation::identity((0, 3)))
-                .unwrap();
+            Reordered::try_new(Arc::new(replacement), ColumnOrder::identity((0, 3))).unwrap();
 
         let error = rewrite(
             &original,
             &input,
             None,
-            &LayoutPermutation::identity((0, 1)),
+            &ColumnOrder::identity((0, 1)),
             JoinOrientation::Original,
         )
         .unwrap_err();
@@ -569,49 +525,45 @@ mod tests {
             &original,
             &unchanged(other_input),
             None,
-            &LayoutPermutation::identity((0, 1)),
+            &ColumnOrder::identity((0, 1)),
             JoinOrientation::Original,
         )
         .unwrap_err();
         assert!(matches!(error, PlanError::Internal(_)));
-        assert!(
-            error
-                .to_string()
-                .contains("but their permutations have arity")
-        );
+        assert!(error.to_string().contains("but its column order has arity"));
     }
 
     #[test]
-    fn rejects_an_output_permutation_of_another_arity() {
+    fn rejects_an_output_order_of_another_arity() {
         let original = row_step(&[0], KvPredicates::default());
 
         let error = rewrite(
             &original,
             &unchanged(original.unary_input()),
             None,
-            &LayoutPermutation::identity((0, 2)),
+            &ColumnOrder::identity((0, 2)),
             JoinOrientation::Original,
+        )
+        .unwrap_err();
+        assert!(matches!(error, PlanError::Internal(_)));
+        assert!(error.to_string().contains("but its output order has arity"));
+    }
+
+    #[test]
+    fn input_rewrite_rejects_a_column_order_of_another_arity() {
+        let original = row_step(&[0], KvPredicates::default());
+
+        let error = Reordered::try_new(
+            Arc::clone(original.unary_input()),
+            ColumnOrder::identity((0, 2)),
         )
         .unwrap_err();
         assert!(matches!(error, PlanError::Internal(_)));
         assert!(
             error
                 .to_string()
-                .contains("but its output permutation has arity")
+                .contains("has arity (0, 3), but its column order has arity (0, 2)")
         );
-    }
-
-    #[test]
-    fn input_rewrite_rejects_a_permutation_of_another_arity() {
-        let original = row_step(&[0], KvPredicates::default());
-
-        let error = InputRewrite::try_new(
-            Arc::clone(original.unary_input()),
-            LayoutPermutation::identity((0, 2)),
-        )
-        .unwrap_err();
-        assert!(matches!(error, PlanError::Internal(_)));
-        assert!(error.to_string().contains("but its slot permutation has"));
     }
 
     #[test]
@@ -640,7 +592,7 @@ mod tests {
             &original,
             &input,
             None,
-            &LayoutPermutation::identity((0, 1)),
+            &ColumnOrder::identity((0, 1)),
             JoinOrientation::Original,
         )
         .unwrap();
@@ -668,8 +620,8 @@ mod tests {
                 TransformationArgument::KV((false, 0))
             )],
         );
-        assert_eq!(rendered(compares), ["(V1 + V2) * V0 > V2"]);
-        assert_eq!(rendered(value), ["V1"]);
+        assert_eq!(shown(compares), ["(V1 + V2) * V0 > V2"]);
+        assert_eq!(shown(value), ["V1"]);
         assert_eq!(rewritten.output().kv_layout().value(), [column(0, 0)]);
     }
 
@@ -681,7 +633,7 @@ mod tests {
             &original,
             &reordered(old_left, vec![0], vec![1, 0]),
             Some(&unchanged(old_right)),
-            &LayoutPermutation::identity((0, 2)),
+            &ColumnOrder::identity((0, 2)),
             JoinOrientation::Swapped,
         )
         .unwrap();
@@ -689,7 +641,7 @@ mod tests {
             rewritten.binary_input().0.fingerprint(),
             old_right.fingerprint()
         );
-        assert_eq!(rendered(rewritten.flow().value()), ["RV1", "LV1"]);
+        assert_eq!(shown(rewritten.flow().value()), ["RV1", "LV1"]);
         assert_eq!(
             rewritten.output().canonical(),
             original.output().canonical()
@@ -697,18 +649,18 @@ mod tests {
     }
 
     #[test]
-    fn a_join_reads_each_side_through_that_sides_permutation() {
+    fn a_join_reads_each_side_through_that_sides_order() {
         let original = join_step(1);
         let (old_left, old_right) = original.binary_input();
         let rewritten = rewrite(
             &original,
             &unchanged(old_left),
             Some(&reordered(old_right, vec![0], vec![1, 0])),
-            &LayoutPermutation::identity((0, 2)),
+            &ColumnOrder::identity((0, 2)),
             JoinOrientation::Original,
         )
         .unwrap();
-        assert_eq!(rendered(rewritten.flow().value()), ["LV0", "RV0"]);
+        assert_eq!(shown(rewritten.flow().value()), ["LV0", "RV0"]);
     }
 
     #[test]
@@ -719,11 +671,11 @@ mod tests {
             &original,
             &reordered(old_left, vec![1, 0], vec![0]),
             Some(&reordered(old_right, vec![1, 0], vec![0])),
-            &LayoutPermutation::identity((0, 2)),
+            &ColumnOrder::identity((0, 2)),
             JoinOrientation::Original,
         )
         .unwrap();
-        assert_eq!(rendered(rewritten.flow().value()), ["LK0", "RV0"]);
+        assert_eq!(shown(rewritten.flow().value()), ["LK0", "RV0"]);
     }
 
     #[test]
@@ -734,11 +686,11 @@ mod tests {
             &original,
             &unchanged(negated),
             Some(&reordered(kept, vec![0], vec![1, 0])),
-            &LayoutPermutation::identity((1, 2)),
+            &ColumnOrder::identity((1, 2)),
             JoinOrientation::Original,
         )
         .unwrap();
-        assert_eq!(rendered(rewritten.flow().value()), ["RV1", "RV0"]);
+        assert_eq!(shown(rewritten.flow().value()), ["RV1", "RV0"]);
     }
 
     #[test]
@@ -750,12 +702,12 @@ mod tests {
             &original,
             &reordered(old_left, vec![1, 0], vec![0]),
             Some(&unchanged(old_right)),
-            &LayoutPermutation::identity((0, 2)),
+            &ColumnOrder::identity((0, 2)),
             JoinOrientation::Original,
         )
         .unwrap_err();
         assert!(matches!(error, PlanError::Internal(_)));
-        assert!(error.to_string().contains("key permutations disagree"));
+        assert!(error.to_string().contains("key orders disagree"));
     }
 
     #[test]
@@ -765,7 +717,7 @@ mod tests {
             &original,
             &reordered(original.unary_input(), vec![0], vec![1, 0]),
             None,
-            &LayoutPermutation::identity((1, 1)),
+            &ColumnOrder::identity((1, 1)),
             JoinOrientation::Original,
         )
         .unwrap();
@@ -773,9 +725,10 @@ mod tests {
             panic!("aggregate rewrite must retain its aggregate flow");
         };
         assert_eq!(*target, Some(TransformationArgument::KV((false, 1))));
-        assert_eq!(rendered(value), ["V0"]);
+        assert_eq!(shown(value), ["V0"]);
     }
 
+    // Cases: step that is not an ordinary join.
     #[rstest]
     #[case::unary(row_step(&[0], KvPredicates::default()))]
     #[case::antijoin(antijoin_step())]
@@ -788,7 +741,7 @@ mod tests {
             &original,
             &unchanged(left),
             right.as_ref(),
-            &LayoutPermutation::identity(original.output().arity()),
+            &ColumnOrder::identity(original.output().arity()),
             JoinOrientation::Swapped,
         )
         .unwrap_err();

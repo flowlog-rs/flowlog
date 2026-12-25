@@ -35,9 +35,7 @@ build_compiler_tools() {
 compile_flags_for() {
     local test_dir="$1"
     [[ -f "$test_dir/udf.rs" ]] && printf '%s\n' --udf-file "$test_dir/udf.rs"
-    if [[ -f "$test_dir/compile_flags" ]]; then
-        sed 's/#.*//' "$test_dir/compile_flags" | xargs -n1 2>/dev/null || true
-    fi
+    fixture_compile_flags "$test_dir"
     if [[ -f "$test_dir/include_dirs" ]]; then
         local line
         while IFS= read -r line || [[ -n "$line" ]]; do
@@ -98,12 +96,14 @@ run_compiler_task() {
         return
     fi
 
-    # The incremental shell leaves its prompt before a size line on stdout.
-    # Strip it so batch and incremental sizes use the same expectations. A
-    # warning, from a loop that returned at its recursion limit, goes to
-    # stderr, which holds no prompt.
+    # Where rustyline cannot drive the terminal, as with TERM=dumb, the
+    # incremental shell prompts on stdout, and a command it refuses reports
+    # on stderr alone, so prompts can run together before a size line.
+    # Strip them all so batch and incremental sizes use the same
+    # expectations. A warning, from a loop that returned at its recursion
+    # limit, goes to stderr, which holds no prompt.
     local sizes warnings
-    if sizes=$(sed 's/^\[t=[0-9][0-9]*\] >> //' "$run_log" | grep '^\[size\]'); then
+    if sizes=$(sed 's/^\(\[t=[0-9][0-9]*\] >> \)*//' "$run_log" | grep '^\[size\]'); then
         printf '%s\n' "$sizes" > "${output_dir}/printsize"
     fi
     if warnings=$(grep '^warning: ' "$stderr_log"); then

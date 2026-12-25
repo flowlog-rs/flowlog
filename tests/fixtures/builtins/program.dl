@@ -1,12 +1,13 @@
-// ════════════════════════════════════════════════════════════════════════════
+// ============================================================================
 // Suite   : builtins
-// Feature : grammar-level reserved built-in functions (Soufflé-style intrinsics).
-//           Returns mix string / int32 / bool: strlen, substr, ord, contains
-//           (bool), to_string (int→string), to_number (string→int).
+// Feature : reserved built-in functions, returning string, int32, or bool:
+//           Souffle's strlen, substr, ord, contains (bool), to_string (int
+//           to string), and to_number (string to int), and FlowLog's lower,
+//           upper, trim, and index_of.
 // Covers  : every builtin exercised in head positions, in `cat` chains, in
 //           comparisons, and nested inside each other so every codegen
 //           path runs.
-// ════════════════════════════════════════════════════════════════════════════
+// ============================================================================
 
 .decl Sample(name: string, n: int32)
 .input Sample(IO="file", filename="Sample.csv", delimiter=",")
@@ -39,3 +40,10 @@ Label(cat("name=", cat(name, cat(" len=", to_string(strlen(name)))))) :- Sample(
 .decl LongName(name: string)
 LongName(name) :- Sample(name, _), strlen(name) > 4.
 .output LongName
+
+// 6) lower, upper, trim, and index_of, each taking another's result. A
+//    string they build is interned like a loaded one, so lower(upper(name))
+//    is the same symbol as name and the comparison keeps every row.
+.decl Cased(name: string, up: string, e_at: int32)
+Cased(name, upper(name), index_of(trim(cat(" ", name)), "e")) :- Sample(name, _), lower(upper(name)) = name.
+.output Cased

@@ -103,8 +103,9 @@ lower limit to fail sooner, or to return what its iterations derive:
 use std::num::NonZero;
 use flowlog_runtime::RecursionLimit;
 
-// `run()` returns `RuntimeError::Run`, naming the relation, once a loop
-// needs more iterations.
+// `run()` returns `RuntimeError::RunFailed` once a loop needs more
+// iterations: its `errors` hold a `RuntimeError::RecursionLimit` for each
+// relation still changing.
 let limit = RecursionLimit::error_at(NonZero::new(100).unwrap());
 
 // `run()` returns, and `results.warnings` names each relation still changing.

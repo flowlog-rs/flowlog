@@ -1,5 +1,7 @@
 //! SQLite column layouts and parameter binding from borrowed dataflow values.
 
+use std::fmt::Write as _;
+
 use ordered_float::OrderedFloat;
 use rusqlite::Statement;
 use rusqlite::ToSql;
@@ -122,16 +124,17 @@ impl EncodeField for String {
     }
 }
 
-/// A value without fields is stored as text file output writes it: `$`
-/// and its variant's name.
+/// A value is stored in the alternate form of its display, `$Top`,
+/// `$Pair(1, "x")`: a reader of the table may group rows by the cell, as
+/// no two values share that form and no value has two.
 impl<A: Adt> EncodeField for A {
     fn columns(name: &str, columns: &mut Vec<(String, Column)>) {
         columns.push((name.to_owned(), Column::Text));
     }
     fn write(&self, encoder: &mut SqliteEncoder<'_, '_>) -> Result<(), RuntimeError> {
         encoder.bind_text(|text| {
-            text.push('$');
-            text.push_str(self.variant());
+            write!(text, "{self:#}")
+                .expect("a `String` takes any text, and a generated `Display` returns no error");
         })
     }
 }
@@ -215,6 +218,7 @@ mod tests {
 
     use super::*;
     use crate::adt::Sign;
+    use crate::adt::Tag;
     use crate::intern::intern;
     use crate::row::Row13;
 
@@ -262,6 +266,18 @@ mod tests {
         let mut rows = statement.raw_query();
         let stored: String = rows.next().unwrap().unwrap().get(0).unwrap();
         assert_eq!(stored, "$Pos");
+    }
+
+    #[test]
+    fn a_string_field_is_stored_quoted() {
+        let connection = Connection::open_in_memory().unwrap();
+        let mut statement = connection.prepare("SELECT ?").unwrap();
+        Tag::Named(intern("a, \"b\""))
+            .write(&mut SqliteEncoder::new(&mut statement, &mut String::new()))
+            .unwrap();
+        let mut rows = statement.raw_query();
+        let stored: String = rows.next().unwrap().unwrap().get(0).unwrap();
+        assert_eq!(stored, r#"$Named("a, \"b\"")"#);
     }
 
     /// One buffer serves the row, so the first cell's text has to be

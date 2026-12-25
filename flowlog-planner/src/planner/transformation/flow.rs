@@ -475,6 +475,11 @@ impl TransformationFlow {
                             op: *op,
                             args: lower_call_args(args),
                         },
+                        FactorPos::Variant { adt, name, args } => FactorArgument::Variant {
+                            adt: Arc::clone(adt),
+                            name: name.clone(),
+                            args: lower_call_args(args),
+                        },
                         FactorPos::Group(a) => {
                             // Reuse the call-arg lowering: a grouped expression
                             // resolves its inner signatures the same way.
@@ -493,6 +498,22 @@ impl TransformationFlow {
                             FactorArgument::TupleProj {
                                 tuple: Box::new(inner),
                                 index: *index,
+                            }
+                        }
+                        FactorPos::VariantRead {
+                            value,
+                            adt,
+                            name,
+                            part,
+                        } => {
+                            let inner = lower_call_args(slice::from_ref(value))
+                                .pop()
+                                .expect("a read lowers the one value it reads");
+                            FactorArgument::VariantRead {
+                                value: Box::new(inner),
+                                adt: Arc::clone(adt),
+                                name: name.clone(),
+                                part: *part,
                             }
                         }
                     }

@@ -419,6 +419,7 @@ struct Published {
 #[cfg(test)]
 mod tests {
     use std::convert::Infallible;
+    use std::num::NonZero;
     use std::sync::atomic::AtomicUsize;
     use std::thread;
     use std::time::Duration;
@@ -426,6 +427,8 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::RuntimeError;
+    use crate::time::Iteration;
 
     /// Both verbs name their relation as the command spelled it.
     #[test]
@@ -485,7 +488,14 @@ mod tests {
         Run { worker: usize, epoch: Epoch },
     }
 
-    const OUT_OF_ITERATIONS: &str = "recursion did not reach a fixpoint";
+    /// The error of a run that ran out of iterations.
+    fn out_of_iterations() -> RuntimeError {
+        RuntimeError::RecursionLimit {
+            relation: "Nat",
+            iterations: NonZero::<Iteration>::MIN,
+            limit: NonZero::<Iteration>::MIN,
+        }
+    }
 
     /// Runs a phase as a worker would: records it, counts it in `runs` if
     /// it is a run, which takes a while, and fails where `fault` names this
@@ -516,7 +526,7 @@ mod tests {
                     epoch: time,
                 };
                 if fault == Some(failing) {
-                    failure.record(OUT_OF_ITERATIONS.to_owned());
+                    failure.record(out_of_iterations());
                 }
                 runs.fetch_add(1, Ordering::Relaxed);
                 Ok(())
@@ -532,7 +542,7 @@ mod tests {
         /// How many runs the workers had finished as each commit returned.
         runs_by_commit: Vec<usize>,
         /// What the runs failed on.
-        failed: Vec<String>,
+        failed: Result<(), RuntimeError>,
     }
 
     /// Has a host commit `commits` times, then quit, failing where `fault`
@@ -570,7 +580,7 @@ mod tests {
                     .map(|worker| worker.join().expect("the worker finishes"))
                     .collect(),
                 runs_by_commit,
-                failed: failure.messages(),
+                failed: failure.check(),
             }
         })
     }
@@ -585,7 +595,7 @@ mod tests {
         /// how many runs the workers had finished by then.
         committed: Vec<(Epoch, usize)>,
         /// What the runs failed on.
-        failed: Vec<String>,
+        failed: Result<(), RuntimeError>,
     }
 
     /// Has worker 0 drive `requests`, after a preload if `preloads`,
@@ -640,7 +650,7 @@ mod tests {
                 workers,
                 made_at,
                 committed,
-                failed: failure.messages(),
+                failed: failure.check(),
             }
         })
     }
@@ -693,7 +703,11 @@ mod tests {
             );
         }
         assert_eq!(hosted.runs_by_commit, [WORKERS, 2 * WORKERS, 2 * WORKERS]);
-        assert_eq!(hosted.failed, [OUT_OF_ITERATIONS]);
+        assert!(matches!(
+            &hosted.failed,
+            Err(RuntimeError::RunFailed { errors })
+                if matches!(errors[..], [RuntimeError::RecursionLimit { relation: "Nat", .. }])
+        ));
     }
 
     /// The driving worker runs its own requests too. A preload runs first,
@@ -847,7 +861,11 @@ mod tests {
         }
         assert_eq!(driven.made_at, made_at);
         assert!(driven.committed.is_empty());
-        assert_eq!(driven.failed, [OUT_OF_ITERATIONS]);
+        assert!(matches!(
+            &driven.failed,
+            Err(RuntimeError::RunFailed { errors })
+                if matches!(errors[..], [RuntimeError::RecursionLimit { relation: "Nat", .. }])
+        ));
     }
 
     /// Every worker holds its own copy of a commit's updates once it has

@@ -11,6 +11,7 @@
 //!   arguments, arithmetic expressions, and comparisons.
 //! - `predicate`: join and key-value predicate bundles for the planner.
 //! - `filter`: one rule's constant, equality, and placeholder filters.
+//! - `pattern`: what an atom with patterns reads of each row.
 //! - `error`: user diagnostics and catalog ICEs.
 
 mod arithmetic;
@@ -18,6 +19,7 @@ mod atom;
 mod compare;
 mod error;
 mod filter;
+mod pattern;
 mod predicate;
 mod rule;
 
@@ -28,6 +30,7 @@ pub(crate) use atom::AtomSignature;
 pub(crate) use compare::ComparisonExprPos;
 pub(crate) use error::CatalogError;
 pub(crate) use filter::Filters;
+pub(crate) use pattern::PatternMatch;
 pub(crate) use predicate::JoinPredicates;
 pub(crate) use predicate::KvPredicates;
 pub(crate) use rule::Catalog;

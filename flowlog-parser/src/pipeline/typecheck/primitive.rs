@@ -2,14 +2,17 @@
 //! [`crate::pipeline::typecheck::subtype`] is Pass 2.
 //!
 //! A module per construct, built on the literal-typing algebra on [`DataType`]
-//! (`merge`/`fits`/`defaulted`): `expr`, `atom`, `fact`, `compare`, and `rule`
-//! (the composer). [`check_and_pin`] runs the pass.
+//! (`merge`/`fits`/`defaulted`): `expr`, `atom`, `fact`, `compare`,
+//! `aggregate`, and `rule` (the composer). [`check_and_pin`] runs the pass.
 //!
 //! Function names read `<verb>_<node>`, where the verb is one of:
 //!
-//! - **bind**: record a variable's type from the atom column it fills: in a
-//!   positive atom, or in a negative atom for a variable an assignment
-//!   defines. The only place a variable's type is introduced.
+//! - **bind**: record a variable's type: that of the atom column it fills, in
+//!   a positive atom, or in a negative atom for a variable an assignment
+//!   defines; for the variable of an aggregate, that of the aggregate's
+//!   value. The only place a variable's type is introduced.
+//! - **ask**: find the width a node gives an aggregate's variable that has
+//!   none of its own, recording nothing.
 //! - **infer**: compute an expression's `DataType` from its parts.
 //! - **check**: verify a site's types agree (variables with their bindings,
 //!   constants with their column family), introducing nothing.
@@ -17,6 +20,7 @@
 //!   to its concrete `DataType`, in place.
 //! - **check_and_pin**: `check` then `pin` in one walk.
 
+mod aggregate;
 mod atom;
 mod compare;
 mod expr;
@@ -32,6 +36,7 @@ use crate::Arithmetic;
 use crate::BuiltinOperator;
 use crate::DataType;
 use crate::Factor;
+use crate::FlowLogRule;
 use crate::HeadArg;
 use crate::ParseError;
 use crate::Predicate;
@@ -60,8 +65,8 @@ pub(crate) fn check_and_pin(
 
 /// Checks `ord(_)` usage across every rule: rejects it without
 /// `--str-intern` ([`ParseError::OrdRequiresStrIntern`]), and otherwise sets
-/// [`Config::serialize_load`] so the loader interns serially and `ord` stays
-/// deterministic across worker counts.
+/// [`Config::serialize_load`] if a rule computes one, so the loader interns
+/// serially and `ord` stays deterministic across worker counts.
 fn check_ord(program: &Program, config: &mut Config) -> Result<(), ParseError> {
     #[must_use]
     fn ord_in_expr(expr: &Arithmetic) -> Option<Span> {
@@ -75,11 +80,13 @@ fn check_ord(program: &Program, config: &mut Config) -> Result<(), ParseError> {
             Factor::Builtin(call) if call.op() == BuiltinOperator::Ord => Some(call.span()),
             Factor::Builtin(call) => call.args().iter().find_map(ord_in_expr),
             Factor::Cast(cast) => ord_in_factor(cast.inner()),
+            Factor::Variant(variant) => variant.args().iter().find_map(ord_in_expr),
             Factor::Group(expr) => ord_in_expr(expr),
             Factor::Tuple(fields) => fields.iter().find_map(ord_in_expr),
             Factor::TupleProj { tuple, .. } => ord_in_expr(tuple),
-            // Rule construction hoisted every aggregate into a binding and
-            // named every placeholder.
+            Factor::VariantRead(read) => ord_in_expr(read.value()),
+            // Rule construction hoisted every aggregate into a binding, and
+            // left a placeholder only in an atom.
             Factor::Placeholder | Factor::Aggregate(_) => None,
         }
     }
@@ -97,7 +104,7 @@ fn check_ord(program: &Program, config: &mut Config) -> Result<(), ParseError> {
         })
     }
 
-    let ord_span = program.rules().iter().find_map(|rule| {
+    let computed: Option<Span> = program.rules().iter().find_map(|rule| {
         ord_in_predicates(rule.rhs()).or_else(|| {
             rule.head()
                 .head_arguments()
@@ -109,12 +116,17 @@ fn check_ord(program: &Program, config: &mut Config) -> Result<(), ParseError> {
         })
     });
 
-    if let Some(span) = ord_span {
-        if !config.str_intern_enabled() {
-            return Err(ParseError::OrdRequiresStrIntern { span });
-        }
-        config.serialize_load = true;
+    let mut unread_values = program.rules().iter().flat_map(FlowLogRule::unread_values);
+    let unread: Option<Span> = unread_values.find_map(ord_in_expr);
+
+    if let Some(span) = computed.or(unread)
+        && !config.str_intern_enabled()
+    {
+        return Err(ParseError::OrdRequiresStrIntern { span });
     }
+    // A value that nothing reads is never computed, so its `ord` asks
+    // nothing of the load.
+    config.serialize_load |= computed.is_some();
     Ok(())
 }
 
@@ -178,9 +190,8 @@ mod tests {
     }
 
     /// `ord` refuses a literal that nothing gives a width, wherever it sits
-    /// in the operand: written in it, assigned to a variable in it, taken
-    /// out of an assigned tuple, or in a tuple under a cast to a tuple type,
-    /// which keeps the type its fields give it.
+    /// in the operand: written in it, assigned to a variable in it, or taken
+    /// out of an assigned tuple.
     #[rstest]
     #[case::a_field("Out(ord((x, 1))) :- In(x, y).")]
     #[case::a_float_field("Out(ord((x, 1.5))) :- In(x, y).")]
@@ -190,7 +201,6 @@ mod tests {
     #[case::an_assigned_literal("Out(ord((x, i))) :- In(x, y), i = 1.")]
     #[case::a_destructured_tuple("Out(ord(q)) :- In(x, y), p = ((1,),), p = (q,).")]
     #[case::a_destructured_field("Out(ord((a,))) :- In(x, y), p = (1,), p = (a,).")]
-    #[case::under_a_tuple_cast("Out(ord(as(p, T))) :- In(x, y), p = (1,).")]
     fn ord_refuses_a_literal_of_unknown_width(#[case] rule: &str) {
         let src = format!(
             ".type T = ( a: int64 )\n\
@@ -203,12 +213,13 @@ mod tests {
         assert_err!(checked_interned(&src), ParseError::OrdLiteralWidth { .. });
     }
 
-    /// A literal in `ord`'s operand has a width when a cast states one, a
-    /// typed term of its expression fixes one, or it is a field taken out of
-    /// a tuple cast to a tuple type, whose field declares one.
+    /// A literal in `ord`'s operand has a width when a cast states one, of
+    /// the literal or of the tuple it is a field of, or a typed term of its
+    /// expression fixes one.
     #[rstest]
     #[case::a_cast("Out(ord((n, as(1, int64)))) :- In(n).")]
     #[case::a_cast_in_an_assigned_tuple("Out(ord(p)) :- In(n), p = (n, as(1, int8)).")]
+    #[case::a_field_under_a_tuple_cast("Out(ord(as(p, T))) :- In(n), p = (1,).")]
     #[case::a_typed_term("Out(ord((n + 1,))) :- In(n).")]
     #[case::a_typed_term_of_a_field_destructured_under_a_cast(
         "Out(ord((a,))) :- In(n), p = as((n + 1,), T), p = (a,)."
@@ -235,6 +246,54 @@ mod tests {
              {rule}\n"
         );
         checked_interned(&src).expect("every literal has a width");
+    }
+
+    /// In a value that nothing reads, `ord` numbers an aggregate at the
+    /// width it takes by default, as it would if the rule read the value.
+    // Cases: value.
+    #[rstest]
+    #[case::a_count("ord((c,))")]
+    #[case::a_count_beside_a_typed_field("ord((c, n))")]
+    #[case::a_count_in_a_field_of_the_value("(ord((c,)), n)")]
+    fn ord_in_an_unread_value_numbers_an_aggregate_at_its_default_width(#[case] value: &str) {
+        let src = format!(
+            ".decl In(n: int64)\n\
+             .decl Out(n: int32)\n\
+             .input In(IO=\"file\", filename=\"In.csv\", delimiter=\",\")\n\
+             .output Out\n\
+             Out(1) :- In(n), c = count : {{ In(m) }}, unused = {value}.\n"
+        );
+        checked_interned(&src).expect("the count is an int32 by default");
+    }
+
+    /// The default width of the aggregate holds the literal beside it.
+    #[test]
+    fn ord_in_an_unread_value_holds_a_literal_to_the_default_width_of_its_aggregate() {
+        let src = "\
+            .decl In(n: int64)\n\
+            .decl Out(n: int32)\n\
+            .input In(IO=\"file\", filename=\"In.csv\", delimiter=\",\")\n\
+            .output Out\n\
+            Out(1) :- c = count : { In(m) }, unused = ord((c + 3000000000,)).\n";
+        assert_err!(
+            checked_interned(src),
+            ParseError::LiteralOutOfRange {
+                target: DataType::Int32,
+                ..
+            }
+        );
+    }
+
+    /// An aggregate beside it gives a literal field no width.
+    #[test]
+    fn ord_in_an_unread_value_refuses_a_literal_field_beside_an_aggregate() {
+        let src = "\
+            .decl In(n: int64)\n\
+            .decl Out(n: int32)\n\
+            .input In(IO=\"file\", filename=\"In.csv\", delimiter=\",\")\n\
+            .output Out\n\
+            Out(1) :- c = count : { In(m) }, unused = ord((c, 1)).\n";
+        assert_err!(checked_interned(src), ParseError::OrdLiteralWidth { .. });
     }
 
     /// Each copy of an assigned value takes the width its own context asks:
@@ -309,6 +368,41 @@ mod tests {
             .output Out\n\
             Out(ord(s)) :- In(s).\n";
         assert_err!(checked(src), ParseError::OrdRequiresStrIntern { .. });
+    }
+
+    #[test]
+    fn ord_in_a_value_that_nothing_reads_requires_str_intern() {
+        let src = "\
+            .decl In(s: symbol)\n\
+            .decl Out(s: symbol)\n\
+            .input In(IO=\"file\", filename=\"In.csv\", delimiter=\",\")\n\
+            .output Out\n\
+            Out(s) :- In(s), t = ord(s).\n";
+        assert_err!(checked(src), ParseError::OrdRequiresStrIntern { .. });
+    }
+
+    // Cases: rule, serialize_load.
+    #[rstest]
+    #[case::computed("Out(s) :- In(s), ord(s) > 0.", true)]
+    #[case::read_by_nothing("Out(s) :- In(s), t = ord(s).", false)]
+    fn only_an_ord_the_program_computes_serializes_the_load(
+        #[case] rule: &str,
+        #[case] expected: bool,
+    ) {
+        let src = format!(
+            ".decl In(s: symbol)\n\
+             .decl Out(s: symbol)\n\
+             .input In(IO=\"file\", filename=\"In.csv\", delimiter=\",\")\n\
+             .output Out\n\
+             {rule}\n"
+        );
+        let mut program = assembled(&src).expect("assembles");
+        let mut config = Config {
+            str_intern: true,
+            ..Config::default()
+        };
+        crate::check_program(&mut program, &mut config).expect("type-checks");
+        assert_eq!(config.serialize_load, expected);
     }
 
     /// The `ord` gate looks inside aggregates too.

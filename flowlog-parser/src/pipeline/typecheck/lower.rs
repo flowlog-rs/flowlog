@@ -1,12 +1,14 @@
 //! Lowers a checked program by stripping its `as()` casts. A cast converts
 //! nothing at run time: it only tells the type checker which type a value
 //! is taken as, a literal's width in the primitive pass and a declared type
-//! in the subtype pass. Once both have approved a program, later stages see
-//! no cast.
+//! in the subtype pass. Once both have approved a program, a cast can say
+//! one thing more: that an equality reads a variable and does not define it.
+//! Only such a cast stays ([`lower_equality_side`]).
 
 use std::mem;
 
 use crate::Arithmetic;
+use crate::ComparisonOperator;
 use crate::Constant;
 use crate::DataType;
 use crate::Factor;
@@ -15,7 +17,8 @@ use crate::HeadArg;
 use crate::Predicate;
 use crate::Program;
 
-/// Replaces every `as(e, T)` in `program`'s rules by `e`.
+/// Replaces every `as(e, T)` in `program`'s rules by `e`, except where
+/// [`lower_equality_side`] keeps it.
 pub(super) fn lower_casts(program: &mut Program) {
     for rule in program.rules_mut() {
         lower_rule(rule);
@@ -37,8 +40,13 @@ fn lower_predicates(predicates: &mut [Predicate]) {
         match predicate {
             Predicate::PositiveAtom(_) | Predicate::NegativeAtom(_) => {}
             Predicate::Compare(comparison) => {
-                lower_expr(comparison.left_mut());
-                lower_expr(comparison.right_mut());
+                if *comparison.operator() == ComparisonOperator::Equal {
+                    lower_equality_side(comparison.left_mut());
+                    lower_equality_side(comparison.right_mut());
+                } else {
+                    lower_expr(comparison.left_mut());
+                    lower_expr(comparison.right_mut());
+                }
             }
             Predicate::Aggregate(aggregate) => {
                 if let Some(target) = aggregate.target_mut() {
@@ -47,6 +55,20 @@ fn lower_predicates(predicates: &mut [Predicate]) {
                 lower_predicates(aggregate.body_mut());
             }
         }
+    }
+}
+
+/// Strips the casts of `side`, one side of an equality, unless it is a cast
+/// of a lone variable. `x = as(z, T)` only reads `z`, while `x = z` gives
+/// `z` the value of `x` in a rule that binds `z` nowhere else.
+fn lower_equality_side(side: &mut Arithmetic) {
+    let mut operand = side.init();
+    while let Factor::Cast(cast) = operand {
+        operand = cast.inner();
+    }
+    let is_lone_var = side.rest().is_empty() && matches!(operand, Factor::Var(_));
+    if !is_lone_var {
+        lower_expr(side);
     }
 }
 
@@ -69,6 +91,11 @@ fn lower_factor(factor: &mut Factor) {
                 lower_expr(arg);
             }
         }
+        Factor::Variant(variant) => {
+            for arg in variant.args_mut() {
+                lower_expr(arg);
+            }
+        }
         Factor::Group(expr) => lower_expr(expr),
         Factor::Tuple(fields) => {
             for field in fields {
@@ -76,8 +103,9 @@ fn lower_factor(factor: &mut Factor) {
             }
         }
         Factor::TupleProj { tuple, .. } => lower_expr(tuple),
-        // Rule construction hoisted every aggregate into a binding and
-        // named every placeholder.
+        Factor::VariantRead(read) => lower_expr(read.value_mut()),
+        // Rule construction hoisted every aggregate into a binding, and
+        // left a placeholder only in an atom, which holds no cast.
         Factor::Placeholder | Factor::Aggregate(_) => {}
         // Drop the cast (`as(as(x, A), B)` collapses to `x`) and re-lower the
         // inner factor, so nested casts unwrap through the recursion.
@@ -128,6 +156,10 @@ mod tests {
         "Plain(x) :- Plain(x), as(x, UserId) != as(1, UserId).",
         "plain(x) :- Plain(x), x != 1."
     )]
+    #[case::equality(
+        "Plain(x) :- Plain(x), x = as(x, UserId) + as(1, UserId).",
+        "plain(x) :- Plain(x), x = x + 1."
+    )]
     #[case::function_argument(
         "Plain(bump(as(x, UserId))) :- Plain(x).",
         "plain(bump(x)) :- Plain(x)."
@@ -150,5 +182,21 @@ mod tests {
         let mut program = assembled(&format!("{DECLS}{rule}\n")).expect("assembles");
         lower_casts(&mut program);
         assert_eq!(program.rules()[0].to_string(), lowered);
+    }
+
+    /// A side of an equality that casts a lone variable stays as written:
+    /// stripped, it could be taken for the variable's assignment.
+    // Cases: equality.
+    #[rstest]
+    #[case::on_the_right("x = as(z, UserId)")]
+    #[case::on_the_left("as(z, UserId) = x + 1")]
+    #[case::a_cast_of_a_cast("x = as(as(z, UserId), number)")]
+    #[case::of_a_bound_variable("x + 1 = as(x, UserId)")]
+    fn lower_casts_keeps_a_cast_an_equality_needs(#[case] equality: &str) {
+        let source = format!("{DECLS}Plain(x) :- Plain(x), {equality}.\n");
+        let mut program = assembled(&source).expect("assembles");
+        lower_casts(&mut program);
+        let lowered = program.rules()[0].to_string();
+        assert_eq!(lowered, format!("plain(x) :- Plain(x), {equality}."));
     }
 }

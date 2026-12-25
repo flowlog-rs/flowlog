@@ -107,11 +107,14 @@ pub(crate) fn gen_lib_incremental_engine(
             ///
             /// # Errors
             ///
-            /// Returns `RuntimeError::Run` if a loop fails at its recursion
-            /// limit, still changing in its last iteration under
+            /// Returns `RuntimeError::RunFailed` if a loop fails at its
+            /// recursion limit, still changing in its last iteration under
             /// `RecursionLimit::error_at`: it needs more iterations to
-            /// reach its fixpoint, or never reaches one. The engine stays
-            /// failed, and every later commit returns the error alike.
+            /// reach its fixpoint, or never reaches one. Its `errors` hold
+            /// a `RuntimeError::RecursionLimit` for each such relation. The
+            /// engine stays failed, and every later commit returns the
+            /// error alike; dropping the engine frees the rows of the epoch
+            /// that failed.
             ///
             /// # Panics
             ///

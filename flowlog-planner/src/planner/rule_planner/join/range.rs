@@ -165,7 +165,8 @@ impl Order {
 // before it hold. So `x != 0, y < 10 / x` must not divide for the row
 // `x = 0`. Division and remainder panic on a zero divisor; the other
 // operators wrap. A call may fail too, or cost what the comparisons
-// before it were there to spare.
+// before it were there to spare. A field read out of a variant panics on
+// a value of another variant, which the test before it drops.
 #[must_use]
 fn is_eager(expr: &ArithmeticArgument) -> bool {
     let total = |operator: &ArithmeticOperator| match operator {
@@ -186,6 +187,8 @@ fn is_eager(expr: &ArithmeticArgument) -> bool {
         FactorArgument::Group(inner) => is_eager(inner),
         FactorArgument::FnCall { .. }
         | FactorArgument::Builtin { .. }
+        | FactorArgument::Variant { .. }
+        | FactorArgument::VariantRead { .. }
         | FactorArgument::Tuple { .. }
         | FactorArgument::TupleProj { .. } => false,
     };

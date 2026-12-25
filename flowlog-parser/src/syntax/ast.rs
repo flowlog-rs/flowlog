@@ -7,21 +7,25 @@
 //! `-- body: Predicate list (predicate)
 //!     |-- PositiveAtom / NegativeAtom: Atom (atom)
 //!     |   `-- AtomArg: Var(Variable) | Const(Constant) (constant)
-//!     |               | Placeholder
+//!     |               | Placeholder | Pattern(VariantExpr)
 //!     |-- Compare: ComparisonExpr (comparison)
 //!     |   `-- Arithmetic (arithmetic)
 //!     |       `-- Factor: Var(Variable) | Const(Constant) | FnCall (fn_call)
-//!     |               | Builtin (builtin) | Cast (cast) | Group
+//!     |               | Builtin (builtin) | Cast (cast)
+//!     |               | Variant(VariantExpr) (variant) | Group
 //!     |               | Tuple | Placeholder | TupleProj
+//!     |               | VariantRead
 //!     |               | Aggregate(AggregateExpr)
 //!     `-- Aggregate: AggregateExpr (aggregation), binding its var
 //!         |-- target: Arithmetic
 //!         `-- body: Predicate list
 //! ```
 //!
-//! `Factor::Aggregate` and `Factor::Placeholder` are surface syntax: rule
-//! construction hoists each aggregate into a `Predicate::Aggregate`
-//! binding and names each `_` as an anonymous variable.
+//! `Factor::Aggregate` is surface syntax: rule construction hoists each
+//! aggregate into a `Predicate::Aggregate` binding. It also names each
+//! `_` as an anonymous variable, so the one `Factor::Placeholder` a rule
+//! holds is an argument of a pattern in a positive atom, which reads
+//! nothing.
 //!
 //! `plan` holds the `.plan` directive machinery (no AST node of its own).
 
@@ -37,6 +41,7 @@ mod head;
 mod predicate;
 mod rule;
 mod variable;
+mod variant;
 
 // Re-exported at the crate root for the downstream pipeline crates.
 pub use aggregation::AggregateExpr;
@@ -59,3 +64,6 @@ pub use head::HeadArg;
 pub use predicate::Predicate;
 pub use rule::FlowLogRule;
 pub use variable::Variable;
+pub use variant::VariantExpr;
+pub use variant::VariantPart;
+pub use variant::VariantRead;

@@ -239,17 +239,31 @@ print_summary() {
 # Output comparison
 ###############################################################################
 
+# Prints the flags in the fixture's `compile_flags`, one per line; nothing
+# without the file. The file is split as a shell would split it, so a flag
+# can be quoted, and `#` starts a comment.
+fixture_compile_flags() {
+    local test_dir="$1"
+    [[ -f "$test_dir/compile_flags" ]] || return 0
+    sed 's/#.*//' "$test_dir/compile_flags" | xargs -n1 2>/dev/null || true
+}
+
+# Succeeds when the fixture's `compile_flags` lists `flag`.
+fixture_has_compile_flag() {
+    local test_dir="$1" flag="$2" flags
+    flags=$(fixture_compile_flags "$test_dir")
+    grep -Fxq -- "$flag" <<< "$flags"
+}
+
 # Accept a run's exit status: 0, or 1 if the fixture pins `errors`, the
-# lines a failed run prints on stderr, warnings aside. Those go to
-# `<output_dir>/errors`, each line once, to be compared: a library engine
-# returns the same error from every commit after the one that failed.
-# Returns 1 otherwise.
+# lines a failed run prints on stderr, warnings aside, which go to
+# `<output_dir>/errors` to be compared. Returns 1 otherwise.
 accept_run_status() {
     local test_dir="$1" status="$2" stderr_log="$3" output_dir="$4"
     (( status == 0 )) && return 0
     (( status == 1 )) && [[ -f "$test_dir/expected/errors" ]] || return 1
     mkdir -p "$output_dir"
-    awk '!/^warning: / && !seen[$0]++' "$stderr_log" > "${output_dir}/errors"
+    awk '!/^warning: /' "$stderr_log" > "${output_dir}/errors"
 }
 
 # Diff every `expected/<name>` against `<output_dir>/<name>`. `use_sort`

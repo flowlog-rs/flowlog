@@ -1,21 +1,31 @@
 //! Bind, check, and pin an atom's arguments against their declared columns.
 
 use std::collections::HashSet;
+use std::sync::Arc;
+
+use flowlog_common::Span;
 
 use crate::Atom;
 use crate::AtomArg;
 use crate::DataType;
 use crate::ParseError;
 use crate::Variable;
+use crate::VariantExpr;
 use crate::error::grammar_bug;
 use crate::pipeline::typecheck::env::DeclTypes;
+use crate::pipeline::typecheck::env::UdfSigs;
 use crate::pipeline::typecheck::primitive::Bindings;
+use crate::pipeline::typecheck::primitive::expr::infer_variant;
+use crate::pipeline::typecheck::primitive::expr::pin_variant;
 
 /// Binds the variables of a positive atom. A positive atom is a binding site:
-/// each variable takes its column's type, and a later use at a different type
-/// is a `TypeMismatch`. Const arguments are only checked for family fit here,
-/// not pinned; [`pin_atom`] does that, so a rule's whole binding map is built
-/// before any argument is mutated.
+/// each variable takes the type of its column, or of its field in a pattern,
+/// and a later use at a different type is a `TypeMismatch`. The variable of
+/// an aggregate is the exception: the aggregate binds it, and an atom in
+/// another one's braces only reads it, for [`check_atom`] to check. Const
+/// arguments are only checked for family fit here, not pinned; [`pin_atom`]
+/// does that, so a rule's whole binding map is built before any argument is
+/// mutated.
 pub(super) fn bind_atom(
     atom: &Atom,
     decls: &DeclTypes,
@@ -24,21 +34,7 @@ pub(super) fn bind_atom(
     let typed_args = atom.arguments().iter().zip(declared_columns(atom, decls)?);
     for (arg, col_ty) in typed_args {
         match arg {
-            AtomArg::Var(var) => match bindings.get(var) {
-                None => {
-                    bindings.insert(var.clone(), (col_ty.clone(), atom.span()));
-                }
-                Some((first_ty, first_span)) if first_ty != col_ty => {
-                    return Err(ParseError::TypeMismatch {
-                        var: var.clone(),
-                        first_ty: first_ty.clone(),
-                        first_span: *first_span,
-                        later_ty: col_ty.clone(),
-                        later_span: atom.span(),
-                    });
-                }
-                Some(_) => {}
-            },
+            AtomArg::Var(var) => bind_var(var, col_ty, atom.span(), bindings)?,
             AtomArg::Const(constant) => {
                 if !constant.ty().fits(col_ty) {
                     return Err(ParseError::LiteralColumnMismatch {
@@ -48,7 +44,55 @@ pub(super) fn bind_atom(
                     });
                 }
             }
+            AtomArg::Pattern(pattern) => bind_pattern(pattern, atom.span(), bindings)?,
             AtomArg::Placeholder => {}
+        }
+    }
+    Ok(())
+}
+
+/// Binds `var` to `ty`, the type of the place it fills in the atom at
+/// `span`, unless it is the variable of an aggregate.
+fn bind_var(
+    var: &Variable,
+    ty: &DataType,
+    span: Span,
+    bindings: &mut Bindings,
+) -> Result<(), ParseError> {
+    if matches!(var, Variable::Aggregate(_)) {
+        return Ok(());
+    }
+    match bindings.get(var) {
+        None => {
+            bindings.insert(var.clone(), (ty.clone(), span));
+        }
+        Some((first_ty, first_span)) if first_ty != ty => {
+            return Err(ParseError::TypeMismatch {
+                var: var.clone(),
+                first_ty: first_ty.clone(),
+                first_span: *first_span,
+                later_ty: ty.clone(),
+                later_span: span,
+            });
+        }
+        Some(_) => {}
+    }
+    Ok(())
+}
+
+/// Binds the variables of `pattern`, in the positive atom at `span`, each
+/// to the type of its field.
+fn bind_pattern(
+    pattern: &VariantExpr,
+    span: Span,
+    bindings: &mut Bindings,
+) -> Result<(), ParseError> {
+    let typed_args = pattern.args().iter().zip(pattern.field_types()?);
+    for (arg, field_type) in typed_args {
+        if let Some(var) = arg.as_var() {
+            bind_var(var, field_type, span, bindings)?;
+        } else if let Some(inner) = arg.as_variant() {
+            bind_pattern(inner, span, bindings)?;
         }
     }
     Ok(())
@@ -80,15 +124,16 @@ pub(super) fn bind_negated_atom(
     Ok(())
 }
 
-/// Checks the arguments of a negative atom. A negative atom is not a binding
-/// site, so it introduces nothing: a variable already bound, by a positive
-/// atom or [`bind_negated_atom`], must match this column's type, while an
-/// unbound one is left for the range-restriction pass. Const arguments are
-/// checked for family fit, as in [`bind_atom`].
+/// Checks the arguments of an atom, introducing nothing: a variable already
+/// bound, by [`bind_atom`], [`bind_negated_atom`] or an aggregate, must match
+/// this column's type, while an unbound one is left for the range-restriction
+/// pass. Const arguments are checked for family fit, as in [`bind_atom`]. A
+/// pattern is of its column's type, and its arguments of their fields'.
 pub(super) fn check_atom(
     atom: &Atom,
     decls: &DeclTypes,
     bindings: &Bindings,
+    udfs: &UdfSigs,
 ) -> Result<(), ParseError> {
     let typed_args = atom.arguments().iter().zip(declared_columns(atom, decls)?);
     for (arg, col_ty) in typed_args {
@@ -115,6 +160,18 @@ pub(super) fn check_atom(
                     });
                 }
             }
+            AtomArg::Pattern(pattern) => {
+                let adt = DataType::Adt(Arc::clone(pattern.adt()?));
+                if !col_ty.fits(&adt) {
+                    return Err(ParseError::VariantPatternType {
+                        span: pattern.span(),
+                        variant: pattern.name().to_string(),
+                        expected: adt,
+                        found: col_ty.clone(),
+                    });
+                }
+                infer_variant(pattern, bindings, udfs)?;
+            }
             AtomArg::Placeholder => {}
         }
     }
@@ -122,9 +179,15 @@ pub(super) fn check_atom(
 }
 
 /// Pins every polymorphic const argument of `atom` to its declared column
-/// type. Call after [`bind_atom`] / [`check_atom`] has already validated the
+/// type, and the literals in a pattern's arguments to their fields' types.
+/// Call after [`bind_atom`] / [`check_atom`] has already validated the
 /// family fit.
-pub(super) fn pin_atom(atom: &mut Atom, decls: &DeclTypes) -> Result<(), ParseError> {
+pub(super) fn pin_atom(
+    atom: &mut Atom,
+    decls: &DeclTypes,
+    bindings: &Bindings,
+    udfs: &UdfSigs,
+) -> Result<(), ParseError> {
     let span = atom.span();
     let col_types: Vec<DataType> = {
         let Some(decl) = decls.get(atom.name()) else {
@@ -134,10 +197,14 @@ pub(super) fn pin_atom(atom: &mut Atom, decls: &DeclTypes) -> Result<(), ParseEr
     };
     let typed_args = atom.arguments_mut().iter_mut().zip(col_types.iter());
     for (arg, col_ty) in typed_args {
-        if let AtomArg::Const(constant) = arg
-            && constant.is_polymorphic()
-        {
-            constant.pin(col_ty.clone(), span)?;
+        match arg {
+            AtomArg::Const(constant) => {
+                if constant.is_polymorphic() {
+                    constant.pin(col_ty.clone(), span)?;
+                }
+            }
+            AtomArg::Pattern(pattern) => pin_variant(pattern, bindings, udfs)?,
+            AtomArg::Var(_) | AtomArg::Placeholder => {}
         }
     }
     Ok(())
@@ -146,7 +213,10 @@ pub(super) fn pin_atom(atom: &mut Atom, decls: &DeclTypes) -> Result<(), ParseEr
 /// The declared column types of `atom`'s relation, one per argument.
 /// `AtomArity` if the atom's argument count differs from its `.decl`;
 /// `grammar_bug` if the relation is undeclared, which assembly rules out.
-fn declared_columns<'a>(atom: &Atom, decls: &'a DeclTypes) -> Result<&'a [DataType], ParseError> {
+pub(super) fn declared_columns<'a>(
+    atom: &Atom,
+    decls: &'a DeclTypes,
+) -> Result<&'a [DataType], ParseError> {
     let decl = decls
         .get(atom.name())
         .ok_or_else(|| grammar_bug(format!("atom `{}` not declared", atom.name())))?;

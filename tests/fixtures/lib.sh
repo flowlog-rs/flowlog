@@ -113,9 +113,7 @@ run_lib_task() {
     # Per-fixture `compile_flags` become Builder knobs in the synthesized
     # build.rs.
     LIB_RUNNER_STR_INTERN=0
-    if [[ -f "$test_dir/compile_flags" ]] && grep -qw -- '--str-intern' "$test_dir/compile_flags"; then
-        LIB_RUNNER_STR_INTERN=1
-    fi
+    fixture_has_compile_flag "$test_dir" --str-intern && LIB_RUNNER_STR_INTERN=1
     local env_lines
     if ! env_lines=$(lib_env_for "$test_dir"); then
         fail_task "unsupported runtime_flags (library mode takes -w N and a recursion limit)" \

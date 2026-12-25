@@ -154,7 +154,11 @@ impl Catalog {
                 AtomArg::Const(constant) => {
                     constant_map.insert(signature, constant.clone());
                 }
-                AtomArg::Placeholder => {
+                // A pattern's column holds the value matched, which no
+                // variable names: those of the pattern are columns only
+                // once the atom reads its fields
+                // (`Catalog::resolve_patterns`).
+                AtomArg::Placeholder | AtomArg::Pattern(_) => {
                     placeholders.insert(signature);
                 }
             }

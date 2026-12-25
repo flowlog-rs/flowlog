@@ -3,7 +3,7 @@
 //! - [`ArithmeticOperator`]: `+ - * / % ^` and the bitwise
 //!   `band bor bxor bshl bshr bshru`
 //! - [`Factor`]: atomic operands (variables, constants, calls, casts,
-//!   groups, and tuples)
+//!   variants, groups, and tuples)
 //! - [`Arithmetic`]: a left-to-right fold with precedence encoded as groups
 
 use std::collections::HashSet;
@@ -20,6 +20,9 @@ use super::Cast;
 use super::Constant;
 use super::FnCall;
 use super::Variable;
+use super::VariantExpr;
+use super::VariantRead;
+use super::variant::lower_variant;
 use crate::Lexeme;
 use crate::Node;
 use crate::Rule;
@@ -172,6 +175,9 @@ pub enum Factor {
     Builtin(BuiltinCall),
     /// `as(factor, T)` cast.
     Cast(Box<Cast>),
+    /// `$Variant(e0, ...)`: builds a value of an algebraic data type from
+    /// one argument per field of its variant.
+    Variant(VariantExpr),
     /// Evaluation boundary from parentheses or operator precedence.
     /// Always multi-term at parse time: single-factor expressions like
     /// `(x)` collapse to the bare factor.
@@ -188,9 +194,13 @@ pub enum Factor {
         tuple: Box<Arithmetic>,
         index: usize,
     },
-    /// `_`, a field of a tuple literal. Surface syntax only: rule
+    /// Whether a value is one variant, or one field of it as that variant:
+    /// the inverse of [`Factor::Variant`], which a pattern lowers to.
+    VariantRead(VariantRead),
+    /// `_`, a field of a tuple literal or an argument of a variant. Rule
     /// construction replaces each by a fresh anonymous variable
-    /// (`Arithmetic::name_placeholders`), so no rule holds one.
+    /// (`Arithmetic::name_placeholders`), but for an argument of a pattern
+    /// in a positive atom, which reads nothing: a rule holds no other.
     Placeholder,
     /// `op target : { body }`. Surface syntax only: rule lowering hoists
     /// every aggregate into a [`Predicate::Aggregate`](super::Predicate)
@@ -208,10 +218,12 @@ impl Factor {
             | Self::FnCall(_)
             | Self::Builtin(_)
             | Self::Cast(_)
+            | Self::Variant(_)
             | Self::Group(_)
             | Self::Tuple(_)
             | Self::Placeholder
             | Self::TupleProj { .. }
+            | Self::VariantRead(_)
             | Self::Aggregate(_) => false,
         }
     }
@@ -225,10 +237,12 @@ impl Factor {
             | Self::FnCall(_)
             | Self::Builtin(_)
             | Self::Cast(_)
+            | Self::Variant(_)
             | Self::Group(_)
             | Self::Tuple(_)
             | Self::Placeholder
             | Self::TupleProj { .. }
+            | Self::VariantRead(_)
             | Self::Aggregate(_) => false,
         }
     }
@@ -244,69 +258,46 @@ impl Factor {
             Self::FnCall(fc) => fc.vars(),
             Self::Builtin(bc) => bc.vars(),
             Self::Cast(c) => c.inner().vars(),
+            Self::Variant(variant) => variant.vars(),
             Self::Group(a) => a.vars(),
             Self::Tuple(fields) => fields.iter().flat_map(Arithmetic::vars).collect(),
             Self::TupleProj { tuple, .. } => tuple.vars(),
+            Self::VariantRead(read) => read.value().vars(),
             Self::Aggregate(_) => vec![],
         }
     }
 
-    /// Replaces each aggregate in this factor by `Var(bind(aggregate))`.
-    fn hoist_aggregates(&mut self, bind: &mut impl FnMut(AggregateExpr) -> Variable) {
+    /// [`Arithmetic::for_each_factor_mut`] for this factor.
+    fn for_each_factor_mut(&mut self, visit: &mut impl FnMut(&mut Self)) {
         match self {
-            Self::Var(_) | Self::Const(_) | Self::Placeholder => {}
-            Self::FnCall(fc) => fc
-                .args_mut()
-                .iter_mut()
-                .for_each(|a| a.hoist_aggregates(bind)),
-            Self::Builtin(bc) => bc
-                .args_mut()
-                .iter_mut()
-                .for_each(|a| a.hoist_aggregates(bind)),
-            Self::Cast(c) => c.inner_mut().hoist_aggregates(bind),
-            Self::Group(a) | Self::TupleProj { tuple: a, .. } => a.hoist_aggregates(bind),
-            Self::Tuple(fields) => {
-                for a in fields {
-                    a.hoist_aggregates(bind);
+            Self::Var(_) | Self::Const(_) | Self::Placeholder | Self::Aggregate(_) => {}
+            Self::FnCall(call) => {
+                for arg in call.args_mut() {
+                    arg.for_each_factor_mut(visit);
                 }
             }
-            Self::Aggregate(agg) => {
-                let name = bind(AggregateExpr::clone(agg));
-                *self = Self::Var(name);
+            Self::Builtin(call) => {
+                for arg in call.args_mut() {
+                    arg.for_each_factor_mut(visit);
+                }
+            }
+            Self::Cast(cast) => cast.inner_mut().for_each_factor_mut(visit),
+            Self::Variant(variant) => {
+                for arg in variant.args_mut() {
+                    arg.for_each_factor_mut(visit);
+                }
+            }
+            Self::Group(inner) | Self::TupleProj { tuple: inner, .. } => {
+                inner.for_each_factor_mut(visit);
+            }
+            Self::VariantRead(read) => read.value_mut().for_each_factor_mut(visit),
+            Self::Tuple(fields) => {
+                for field in fields {
+                    field.for_each_factor_mut(visit);
+                }
             }
         }
-    }
-
-    /// Replaces each `_` in this factor by `Var(Variable::Anonymous(next))`,
-    /// counting `next` up, in source order.
-    fn name_placeholders(&mut self, next: &mut usize) {
-        match self {
-            Self::Var(_) | Self::Const(_) => {}
-            Self::FnCall(fc) => {
-                for a in fc.args_mut() {
-                    a.name_placeholders(next);
-                }
-            }
-            Self::Builtin(bc) => {
-                for a in bc.args_mut() {
-                    a.name_placeholders(next);
-                }
-            }
-            Self::Cast(c) => c.inner_mut().name_placeholders(next),
-            Self::Group(a) | Self::TupleProj { tuple: a, .. } => a.name_placeholders(next),
-            Self::Tuple(fields) => {
-                for a in fields {
-                    a.name_placeholders(next);
-                }
-            }
-            Self::Placeholder => {
-                *self = Self::Var(Variable::Anonymous(*next));
-                *next += 1;
-            }
-            // Rule construction hoists aggregates before it names
-            // placeholders, so none is left to look into.
-            Self::Aggregate(_) => {}
-        }
+        visit(self);
     }
 }
 
@@ -318,6 +309,7 @@ impl fmt::Display for Factor {
             Self::FnCall(fc) => write!(f, "{fc}"),
             Self::Builtin(bc) => write!(f, "{bc}"),
             Self::Cast(c) => write!(f, "{c}"),
+            Self::Variant(variant) => write!(f, "{variant}"),
             Self::Group(a) => write!(f, "({a})"),
             // Source form: a one-field tuple keeps the trailing comma that
             // tells `(x,)` from the grouped `(x)`.
@@ -335,6 +327,7 @@ impl fmt::Display for Factor {
             }
             Self::Placeholder => write!(f, "_"),
             Self::TupleProj { tuple, index } => write!(f, "({tuple}).{index}"),
+            Self::VariantRead(read) => write!(f, "{read}"),
             Self::Aggregate(agg) => write!(f, "{agg}"),
         }
     }
@@ -348,6 +341,7 @@ impl Lexeme for Factor {
             Rule::call_expr => parse_call_expr(inner)?,
             Rule::variable => Self::Var(inner.text().into()),
             Rule::constant => Self::Const(inner.lower()?),
+            Rule::variant => lower_variant(inner)?,
             Rule::paren_factor => parse_paren_factor(inner)?,
             Rule::aggregate_expr => Self::Aggregate(Box::new(inner.lower()?)),
             other => return Err(grammar_bug(format!("invalid factor rule: {other:?}"))),
@@ -503,8 +497,19 @@ impl Arithmetic {
         }
     }
 
+    /// Creates a synthesized expression that stands for what `span` wrote,
+    /// for an error in it to point there.
+    #[must_use]
+    pub(crate) fn new_with_span(
+        init: Factor,
+        rest: Vec<(ArithmeticOperator, Factor)>,
+        span: Span,
+    ) -> Self {
+        Self { init, rest, span }
+    }
+
     /// Preserves evaluation order when embedding an expression as an operand.
-    fn into_factor(self) -> Factor {
+    pub(crate) fn into_factor(self) -> Factor {
         if self.rest.is_empty() {
             self.init
         } else {
@@ -565,6 +570,26 @@ impl Arithmetic {
         std::iter::once(&mut self.init).chain(self.rest.iter_mut().map(|(_, factor)| factor))
     }
 
+    /// The variable this expression consists of, when it is a lone one
+    /// with no operators.
+    #[must_use]
+    pub fn as_var(&self) -> Option<&Variable> {
+        let Factor::Var(var) = &self.init else {
+            return None;
+        };
+        self.rest.is_empty().then_some(var)
+    }
+
+    /// The constant this expression consists of, when it is a lone one
+    /// with no operators.
+    #[must_use]
+    pub fn as_const(&self) -> Option<&Constant> {
+        let Factor::Const(constant) = &self.init else {
+            return None;
+        };
+        self.rest.is_empty().then_some(constant)
+    }
+
     /// The fields of the tuple literal this expression consists of, when
     /// it is a lone one with no operators.
     #[must_use]
@@ -575,12 +600,58 @@ impl Arithmetic {
         self.rest.is_empty().then_some(fields)
     }
 
+    /// The variant with arguments this expression consists of, when it is
+    /// a lone one with no operators.
+    #[must_use]
+    pub fn as_variant(&self) -> Option<&VariantExpr> {
+        let Factor::Variant(variant) = &self.init else {
+            return None;
+        };
+        self.rest.is_empty().then_some(variant)
+    }
+
+    /// [`Self::as_variant`], mutably.
+    pub(crate) fn as_variant_mut(&mut self) -> Option<&mut VariantExpr> {
+        let Factor::Variant(variant) = &mut self.init else {
+            return None;
+        };
+        self.rest.is_empty().then_some(variant)
+    }
+
+    /// Returns `true` for a `_` alone, with no operators.
+    #[must_use]
+    pub fn is_placeholder(&self) -> bool {
+        self.rest.is_empty() && matches!(self.init, Factor::Placeholder)
+    }
+
+    /// Calls `visit` on every factor of this expression, at any depth, in
+    /// source order, each after the factors it holds. An aggregate is
+    /// visited as a whole: what its target and body hold is not.
+    pub(crate) fn for_each_factor_mut(&mut self, visit: &mut impl FnMut(&mut Factor)) {
+        for factor in self.factors_mut() {
+            factor.for_each_factor_mut(visit);
+        }
+    }
+
+    /// Calls `visit` on every variable of this expression, each time it
+    /// occurs. Those of an aggregate it holds are left out.
+    pub(crate) fn for_each_var_mut(&mut self, visit: &mut impl FnMut(&mut Variable)) {
+        self.for_each_factor_mut(&mut |factor| {
+            if let Factor::Var(var) = factor {
+                visit(var);
+            }
+        });
+    }
+
     /// Replaces each `_` in this expression, in source order, by
     /// `Variable::Anonymous(next)`, counting `next` up.
     pub(crate) fn name_placeholders(&mut self, next: &mut usize) {
-        for factor in self.factors_mut() {
-            factor.name_placeholders(next);
-        }
+        self.for_each_factor_mut(&mut |factor| {
+            if matches!(factor, Factor::Placeholder) {
+                *factor = Factor::Var(Variable::Anonymous(*next));
+                *next += 1;
+            }
+        });
     }
 
     /// Variables in order of appearance (duplicates preserved).
@@ -610,9 +681,12 @@ impl Arithmetic {
     /// Replaces each aggregate in this expression, in source order, by a
     /// variable: the name `bind` returns for it.
     pub(crate) fn hoist_aggregates(&mut self, bind: &mut impl FnMut(AggregateExpr) -> Variable) {
-        for factor in self.factors_mut() {
-            factor.hoist_aggregates(bind);
-        }
+        self.for_each_factor_mut(&mut |factor| {
+            if let Factor::Aggregate(aggregate) = factor {
+                let var = bind(AggregateExpr::clone(aggregate));
+                *factor = Factor::Var(var);
+            }
+        });
     }
 }
 
@@ -802,6 +876,7 @@ mod tests {
     #[case("a * (b + c)", vec!["a", "b", "c"])]
     #[case("f(x, x + y)", vec!["x", "x", "y"])]
     #[case("(x, y, x)", vec!["x", "y", "x"])]
+    #[case("$Pair(x, $W(x + y))", vec!["x", "x", "y"])]
     fn vars_preserve_source_order_and_occurrences(
         #[case] source: &str,
         #[case] expected: Vec<&str>,
@@ -1052,13 +1127,16 @@ mod tests {
 
     /// Each grammar factor kind parses to its variant. Contents are tested
     /// in each variant's own module (`cast.rs`, `fn_call.rs`, `builtin.rs`,
-    /// `tuple.rs`); `TupleProj` is absent because it has no surface syntax.
+    /// `variant.rs`, `tuple.rs`); `TupleProj` and `VariantRead` are absent
+    /// because they have no surface syntax.
     #[rstest]
     #[case("x", "var")]
     #[case("1", "const")]
     #[case("f(x)", "fncall")]
     #[case("ord(x)", "builtin")]
     #[case("as(x, uint32)", "cast")]
+    #[case("$Top()", "const")]
+    #[case("$Cst(x)", "variant")]
     #[case("(a, b)", "tuple")]
     #[case("(a + b)", "group")]
     #[case("count : R(x)", "aggregate")]
@@ -1071,10 +1149,12 @@ mod tests {
             Factor::FnCall(_) => "fncall",
             Factor::Builtin(_) => "builtin",
             Factor::Cast(_) => "cast",
+            Factor::Variant(_) => "variant",
             Factor::Group(_) => "group",
             Factor::Tuple(_) => "tuple",
             Factor::Placeholder => "placeholder",
             Factor::TupleProj { .. } => "tupleproj",
+            Factor::VariantRead(_) => "variantread",
             Factor::Aggregate(_) => "aggregate",
         };
         assert_eq!(kind, expected, "src={src}");
@@ -1131,6 +1211,29 @@ mod tests {
         assert!(matches!(err.variant, ErrorVariant::ParsingError { .. }));
     }
 
+    /// An expression is taken as its one factor only when that is all of
+    /// it, and only as the kind it is.
+    // Cases: source, variable, constant, is a placeholder.
+    #[rstest]
+    #[case::a_variable("x", Some("x"), None, false)]
+    #[case::a_constant("3", None, Some("3"), false)]
+    #[case::a_placeholder("_", None, None, true)]
+    #[case::a_variable_with_an_operator("x + 1", None, None, false)]
+    #[case::a_constant_with_an_operator("3 + x", None, None, false)]
+    fn a_lone_factor_is_taken_as_its_kind(
+        #[case] source: &str,
+        #[case] var: Option<&str>,
+        #[case] constant: Option<&str>,
+        #[case] is_placeholder: bool,
+    ) {
+        // The grammar reads a `_` only inside a tuple or a variant.
+        let variant: Arithmetic = parse_node(Rule::arithmetic_expr, &format!("$Cst({source})"));
+        let arg = &variant.as_variant().expect("a lone variant").args()[0];
+        assert_eq!(arg.as_var().map(ToString::to_string).as_deref(), var);
+        assert_eq!(arg.as_const().map(ToString::to_string).as_deref(), constant);
+        assert_eq!(arg.is_placeholder(), is_placeholder);
+    }
+
     // Cases: source, is a tuple literal.
     #[rstest]
     #[case("(x, y)", true)]
@@ -1154,6 +1257,21 @@ mod tests {
             node.lower::<Factor>(),
             ParseError::Syntax { span, message }
                 if &src[span.range()] == invalid && message == "expected a value expression"
+        );
+    }
+
+    /// A factor comes after those it holds, so a visit that replaces one
+    /// sees its parts already replaced. An aggregate comes whole: the `z`
+    /// it holds is not visited.
+    #[test]
+    fn factors_are_visited_from_the_inside_out() {
+        let source = "(x + 1) - as(y, int32) - count : R(z)";
+        let mut expr: Arithmetic = parse_node(Rule::arithmetic_expr, source);
+        let mut visited = Vec::new();
+        expr.for_each_factor_mut(&mut |factor| visited.push(factor.to_string()));
+        assert_eq!(
+            visited,
+            ["x", "1", "(x + 1)", "y", "as(y, int32)", "count : { R(z) }"]
         );
     }
 
