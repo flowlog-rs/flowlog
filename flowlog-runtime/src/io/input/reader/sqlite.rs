@@ -33,6 +33,7 @@ use crate::io::sqlite_identifier;
 /// the layout's view `R` or a plain table. A relation named `_SymbolTable`
 /// is read by name in every database: its `_R` would be the symbol table.
 pub(crate) fn read<R: Relation>(
+    relation: &str,
     path: &Path,
     names: &[&str],
     peers: usize,
@@ -68,7 +69,16 @@ where
     if !KEEPING.get() {
         let mut database = Database::open(path)?;
         database.refresh()?;
-        return read_from::<R>(&mut database, names, peers, index, uses_ord, loaded, apply);
+        return read_from::<R>(
+            relation,
+            &mut database,
+            names,
+            peers,
+            index,
+            uses_ord,
+            loaded,
+            apply,
+        );
     }
     DATABASES.with(|databases| {
         let mut databases = databases.borrow_mut();
@@ -77,7 +87,9 @@ where
             Entry::Vacant(closed) => closed.insert(Database::open(path)?),
         };
         database.refresh()?;
-        read_from::<R>(database, names, peers, index, uses_ord, loaded, apply)
+        read_from::<R>(
+            relation, database, names, peers, index, uses_ord, loaded, apply,
+        )
     })
 }
 
@@ -154,7 +166,12 @@ impl Database {
 /// Reads the relation's rows from an open `database`; see [`read`].
 /// `loaded` says whether the database's symbol table is the run's
 /// dictionary.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a struct of the query's inputs would serve this function alone"
+)]
 fn read_from<R: Relation>(
+    relation: &str,
     database: &mut Database,
     names: &[&str],
     peers: usize,
@@ -166,7 +183,7 @@ fn read_from<R: Relation>(
 where
     R::Tuple: ReadSqlite,
 {
-    let shadow = format!("_{}", R::NAME);
+    let shadow = format!("_{relation}");
     // Every loaded database has the symbol table, and no relation is stored
     // in it.
     let layout =
@@ -179,7 +196,7 @@ where
     let transaction = database.connection.transaction()?;
     let source = match layout {
         SqliteLayout::Dictionary => shadow.as_str(),
-        SqliteLayout::Plain => R::NAME,
+        SqliteLayout::Plain => relation,
     };
     let table = sqlite_identifier(source);
     // Qualifying names prevents SQLite's legacy double-quoted string fallback
@@ -291,17 +308,23 @@ mod tests {
     struct Rows;
 
     impl Relation for Rows {
-        const NAME: &'static str = "Rows";
-        const ARITY: usize = 1;
         type Tuple = (i64,);
         type Loaded = Self::Tuple;
         type Stored = Self::Tuple;
 
-        fn load(row: Self::Tuple) -> Self::Loaded {
+        fn name(&self) -> &str {
+            "Rows"
+        }
+
+        fn arity(&self) -> usize {
+            1
+        }
+
+        fn load(&self, row: Self::Tuple) -> Self::Loaded {
             row
         }
 
-        fn restore(row: &Self::Stored) -> Self::Tuple {
+        fn restore(&self, row: &Self::Stored) -> Self::Tuple {
             *row
         }
     }
@@ -347,8 +370,10 @@ mod tests {
                     let path = &path;
                     scope.spawn(move || {
                         let mut rows = Vec::new();
-                        read::<Rows>(path, &["value"], 2, index, false, |row| rows.push(row))
-                            .unwrap();
+                        read::<Rows>("Rows", path, &["value"], 2, index, false, |row| {
+                            rows.push(row)
+                        })
+                        .unwrap();
                         rows.sort();
                         rows
                     })
@@ -393,7 +418,10 @@ mod tests {
         let actual: Vec<_> = (0..2)
             .map(|index| {
                 let mut rows = Vec::new();
-                read::<Rows>(&path, &["value"], 2, index, false, |row| rows.push(row)).unwrap();
+                read::<Rows>("Rows", &path, &["value"], 2, index, false, |row| {
+                    rows.push(row)
+                })
+                .unwrap();
                 rows.sort();
                 rows
             })
@@ -414,7 +442,7 @@ mod tests {
             .unwrap();
         let mut rows = Vec::new();
 
-        read::<Rows>(&path, &["value"], 1, 0, true, |row| rows.push(row)).unwrap();
+        read::<Rows>("Rows", &path, &["value"], 1, 0, true, |row| rows.push(row)).unwrap();
 
         assert_eq!(rows, vec![(30,), (10,), (20,)]);
     }
@@ -422,7 +450,7 @@ mod tests {
     fn missing_database_is_not_created() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("absent.sqlite");
-        let error = read::<Rows>(&path, &["value"], 1, 0, false, |_| {}).unwrap_err();
+        let error = read::<Rows>("Rows", &path, &["value"], 1, 0, false, |_| {}).unwrap_err();
         assert!(matches!(
             error,
             RuntimeError::Sqlite(rusqlite::Error::SqliteFailure(_, _))
@@ -441,8 +469,8 @@ mod tests {
             .execute_batch("CREATE TABLE Rows(value INTEGER)")
             .unwrap();
         with_kept_sqlite_connections(|| {
-            read::<Rows>(&path, &["value"], 1, 0, false, |_| {}).unwrap();
-            read::<Rows>(&path, &["value"], 1, 0, false, |_| {}).unwrap();
+            read::<Rows>("Rows", &path, &["value"], 1, 0, false, |_| {}).unwrap();
+            read::<Rows>("Rows", &path, &["value"], 1, 0, false, |_| {}).unwrap();
             assert!(DATABASES.with(|databases| databases.borrow().contains_key(&path)));
         });
     }
@@ -453,14 +481,14 @@ mod tests {
         let path = dir.path().join("late.sqlite");
         Connection::open(&path).unwrap();
         let rows = with_kept_sqlite_connections(|| {
-            let error = read::<Rows>(&path, &["value"], 1, 0, false, |_| {}).unwrap_err();
+            let error = read::<Rows>("Rows", &path, &["value"], 1, 0, false, |_| {}).unwrap_err();
             assert!(error.to_string().contains("no such table"), "{error}");
             Connection::open(&path)
                 .unwrap()
                 .execute_batch("CREATE TABLE Rows(value INTEGER); INSERT INTO Rows VALUES (5)")
                 .unwrap();
             let mut rows = Vec::new();
-            read::<Rows>(&path, &["value"], 1, 0, false, |row| rows.push(row)).unwrap();
+            read::<Rows>("Rows", &path, &["value"], 1, 0, false, |row| rows.push(row)).unwrap();
             rows
         });
         assert_eq!(rows, [(5,)]);
@@ -474,7 +502,7 @@ mod tests {
         let path = dir.path().join("replaced.sqlite");
         Connection::open(&path).unwrap();
         with_kept_sqlite_connections(|| {
-            let error = read::<Rows>(&path, &["value"], 1, 0, false, |_| {}).unwrap_err();
+            let error = read::<Rows>("Rows", &path, &["value"], 1, 0, false, |_| {}).unwrap_err();
             assert!(error.to_string().contains("no such table"), "{error}");
         });
         assert!(DATABASES.with(|databases| databases.borrow().is_empty()));
@@ -485,24 +513,30 @@ mod tests {
             .unwrap();
         std::fs::rename(&replacement, &path).unwrap();
         let mut rows = Vec::new();
-        read::<Rows>(&path, &["value"], 1, 0, false, |row| rows.push(row)).unwrap();
+        read::<Rows>("Rows", &path, &["value"], 1, 0, false, |row| rows.push(row)).unwrap();
         assert_eq!(rows, [(5,)]);
     }
 
     struct NamedLikeTheSymbolTable;
 
     impl Relation for NamedLikeTheSymbolTable {
-        const NAME: &'static str = "_SymbolTable";
-        const ARITY: usize = 1;
         type Tuple = (i64,);
         type Loaded = Self::Tuple;
         type Stored = Self::Tuple;
 
-        fn load(row: Self::Tuple) -> Self::Loaded {
+        fn name(&self) -> &str {
+            "_SymbolTable"
+        }
+
+        fn arity(&self) -> usize {
+            1
+        }
+
+        fn load(&self, row: Self::Tuple) -> Self::Loaded {
             row
         }
 
-        fn restore(row: &Self::Stored) -> Self::Tuple {
+        fn restore(&self, row: &Self::Stored) -> Self::Tuple {
             *row
         }
     }
@@ -524,6 +558,7 @@ mod tests {
         database.refresh().unwrap();
         let mut rows = Vec::new();
         read_from::<NamedLikeTheSymbolTable>(
+            "_SymbolTable",
             &mut database,
             &["value"],
             1,
@@ -547,7 +582,7 @@ mod tests {
         connection
             .execute_batch("CREATE TABLE Rows(value INTEGER); INSERT INTO Rows VALUES (7)")
             .unwrap();
-        let error = read::<Rows>(&path, &names, 1, 0, false, |_| {}).unwrap_err();
+        let error = read::<Rows>("Rows", &path, &names, 1, 0, false, |_| {}).unwrap_err();
         assert!(error.to_string().starts_with(message), "{error}");
     }
 }
