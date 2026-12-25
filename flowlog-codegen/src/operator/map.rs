@@ -200,9 +200,9 @@ impl Codegen {
             if arrange.is_none() {
                 plan_graph.map_join_operator(name, inputs, out.to_string(), fp);
             } else if is_identity {
-                plan_graph.arrange_operator(name, inputs, arr, fp, output.is_k_only());
+                plan_graph.arrange_operator(name, inputs, arr, fp);
             } else {
-                plan_graph.map_join_arrange_operator(name, inputs, arr, fp, output.is_k_only());
+                plan_graph.map_join_arrange_operator(name, inputs, arr, fp);
             }
         });
 
@@ -265,7 +265,7 @@ impl Codegen {
             let fp = output.fingerprint();
             if arrange.is_some() {
                 let arr = arrangement_ident(&out).to_string();
-                plan_graph.map_join_arrange_operator(name, inputs, arr, fp, output.is_k_only());
+                plan_graph.map_join_arrange_operator(name, inputs, arr, fp);
             } else {
                 plan_graph.map_join_operator(name, inputs, out.to_string(), fp);
             }
