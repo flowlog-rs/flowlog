@@ -47,6 +47,19 @@
 //! it may be wrong. The results name their warnings `warnings`,
 //! so no output relation can.
 //!
+//! # Compile warnings
+//!
+//! A program can compile and still deserve a look: a relation no output
+//! needs is pruned, and a negation inside a recursion may never reach a
+//! fixpoint. The compile prints each such warning as `cargo:warning`
+//! lines, which `cargo build` shows under your crate's name on every build
+//! while the program warns: the message first, then the source it points
+//! at.
+//!
+//! ```text
+//! warning: my-crate@0.1.0: pruned dead components
+//! ```
+//!
 //! # Structured errors
 //!
 //! [`Builder::compile`] returns a [`BoxError`] for callers that want to
@@ -101,7 +114,7 @@ pub fn compile<P: AsRef<Path>>(program_path: P) -> io::Result<()> {
         .compile_one(program_path.as_ref(), &out_dir, &mut sm)
         .map_err(|err| {
             let mut buf = Vec::new();
-            let _ = emit(&err, &sm, &mut buf);
+            let _ = emit(err.as_ref(), &sm, &mut buf);
             io::Error::other(String::from_utf8_lossy(&buf).into_owned())
         })
 }
