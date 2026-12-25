@@ -86,6 +86,10 @@ pub(crate) fn gen_lib_engine(
             /// Panics if a worker thread panics. With more than one worker,
             /// `run` may never return instead: timely tells the other
             /// workers nothing of the panic, so they wait on it forever.
+            ///
+            /// Panics if `workers` is too large for a `Vec` of that many
+            /// channels, as `usize::MAX` is: timely allocates one before
+            /// it starts any worker.
             pub fn run(self) -> Result<BatchResults, ::flowlog_runtime::RuntimeError> {
                 #run_body
             }
