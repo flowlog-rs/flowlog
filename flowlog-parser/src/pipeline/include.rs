@@ -8,6 +8,7 @@ use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 
+use flowlog_common::CombinedSource;
 use flowlog_common::FileId;
 use flowlog_common::SourceMap;
 use flowlog_common::Span;
@@ -26,7 +27,7 @@ use crate::warning::ParseWarning;
 /// them warned about.
 #[derive(Debug)]
 pub(super) struct Included {
-    pub(super) source: String,
+    pub(super) source: CombinedSource,
     pub(super) warnings: Vec<ParseWarning>,
 }
 
@@ -92,7 +93,7 @@ struct Walk {
 }
 
 /// Recursive worker for [`resolve_includes`]: inline the `.include`s in
-/// `source` (parsed as file `source_file`) into the returned combined string.
+/// `source` (parsed as file `source_file`) into the returned combined source.
 fn inline_includes(
     source: String,
     source_file: FileId,
@@ -100,7 +101,7 @@ fn inline_includes(
     include_dirs: &[&Path],
     walk: &mut Walk,
     sm: &mut SourceMap,
-) -> Result<String, ParseError> {
+) -> Result<CombinedSource, ParseError> {
     // Find `.include` directives via pest (not a raw text scan) so occurrences
     // inside comments or strings are ignored. The verbatim text between them is
     // copied through; each directive is replaced by its resolved content.
@@ -110,7 +111,7 @@ fn inline_includes(
         .next()
         .ok_or_else(|| grammar_bug("no parsed rule found"))?;
 
-    let mut out = String::with_capacity(source.len());
+    let mut out = CombinedSource::default();
     let mut cursor = 0usize; // byte offset of the last consumed position
 
     for node in root.into_inner() {
@@ -122,7 +123,7 @@ fn inline_includes(
         let directive_span = span_of(&node, source_file);
 
         // Copy the verbatim text between the previous directive and this one.
-        out.push_str(&source[cursor..span.start()]);
+        out.push(source_file, cursor, &source[cursor..span.start()]);
         cursor = span.end();
 
         // The grammar child is the `string` token; its text includes the quotes.
@@ -179,19 +180,21 @@ fn inline_includes(
         // Keep the inlined block newline-separated from its surroundings so a
         // directive flush mid-line can't glue two statements together.
         ensure_trailing_newline(&mut out);
-        out.push_str(&inlined);
+        out.append(inlined);
         ensure_trailing_newline(&mut out);
     }
 
     // Append any remaining source after the last include directive.
-    out.push_str(&source[cursor..]);
+    out.push(source_file, cursor, &source[cursor..]);
     Ok(out)
 }
 
-/// Append a `\n` if `s` is non-empty and doesn't already end in whitespace.
-fn ensure_trailing_newline(s: &mut String) {
-    if s.chars().last().is_some_and(|c| !c.is_whitespace()) {
-        s.push('\n');
+/// Appends a `\n` if `combined` is non-empty and doesn't already end in
+/// whitespace.
+fn ensure_trailing_newline(combined: &mut CombinedSource) {
+    let ends_mid_line = |c: char| !c.is_whitespace();
+    if combined.text().chars().last().is_some_and(ends_mid_line) {
+        combined.push_newline();
     }
 }
 
@@ -214,6 +217,9 @@ fn resolve_one_include(raw: &str, base_dir: &Path, include_dirs: &[&Path]) -> Pa
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
+
+    use rstest::rstest;
     use tempfile::tempdir;
 
     use super::*;
@@ -245,7 +251,7 @@ mod tests {
         )
         .expect("include should resolve via the include dir");
         assert!(
-            included.source.contains(".decl lib_rel"),
+            included.source.text().contains(".decl lib_rel"),
             "lib.dl (only in the include dir) must be inlined"
         );
     }
@@ -261,6 +267,81 @@ mod tests {
         assert_err!(
             resolve_includes(&dir.path().join("a.dl"), &[], &mut SourceMap::new()),
             ParseError::CircularInclude { .. }
+        );
+    }
+
+    /// Each piece of the combined source remembers the file and offset it
+    /// was copied from. `SourceMap` numbers files as they load, so the
+    /// root is file 0 and `lib.dl` file 1.
+    // Cases: a declaration, the file it was written in, its span there.
+    #[rstest]
+    #[case::before_the_include(".decl A(x: int32)", 0, 0..17)]
+    #[case::in_the_included_file(".decl B(x: int32)", 1, 0..17)]
+    #[case::after_the_include(".decl C(x: int32)", 0, 36..53)]
+    fn combined_text_maps_back_to_the_file_it_was_written_in(
+        #[case] declaration: &str,
+        #[case] file: u32,
+        #[case] written_at: Range<u32>,
+    ) {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("root.dl"),
+            ".decl A(x: int32)\n.include \"lib.dl\"\n.decl C(x: int32)\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("lib.dl"), ".decl B(x: int32)\n").unwrap();
+        let mut sm = SourceMap::new();
+        let combined = resolve_includes(&dir.path().join("root.dl"), &[], &mut sm)
+            .expect("`lib.dl` exists")
+            .source;
+        let start = combined.text().find(declaration).expect("copied through") as u32;
+        let combined_file = sm.add_combined(dir.path().join("root.dl"), combined);
+        assert_eq!(
+            sm.original_span(Span::new(
+                combined_file,
+                start,
+                start + declaration.len() as u32
+            )),
+            Span::new(FileId::new(file), written_at.start, written_at.end)
+        );
+    }
+
+    /// An include inside an include keeps its own file: `root.dl`
+    /// includes `b.dl`, which includes `c.dl`, and they load as files 0,
+    /// 1, and 2.
+    // Cases: a declaration, the file it was written in, its span there.
+    #[rstest]
+    #[case::in_the_root(".decl A(x: int32)", 0, 16..33)]
+    #[case::in_the_middle_file(".decl B(x: int32)", 1, 0..17)]
+    #[case::in_the_innermost_file(".decl C(x: int32)", 2, 4..21)]
+    #[case::in_the_middle_file_after_its_include(".decl B2(x: int32)", 1, 34..52)]
+    fn nested_includes_map_back_to_the_file_each_was_written_in(
+        #[case] declaration: &str,
+        #[case] file: u32,
+        #[case] written_at: Range<u32>,
+    ) {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("root.dl");
+        fs::write(&root, ".include \"b.dl\"\n.decl A(x: int32)\n").unwrap();
+        fs::write(
+            dir.path().join("b.dl"),
+            ".decl B(x: int32)\n.include \"c.dl\"\n.decl B2(x: int32)\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("c.dl"), "# c\n.decl C(x: int32)\n").unwrap();
+        let mut sm = SourceMap::new();
+        let combined = resolve_includes(&root, &[], &mut sm)
+            .expect("both files exist")
+            .source;
+        let start = combined.text().find(declaration).expect("copied through") as u32;
+        let combined_file = sm.add_combined(root, combined);
+        assert_eq!(
+            sm.original_span(Span::new(
+                combined_file,
+                start,
+                start + declaration.len() as u32
+            )),
+            Span::new(FileId::new(file), written_at.start, written_at.end)
         );
     }
 
@@ -282,7 +363,7 @@ mod tests {
         let included = resolve_includes(&dir.path().join("root.dl"), &[], &mut SourceMap::new())
             .expect("diamond include should dedup");
         assert_eq!(
-            included.source.matches(".decl leaf_rel").count(),
+            included.source.text().matches(".decl leaf_rel").count(),
             1,
             "leaf.dl must be inlined exactly once"
         );

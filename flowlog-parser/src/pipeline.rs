@@ -107,7 +107,7 @@ pub(crate) fn parse_syntactic_file(
 ) -> Result<Program, ParseError> {
     let file_path = PathBuf::from(path);
 
-    // Stage 1: resolve `.include`s into one combined source string.
+    // Stage 1: resolve `.include`s into one combined source.
     let included = resolve_includes(&file_path, include_dirs, sm)?;
     collect(file_path, included, sm)
 }
@@ -129,9 +129,53 @@ pub(crate) fn parse_syntactic_str(
 /// which starts with the warnings of stage 1.
 fn collect(path: PathBuf, included: Included, sm: &mut SourceMap) -> Result<Program, ParseError> {
     // Register the combined text as the authoritative "file": Pest spans point
-    // into it, while the individual include files stay in `sm` for I/O errors.
-    let combined_file = sm.add(path, included.source);
+    // into it, and `SourceMap::original_span` maps each back to the file its
+    // text was written in.
+    let combined_file = sm.add_combined(path, included.source);
     let mut program = assemble::assemble(sm.text(combined_file), combined_file)?;
     program.warnings = included.warnings;
     Ok(program)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use flowlog_common::FileId;
+    use flowlog_common::Span;
+    use tempfile::tempdir;
+
+    use super::*;
+
+    /// A program's spans point into the combined source, which is
+    /// registered so that each maps back to the file it was written in:
+    /// the root loads as file 0 and `lib.dl` as file 1. Each `.decl` ends
+    /// its file, so its span ends at its last token whatever follows it in
+    /// the combined source.
+    #[test]
+    fn a_span_of_the_program_maps_back_to_the_file_it_was_written_in() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("root.dl");
+        fs::write(
+            &root,
+            ".include \"lib.dl\"\n.output Out\n.decl Out(x: int32)",
+        )
+        .unwrap();
+        fs::write(dir.path().join("lib.dl"), "# lib\n.decl Lib(x: int32)").unwrap();
+        let mut sm = SourceMap::new();
+        let program =
+            parse_syntactic_file(root.to_str().unwrap(), &[], &mut sm).expect("a valid program");
+        let written_at: Vec<Span> = program
+            .relations()
+            .iter()
+            .map(|relation| sm.original_span(relation.span()))
+            .collect();
+        assert_eq!(
+            written_at,
+            [
+                Span::new(FileId::new(1), 6, 25),
+                Span::new(FileId::new(0), 30, 49),
+            ]
+        );
+    }
 }
