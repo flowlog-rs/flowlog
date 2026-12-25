@@ -1,4 +1,4 @@
-pub fn upper(s: String) -> String {
+pub fn upper_str(s: String) -> String {
     s.to_uppercase()
 }
 
