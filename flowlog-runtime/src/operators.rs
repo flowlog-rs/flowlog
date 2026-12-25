@@ -29,6 +29,8 @@ pub use join::antijoin;
 pub use join::join;
 pub use lattice::lattice;
 pub use lattice::lattice_leave;
+pub use lookup::Arrangement;
+pub use lookup::BoundArrangement;
 pub use lookup::Leaf;
 pub use lookup::New;
 pub use lookup::Old;

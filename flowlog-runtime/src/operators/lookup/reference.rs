@@ -6,7 +6,6 @@ mod union;
 
 use std::collections::VecDeque;
 use std::mem;
-use std::ops::Range;
 use std::sync::Arc;
 
 use differential_dataflow::AsCollection;
@@ -15,6 +14,7 @@ use differential_dataflow::ExchangeData;
 use differential_dataflow::VecCollection;
 use differential_dataflow::hashable::Hashable;
 use differential_dataflow::operators::arrange::Arranged;
+use differential_dataflow::trace::implementations::OffsetList;
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
@@ -26,6 +26,8 @@ use timely::progress::Timestamp;
 
 use self::batch::Entered;
 pub use self::batch::arrange_leaf;
+pub use self::union::Arrangement;
+pub use self::union::BoundArrangement;
 pub use self::union::References;
 pub use self::union::expand_union;
 pub use self::union::reference_groups;
@@ -33,19 +35,34 @@ pub use self::union::transpose_expand;
 use crate::diff::Static;
 use crate::time::OnceLoop;
 
-/// A nonempty group from one immutable batch. Workers in a process share
-/// the column. A network channel serializes just this group's values.
+/// A key's slot in a sealed arrangement. Workers in one process share
+/// the values and offsets. A network channel sends only the selected values.
 #[derive(Clone, Debug)]
 pub struct Leaf<V> {
-    values: Arc<Vec<V>>,
-    range: Range<usize>,
+    column: Arc<Column<V>>,
+    slot: usize,
+}
+
+#[derive(Debug)]
+enum Column<V> {
+    Arranged {
+        values: Arc<Vec<V>>,
+        offsets: Arc<OffsetList>,
+    },
+    Received(Vec<V>),
 }
 
 impl<V> Leaf<V> {
     /// Returns the sorted values of the matched key.
     #[must_use]
     pub fn values(&self) -> &[V] {
-        &self.values[self.range.clone()]
+        let slot = self.slot;
+        match self.column.as_ref() {
+            Column::Arranged { values, offsets } => {
+                &values[offsets.index(slot)..offsets.index(slot + 1)]
+            }
+            Column::Received(values) => values,
+        }
     }
 }
 
@@ -59,20 +76,96 @@ impl<'de, V: Deserialize<'de>> Deserialize<'de> for Leaf<V> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let values = Vec::<V>::deserialize(deserializer)?;
         Ok(Self {
-            range: 0..values.len(),
-            values: Arc::new(values),
+            column: Arc::new(Column::Received(values)),
+            slot: 0,
         })
     }
 }
 
-fn group<K: ExchangeData, V: ExchangeData>(batch: &batch::Batch<K, V>, key: &K) -> Option<Leaf<V>> {
-    let storage = &batch.inner().storage;
-    let index = storage.keys.0.binary_search(key).ok()?;
-    let (start, end) = storage.vals.bounds(index);
-    Some(Leaf {
-        values: Arc::clone(&storage.vals.vals.0),
-        range: start..end,
-    })
+/// Maps fixed-width signed key ranges to offsets in the sorted shard.
+#[derive(Debug, Default)]
+struct Fences {
+    low: i64,
+    shift: u32,
+    starts: Vec<u32>,
+}
+fn ordered<K: 'static>(k: &K) -> Option<i64> {
+    (k as &dyn std::any::Any)
+        .downcast_ref::<(i32,)>()
+        .map(|x| i64::from(x.0))
+}
+impl Fences {
+    fn build<K: 'static>(keys: &[K]) -> Self {
+        if keys.len() < 64 || keys.len() > u32::MAX as usize {
+            return Self::default();
+        }
+        let Some(low) = ordered(&keys[0]) else {
+            return Self::default();
+        };
+        let high = ordered(keys.last().unwrap()).unwrap();
+        let scale = (((high - low) as u64 + 1) * 4).div_ceil(keys.len() as u64);
+        let shift = scale.next_power_of_two().trailing_zeros();
+        let mut starts = Vec::with_capacity(((high - low) >> shift) as usize + 2);
+        for (i, key) in keys.iter().enumerate() {
+            let slot = ((ordered(key).unwrap() - low) >> shift) as usize;
+            if starts.len() <= slot {
+                starts.resize(slot + 1, i as u32);
+            }
+        }
+        starts.push(keys.len() as u32);
+        Self { low, shift, starts }
+    }
+    #[inline]
+    fn seek<K: Ord + 'static>(&self, keys: &[K], k: &K) -> Option<usize> {
+        if let Some(val) = ordered(k)
+            && !self.starts.is_empty()
+        {
+            let slot = ((val - self.low) >> self.shift) as usize;
+            if slot >= self.starts.len() - 1 {
+                return None;
+            }
+            let lo = self.starts[slot] as usize;
+            let hi = self.starts[slot + 1] as usize;
+            let page = &keys[lo..hi];
+            let pos = if page.len() <= 20 {
+                page.iter().position(|x| x == k)?
+            } else {
+                page.binary_search(k).ok()?
+            };
+            Some(lo + pos)
+        } else {
+            keys.binary_search(k).ok()
+        }
+    }
+}
+
+/// Only the probing worker needs the key column.
+#[derive(Debug)]
+struct Groups<K, V> {
+    fences: Fences,
+    keys: Arc<Vec<K>>,
+    column: Arc<Column<V>>,
+}
+
+impl<K: ExchangeData, V: ExchangeData> Groups<K, V> {
+    fn new(batch: batch::Batch<K, V>) -> Self {
+        let storage = &batch.inner().storage;
+        Self {
+            fences: Fences::build(&storage.keys.0),
+            keys: Arc::clone(&storage.keys.0),
+            column: Arc::new(Column::Arranged {
+                values: Arc::clone(&storage.vals.vals.0),
+                offsets: Arc::clone(&storage.vals.offs.0),
+            }),
+        }
+    }
+
+    fn leaf(&self, slot: usize) -> Leaf<V> {
+        Leaf {
+            column: Arc::clone(&self.column),
+            slot,
+        }
+    }
 }
 
 /// Probes a settled leaf by its separator. Each matching row receives a
@@ -90,7 +183,9 @@ where
     V: ExchangeData + Sync,
     O: Clone + 'static,
 {
-    probe(rows, leaf, name, move |k, d, v, emit| emit(attach(k, d, v)))
+    probe(rows, leaf, name, move |k, d, batch, _, slot, emit| {
+        emit(attach(k, d, &batch.leaf(slot)))
+    })
 }
 
 /// Visits a product only after the final leaf matched. Each input row
@@ -108,8 +203,8 @@ where
     V: ExchangeData + Sync,
     O: Data,
 {
-    probe(rows, leaf, name, move |k, d, v, emit| {
-        expand(k, d, v.values(), emit)
+    probe(rows, leaf, name, move |k, d, batch, _, slot, emit| {
+        expand(k, d, batch.leaf(slot).values(), emit)
     })
 }
 
@@ -117,7 +212,7 @@ fn probe<'scope, K, D, V, O>(
     rows: VecCollection<'scope, OnceLoop, (K, D), Static>,
     leaf: Arranged<'scope, Entered<K, V>>,
     name: &str,
-    mut visit: impl FnMut(&K, &D, &Leaf<V>, &mut dyn FnMut(O)) + 'static,
+    mut visit: impl FnMut(&K, &D, &Groups<K, V>, usize, usize, &mut dyn FnMut(O)) + 'static,
 ) -> VecCollection<'scope, OnceLoop, O, Static>
 where
     K: ExchangeData + Hashable,
@@ -127,6 +222,8 @@ where
 {
     let exchange = Exchange::new(|((key, _), ..): &((K, D), OnceLoop, Static)| key.hashed().into());
     let scope = rows.inner.scope();
+    let source = scope.index();
+    let peers = scope.peers();
     rows.inner
         .binary_frontier(leaf.stream, exchange, Pipeline, name, move |_, info| {
             let activator = scope.activator_for(info.address);
@@ -139,7 +236,7 @@ where
                 parts.for_each(|_, data| {
                     for span in data.drain(..) {
                         if let Some(batch) = span.inner {
-                            batches.push(batch);
+                            batches.push(Groups::new(batch));
                         }
                     }
                 });
@@ -158,9 +255,10 @@ where
                     let mut session = output.session(&cap);
                     mem::swap(session.builder(), &mut tail);
                     for ((key, row), time, _) in &mut pairs {
-                        for batch in &batches {
-                            if let Some(group) = group(batch, &key) {
-                                visit(&key, &row, &group, &mut |item| {
+                        for (ordinal, batch) in batches.iter().enumerate() {
+                            if let Some(slot) = batch.fences.seek(&batch.keys, &key) {
+                                let id = source + ordinal * peers;
+                                visit(&key, &row, batch, id, slot, &mut |item| {
                                     fuel = fuel.saturating_sub(1);
                                     session.give((item, time, Static));
                                 });
@@ -205,6 +303,12 @@ mod tests {
 
     use super::*;
 
+    /// A leaf travels with each match, so keep its handle to two words.
+    #[test]
+    fn a_leaf_fits_in_two_words() {
+        assert_eq!(size_of::<Leaf<i32>>(), 2 * size_of::<usize>());
+    }
+
     /// Different keys keep disjoint ranges of the same arranged column.
     #[test]
     fn probes_share_the_batch_column() {
@@ -234,7 +338,7 @@ mod tests {
             seen.take()
         });
         assert_eq!(seen.len(), 2);
-        assert!(Arc::ptr_eq(&seen[0].values, &seen[1].values));
+        assert!(Arc::ptr_eq(&seen[0].column, &seen[1].column));
         assert_eq!(seen[0].values(), &[10, 20]);
         assert_eq!(seen[1].values(), &[30]);
     }
@@ -366,15 +470,19 @@ mod tests {
                     .map(|(y, z, t)| ((y, z), OnceLoop::new((), t), Static))
                     .to_stream(inner)
                     .as_collection();
-                    let refs = reference_groups(rows, left.enter(inner), "References");
-                    expand_union(refs, right.enter(inner), "Union", |x, w| Some((*x, *w)))
-                        .inspect_batch(move |_, updates| {
-                            let rows: Vec<_> = updates
-                                .iter()
-                                .map(|&((x, w), time, _)| (time.inner, x, w))
-                                .collect();
-                            sink.borrow_mut().push(rows);
-                        });
+                    let left = left.enter(inner);
+                    let right = right.enter(inner);
+                    let refs = reference_groups(rows, Arrangement::<1>::bind(&left), "References");
+                    expand_union(refs, Arrangement::<2>::bind(&right), "Union", |x, w| {
+                        Some((*x, *w))
+                    })
+                    .inspect_batch(move |_, updates| {
+                        let rows: Vec<_> = updates
+                            .iter()
+                            .map(|&((x, w), time, _)| (time.inner, x, w))
+                            .collect();
+                        sink.borrow_mut().push(rows);
+                    });
                 });
             });
             while worker.step() {}
@@ -456,6 +564,71 @@ mod tests {
                 (1, 30, 8),
                 (2, 10, 2),
                 (2, 10, 7)
+            ]
+        );
+    }
+
+    #[test]
+    fn prefixes_on_different_workers_share_a_key_and_merge_overlapping_runs() {
+        let mut seen: Vec<_> = timely::execute(timely::Config::process(4), |worker| {
+            let source = worker.index();
+            let output = Rc::new(RefCell::new(Vec::new()));
+            let sink = Rc::clone(&output);
+            worker.dataflow::<(), _, _>(|scope| {
+                let edges: VecCollection<'_, (), (i32, i32), Static> =
+                    [(1, 2), (1, 7), (3, 4), (3, 7)]
+                        .into_iter()
+                        .enumerate()
+                        .filter(move |(i, _)| i % 4 == source)
+                        .map(|(_, edge)| (edge, (), Static))
+                        .to_stream(scope)
+                        .as_collection();
+                let leaf = arrange_leaf(edges, "Right");
+                scope.scoped::<OnceLoop, _, _>("Iterations", |inner| {
+                    let rows: VecCollection<'_, OnceLoop, (i32, i32), Static> = [
+                        (1, 10, 1),
+                        (1, 20, 1),
+                        (3, 10, 1),
+                        (2, 30, 1),
+                        (3, 40, 1),
+                        (1, 10, 2),
+                        (3, 20, 2),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .filter(move |(i, _)| i % 4 == source)
+                    .map(|(_, (y, x, t))| ((y, x), OnceLoop::new((), t), Static))
+                    .to_stream(inner)
+                    .as_collection();
+                    transpose_expand(rows, leaf.enter(inner), "TransposeExpand", |x, w| {
+                        Some((*x, *w))
+                    })
+                    .inspect(move |&((x, w), t, _)| sink.borrow_mut().push((t.inner, x, w)));
+                });
+            });
+            while worker.step() {}
+            output.take()
+        })
+        .unwrap()
+        .join()
+        .into_iter()
+        .flat_map(Result::unwrap)
+        .collect();
+        seen.sort_unstable();
+        assert_eq!(
+            seen,
+            [
+                (1, 10, 2),
+                (1, 10, 4),
+                (1, 10, 7),
+                (1, 20, 2),
+                (1, 20, 7),
+                (1, 40, 4),
+                (1, 40, 7),
+                (2, 10, 2),
+                (2, 10, 7),
+                (2, 20, 4),
+                (2, 20, 7),
             ]
         );
     }

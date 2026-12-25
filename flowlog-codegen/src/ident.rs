@@ -80,6 +80,11 @@ pub(crate) fn arrangement_ident(collection: &Ident) -> Ident {
     format_ident!("{collection}_arr")
 }
 
+/// The binding that gives references to an entered arrangement its identity.
+pub(crate) fn index_ident(entered: &Ident) -> Ident {
+    format_ident!("{entered}_index")
+}
+
 /// Returns the ident of the input `name`'s handle, `h<name>`: the input
 /// session the dataflow returns and the `Inputs` constructor takes.
 pub fn input_handle_ident(name: &str) -> Ident {

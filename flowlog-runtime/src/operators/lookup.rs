@@ -23,6 +23,8 @@ pub(crate) use self::absent::lookup_absent;
 pub use self::found::Outer;
 pub use self::found::lookup;
 pub use self::found::lookup_range;
+pub use self::reference::Arrangement;
+pub use self::reference::BoundArrangement;
 pub use self::reference::Leaf;
 pub use self::reference::References;
 pub use self::reference::arrange_leaf;

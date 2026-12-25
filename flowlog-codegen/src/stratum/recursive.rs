@@ -34,6 +34,7 @@ use quote::quote;
 use crate::Codegen;
 use crate::CodegenError;
 use crate::ident::find_local_ident;
+use crate::ident::index_ident;
 use crate::operator::Loop;
 use crate::operator::Streamed;
 use crate::ty::data::internal_kv_tokens;
@@ -271,6 +272,13 @@ impl Codegen {
         plan_graph: &mut Option<PlanGraph>,
     ) -> Vec<TokenStream> {
         let mut stmts = Vec::new();
+        let indices: HashSet<_> = stratum
+            .recursive_transformations()
+            .iter()
+            .filter_map(|step| self.leaf_joins.get(&step.output().fingerprint()))
+            .filter(|plan| plan.merge && plan.input.iter().chain(&plan.output).any(Option::is_some))
+            .map(|plan| plan.arrangement)
+            .collect();
         for collection in stratum.recursion_enter_collections() {
             let fp = collection.fingerprint();
             let source = self.find_entering_ident(fp);
@@ -280,6 +288,12 @@ impl Codegen {
             // by several recursive blocks. TraceAgent is Rc-backed, so the
             // clone is cheap.
             stmts.push(quote! { let #entered = #source.clone().enter(inner); });
+            if indices.contains(&fp) {
+                let index = index_ident(&entered);
+                stmts.push(quote! {
+                    let #index = ::flowlog_runtime::operators::Arrangement::<#fp>::bind(&#entered);
+                });
+            }
             with_plan_graph(plan_graph, |plan_graph| {
                 plan_graph.enter_operator(source.to_string(), entered.to_string());
             });
@@ -1069,6 +1083,30 @@ mod tests {
             ),
             expected,
             "{dataflow}"
+        );
+    }
+
+    // Cases: second lookup, index bindings.
+    #[rstest]
+    #[case::same_index("Arc(b,y)", 1)]
+    #[case::reversed_index("Arc(y,b)", 2)]
+    fn references_share_a_binding_only_for_the_same_arrangement(
+        #[case] second: &str,
+        #[case] bindings: usize,
+    ) {
+        let mut codegen = codegen(&format!(
+            "{GRAPHS}Tc(x,y) :- Arc(x,y). Tc(x,y) :- Arc(a,x), Tc(a,b), {second}.\n"
+        ));
+        codegen.config.join_references = true;
+        let planner = ProgramPlanner::plan(&codegen.program, &mut None, true).expect("plans");
+        let dataflow = codegen
+            .generate(&planner, &mut None)
+            .expect("generates")
+            .dataflow
+            .to_string();
+        assert_eq!(
+            dataflow.matches(":: operators :: Arrangement ").count(),
+            bindings
         );
     }
 

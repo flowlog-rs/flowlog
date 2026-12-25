@@ -35,6 +35,7 @@ use crate::expr::param::join_params;
 use crate::expr::param::kv_params;
 use crate::ident::arrangement_ident;
 use crate::ident::find_local_ident;
+use crate::ident::index_ident;
 use crate::ty::data::KvTypes;
 use crate::ty::data::column_is_copy;
 use crate::ty::data::least_column_tokens;
@@ -225,6 +226,7 @@ impl Codegen {
                         Side::Left => (&l, &r, jn_lv, jn_rv, quote!(Rows)),
                         Side::Right => (&r, &l, jn_rv, jn_lv, quote!(Values)),
                     };
+                    let index = index_ident(values);
                     match lookup {
                         Lookup::Rows => quote! {
                             ::flowlog_runtime::operators::lookup(
@@ -244,12 +246,12 @@ impl Codegen {
                         },
                         Lookup::Reference if merge => quote! {
                             ::flowlog_runtime::operators::reference_groups(
-                                #rows.clone(), #values.clone(), #literal,
+                                #rows.clone(), #index, #literal,
                             )
                         },
                         Lookup::Expand if merge => quote! {
                             ::flowlog_runtime::operators::expand_union(
-                                #rows.clone(), #values.clone(), #literal,
+                                #rows.clone(), #index, #literal,
                                 |#row,#value| { #body },
                             )
                         },
