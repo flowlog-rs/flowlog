@@ -654,6 +654,9 @@ fn gen_commit_body(
         let slots = slots_ident(rel);
         quote! { *self.#slots.lock().expect("slot poisoned") = Arc::new(Vec::new()); }
     });
+    let release_files = stages_files.then(|| {
+        quote! { *self.shared_files.lock().expect("slot poisoned") = Arc::new(Vec::new()); }
+    });
 
     let drain_blocks = gen_drain_blocks(program);
     let result_field_names = gen_result_field_names(program);
@@ -670,9 +673,11 @@ fn gen_commit_body(
         // so has a worker that could not read a file.
         self.broadcast.commit();
 
-        // Workers have finished reading, so committed host rows need not
-        // stay allocated while the engine waits for the next transaction.
+        // Workers have finished reading, so committed host rows and paths
+        // need not stay allocated while the engine waits for the next
+        // transaction.
         #(#release_rows)*
+        #release_files
 
         // A loop that failed at its recursion limit or a file that could
         // not be read, in this epoch or an earlier one, ended the session:
