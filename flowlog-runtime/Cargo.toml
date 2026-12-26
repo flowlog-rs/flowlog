@@ -31,7 +31,9 @@ rusqlite = { version = "0.44", features = ["bundled"], optional = true }
 rustc-hash.workspace = true
 # History stays in memory, so persistent history support is unnecessary.
 rustyline = { version = "19", default-features = false, optional = true }
-serde = { workspace = true }
+# `rc`: the enum generated for a recursive algebraic data type holds an
+# `Arc` and derives serde's traits through this crate's re-export.
+serde = { workspace = true, features = ["rc"] }
 tempfile.workspace = true
 thiserror.workspace = true
 timely.workspace = true

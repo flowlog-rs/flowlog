@@ -67,6 +67,34 @@ struct VariantDef {
     span: Span,
 }
 
+/// An algebraic data type as declared, `.type name = variants`, written
+/// at `span`.
+#[derive(Debug, Clone, Copy)]
+struct AdtDecl<'decl> {
+    name: &'decl str,
+    variants: &'decl [AdtVariant],
+    span: Span,
+}
+
+impl<'decl> AdtDecl<'decl> {
+    /// The algebraic data type `decl` declares, or `None` if it declares
+    /// a type of another kind.
+    #[must_use]
+    fn of(decl: &'decl TypeDecl) -> Option<Self> {
+        match decl.kind() {
+            TypeDeclKind::Adt(variants) => Some(Self {
+                name: decl.name(),
+                variants,
+                span: decl.span(),
+            }),
+            TypeDeclKind::Alias(_)
+            | TypeDeclKind::Subtype(_)
+            | TypeDeclKind::Tuple(_)
+            | TypeDeclKind::Union(_) => None,
+        }
+    }
+}
+
 /// Interned table of every type the program can refer to.
 ///
 /// Built during parsing, each type after those it refers to
@@ -164,12 +192,14 @@ impl TypeRegistry {
     /// Registers every `.type` declaration of a program. A declaration may
     /// refer to any other, wherever the two are written: each is registered
     /// after those it refers to, and otherwise in the order of `decls`.
+    /// Algebraic data types that hold one another, each in a field of the
+    /// next, are a cycle and register together, at the place of the first.
     ///
     /// # Errors
     ///
     /// Returns the error of the first declaration, in that order, that
     /// does not register, and [`ParseError::CircularTypeDecl`] for
-    /// declarations that refer to one another in a cycle.
+    /// declarations that refer to one another in any other cycle.
     pub(crate) fn register_all(&mut self, decls: &[TypeDecl]) -> Result<(), ParseError> {
         // The declaration each name refers to: the first of that name,
         // unless a registered type has the name already. Registering any
@@ -182,15 +212,15 @@ impl TypeRegistry {
             }
         }
 
-        // The declarations each one refers to, and those that refer to it.
-        // A tuple or an algebraic data type that names itself is left out:
-        // `register_tuple` and `register_adt` report it as recursive. A later declaration of a name refers to the
-        // first of it, so that the first registers first and the later one
-        // is the one reported as the duplicate.
+        // The declarations each one refers to. A tuple or an algebraic
+        // data type that names itself is left out: `register_tuple`
+        // reports the one as recursive, and `register_adts` registers the
+        // other as a cycle of its own. A later declaration of a name
+        // refers to the first of it, so that the first registers first and
+        // the later one is the one reported as the duplicate.
         let mut refers_to: Vec<Vec<usize>> = Vec::with_capacity(decls.len());
-        let mut referred_by: Vec<Vec<usize>> = vec![Vec::new(); decls.len()];
         for (index, decl) in indexed {
-            let reports_itself = match decl.kind() {
+            let names_itself = match decl.kind() {
                 TypeDeclKind::Tuple(_) | TypeDeclKind::Adt(_) => true,
                 TypeDeclKind::Alias(_) | TypeDeclKind::Subtype(_) | TypeDeclKind::Union(_) => false,
             };
@@ -198,24 +228,64 @@ impl TypeRegistry {
             let referred = decl
                 .type_names()
                 .filter_map(|name| declared.get(&name.to_lowercase()).copied())
-                .filter(|&other| !(reports_itself && other == index))
+                .filter(|&other| !(names_itself && other == index))
                 .chain(first_of_name.filter(|&first| first != index));
-            let referred: Vec<usize> = referred.collect();
-            for &other in &referred {
-                referred_by[other].push(index);
-            }
-            refers_to.push(referred);
+            refers_to.push(referred.collect());
         }
 
-        // Registers a declaration once all it refers to are registered,
-        // the earliest ready one first: declarations already written in
-        // such an order keep it, and so keep their `TypeId`s.
-        let mut waiting_on: Vec<usize> = refers_to.iter().map(Vec::len).collect();
-        let refers_to_none = (0..decls.len()).filter(|&index| waiting_on[index] == 0);
-        let mut ready: BinaryHeap<Reverse<usize>> = refers_to_none.map(Reverse).collect();
-        while let Some(Reverse(index)) = ready.pop() {
-            self.register(&decls[index])?;
-            for &dependent in &referred_by[index] {
+        // The declarations that register together, listed at the first of
+        // them: algebraic data types that hold one another. Every other
+        // declaration is alone.
+        let as_adt: Vec<Option<AdtDecl>> = decls.iter().map(AdtDecl::of).collect();
+        let is_adt = |index: usize| as_adt[index].is_some();
+        let mut holds: Vec<Vec<usize>> = vec![Vec::new(); decls.len()];
+        for (index, referred) in refers_to.iter().enumerate() {
+            if is_adt(index) {
+                let held = referred.iter().copied().filter(|&other| is_adt(other));
+                holds[index] = held.collect();
+            }
+        }
+        let first_of_group = first_of_cycles(&holds);
+        let mut groups: Vec<Vec<usize>> = vec![Vec::new(); decls.len()];
+        for (index, &first) in first_of_group.iter().enumerate() {
+            groups[first].push(index);
+        }
+
+        // Such a group waits for what any of its declarations refers to,
+        // and what refers to any of them waits for the group. It does not
+        // wait for another declaration of its own; a declaration that
+        // still refers to itself waits for itself, and never registers.
+        let mut waits_for: Vec<Vec<usize>> = vec![Vec::new(); decls.len()];
+        let mut awaited_by: Vec<Vec<usize>> = vec![Vec::new(); decls.len()];
+        for (index, referred) in refers_to.iter().enumerate() {
+            let group = first_of_group[index];
+            let apart = |other: usize| other == index || first_of_group[other] != group;
+            let awaited = referred.iter().copied().filter(|&other| apart(other));
+            for other in awaited {
+                waits_for[group].push(first_of_group[other]);
+                awaited_by[first_of_group[other]].push(group);
+            }
+        }
+
+        // Registers a group once all it waits for are registered, the
+        // earliest ready one first: declarations already written in such
+        // an order keep it, and so keep their `TypeId`s.
+        let mut waiting_on: Vec<usize> = waits_for.iter().map(Vec::len).collect();
+        let waits_for_none = (0..decls.len())
+            .filter(|&index| first_of_group[index] == index && waiting_on[index] == 0);
+        let mut ready: BinaryHeap<Reverse<usize>> = waits_for_none.map(Reverse).collect();
+        while let Some(Reverse(first)) = ready.pop() {
+            match groups[first].as_slice() {
+                [alone] => self.register(&decls[*alone])?,
+                // Only algebraic data types are in a group of several, so
+                // no member is left out here.
+                members => {
+                    let members: Vec<AdtDecl> =
+                        members.iter().filter_map(|&index| as_adt[index]).collect();
+                    self.register_adts(&members)?;
+                }
+            }
+            for &dependent in &awaited_by[first] {
                 waiting_on[dependent] -= 1;
                 if waiting_on[dependent] == 0 {
                     ready.push(Reverse(dependent));
@@ -223,12 +293,12 @@ impl TypeRegistry {
             }
         }
 
-        // A declaration that was never ready is in a cycle, or refers to
-        // one that is.
+        // A group that was never ready is in a cycle of groups, or waits
+        // for one that is.
         let Some(start) = waiting_on.iter().position(|&count| count > 0) else {
             return Ok(());
         };
-        Err(circular_type_decl(decls, &refers_to, &waiting_on, start))
+        Err(circular_type_decl(decls, &waits_for, &waiting_on, start))
     }
 
     /// Registers one `.type` declaration. It may refer only to a built-in
@@ -380,109 +450,134 @@ impl TypeRegistry {
         Ok(id)
     }
 
-    /// Registers `.type X = A {} | B { f: T } | ...`: `X` gets a fresh
-    /// `TypeId` that lowers to a [`DataType::Adt`] of its own, and each
-    /// variant becomes a name [`Self::variant_adt`] resolves. `variants`
-    /// holds the variants in source order. A field lowers to the erased
-    /// type of the type it names.
-    ///
-    /// # Errors
-    ///
-    /// - [`ParseError::ReservedAdtName`] if the name of the type or of a
-    ///   variant begins with `_` or is a Rust keyword's or primitive
-    ///   type's.
-    /// - [`ParseError::DuplicateVariant`] if a variant has the name of one
-    ///   registered before it, of this type or another.
-    /// - [`ParseError::RecursiveAdt`] if a field names the type itself.
-    /// - [`ParseError::AdtFieldUnknownType`] if a field names no
-    ///   registered type.
-    /// - [`ParseError::AdtFieldTuple`] if a field is a tuple.
+    /// Registers `.type X = A {} | B { f: T } | ...`, a type in no cycle
+    /// with another: [`Self::register_adts`] of it alone.
     fn register_adt(
         &mut self,
         name: &str,
         variants: &[AdtVariant],
         span: Span,
     ) -> Result<TypeId, ParseError> {
-        // The generated program declares a Rust enum under the type's name
-        // with the variants' names, for code outside it to name. A keyword
-        // cannot be such a name, and a primitive type's would change what
-        // the code beside the enum means by the word. Another case of
-        // either is free: `Type`, `Str`. A name that begins with `_` is
-        // left to that code: serde's derive imports serde as `_serde`,
-        // which hides a type of that name inside the impls it writes.
-        let variant_names = variants
-            .iter()
-            .map(|variant| (variant.name.as_str(), variant.span));
-        let declared = iter::once((name, span)).chain(variant_names);
-        for (declared_name, declared_at) in declared {
-            if declared_name.starts_with('_')
-                || !is_plain_rust_ident(declared_name)
-                || is_rust_primitive_type(declared_name)
-            {
-                return Err(ParseError::ReservedAdtName {
-                    span: declared_at,
-                    name: declared_name.to_string(),
-                });
-            }
-        }
-        let canonical = self.reject_duplicate(name, span)?;
         let id = TypeId(self.types.len());
-        let mut lowered = Vec::with_capacity(variants.len());
-        for variant in variants {
-            if let Some(prior) = self.variants.get(&variant.name) {
-                return Err(ParseError::DuplicateVariant {
-                    span: variant.span,
-                    prior: prior.span,
-                    variant: variant.name.clone(),
-                });
-            }
-            let fields = self.adt_field_ids(name, &canonical, variant)?;
-            let erased = fields
-                .iter()
-                .map(|&field| self.root_primitive(field))
-                .collect();
-            lowered.push(Variant::new(variant.name.clone(), erased));
-            let def = VariantDef {
-                adt: id,
-                fields,
-                span: variant.span,
-            };
-            self.variants.insert(variant.name.clone(), def);
-        }
-        // As written, where the row's own name is lowercased: this is the
-        // name the type is printed by.
-        let name: Arc<str> = Arc::from(name);
-        let adt = AdtType::new(Arc::clone(&name), lowered);
-        self.types.push(TypeDef {
-            name: canonical.clone(),
-            parent: None,
-            root_primitive: adt.data_type(),
+        let decl = AdtDecl {
+            name,
+            variants,
             span,
-        });
-        self.adts.insert(name, Arc::new(adt));
-        self.by_name.insert(canonical, id);
+        };
+        self.register_adts(&[decl])?;
         Ok(id)
     }
 
-    /// The declared type of each field of `variant`, a variant of the
-    /// type `name` that is not yet registered and whose lowercased name is
-    /// `canonical`. Errors as [`Self::register_adt`] does for a field.
-    fn adt_field_ids(
-        &self,
-        name: &str,
-        canonical: &str,
-        variant: &AdtVariant,
-    ) -> Result<Vec<TypeId>, ParseError> {
+    /// Registers the algebraic data types of one cycle, `.type X = A {} |
+    /// B { f: T } | ...` each, in the order of `decls`: every `X` gets a
+    /// fresh `TypeId` that lowers to the [`DataType::Adt`] of its name,
+    /// and each variant becomes a name [`Self::variant_adt`] resolves. A
+    /// field lowers to the erased type of the type it names. Several
+    /// types are a cycle, and one alone is if a field of it names it.
+    ///
+    /// # Errors
+    ///
+    /// - [`ParseError::ReservedAdtName`] if the name of a type or of a
+    ///   variant begins with `_` or is a Rust keyword's or primitive
+    ///   type's.
+    /// - [`ParseError::DuplicateVariant`] if a variant has the name of one
+    ///   registered before it, of these types or another.
+    /// - [`ParseError::AdtFieldUnknownType`] if a field names no
+    ///   registered type and none of `decls`.
+    /// - [`ParseError::AdtFieldTuple`] if a field is a tuple.
+    fn register_adts(&mut self, decls: &[AdtDecl]) -> Result<(), ParseError> {
+        // Phase 1: reserve each type's id and name before any field is
+        // read, so that a field naming a type of the cycle resolves to it.
+        let first = self.types.len();
+        let mut names: Vec<Arc<str>> = Vec::with_capacity(decls.len());
+        for decl in decls {
+            // The generated program declares a Rust enum under the type's
+            // name with the variants' names, for code outside it to name.
+            // A keyword cannot be such a name, and a primitive type's
+            // would change what the code beside the enum means by the
+            // word. Another case of either is free: `Type`, `Str`. A name
+            // that begins with `_` is left to that code: serde's derive
+            // imports serde as `_serde`, which hides a type of that name
+            // inside the impls it writes.
+            let variant_names = decl
+                .variants
+                .iter()
+                .map(|variant| (variant.name.as_str(), variant.span));
+            let declared = iter::once((decl.name, decl.span)).chain(variant_names);
+            for (declared_name, declared_at) in declared {
+                if declared_name.starts_with('_')
+                    || !is_plain_rust_ident(declared_name)
+                    || is_rust_primitive_type(declared_name)
+                {
+                    return Err(ParseError::ReservedAdtName {
+                        span: declared_at,
+                        name: declared_name.to_string(),
+                    });
+                }
+            }
+            let canonical = self.reject_duplicate(decl.name, decl.span)?;
+            let id = TypeId(self.types.len());
+            // As written, where the row's own name is lowercased: this is
+            // the name the type is printed by.
+            let name: Arc<str> = Arc::from(decl.name);
+            self.types.push(TypeDef {
+                name: canonical.clone(),
+                parent: None,
+                root_primitive: DataType::Adt(Arc::clone(&name)),
+                span: decl.span,
+            });
+            self.by_name.insert(canonical, id);
+            names.push(name);
+        }
+
+        // Phase 2: lower each variant's fields. A field that names a type
+        // from `first` on names one of the cycle.
+        let mut lowered: Vec<Vec<Variant>> = Vec::with_capacity(decls.len());
+        let mut recursive = false;
+        for (place, decl) in decls.iter().enumerate() {
+            let mut variants = Vec::with_capacity(decl.variants.len());
+            for variant in decl.variants {
+                if let Some(prior) = self.variants.get(&variant.name) {
+                    return Err(ParseError::DuplicateVariant {
+                        span: variant.span,
+                        prior: prior.span,
+                        variant: variant.name.clone(),
+                    });
+                }
+                let fields = self.adt_field_ids(variant)?;
+                recursive |= fields.iter().any(|field| field.0 >= first);
+                let erased = fields
+                    .iter()
+                    .map(|&field| self.root_primitive(field))
+                    .collect();
+                variants.push(Variant::new(variant.name.clone(), erased));
+                let def = VariantDef {
+                    adt: TypeId(first + place),
+                    fields,
+                    span: variant.span,
+                };
+                self.variants.insert(variant.name.clone(), def);
+            }
+            lowered.push(variants);
+        }
+
+        // Phase 3: each declaration, with the cycle it is in. Several
+        // types come here only as one, and a type alone is in one if a
+        // field of it names it.
+        let cycle = if recursive { names.clone() } else { Vec::new() };
+        for (name, variants) in names.into_iter().zip(lowered) {
+            let adt = AdtType::new(Arc::clone(&name), variants, cycle.clone());
+            self.adts.insert(name, Arc::new(adt));
+        }
+        Ok(())
+    }
+
+    /// The declared type of each field of `variant`, a variant of a type
+    /// [`Self::register_adts`] is registering. Errors as it does for a
+    /// field.
+    fn adt_field_ids(&self, variant: &AdtVariant) -> Result<Vec<TypeId>, ParseError> {
         let mut ids = Vec::with_capacity(variant.fields.len());
         for (field, field_type) in &variant.fields {
-            // The type is not registered until its fields are lowered, so
-            // its own name would otherwise be reported as unknown.
-            if field_type.to_lowercase() == canonical {
-                return Err(ParseError::RecursiveAdt {
-                    span: variant.span,
-                    name: name.to_string(),
-                });
-            }
             let tuple_field = || ParseError::AdtFieldTuple {
                 span: variant.span,
                 variant: variant.name.clone(),
@@ -520,8 +615,8 @@ impl TypeRegistry {
     #[must_use]
     pub(crate) fn variant_adt(&self, variant: &str) -> Option<Arc<AdtType>> {
         let def = self.variants.get(variant)?;
-        // `register_adt` alone fills `variants`, each with the row it gave
-        // an algebraic data type, so the row lowers to one's name.
+        // `register_adts` alone fills `variants`, each with the row it
+        // gave an algebraic data type, so the row lowers to one's name.
         let DataType::Adt(name) = &self.types[def.adt.0].root_primitive else {
             return None;
         };
@@ -769,6 +864,76 @@ impl TypeRegistry {
     pub(crate) fn tuple_field_ids(&self, id: TypeId) -> Option<&[TypeId]> {
         self.tuples.get(&id).map(|def| def.fields.as_slice())
     }
+}
+
+/// Returns, for each of the declarations `holds` lists, the first of
+/// those in a cycle with it: itself if it is in none. `holds` gives, for
+/// each declaration, those it holds. Two declarations are in a cycle when
+/// each leads to the other along what they hold.
+#[must_use]
+fn first_of_cycles(holds: &[Vec<usize>]) -> Vec<usize> {
+    // Tarjan's strongly connected components algorithm
+    // (https://doi.org/10.1137/0201010), with the depth of the search on
+    // a stack of its own (`walk`): a long chain of declarations would
+    // overflow the call stack.
+    let mut first: Vec<usize> = (0..holds.len()).collect();
+    // When the search first saw each declaration, and, of one it has
+    // seen, the earliest seen declaration it leads back to among those
+    // still `open`.
+    let mut seen_at: Vec<Option<usize>> = vec![None; holds.len()];
+    let mut leads_back_to = vec![0; holds.len()];
+    // The declarations seen whose cycle is not yet known, as seen, and
+    // the place of each in that list.
+    let mut open: Vec<usize> = Vec::new();
+    let mut opened_at = vec![0; holds.len()];
+    let mut is_open = vec![false; holds.len()];
+    let mut seen = 0;
+    for root in 0..holds.len() {
+        if seen_at[root].is_some() {
+            continue;
+        }
+        // Each declaration on the way from `root`, with how many of the
+        // declarations it holds the search has taken.
+        let mut walk: Vec<(usize, usize)> = vec![(root, 0)];
+        while let Some(&mut (current, ref mut taken)) = walk.last_mut() {
+            let Some(current_at) = seen_at[current] else {
+                seen_at[current] = Some(seen);
+                leads_back_to[current] = seen;
+                seen += 1;
+                opened_at[current] = open.len();
+                open.push(current);
+                is_open[current] = true;
+                continue;
+            };
+            if let Some(&held) = holds[current].get(*taken) {
+                *taken += 1;
+                match seen_at[held] {
+                    None => walk.push((held, 0)),
+                    Some(held_at) if is_open[held] => {
+                        leads_back_to[current] = leads_back_to[current].min(held_at);
+                    }
+                    // Its cycle is known, and `current` is not in it.
+                    Some(_) => {}
+                }
+                continue;
+            }
+            walk.pop();
+            if let Some(&(holder, _)) = walk.last() {
+                leads_back_to[holder] = leads_back_to[holder].min(leads_back_to[current]);
+            }
+            // `current` leads back to nothing seen before it, so it and
+            // the declarations opened after it are one cycle.
+            if leads_back_to[current] == current_at {
+                let cycle = open.split_off(opened_at[current]);
+                let earliest = cycle.iter().copied().fold(current, usize::min);
+                for member in cycle {
+                    is_open[member] = false;
+                    first[member] = earliest;
+                }
+            }
+        }
+    }
+    first
 }
 
 /// Returns the error for a cycle among the declarations of `decls` that
@@ -1681,24 +1846,161 @@ mod tests {
         assert_eq!(fields_of("W"), [val, DataType::Int64]);
     }
 
+    /// The type registers as itself and its field reads as the type,
+    /// under the name the type is declared by, whatever case the field
+    /// writes it in.
     #[test]
-    fn an_adt_with_a_field_of_its_own_type_is_rejected() {
+    fn an_adt_with_a_field_of_its_own_type_is_recursive() {
         let mut r = TypeRegistry::new();
-        assert_err!(
-            r.register_all(&decls(&[".type List = Nil {} | Cons { head: number, tail: list }"])),
-            ParseError::RecursiveAdt { name, .. } if name == "List"
+        r.register_all(&decls(&[
+            ".type List = Nil {} | Cons { head: number, tail: list }",
+        ]))
+        .unwrap();
+        let list_id = r.lookup("List").unwrap();
+        let list = r.root_primitive(list_id);
+        let adt = r.variant_adt("Cons").unwrap();
+        assert!(adt.is_recursive());
+        let fields = adt.variant("Cons").unwrap().fields();
+        assert_eq!(fields, [DataType::Int32, list]);
+        assert!(!adt.recurs_in(&fields[0]));
+        assert!(adt.recurs_in(&fields[1]));
+        let int32 = r.primitive_id(DataType::Int32).unwrap();
+        assert_eq!(
+            r.variant_field_ids("Cons"),
+            Some([int32, list_id].as_slice())
         );
     }
 
+    /// Types that hold one another register together, at the place of
+    /// the first: `Wrap`, written between them, holds a type of the cycle
+    /// and is none of it.
     #[test]
-    fn adts_that_hold_one_another_are_rejected_as_a_cycle() {
+    fn adts_that_hold_one_another_register_as_one_cycle() {
+        let mut r = TypeRegistry::new();
+        r.register_all(&decls(&[
+            ".type Even = Zero {} | SuccOdd { pred: Odd }",
+            ".type Wrap = W { inner: Odd }",
+            ".type Odd = SuccEven { pred: Even }",
+        ]))
+        .unwrap();
+        let ids = ["Even", "Odd", "Wrap"].map(|name| r.lookup(name).unwrap());
+        let first = PRIM_NAMES.len();
+        assert_eq!(ids, [TypeId(first), TypeId(first + 1), TypeId(first + 2)]);
+
+        let [even, odd, _wrap] = ids.map(|id| r.root_primitive(id));
+        let adt_of = |variant: &str| r.variant_adt(variant).unwrap();
+        let field_of =
+            |variant: &str| adt_of(variant).variant(variant).unwrap().fields()[0].clone();
+        assert_eq!(field_of("SuccOdd"), odd);
+        assert_eq!(field_of("SuccEven"), even);
+        assert_eq!(field_of("W"), odd);
+        assert!(adt_of("SuccOdd").recurs_in(&odd));
+        assert!(adt_of("SuccEven").recurs_in(&even));
+        assert!(!adt_of("W").recurs_in(&odd));
+        assert!(!adt_of("W").is_recursive());
+    }
+
+    /// Each type leads back to itself only through both others, and the
+    /// cycle is found from its first declaration, not from the type the
+    /// others are written after.
+    #[test]
+    fn three_adts_that_hold_one_another_in_a_ring_are_one_cycle() {
+        let mut r = TypeRegistry::new();
+        r.register_all(&decls(&[
+            ".type B = MkB { c: C }",
+            ".type A = MkA { b: B } | Stop {}",
+            ".type C = MkC { a: A }",
+        ]))
+        .unwrap();
+        let ids = ["B", "A", "C"].map(|name| r.lookup(name).unwrap());
+        let first = PRIM_NAMES.len();
+        assert_eq!(ids, [TypeId(first), TypeId(first + 1), TypeId(first + 2)]);
+        let recurs = |variant: &str| {
+            let adt = r.variant_adt(variant).unwrap();
+            adt.recurs_in(&adt.variant(variant).unwrap().fields()[0])
+        };
+        assert!(recurs("MkB"));
+        assert!(recurs("MkA"));
+        assert!(recurs("MkC"));
+    }
+
+    /// `Wrap` leads to the cycle at `Odd`, its last type, and the cycle
+    /// still registers at the place of `Even`, its first: before `Mid`.
+    /// `Wrap`, written first, is ready as soon as the cycle is.
+    #[test]
+    fn a_cycle_reached_through_its_holder_registers_at_its_first_type() {
+        let mut r = TypeRegistry::new();
+        r.register_all(&decls(&[
+            ".type Wrap = W { inner: Odd }",
+            ".type Even = Zero {} | SuccOdd { pred: Odd }",
+            ".type Mid = M {}",
+            ".type Odd = SuccEven { pred: Even }",
+        ]))
+        .unwrap();
+        let ids = ["Even", "Odd", "Wrap", "Mid"].map(|name| r.lookup(name).unwrap());
+        let first = PRIM_NAMES.len();
+        let expected = [first, first + 1, first + 2, first + 3].map(TypeId);
+        assert_eq!(ids, expected);
+    }
+
+    /// `R` leads to `P` by itself and through `Q`: two ways to one type,
+    /// along which no type leads back to itself.
+    #[test]
+    fn adts_that_hold_one_type_along_two_ways_are_no_cycle() {
+        let mut r = TypeRegistry::new();
+        r.register_all(&decls(&[
+            ".type R = MkR { p: P, q: Q }",
+            ".type P = MkP {}",
+            ".type Q = MkQ { p: P }",
+        ]))
+        .unwrap();
+        let recursive = |variant: &str| r.variant_adt(variant).unwrap().is_recursive();
+        assert!(!recursive("MkR"));
+        assert!(!recursive("MkP"));
+        assert!(!recursive("MkQ"));
+    }
+
+    /// Two cycles, the second holding a type of the first, are two: a
+    /// type of the first holds none of the second.
+    #[test]
+    fn a_cycle_that_holds_another_is_not_one_with_it() {
+        let mut r = TypeRegistry::new();
+        r.register_all(&decls(&[
+            ".type Stmt = Skip {} | Seq { first: Stmt, then: Block } | Set { to: Expr }",
+            ".type Block = Stmts { body: Stmt }",
+            ".type Expr = Num { n: number } | Neg { e: Expr }",
+        ]))
+        .unwrap();
+        let recurs = |variant: &str| {
+            let adt = r.variant_adt(variant).unwrap();
+            adt.recurs_in(&adt.variant(variant).unwrap().fields()[0])
+        };
+        assert!(!recurs("Set"));
+        assert!(recurs("Neg"));
+        assert!(recurs("Stmts"));
+    }
+
+    /// A cycle that an alias is part of is no cycle of algebraic data
+    /// types alone.
+    #[test]
+    fn a_cycle_of_adts_through_an_alias_is_rejected() {
+        let mut r = TypeRegistry::new();
+        assert_err!(
+            r.register_all(&decls(&[".type A = X { b: B } | Y {}", ".type B = A"])),
+            ParseError::CircularTypeDecl { name, .. } if name == "A"
+        );
+    }
+
+    /// A variant is one name across the types of a cycle too.
+    #[test]
+    fn a_variant_declared_twice_in_a_cycle_is_rejected() {
         let mut r = TypeRegistry::new();
         assert_err!(
             r.register_all(&decls(&[
-                ".type Even = Zero {} | SuccOdd { pred: Odd }",
-                ".type Odd = SuccEven { pred: Even }",
+                ".type Even = Zero {} | Succ { pred: Odd }",
+                ".type Odd = Succ { pred: Even }",
             ])),
-            ParseError::CircularTypeDecl { name, .. } if name == "Even"
+            ParseError::DuplicateVariant { variant, .. } if variant == "Succ"
         );
     }
 

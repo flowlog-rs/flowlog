@@ -1,0 +1,108 @@
+// =============================================================================
+// Suite   : type_enum_recursive
+// Feature : recursive algebraic data types: a value holds another value of
+//           its own type, in a field of its own (`List`, `Expr`) or of a
+//           type it holds (`Tree` and `Forest`, which hold one another)
+// Covers  : a recursive rule that builds a value around a shorter one; a
+//           pattern that reads the field holding the type itself, alone
+//           and inside another pattern; such a field as a join key, under
+//           a negation and compared whole; a count over such values; a
+//           string inside a recursive type; a rule per variant that takes
+//           a value apart, down to its leaves; two types that hold one
+//           another, built and taken apart; a type that holds a recursive
+//           type and is not one
+// =============================================================================
+
+.type List = Nil {} | Cons { head: number, tail: List }
+.type Expr = Num { n: number } | Var { name: symbol } | Add { l: Expr, r: Expr } | Neg { e: Expr }
+.type Tree = Leaf {} | Node { label: symbol, kids: Forest }
+.type Forest = Empty {} | More { first: Tree, rest: Forest }
+.type Held = Hold { l: List, n: number }
+
+.decl Lit(x: symbol, n: number)
+.input Lit(IO="file", filename="Lit.csv", delimiter=",")
+
+// R1: a recursive rule builds each list around a shorter one
+.decl Lists(l: List, len: number)
+Lists($Nil(), 0).
+Lists($Cons(n, t), k + 1) :- Lists(t, k), Lit(_, n), k < 2.
+.output Lists
+
+// R2: the field that holds the type itself is read as a value of it
+.decl Tail(l: List, t: List)
+Tail(l, t) :- Lists(l, _), l = $Cons(_, t).
+.output Tail
+
+// R3: a pattern inside a pattern, through that field
+.decl Second(l: List, n: number)
+Second(l, n) :- Lists(l, 2), l = $Cons(_, $Cons(n, _)).
+.output Second
+
+// R4: the field read out of a value is a join key
+.decl Sum(l: List, s: number)
+Sum($Nil(), 0).
+Sum(l, s + h) :- Lists(l, _), l = $Cons(h, t), Sum(t, s).
+.output Sum
+
+// R5: two values compared whole, and a field with a value already bound
+.decl SameTail(l: List, m: List)
+SameTail(l, m) :- Lists(l, 2), Lists(m, 2), l = $Cons(_, t), m = $Cons(_, t), l != m.
+.output SameTail
+
+// R6: a count over values of a recursive type
+.decl PerLength(k: number, c: number)
+PerLength(k, c) :- Lists(_, k), c = count : { Lists(l, k) }.
+.output PerLength
+
+// R7: a value of a recursive type is the key of a negated atom
+.decl NoLonger(l: List)
+NoLonger(l) :- Lists(l, _), !Tail(_, l).
+.output NoLonger
+
+// R8: a value built in one head, with a string in it, and a rule per
+// variant that takes it apart
+.decl Exprs(e: Expr)
+Exprs($Add($Num(n), $Neg($Var(x)))) :- Lit(x, n).
+.decl Sub(e: Expr)
+Sub(e) :- Exprs(e).
+Sub(l) :- Sub($Add(l, _)).
+Sub(r) :- Sub($Add(_, r)).
+Sub(e) :- Sub($Neg(e)).
+.output Sub
+
+// R9: a recursive relation over the parts of a value
+.decl Eval(e: Expr, v: number)
+Eval(e, n) :- Sub(e), e = $Num(n).
+Eval(e, m) :- Sub(e), e = $Var(x), Lit(x, m).
+Eval(e, 0 - v) :- Sub(e), e = $Neg(i), Eval(i, v).
+Eval(e, a + b) :- Sub(e), e = $Add(l, r), Eval(l, a), Eval(r, b).
+.output Eval
+
+// R10: two types that hold one another: a forest is built of trees, a
+// tree of a forest
+.decl Forests(f: Forest, k: number)
+Forests($Empty(), 0).
+Forests($More($Node(x, $Empty()), f), k + 1) :- Forests(f, k), Lit(x, _), k < 2.
+.decl Trees(t: Tree)
+Trees($Node("root", f)) :- Forests(f, 2).
+.output Trees
+
+// R11: and each is taken apart through the other
+.decl InTree(t: Tree)
+.decl InForest(f: Forest)
+InTree(t) :- Trees(t).
+InForest(f) :- InTree($Node(_, f)).
+InTree(t) :- InForest($More(t, _)).
+InForest(f) :- InForest($More(_, f)).
+.decl Labels(s: symbol)
+Labels(s) :- InTree($Node(s, _)).
+.output Labels
+.output InForest
+
+// R12: a type that holds a recursive type, and is not one
+.decl Holds(h: Held)
+Holds($Hold(l, k)) :- Lists(l, k), k = 1.
+.output Holds
+.decl Unheld(l: List)
+Unheld(l) :- Holds($Hold(l, _)).
+.output Unheld
