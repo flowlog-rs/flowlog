@@ -306,13 +306,6 @@ pub enum ParseError {
         field: String,
     },
 
-    /// `.type T = Nil {} | Cons { head: number, tail: T }`: a variant
-    /// with a field of its own type.
-    #[error(
-        "algebraic data type `{name}` is recursive; recursive algebraic data types are not supported yet"
-    )]
-    RecursiveAdt { span: Span, name: String },
-
     /// An `.input` relation holds an algebraic data type one of whose
     /// variants has fields, alone or inside another type.
     #[error(
@@ -1232,10 +1225,6 @@ impl Diagnostic for ParseError {
                     "a field is a primitive, a subtype or union of one, or another algebraic data type"
                         .into(),
                 ]),
-
-            ParseError::RecursiveAdt { span, name } => base
-                .with_labels(primary_only(*span))
-                .with_notes(vec![format!("a field of this variant is a `{name}` itself")]),
 
             ParseError::AdtFieldsInput { span, .. } => base
                 .with_labels(primary_only(*span))

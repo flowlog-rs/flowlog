@@ -1,0 +1,3 @@
+$Hold($Cons(1, $Nil), 1)
+$Hold($Cons(2, $Nil), 1)
+$Hold($Cons(3, $Nil), 1)

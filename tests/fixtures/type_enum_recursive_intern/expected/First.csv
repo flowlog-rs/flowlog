@@ -1,0 +1,2 @@
+1	$More(x, $More(apple, $End))
+2	$More(x, $More(banana, $End))

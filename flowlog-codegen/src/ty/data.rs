@@ -364,16 +364,26 @@ pub(crate) fn user_column_tokens(dt: &DataType) -> TokenStream {
 }
 
 /// Returns `true` if a column of `data_type` lowers to a `Copy` Rust type
-/// (see [`internal_column_tokens`]): a raw `String` leaf is the only
-/// non-`Copy` lowering, and interning replaces those with `Symbol` keys.
-/// `adt_decls` holds the declarations of the algebraic data types the column
-/// holds, a field of which may be such a leaf.
+/// (see [`internal_column_tokens`]). Two lowerings are not: a raw `String`
+/// leaf, which interning replaces with a `Symbol` key, and a recursive
+/// algebraic data type, which holds an `Arc`. `adt_decls` holds the
+/// declarations of the algebraic data types the column holds, a field of
+/// which may be either.
 pub(crate) fn column_is_copy(
     adt_decls: &BTreeMap<Arc<str>, Arc<AdtType>>,
     data_type: &DataType,
     string_intern: bool,
 ) -> bool {
-    string_intern || !data_type.any_scalar(adt_decls, &|l| matches!(l, DataType::String))
+    let is_raw_string = |scalar: &DataType| !string_intern && matches!(scalar, DataType::String);
+    let is_recursive = |scalar: &DataType| {
+        let DataType::Adt(name) = scalar else {
+            return false;
+        };
+        adt_decls.get(name).is_some_and(|adt| adt.is_recursive())
+    };
+    !data_type.any_scalar(adt_decls, &|scalar| {
+        is_raw_string(scalar) || is_recursive(scalar)
+    })
 }
 
 /// Returns `true` if every column of `types` is `Copy` ([`column_is_copy`]).
@@ -853,7 +863,7 @@ mod tests {
     #[case::raw_string(vec![DataType::Int32, DataType::String], false, false)]
     #[case::nested_raw_string(vec![DataType::FixedTuple(vec![DataType::String])], false, false)]
     #[case::interned_string(vec![DataType::String], true, true)]
-    fn only_a_raw_string_makes_a_row_not_copy(
+    fn a_raw_string_makes_a_row_not_copy(
         #[case] columns: Vec<DataType>,
         #[case] string_intern: bool,
         #[case] expected: bool,
@@ -862,6 +872,25 @@ mod tests {
             row_is_copy(&BTreeMap::new(), &columns, string_intern),
             expected
         );
+    }
+
+    /// A recursive algebraic data type holds an `Arc`, which a row
+    /// clones: alone, in a tuple, and in a field of another type. A type
+    /// that holds none is copied.
+    #[test]
+    fn a_recursive_adt_makes_a_column_not_copy() {
+        let source = ".type List = Nil {} | Cons { head: int32, tail: List }\n\
+                      .type Wrap = W { l: List }\n\
+                      .type Sign = Neg {} | Pos {}\n\
+                      .decl R(x: int32)\nR(1).\n.output R\n";
+        let program = codegen(source).program;
+        let adt_decls = program.adts();
+        let column = |name: &str| adt_decls[name].data_type();
+        let pair = DataType::FixedTuple(vec![column("List"), DataType::Int32]);
+        assert!(!column_is_copy(adt_decls, &column("List"), true));
+        assert!(!column_is_copy(adt_decls, &pair, true));
+        assert!(!column_is_copy(adt_decls, &column("Wrap"), true));
+        assert!(column_is_copy(adt_decls, &column("Sign"), true));
     }
 
     // Cases: columns, tuple.

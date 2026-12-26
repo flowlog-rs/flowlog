@@ -1,0 +1,12 @@
+$Cons(1, $Nil)	$Nil
+$Cons(2, $Nil)	$Nil
+$Cons(3, $Nil)	$Nil
+$Cons(1, $Cons(1, $Nil))	$Cons(1, $Nil)
+$Cons(2, $Cons(1, $Nil))	$Cons(1, $Nil)
+$Cons(3, $Cons(1, $Nil))	$Cons(1, $Nil)
+$Cons(1, $Cons(2, $Nil))	$Cons(2, $Nil)
+$Cons(2, $Cons(2, $Nil))	$Cons(2, $Nil)
+$Cons(3, $Cons(2, $Nil))	$Cons(2, $Nil)
+$Cons(1, $Cons(3, $Nil))	$Cons(3, $Nil)
+$Cons(2, $Cons(3, $Nil))	$Cons(3, $Nil)
+$Cons(3, $Cons(3, $Nil))	$Cons(3, $Nil)

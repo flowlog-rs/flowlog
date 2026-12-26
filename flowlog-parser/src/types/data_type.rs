@@ -330,11 +330,19 @@ pub struct AdtType {
     /// Shared with each [`DataType::Adt`] that names the type.
     name: Arc<str>,
     variants: Vec<Variant>,
+    /// The types in a cycle with this one, itself among them: each holds
+    /// a value of every other, in a field of its own or of a type it
+    /// holds. Empty if no value of the type holds another of it.
+    cycle: Vec<Arc<str>>,
 }
 
 impl AdtType {
-    pub(crate) fn new(name: Arc<str>, variants: Vec<Variant>) -> Self {
-        Self { name, variants }
+    pub(crate) fn new(name: Arc<str>, variants: Vec<Variant>, cycle: Vec<Arc<str>>) -> Self {
+        Self {
+            name,
+            variants,
+            cycle,
+        }
     }
 
     /// The type `name` whose variants, spelled `variants`, have no fields.
@@ -343,7 +351,7 @@ impl AdtType {
         let variants = variants
             .iter()
             .map(|variant| Variant::new(variant.to_string(), Vec::new()));
-        Self::new(Arc::from(name), variants.collect())
+        Self::new(Arc::from(name), variants.collect(), Vec::new())
     }
 
     #[must_use]
@@ -370,6 +378,21 @@ impl AdtType {
     #[must_use]
     pub fn variant(&self, name: &str) -> Option<&Variant> {
         self.variants.iter().find(|variant| variant.name == name)
+    }
+
+    /// Returns `true` if a value of this type can hold another value of
+    /// it, in a field of its own or of a type it holds.
+    #[must_use]
+    #[inline]
+    pub fn is_recursive(&self) -> bool {
+        !self.cycle.is_empty()
+    }
+
+    /// Returns `true` if a field of the type `field` holds this type in
+    /// turn: `field` is one of the types in a cycle with it.
+    #[must_use]
+    pub fn recurs_in(&self, field: &DataType) -> bool {
+        matches!(field, DataType::Adt(name) if self.cycle.contains(name))
     }
 
     /// Returns `true` if a value of the type is a variant's name alone:
@@ -567,13 +590,35 @@ mod tests {
         assert_eq!(format!("{sign:?}"), "Sign");
     }
 
+    /// A type recurs in a field of a type of its cycle, itself among
+    /// them, and in no other.
+    #[test]
+    fn an_adt_recurs_in_a_field_of_a_type_of_its_cycle() {
+        let named = |name: &str| DataType::Adt(Arc::from(name));
+        let cycle = vec![Arc::from("Tree"), Arc::from("Forest")];
+        let tree = AdtType::new(Arc::from("Tree"), Vec::new(), cycle);
+        assert!(tree.is_recursive());
+        assert!(tree.recurs_in(&named("Tree")));
+        assert!(tree.recurs_in(&named("Forest")));
+        assert!(!tree.recurs_in(&named("Sign")));
+        assert!(!tree.recurs_in(&DataType::Int32));
+
+        let sign = AdtType::fieldless("Sign", &["Neg", "Pos"]);
+        assert!(!sign.is_recursive());
+        assert!(!sign.recurs_in(&named("Sign")));
+    }
+
     /// The type `name`, each of whose `variants` has the fields given
     /// with it.
     fn adt(name: &str, variants: &[(&str, &[DataType])]) -> Arc<AdtType> {
         let variants = variants
             .iter()
             .map(|(variant, fields)| Variant::new(variant.to_string(), fields.to_vec()));
-        Arc::new(AdtType::new(Arc::from(name), variants.collect()))
+        Arc::new(AdtType::new(
+            Arc::from(name),
+            variants.collect(),
+            Vec::new(),
+        ))
     }
 
     /// `types`, each under its name.

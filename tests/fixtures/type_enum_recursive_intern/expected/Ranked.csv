@@ -1,0 +1,4 @@
+$More(x, $More(zebra, $End))
+$More(x, $More(mango, $End))
+$More(x, $More(banana, $End))
+$More(x, $More(apple, $End))

@@ -23,7 +23,7 @@ use crate::Codegen;
 use crate::CodegenError;
 use crate::adt::adt_field_tokens;
 use crate::adt::adt_is_variant_tokens;
-use crate::adt::adt_variant_tokens;
+use crate::adt::adt_value_tokens;
 use crate::expr::term::Binding;
 use crate::expr::term::builtin::lowers_to_cast;
 use crate::expr::term::constant::const_to_token;
@@ -226,12 +226,11 @@ impl Codegen {
                 })
             }
             FactorArgument::Variant { adt, name, args } => {
-                let build = adt_variant_tokens(adt.name(), name);
                 let arg_tokens = args
                     .iter()
                     .map(|arg| self.arithmetic_to_argument(arg, string_intern, resolve_var))
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok(quote! { #build(#(#arg_tokens),*) })
+                adt_value_tokens(adt, name, &arg_tokens)
             }
             FactorArgument::Group(a) => {
                 let inner = self.arithmetic_to_token(a, string_intern, resolve_var)?;

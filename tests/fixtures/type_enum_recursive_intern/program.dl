@@ -1,0 +1,30 @@
+// =============================================================================
+// Suite   : type_enum_recursive_intern
+// Feature : a recursive algebraic data type with a string field under
+//           --str-intern
+// Covers  : an ordered output and a choice rank a list by the text of a
+//           string its tail holds, not by that string's interned key: the
+//           lists of a key have the same first name, and the one whose
+//           second name was interned first is not the one whose second
+//           name is least
+// =============================================================================
+
+.type Names = End {} | More { name: symbol, rest: Names }
+
+.decl Name(k: number, s: symbol)
+.input Name(IO="file", filename="Name.csv", delimiter=",")
+
+// R1: lists of two names that begin with the same one
+.decl Lists(k: number, l: Names)
+Lists(k, $More("x", $More(s, $End()))) :- Name(k, s).
+.output Lists
+
+// R2: an ordered output
+.decl Ranked(l: Names)
+Ranked(l) :- Lists(_, l).
+.output Ranked(order_by="l DESC")
+
+// R3: a choice keeps the least list of each key
+.decl First(k: number, l: Names) choice-domain k
+First(k, l) :- Lists(k, l).
+.output First
