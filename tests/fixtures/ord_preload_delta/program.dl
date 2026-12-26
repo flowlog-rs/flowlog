@@ -1,0 +1,20 @@
+// ============================================================================
+// Suite   : ord_preload_delta
+// Feature : `ord` of the strings a preload loads under --str-intern
+// Covers  : a string of the fact directory's file is numbered before the
+//           string of an inline fact, in the binary and in a library
+//           engine, whose `load_inputs` stages the file for the first
+//           commit; a string a later commit loads is numbered after both.
+// ============================================================================
+
+.decl Seed(name: symbol)
+.input Seed(IO="file", filename="Seed.csv", delimiter=",")
+Seed("inline").
+
+.decl More(name: symbol) mutable
+.input More(IO="command", delimiter=",")
+
+.decl Numbered(name: symbol, n: int32)
+Numbered(s, ord(s)) :- Seed(s).
+Numbered(s, ord(s)) :- More(s).
+.output Numbered

@@ -136,6 +136,9 @@ hands the staged paths to the workers as it hands them the rows. Each
 worker calls `load_file` for each path in the order staged, up to the
 first that fails, as a binary's workers do. A batch engine loads them
 after its staged rows, and an incremental one before them, at each commit.
+Inline facts load after the files in both, an incremental engine's at its
+first commit, as a binary loads them after its fact directory: `ord`
+numbers a string by when it is first loaded.
 A file an incremental worker cannot read fails the run as a loop at its
 recursion limit does, after an epoch over the rows that did load; a
 binary's workers agree on the failed load first and skip the epoch.

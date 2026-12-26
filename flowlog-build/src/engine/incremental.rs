@@ -527,7 +527,6 @@ fn gen_worker_closure(
             // takes the worker coordinates `has_inputs` gives it.
             let mut inputs = Inputs::new(#(#inputs_new_args,)* worker.peers(), index, #uses_ord)
                 .expect("valid worker coordinates");
-            inputs.apply_inline_all();
 
             let mut broadcast = broadcast.clone();
             // How this worker runs each phase of the session. The host
@@ -537,11 +536,15 @@ fn gen_worker_closure(
             let run_phase = |phase: Phase<'_>| -> Result<(), ::std::convert::Infallible> {
                 match phase {
                     // Apply deltas at `time_stamp`. On the first commit this
-                    // is 0, the same time the inline facts were staged at;
-                    // they get summed together and processed in a single
-                    // batch.
+                    // is 0, and the inline facts load with it, after its
+                    // files, as the binary loads them after its fact
+                    // directory: `ord` numbers a string by when it is
+                    // first loaded.
                     Phase::Load { time: time_stamp, .. } => {
                         #file_loads
+                        if time_stamp == 0 {
+                            inputs.apply_inline_all();
+                        }
                         #(#dynamic_apply_blocks)*
 
                         // Static relations load only here, and close before
