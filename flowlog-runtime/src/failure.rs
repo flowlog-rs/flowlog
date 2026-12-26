@@ -17,7 +17,7 @@
 //! processes, the news would have to travel through a dataflow instead;
 //! the interface here would stay, with the transport behind it replaced.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
@@ -28,51 +28,45 @@ use crate::RuntimeError;
 // Failure
 // =============================================================================
 
-/// What failed this process's run, each message once: a
-/// batch worker's startup load that failed or any worker's loop that
-/// reached its recursion limit, recorded by the worker it happened on,
-/// or a shell worker's load or update that failed or a worker that
-/// panicked, recorded by `main`.
+/// The errors that failed this process's run, each once and in order of
+/// message: workers that fail alike count once, and a run reports the same
+/// errors in the same order however its workers interleave.
 ///
 /// Clone one into every worker; `main` reads it after the workers return.
 #[derive(Clone, Debug, Default)]
-pub struct Failure(Arc<Mutex<BTreeSet<String>>>);
+pub struct Failure(Arc<Mutex<BTreeMap<String, RuntimeError>>>);
 
 impl Failure {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Records a failure.
-    pub fn record(&self, message: String) {
-        self.lock().insert(message);
+    /// Records an error that fails the run.
+    pub fn record(&self, error: RuntimeError) {
+        self.lock().entry(error.to_string()).or_insert(error);
     }
 
-    /// Returns `true` if any failure has been recorded.
+    /// Returns `true` if the run has failed.
     pub fn any(&self) -> bool {
         !self.lock().is_empty()
-    }
-
-    /// The messages so far, each once, in order.
-    pub fn messages(&self) -> Vec<String> {
-        self.lock().iter().cloned().collect()
     }
 
     /// Returns `Ok` if nothing has failed.
     ///
     /// # Errors
     ///
-    /// Returns [`RuntimeError::Run`] with the messages so far if any
-    /// failure has been recorded.
+    /// Returns [`RuntimeError::RunFailed`] with every error recorded, to
+    /// every check alike.
     pub fn check(&self) -> Result<(), RuntimeError> {
-        let messages = self.messages();
-        if messages.is_empty() {
+        let recorded = self.lock();
+        if recorded.is_empty() {
             return Ok(());
         }
-        Err(RuntimeError::Run { messages })
+        let errors: Vec<RuntimeError> = recorded.values().cloned().collect();
+        Err(RuntimeError::RunFailed { errors })
     }
 
-    fn lock(&self) -> MutexGuard<'_, BTreeSet<String>> {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, RuntimeError>> {
         self.0.lock().expect("failure poisoned")
     }
 }
@@ -85,46 +79,59 @@ impl Failure {
 mod tests {
     use super::*;
 
+    /// The errors of a run that failed.
+    fn errors(failure: &Failure) -> Vec<RuntimeError> {
+        match failure.check() {
+            Err(RuntimeError::RunFailed { errors }) => errors,
+            other => panic!("the run failed, yet its check returned {other:?}"),
+        }
+    }
+
     #[test]
     fn a_fresh_record_has_no_failure() {
         let failure = Failure::new();
         assert!(!failure.any());
-        assert!(failure.messages().is_empty());
         assert!(failure.check().is_ok());
     }
 
-    /// A library engine's error reads as the executable's stderr: each
-    /// message once, in order, one per line.
+    /// Every worker fails alike on a missing file: the error is reported
+    /// once, and distinct errors in order of message.
     #[test]
-    fn a_check_fails_with_every_message() {
+    fn a_check_returns_each_error_once_in_order_of_message() {
         let failure = Failure::new();
-        failure.record("b".to_owned());
-        failure.record("a".to_owned());
-        let error = failure.check().expect_err("a failure was recorded");
-        assert!(matches!(&error, RuntimeError::Run { messages } if messages == &["a", "b"]));
-        assert_eq!(error.to_string(), "a\nb");
+        failure.record(RuntimeError::StaticRelation { relation: "B" });
+        failure.record(RuntimeError::AppendRelation { relation: "A" });
+        failure.record(RuntimeError::StaticRelation { relation: "B" });
+        assert!(failure.any());
+        assert!(matches!(
+            errors(&failure)[..],
+            [
+                RuntimeError::AppendRelation { relation: "A" },
+                RuntimeError::StaticRelation { relation: "B" },
+            ]
+        ));
+    }
+
+    #[test]
+    fn every_check_returns_the_same_errors() {
+        let failure = Failure::new();
+        failure.record(RuntimeError::WorkerPanicked);
+        for _ in 0..2 {
+            assert!(matches!(
+                errors(&failure)[..],
+                [RuntimeError::WorkerPanicked]
+            ));
+        }
     }
 
     #[test]
     fn a_clone_sees_what_another_recorded() {
         let failure = Failure::new();
         let worker = failure.clone();
-        worker.record("relation `Edge` from put: tuple column 0: \"x\" is not i32".to_owned());
-        assert!(failure.any());
-        assert_eq!(
-            failure.messages(),
-            vec!["relation `Edge` from put: tuple column 0: \"x\" is not i32"]
-        );
-    }
-
-    /// Every worker fails alike on a missing file; the message is reported
-    /// once, and distinct messages in order.
-    #[test]
-    fn messages_are_distinct_and_ordered() {
-        let failure = Failure::new();
-        failure.record("b".to_owned());
-        failure.record("a".to_owned());
-        failure.record("b".to_owned());
-        assert_eq!(failure.messages(), vec!["a", "b"]);
+        worker.record(RuntimeError::StaticRelation { relation: "Edge" });
+        assert!(matches!(
+            errors(&failure)[..],
+            [RuntimeError::StaticRelation { relation: "Edge" }]
+        ));
     }
 }

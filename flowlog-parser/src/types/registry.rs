@@ -20,6 +20,7 @@ use flowlog_common::is_rust_primitive_type;
 
 use super::AdtType;
 use super::DataType;
+use super::Variant;
 use super::data_type::PRIM_NAMES;
 use crate::declaration::AdtVariant;
 use crate::declaration::TypeDecl;
@@ -56,10 +57,12 @@ struct TupleDef {
     fields: Vec<TypeId>,
 }
 
-/// Where a variant was declared and the type it is a variant of.
+/// Where a variant was declared, the type it is a variant of, and the
+/// declared type of each of its fields.
 #[derive(Debug, Clone)]
 struct VariantDef {
     adt: TypeId,
+    fields: Vec<TypeId>,
     span: Span,
 }
 
@@ -167,19 +170,22 @@ impl TypeRegistry {
         }
 
         // The declarations each one refers to, and those that refer to it.
-        // A tuple that names itself is left out: `register_tuple` reports
-        // it as recursive. A later declaration of a name refers to the
+        // A tuple or an algebraic data type that names itself is left out:
+        // `register_tuple` and `register_adt` report it as recursive. A later declaration of a name refers to the
         // first of it, so that the first registers first and the later one
         // is the one reported as the duplicate.
         let mut refers_to: Vec<Vec<usize>> = Vec::with_capacity(decls.len());
         let mut referred_by: Vec<Vec<usize>> = vec![Vec::new(); decls.len()];
         for (index, decl) in indexed {
-            let is_tuple = matches!(decl.kind(), TypeDeclKind::Tuple(_));
+            let reports_itself = match decl.kind() {
+                TypeDeclKind::Tuple(_) | TypeDeclKind::Adt(_) => true,
+                TypeDeclKind::Alias(_) | TypeDeclKind::Subtype(_) | TypeDeclKind::Union(_) => false,
+            };
             let first_of_name = declared.get(&decl.name().to_lowercase()).copied();
             let referred = decl
                 .type_names()
                 .filter_map(|name| declared.get(&name.to_lowercase()).copied())
-                .filter(|&other| !(is_tuple && other == index))
+                .filter(|&other| !(reports_itself && other == index))
                 .chain(first_of_name.filter(|&first| first != index));
             let referred: Vec<usize> = referred.collect();
             for &other in &referred {
@@ -361,15 +367,23 @@ impl TypeRegistry {
         Ok(id)
     }
 
-    /// Registers `.type X = A {} | B {} | ...`: `X` gets a fresh `TypeId`
-    /// that lowers to a [`DataType::Adt`] of its own, and each variant
-    /// becomes a name [`Self::variant_type`] resolves. `variants` holds
-    /// the variants in source order.
+    /// Registers `.type X = A {} | B { f: T } | ...`: `X` gets a fresh
+    /// `TypeId` that lowers to a [`DataType::Adt`] of its own, and each
+    /// variant becomes a name [`Self::variant_adt`] resolves. `variants`
+    /// holds the variants in source order. A field lowers to the erased
+    /// type of the type it names.
     ///
-    /// Errors with [`ParseError::ReservedAdtName`] if the name of the type
-    /// or of a variant begins with `_` or is a Rust keyword's or primitive
-    /// type's, and with [`ParseError::DuplicateVariant`] if a variant has
-    /// the name of one registered before it, of this type or another.
+    /// # Errors
+    ///
+    /// - [`ParseError::ReservedAdtName`] if the name of the type or of a
+    ///   variant begins with `_` or is a Rust keyword's or primitive
+    ///   type's.
+    /// - [`ParseError::DuplicateVariant`] if a variant has the name of one
+    ///   registered before it, of this type or another.
+    /// - [`ParseError::RecursiveAdt`] if a field names the type itself.
+    /// - [`ParseError::AdtFieldUnknownType`] if a field names no
+    ///   registered type.
+    /// - [`ParseError::AdtFieldTuple`] if a field is a tuple.
     fn register_adt(
         &mut self,
         name: &str,
@@ -400,6 +414,7 @@ impl TypeRegistry {
         }
         let canonical = self.reject_duplicate(name, span)?;
         let id = TypeId(self.types.len());
+        let mut lowered = Vec::with_capacity(variants.len());
         for variant in variants {
             if let Some(prior) = self.variants.get(&variant.name) {
                 return Err(ParseError::DuplicateVariant {
@@ -408,26 +423,73 @@ impl TypeRegistry {
                     variant: variant.name.clone(),
                 });
             }
+            let fields = self.adt_field_ids(name, &canonical, variant)?;
+            let erased = fields
+                .iter()
+                .map(|&field| self.root_primitive(field))
+                .collect();
+            lowered.push(Variant::new(variant.name.clone(), erased));
             let def = VariantDef {
                 adt: id,
+                fields,
                 span: variant.span,
             };
             self.variants.insert(variant.name.clone(), def);
         }
-        let variant_names: Vec<String> = variants
-            .iter()
-            .map(|variant| variant.name.clone())
-            .collect();
         self.types.push(TypeDef {
             name: canonical.clone(),
             parent: None,
             // As written, where the row's own name is lowercased: this is
             // the name the type is printed by.
-            root_primitive: DataType::Adt(Arc::new(AdtType::new(name.to_string(), variant_names))),
+            root_primitive: DataType::Adt(Arc::new(AdtType::new(name.to_string(), lowered))),
             span,
         });
         self.by_name.insert(canonical, id);
         Ok(id)
+    }
+
+    /// The declared type of each field of `variant`, a variant of the
+    /// type `name` that is not yet registered and whose lowercased name is
+    /// `canonical`. Errors as [`Self::register_adt`] does for a field.
+    fn adt_field_ids(
+        &self,
+        name: &str,
+        canonical: &str,
+        variant: &AdtVariant,
+    ) -> Result<Vec<TypeId>, ParseError> {
+        let mut ids = Vec::with_capacity(variant.fields.len());
+        for (field, field_type) in &variant.fields {
+            // The type is not registered until its fields are lowered, so
+            // its own name would otherwise be reported as unknown.
+            if field_type.to_lowercase() == canonical {
+                return Err(ParseError::RecursiveAdt {
+                    span: variant.span,
+                    name: name.to_string(),
+                });
+            }
+            let tuple_field = || ParseError::AdtFieldTuple {
+                span: variant.span,
+                variant: variant.name.clone(),
+                field: field.clone(),
+            };
+            // A tuple written in place is no registered name.
+            if field_type.starts_with('(') {
+                return Err(tuple_field());
+            }
+            let id = self
+                .lookup(field_type)
+                .ok_or_else(|| ParseError::AdtFieldUnknownType {
+                    span: variant.span,
+                    variant: variant.name.clone(),
+                    field: field.clone(),
+                    field_type: field_type.clone(),
+                })?;
+            if self.root_primitive(id).is_tuple() {
+                return Err(tuple_field());
+            }
+            ids.push(id);
+        }
+        Ok(ids)
     }
 
     /// Every algebraic data type, in declaration order.
@@ -446,9 +508,14 @@ impl TypeRegistry {
     /// The algebraic data type `variant` is a variant of; `None` when no
     /// registered type declares a variant of that exact spelling.
     #[must_use]
-    pub(crate) fn variant_type(&self, variant: &str) -> Option<DataType> {
+    pub(crate) fn variant_adt(&self, variant: &str) -> Option<Arc<AdtType>> {
         let def = self.variants.get(variant)?;
-        Some(self.root_primitive(def.adt))
+        // `register_adt` alone fills `variants`, each with the row it gave
+        // an algebraic data type, so the row lowers to one.
+        let DataType::Adt(adt) = &self.types[def.adt.0].root_primitive else {
+            return None;
+        };
+        Some(Arc::clone(adt))
     }
 
     /// Registers a fixed tuple type `.type T = (f0: T0, ..., fk: Tk)`.
@@ -677,6 +744,14 @@ impl TypeRegistry {
                 names.join(" | ")
             }
         }
+    }
+
+    /// The declared type of each field of the variant spelled `variant`,
+    /// or `None` if no type declares it. A field's erased type, which
+    /// [`Variant::fields`] holds, forgets a subtype's name.
+    #[must_use]
+    pub(crate) fn variant_field_ids(&self, variant: &str) -> Option<&[TypeId]> {
+        self.variants.get(variant).map(|def| def.fields.as_slice())
     }
 
     /// Field `TypeId`s of a tuple type, or `None` if `id` is not a tuple.
@@ -1165,10 +1240,11 @@ mod tests {
         );
     }
 
-    /// The variants `names`, each at no source location.
+    /// The variants `names`, each without fields and at no source location.
     fn variants(names: &[&str]) -> Vec<AdtVariant> {
         let variant = |name: &&str| AdtVariant {
             name: name.to_string(),
+            fields: Vec::new(),
             span: Span::DUMMY,
         };
         names.iter().map(variant).collect()
@@ -1176,8 +1252,7 @@ mod tests {
 
     /// The type `Sign = Neg {} | Pos {}`, as a registry lowers it.
     fn sign() -> DataType {
-        let variant_names = vec!["Neg".to_string(), "Pos".to_string()];
-        DataType::Adt(Arc::new(AdtType::new("Sign".to_string(), variant_names)))
+        DataType::Adt(Arc::new(AdtType::fieldless("Sign", &["Neg", "Pos"])))
     }
 
     /// The type is found by its name in any case, and keeps the spelling
@@ -1210,8 +1285,8 @@ mod tests {
         let mut r = TypeRegistry::new();
         r.register_adt("Sign", &variants(&["Neg", "Pos"]), Span::DUMMY)
             .unwrap();
-        assert_eq!(r.variant_type("Neg"), Some(sign()));
-        assert_eq!(r.variant_type("Pos"), Some(sign()));
+        assert_eq!(r.variant_adt("Neg").map(DataType::Adt), Some(sign()));
+        assert_eq!(r.variant_adt("Pos").map(DataType::Adt), Some(sign()));
     }
 
     /// A variant is spelled exactly as declared, unlike a type's name.
@@ -1223,7 +1298,7 @@ mod tests {
         let mut r = TypeRegistry::new();
         r.register_adt("Sign", &variants(&["Neg", "Pos"]), Span::DUMMY)
             .unwrap();
-        assert_eq!(r.variant_type(name), None);
+        assert_eq!(r.variant_adt(name), None);
     }
 
     // Cases: variants of a type registered after `Sign = Neg {} | Pos {}`,
@@ -1373,6 +1448,23 @@ mod tests {
         );
         // A `.decl` column of this type resolves to one tuple column.
         assert_eq!(r.lookup("Pair"), Some(id));
+    }
+
+    #[test]
+    fn variant_field_ids_are_the_types_its_fields_declare() {
+        let mut r = TypeRegistry::new();
+        let int32 = r.primitive_id(DataType::Int32).unwrap();
+        let user_id = r.register_subtype("UserId", "number", Span::DUMMY).unwrap();
+        let mut owner = variants(&["Nobody", "User"]);
+        owner[1].fields = fields(&[("id", "UserId"), ("n", "number")]);
+        r.register_adt("Owner", &owner, Span::DUMMY).unwrap();
+
+        assert_eq!(
+            r.variant_field_ids("User"),
+            Some([user_id, int32].as_slice())
+        );
+        assert_eq!(r.variant_field_ids("Nobody"), Some([].as_slice()));
+        assert_eq!(r.variant_field_ids("Nope"), None);
     }
 
     #[test]
@@ -1553,6 +1645,71 @@ mod tests {
             Node::new(pair, file).lower().unwrap()
         });
         lowered.collect()
+    }
+
+    /// A field lowers to the erased type of the type it names, wherever
+    /// that type is declared.
+    #[test]
+    fn a_variant_field_lowers_to_the_erased_type_it_names() {
+        let mut r = TypeRegistry::new();
+        r.register_all(&decls(&[
+            ".type Wrap = W { inner: Val, id: Id }",
+            ".type Val = Top {} | Cst { v: number, s: symbol }",
+            ".type Id <: int64",
+        ]))
+        .unwrap();
+        let val = r.root_primitive(r.lookup("Val").unwrap());
+        let fields_of = |variant: &str| {
+            let adt = r.variant_adt(variant).unwrap();
+            adt.variant(variant).unwrap().fields().to_vec()
+        };
+        assert_eq!(fields_of("Top"), []);
+        assert_eq!(fields_of("Cst"), [DataType::Int32, DataType::String]);
+        assert_eq!(fields_of("W"), [val, DataType::Int64]);
+    }
+
+    #[test]
+    fn an_adt_with_a_field_of_its_own_type_is_rejected() {
+        let mut r = TypeRegistry::new();
+        assert_err!(
+            r.register_all(&decls(&[".type List = Nil {} | Cons { head: number, tail: list }"])),
+            ParseError::RecursiveAdt { name, .. } if name == "List"
+        );
+    }
+
+    #[test]
+    fn adts_that_hold_one_another_are_rejected_as_a_cycle() {
+        let mut r = TypeRegistry::new();
+        assert_err!(
+            r.register_all(&decls(&[
+                ".type Even = Zero {} | SuccOdd { pred: Odd }",
+                ".type Odd = SuccEven { pred: Even }",
+            ])),
+            ParseError::CircularTypeDecl { name, .. } if name == "Even"
+        );
+    }
+
+    // Cases: field type.
+    #[rstest]
+    #[case::written_in_place("(a: number, b: number)")]
+    #[case::by_name("Point")]
+    fn a_variant_field_that_is_a_tuple_is_rejected(#[case] field_type: &str) {
+        let mut r = TypeRegistry::new();
+        let holder = format!(".type Shape = Dot {{ at: {field_type} }}");
+        assert_err!(
+            r.register_all(&decls(&[".type Point = (x: number, y: number)", &holder])),
+            ParseError::AdtFieldTuple { variant, field, .. } if variant == "Dot" && field == "at"
+        );
+    }
+
+    #[test]
+    fn a_variant_field_of_an_undeclared_type_is_rejected() {
+        let mut r = TypeRegistry::new();
+        assert_err!(
+            r.register_all(&decls(&[".type Val = Cst { v: Missing }"])),
+            ParseError::AdtFieldUnknownType { variant, field, field_type, .. }
+                if variant == "Cst" && field == "v" && field_type == "Missing"
+        );
     }
 
     /// A declaration may name one written after it: every type registers,

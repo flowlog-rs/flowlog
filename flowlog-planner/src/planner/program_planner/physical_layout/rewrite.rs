@@ -68,7 +68,7 @@ mod tests {
     fn planned(source: &str) -> (Program, Vec<StratumPlanner>, Option<PlanGraph>) {
         let program = flowlog_parser::test_harness::program(source);
         let mut graph = Some(PlanGraph::new(/* incremental */ false));
-        let plan = crate::planner::ProgramPlanner::from_program(&program, &mut graph)
+        let plan = crate::planner::ProgramPlanner::before_layout_search(&program, &mut graph)
             .unwrap()
             .into_strata();
         (program, plan, graph)

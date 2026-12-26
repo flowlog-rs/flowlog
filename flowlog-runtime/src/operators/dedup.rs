@@ -27,6 +27,7 @@ use differential_dataflow::trace::Cursor;
 use differential_dataflow::trace::Navigable;
 use differential_dataflow::trace::TraceReader;
 use differential_dataflow::trace::cursor::cursor_list;
+use differential_dataflow::trace::implementations::KeyBatcher;
 use differential_dataflow::trace::implementations::KeyBuilder;
 use differential_dataflow::trace::implementations::KeySpine;
 use timely::dataflow::channels::pact::Pipeline;
@@ -36,6 +37,7 @@ use timely::progress::Timestamp;
 
 use crate::diff;
 use crate::diff::Presence;
+use crate::operators::arrange::arrange_keys;
 use crate::operators::arrange::arrange_set;
 use crate::time::Counter;
 use crate::time::TotalClock;
@@ -86,8 +88,10 @@ where
 {
     fn dedup(self) -> Self {
         // Every update has the same time, and presence is idempotent.
-        // Consolidation suffices without retaining a history trace.
-        self.consolidate()
+        // Consolidation suffices without retaining a history trace. This
+        // is differential's `consolidate` with the rows paired with `()`
+        // in the batcher, not in a `map` of their own.
+        arrange_keys(self, "Consolidate", KeyBatcher::new).as_collection(|row, ()| row.clone())
     }
 }
 
@@ -98,7 +102,8 @@ where
 {
     fn dedup(self) -> Self {
         // In a total order, the first occurrence covers all later ones.
-        self.threshold_semigroup(|_, _, prior| prior.is_none().then_some(R::one()))
+        arrange_keys(self, "Arrange: ThresholdTotal", KeyBatcher::new)
+            .threshold_semigroup(|_, _, prior| prior.is_none().then_some(R::one()))
     }
 }
 
@@ -119,7 +124,7 @@ where
     fn dedup(self) -> Self {
         // At the single timestamp, arranged batches contain final counts.
         // Clamp while reading them, without retaining a history trace.
-        self.arrange_by_self()
+        arrange_keys(self, "ArrangeBySelf", KeyBatcher::new)
             .stream
             .unary(Pipeline, "Dedup", |_, _| {
                 move |input, output| {
@@ -148,7 +153,8 @@ where
     D: ExchangeData + Hashable,
 {
     fn dedup(self) -> Self {
-        self.threshold_total(|_, &count| if count > 0 { 1 } else { 0 })
+        arrange_keys(self, "Arrange: ThresholdTotal", KeyBatcher::new)
+            .threshold_total(|_, &count| if count > 0 { 1 } else { 0 })
     }
 }
 
@@ -183,7 +189,7 @@ where
     // Monotone membership needs only the input trace. This avoids an output
     // trace and overlap corrections, at the cost of scanning and sorting
     // each touched row's retained occurrence times.
-    let arranged = collection.arrange_by_self_named("Arrange: Dedup");
+    let arranged = arrange_keys(collection, "Arrange: Dedup", KeyBatcher::new);
     let mut trace = arranged.trace;
     arranged
         .stream
@@ -275,7 +281,7 @@ where
             diff::Mutable,
             KeyBuilder<D, E, diff::Mutable>,
             KeySpine<D, E, diff::Mutable>,
-        >(self.map(|row| (row, ())).inner, "InputDedup")
+        >(|batcher| arrange_keys(self, "InputDedup", batcher))
         .as_collection(|row, ()| row.clone())
     }
 }

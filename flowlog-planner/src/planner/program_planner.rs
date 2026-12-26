@@ -14,6 +14,7 @@ use flowlog_profiler::PlanGraph;
 use crate::optimizer::Optimizer;
 use crate::planner::Collection;
 use crate::planner::PlanError;
+use crate::planner::PlanWarning;
 use crate::planner::StratumPlanner;
 use crate::planner::Transformation;
 use crate::planner::TransformationArgument;
@@ -34,55 +35,64 @@ pub struct ProgramPlanner {
     /// For each `.output` relation, where its declared columns sit in the
     /// rows it is output from.
     output_layouts: BTreeMap<u64, Vec<TransformationArgument>>,
+    /// What planning warned about, in the order it found them.
+    warnings: Vec<PlanWarning>,
 }
 
 impl ProgramPlanner {
-    /// Runs the full planner pipeline against `program`: stratify, then
-    /// build a [`StratumPlanner`] per stratum in order, each sharing the
-    /// collections the preludes before it compute and seeding each relation
-    /// it binds with what the relation's input or an earlier stratum left.
+    /// Runs the full planner pipeline against `program`: plans its strata,
+    /// then rewrites the plan to column orders and join directions that
+    /// cost less sorting. An input or an output then need not hold its
+    /// columns in declared order: see [`Self::input_layout`] and
+    /// [`Self::output_layout`]. Rows are also visited in another order,
+    /// which can:
+    ///
+    /// - renumber the `ord` of a tuple, of a symbol a rule builds, or of a
+    ///   symbol input loads after rules have run;
+    /// - round a floating-point `sum` or `mean` another way;
+    /// - change which of the rows that tie in `order_by` a `limit` keeps.
+    ///
+    /// A `.plan` still fixes which atoms each join of its rule adds, but not
+    /// which input is the left one: the search can exchange them.
+    ///
+    /// The orders are selected by a heuristic search over a score that
+    /// knows no row counts: it does not promise a faster program.
     ///
     /// # Errors
     ///
-    /// Returns errors from stratification, rule planning or sharing.
+    /// Returns errors from stratification, rule planning or sharing, and an
+    /// internal error when the plan cannot be scored, searched, or
+    /// rewritten.
     pub fn from_program(
         program: &Program,
         plan_graph: &mut Option<PlanGraph>,
     ) -> Result<Self, BoxError> {
-        Self::build(program, plan_graph, /* optimize_layouts */ false)
+        let mut plan = Self::before_layout_search(program, plan_graph)?;
+        physical_layout::optimize_layouts(
+            &mut plan.strata,
+            program,
+            &mut plan.input_layouts,
+            plan_graph,
+        )
+        .map_err(BoxError::from)?;
+        // The rewrite moves the columns of what the outputs are read from.
+        plan.output_layouts = infer_output_layouts(program, &plan.input_layouts, &plan.strata)
+            .map_err(BoxError::from)?;
+        Ok(plan)
     }
 
-    /// Plans `program` as [`Self::from_program`] does, then selects column
-    /// orders and join directions that cost less sorting and rewrites the
-    /// plan to them. The relations hold what they held; where an input or
-    /// an output holds each declared column can differ.
-    ///
-    /// The selection is a heuristic search over a score that knows no row
-    /// counts: it does not promise a faster program.
+    /// Stratifies `program` and builds a [`StratumPlanner`] per stratum in
+    /// order, each sharing the collections the preludes before it compute
+    /// and seeding each relation it binds with what the relation's input or
+    /// an earlier stratum left. The result is a whole plan in the layouts
+    /// the strata were planned with.
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`Self::from_program`], and an internal error
-    /// when the plan cannot be scored, searched, or rewritten.
-    pub fn from_program_with_optimized_layouts(
+    /// Returns errors from stratification, rule planning or sharing.
+    pub(crate) fn before_layout_search(
         program: &Program,
         plan_graph: &mut Option<PlanGraph>,
-    ) -> Result<Self, BoxError> {
-        Self::build(program, plan_graph, /* optimize_layouts */ true)
-    }
-
-    /// Plans `program`, and rewrites the plan to the layouts the search
-    /// selects when `optimize_layouts` is set.
-    ///
-    /// # Errors
-    ///
-    /// Returns errors from stratification, rule planning or sharing, and
-    /// with `optimize_layouts` an internal error when the plan cannot be
-    /// scored, searched, or rewritten.
-    fn build(
-        program: &Program,
-        plan_graph: &mut Option<PlanGraph>,
-        optimize_layouts: bool,
     ) -> Result<Self, BoxError> {
         // Index once because a relation can contribute to several strata.
         let declarations: HashMap<u64, &Relation> = program
@@ -123,25 +133,27 @@ impl ProgramPlanner {
             .iter()
             .map(|(relation, loaded)| (relation.fingerprint(), loaded.fingerprint()))
             .collect();
-        let mut input_layouts = infer_input_layouts(&inputs).map_err(BoxError::from)?;
-        if optimize_layouts {
-            // Before the output layouts are read: the rewrite moves the
-            // columns of what the outputs are read from.
-            physical_layout::optimize_layouts(&mut strata, program, &mut input_layouts, plan_graph)
-                .map_err(BoxError::from)?;
-        }
-        let output_layouts = infer_output_layouts(program, &declarations, &input_layouts, &strata)
-            .map_err(BoxError::from)?;
+        let input_layouts = infer_input_layouts(&inputs).map_err(BoxError::from)?;
+        let output_layouts =
+            infer_output_layouts(program, &input_layouts, &strata).map_err(BoxError::from)?;
         Ok(Self {
             strata,
             input_fingerprints,
             input_layouts,
             output_layouts,
+            warnings: stratifier.into_warnings(),
         })
     }
 
     pub fn strata(&self) -> &[StratumPlanner] {
         &self.strata
+    }
+
+    /// What planning warned about, in the order it found them. None of
+    /// them stopped it.
+    #[must_use]
+    pub fn warnings(&self) -> &[PlanWarning] {
+        &self.warnings
     }
 
     /// Consumes the plan, retaining its strata in execution order.
@@ -242,10 +254,14 @@ fn infer_input_layouts(
 /// declared column of its relation once.
 fn infer_output_layouts(
     program: &Program,
-    declarations: &HashMap<u64, &Relation>,
     input_layouts: &BTreeMap<u64, Vec<TransformationArgument>>,
     strata: &[StratumPlanner],
 ) -> Result<BTreeMap<u64, Vec<TransformationArgument>>, PlanError> {
+    let declarations: HashMap<u64, &Relation> = program
+        .relations()
+        .iter()
+        .map(|relation| (relation.fingerprint(), relation))
+        .collect();
     let mut layouts = BTreeMap::new();
     for relation in program.edbs() {
         if relation.has_output() {
@@ -956,10 +972,9 @@ mod tests {
          P(b,k,a) :- R(a,k), S(k,b).";
 
     #[test]
-    fn optimized_layouts_move_the_columns_of_an_input_and_of_what_is_output() {
+    fn a_plan_can_move_the_columns_of_an_input_and_of_what_is_output() {
         let program = program(REORDERED);
-        let plan =
-            ProgramPlanner::from_program_with_optimized_layouts(&program, &mut None).unwrap();
+        let plan = ProgramPlanner::from_program(&program, &mut None).unwrap();
 
         let row_slot = |index| TransformationArgument::KV((false, index));
         let r = compute_fp("r");
@@ -974,28 +989,14 @@ mod tests {
     }
 
     #[test]
-    fn layouts_stay_as_planned_unless_their_optimization_is_asked_for() {
-        let program = program(REORDERED);
-        let plan = ProgramPlanner::from_program(&program, &mut None).unwrap();
-
-        let row_slot = |index| TransformationArgument::KV((false, index));
-        let declared = [row_slot(0), row_slot(1)];
-        assert_eq!(
-            plan.input_layout(compute_fp("r")),
-            Some(declared.as_slice())
-        );
-    }
-
-    #[test]
-    fn a_plan_with_nothing_to_sort_is_the_same_with_optimized_layouts() {
+    fn a_plan_with_nothing_to_sort_keeps_its_layouts() {
         let program = program(
             ".decl E(a:int32,b:int32)\n.input E\n\
              .decl Out(a:int32,b:int32)\n.output Out\n\
              Out(a,b) :- E(a,b).",
         );
-        let planned = ProgramPlanner::from_program(&program, &mut None).unwrap();
-        let optimized =
-            ProgramPlanner::from_program_with_optimized_layouts(&program, &mut None).unwrap();
+        let planned = ProgramPlanner::before_layout_search(&program, &mut None).unwrap();
+        let optimized = ProgramPlanner::from_program(&program, &mut None).unwrap();
 
         assert_eq!(
             format!("{:?}", optimized.strata()),

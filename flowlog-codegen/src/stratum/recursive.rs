@@ -614,6 +614,8 @@ fn keys_variable(step: &Transformation, variables: &HashSet<u64>) -> bool {
             | FactorArgument::Const(_)
             | FactorArgument::FnCall { .. }
             | FactorArgument::Builtin { .. }
+            | FactorArgument::Variant { .. }
+            | FactorArgument::VariantRead { .. }
             | FactorArgument::Group(_)
             | FactorArgument::Tuple { .. }
             | FactorArgument::TupleProj { .. } => None,
@@ -757,6 +759,11 @@ mod tests {
             .iter()
             .find(|plan| plan.is_recursive())
             .unwrap();
+        // `gen_recursion` records these before it makes the variables.
+        let bindings = stratum.relation_bindings().values();
+        for binding in bindings {
+            codegen.record_collapse_type(binding).unwrap();
+        }
         let mut recursion = Recursion::new(Mutability::Static);
         let statements = codegen
             .gen_variables(stratum, &mut recursion, &mut None)
@@ -764,7 +771,7 @@ mod tests {
         let expected = quote! {
             let last_iteration = loops.last_iteration(1usize);
             let (recursive_rel_0_r_var, recursive_rel_0_r) =
-                Variable::<_, (i32, String, i64), ::flowlog_runtime::diff::Static>::new(
+                Variable::<_, (String, i64, i32), ::flowlog_runtime::diff::Static>::new(
                     inner, "R", last_iteration, &loops,
                 );
         };
@@ -801,12 +808,12 @@ mod tests {
             codegen.find_global_type(collapse.fingerprint()).unwrap(),
             &(
                 Vec::new(),
-                vec![DataType::Int32, DataType::String, DataType::Int64],
+                vec![DataType::String, DataType::Int64, DataType::Int32],
             ),
         );
         let expected = quote! {
             let (recursive_rel_0_r_var, recursive_rel_0_r) =
-                Variable::<_, (i32, String, i64), ::flowlog_runtime::diff::Static>::new
+                Variable::<_, (String, i64, i32), ::flowlog_runtime::diff::Static>::new
         };
         let generated = generated.to_string();
         assert!(generated.contains(&expected.to_string()), "{generated}");
@@ -884,7 +891,7 @@ mod tests {
 
         assert_eq!(
             nodes.iter().filter(keying).collect::<Vec<_>>(),
-            [&("Map: K:(V1), V:(V0) <- Tc".to_string(), 1)],
+            [&("Map: K:(V0), V:(V1) <- Tc".to_string(), 1)],
             "{nodes:#?}"
         );
     }
@@ -914,15 +921,17 @@ mod tests {
     }
 
     /// A lookup emits a key's pairs in the order of the join it replaces,
-    /// the join's left input outer, whichever side the variable is on.
+    /// the join's left input outer, whichever side the variable is on. The
+    /// layout search can turn a join around, so the cases name the side the
+    /// plan has the variable on, not the side the rule writes it on.
     // Cases: rules, lookups given rows outer, lookups given values outer.
     #[rstest]
-    #[case::variable_on_the_left("Tc(x, y) :- Arc(x, y).\nTc(x, y) :- Tc(x, z), Arc(z, y).", 1, 0)]
-    #[case::variable_on_the_right(
+    #[case::variable_on_the_left(
         "Tc(x, y) :- Arc(x, y).\nTc(x, y) :- Arc(a, x), Tc(a, b), Arc(b, y).",
-        0,
-        1
+        1,
+        0
     )]
+    #[case::variable_on_the_right("Tc(x, y) :- Arc(x, y).\nTc(x, y) :- Tc(x, z), Arc(z, y).", 0, 1)]
     fn a_lookup_keeps_the_order_of_the_join_it_replaces(
         #[case] rules: &str,
         #[case] rows_outer: usize,

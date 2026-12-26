@@ -330,10 +330,7 @@ fn gen_compare(spec: &[OrderKey], string_intern: bool) -> TokenStream {
         let a = quote! { a.#index };
         let b = quote! { b.#index };
         let (a_expr, b_expr) = if string_intern {
-            (
-                resolve_string_leaves(&a, data_type),
-                resolve_string_leaves(&b, data_type),
-            )
+            (value_ordered(&a, data_type), value_ordered(&b, data_type))
         } else {
             (a, b)
         };
@@ -355,23 +352,28 @@ fn gen_compare(spec: &[OrderKey], string_intern: bool) -> TokenStream {
     }
 }
 
-/// Returns `access` with every interned string leaf resolved to text
-/// through the runtime's output snapshot, keeping any tuple nesting; other
+/// Returns `access`, a value of `data_type`, as an expression whose own
+/// order is the one a program gives the value when strings are interned.
+/// Every interned string leaf is resolved to text through the runtime's
+/// output snapshot, keeping any tuple nesting, and every value of an
+/// algebraic data type is wrapped to compare by `Adt::value_cmp`; other
 /// leaves pass through unchanged.
-fn resolve_string_leaves(access: &TokenStream, data_type: &DataType) -> TokenStream {
+fn value_ordered(access: &TokenStream, data_type: &DataType) -> TokenStream {
     match data_type {
         DataType::String => quote! { ::flowlog_runtime::intern::resolve(#access) },
+        // The type may hold a string, which its own order compares by
+        // key.
+        DataType::Adt(_) => quote! { ::flowlog_runtime::adt::ByValue(&#access) },
         DataType::FixedTuple(fields) => {
             let elems = fields.iter().enumerate().map(|(j, fdt)| {
                 let jdx = Index::from(j);
-                resolve_string_leaves(&quote! { (#access).#jdx }, fdt)
+                value_ordered(&quote! { (#access).#jdx }, fdt)
             });
             row_tokens(elems)
         }
         DataType::IntLit
         | DataType::FloatLit
         | DataType::VariantLit
-        | DataType::Adt(_)
         | DataType::Int8
         | DataType::Int16
         | DataType::Int32
@@ -531,6 +533,29 @@ mod tests {
                     .cmp(&::flowlog_runtime::intern::resolve(a.1));
                 if cmp != std::cmp::Ordering::Equal { return cmp; }
                 let cmp = a.0.cmp(&b.0);
+                if cmp != std::cmp::Ordering::Equal { return cmp; }
+                std::cmp::Ordering::Equal
+            }
+        };
+        assert!(generated.contains(&expected.to_string()), "{generated}");
+    }
+
+    /// A type's derived order compares an interned string by its key,
+    /// so a key of an algebraic data type compares through `ByValue`.
+    #[test]
+    fn an_ordered_output_compares_an_adt_key_by_its_value() {
+        let generated = generate(
+            ".type Tag = Named { s: string }\n\
+             .decl In(s: string)\n.input In\n\
+             .decl R(tag: Tag)\n\
+             R($Named(s)) :- In(s).\n\
+             .output R(order_by=\"tag\")\n",
+            true,
+        );
+        let expected = quote! {
+            fn compare(a: &Self::Tuple, b: &Self::Tuple) -> std::cmp::Ordering {
+                let cmp = ::flowlog_runtime::adt::ByValue(&a.0)
+                    .cmp(&::flowlog_runtime::adt::ByValue(&b.0));
                 if cmp != std::cmp::Ordering::Equal { return cmp; }
                 std::cmp::Ordering::Equal
             }

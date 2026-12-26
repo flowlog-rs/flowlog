@@ -64,10 +64,6 @@ run_compiler_task() {
     if (( PARSED_PROFILE )); then
         compile_flags+=(-P)
     fi
-    # A fixture can ask for it itself, and the compiler takes it once.
-    if (( PARSED_OPTIMIZE_LAYOUTS )) && [[ " ${compile_flags[*]} " != *" --optimize-layouts "* ]]; then
-        compile_flags+=(--optimize-layouts)
-    fi
     if ! "$COMPILER_BIN" -D output "${compile_flags[@]}" "$test_dir/program.dl" \
             -o "$work_dir/program" >"$compile_log" 2>&1; then
         fail_task "compilation failed" "$(log_tail "$compile_log")"

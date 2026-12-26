@@ -18,6 +18,7 @@ use flowlog_planner::planner::FactorArgument;
 use flowlog_planner::planner::Range;
 use flowlog_planner::planner::Side;
 use flowlog_planner::planner::TransformationFlow;
+use flowlog_profiler::OutputForm;
 use flowlog_profiler::PlanGraph;
 use flowlog_profiler::with_plan_graph;
 use proc_macro2::Ident;
@@ -132,19 +133,20 @@ impl Codegen {
         with_plan_graph(plan_graph, |plan_graph| {
             let inputs = vec![l.to_string(), r.to_string()];
             let fp = output.fingerprint();
-            let arranged = arrange.is_some().then(|| output.is_k_only());
-            let variable = match arranged {
-                Some(_) => arrangement_ident(&out).to_string(),
-                None => out.to_string(),
+            let (variable, form) = match arrange.as_deref() {
+                Some(_) => (arrangement_ident(&out).to_string(), OutputForm::Arrangement),
+                None => (out.to_string(), OutputForm::Collection),
             };
-            match (&range, arranged) {
-                (Some((_, streamed)), arranged) => plan_graph.range_lookup_operator(
-                    name, inputs, variable, fp, /* copied */ !streamed, arranged,
+            match (&range, form) {
+                (Some((_, streamed)), form) => plan_graph.range_lookup_operator(
+                    name, inputs, variable, fp, /* copied */ !streamed, form,
                 ),
-                (None, Some(key_only)) => {
-                    plan_graph.map_join_arrange_operator(name, inputs, variable, fp, key_only);
+                (None, OutputForm::Arrangement) => {
+                    plan_graph.map_join_arrange_operator(name, inputs, variable, fp)
                 }
-                (None, None) => plan_graph.map_join_operator(name, inputs, variable, fp),
+                (None, OutputForm::Collection) => {
+                    plan_graph.map_join_operator(name, inputs, variable, fp)
+                }
             }
         });
 
@@ -381,8 +383,7 @@ impl Codegen {
             let filter = left.mutability();
             if arrange.is_some() {
                 let arr = arrangement_ident(&out).to_string();
-                let k_only = output.is_k_only();
-                plan_graph.anti_join_arrange_operator(name, inputs, arr, fp, k_only, filter, order);
+                plan_graph.anti_join_arrange_operator(name, inputs, arr, fp, filter, order);
             } else {
                 plan_graph.anti_join_operator(name, inputs, out.to_string(), fp, filter, order);
             }
@@ -499,19 +500,19 @@ mod tests {
                            Reach(y) :- Edge(x, y).\n";
 
     /// An antijoin whose filter grows dedups what it keeps at its time's
-    /// order: in a mutable loop the order is partial, which costs one more
-    /// operator than the total order outside a loop. An antijoin whose
-    /// output a later join reads also arranges it, here key-only, for two
+    /// order: in a mutable loop the order is partial, which costs two more
+    /// operators than the total order outside a loop. An antijoin whose
+    /// output a later join reads also arranges it, here key-only, for one
     /// more.
     // Cases: rule, operators of its only antijoin.
     #[rstest]
     #[case::in_a_mutable_loop("Reach(y) :- Reach(x), Edge(x, y), !Blocked(y).", 10)]
-    #[case::outside_a_loop("Reach(y) :- Edge(x, y), !Blocked(y).", 9)]
+    #[case::outside_a_loop("Reach(y) :- Edge(x, y), !Blocked(y).", 8)]
     #[case::arranged_in_a_mutable_loop(
         "Reach(z) :- Reach(y), Edge(x, y), !Blocked(x), Edge(y, z).",
-        12
+        11
     )]
-    #[case::arranged_outside_a_loop("Reach(z) :- Edge(x, y), !Blocked(x), Edge(y, z).", 11)]
+    #[case::arranged_outside_a_loop("Reach(z) :- Edge(x, y), !Blocked(x), Edge(y, z).", 9)]
     fn an_antijoin_dedups_at_its_times_order(#[case] rule: &str, #[case] expected: usize) {
         let mut codegen = codegen(&format!("{PROGRAM}{rule}\n"));
         let mut plan_graph = Some(PlanGraph::new(/* incremental */ true));
@@ -636,23 +637,23 @@ mod tests {
         );
     }
 
-    /// `end` is the second column of `Block` and the first of its values,
-    /// which the lookup bounds by the least value at each end's point: the
-    /// one after an excluded lower end, and the one after an included
-    /// upper end.
+    /// The plan holds `Block` as `(end, beg)`, so `end` is the first of its
+    /// values, which the lookup bounds by the least value at each end's
+    /// point: the one after an excluded lower end, and the one after an
+    /// included upper end.
     #[test]
     fn a_range_lookup_bounds_the_values_at_their_leading_point() {
         let dataflow =
             dataflow_of("Out(beg, end) :- Addr(a), Block(beg, end), a < end, end <= a + 8.");
 
         assert!(
-            dataflow.contains("\"Arrange: V:(V1, V0) <- Block\""),
+            dataflow.contains("\"Arrange: V:(V0, V1) <- Block\""),
             "{dataflow}"
         );
-        let lower = ":: std :: ops :: Bound :: Included ((i32 :: saturating_add (lv . 0 , 1) , \
+        let lower = ":: std :: ops :: Bound :: Included ((i32 :: saturating_add (rv . 0 , 1) , \
                      i32 :: MIN))";
         assert!(dataflow.contains(lower), "{dataflow}");
-        let upper = "match i32 :: checked_add (:: flowlog_runtime :: arith :: add (lv . 0 , 8i32) , \
+        let upper = "match i32 :: checked_add (:: flowlog_runtime :: arith :: add (rv . 0 , 8i32) , \
                      1) { Some (point) => :: std :: ops :: Bound :: Excluded ((point , i32 :: MIN)) , \
                      None => :: std :: ops :: Bound :: Unbounded , }";
         assert!(dataflow.contains(upper), "{dataflow}");

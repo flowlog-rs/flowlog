@@ -1,0 +1,36 @@
+// =============================================================================
+// Suite   : type_enum_fields_intern
+// Feature : an algebraic data type with a string field under --str-intern
+// Covers  : a string field stored interned and written as its text, from an
+//           input and from a constant; an ordered output and a choice rank
+//           a value by the text of its field, not by its interned key: each
+//           key's first row, interned first, is not its least text, so
+//           comparing keys would put it first. An output without an order
+//           keeps the order of the keys, as one of strings does
+//           (`tuple_str_intern`)
+// =============================================================================
+
+.type Val = Top {} | Cst { v: number } | Pair { a: number, s: symbol }
+
+.decl Tag(k: number, s: symbol)
+.input Tag(IO="file", filename="Tag.csv", delimiter=",")
+
+// R1: a string field built from an input's column, written as its text
+.decl Vals(k: number, v: Val)
+Vals(k, $Pair(k, s)) :- Tag(k, s).
+.output Vals
+
+// R2: a choice keeps the least value of each key
+.decl First(k: number, v: Val) choice-domain k
+First(k, v) :- Vals(k, v).
+.output First
+
+// R3: an ordered output
+.decl Ranked(v: Val)
+Ranked(v) :- Vals(_, v).
+.output Ranked(order_by="v DESC")
+
+// R4: a value compared whole with one that holds a constant string
+.decl IsApple(k: number)
+IsApple(k) :- Vals(k, v), v = $Pair(1, "apple").
+.output IsApple

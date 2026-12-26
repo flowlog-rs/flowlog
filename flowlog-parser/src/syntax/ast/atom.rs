@@ -1,6 +1,6 @@
 //! Atom types for FlowLog Datalog programs.
 //!
-//! - [`AtomArg`]: variable / constant / placeholder (`_`)
+//! - [`AtomArg`]: variable / constant / placeholder (`_`) / pattern
 //! - [`Atom`]: `name(arg1, ..., argN)`
 
 use std::fmt;
@@ -10,18 +10,29 @@ use flowlog_common::Span;
 use flowlog_common::compute_fp;
 
 use super::Constant;
+use super::Factor;
 use super::Variable;
+use super::VariantExpr;
+use super::variant::lower_variant;
 use crate::Lexeme;
 use crate::Node;
 use crate::Rule;
 use crate::error::ParseError;
+use crate::error::grammar_bug;
 
-/// An argument to an atom: variable, constant, or `_`.
+/// An argument to an atom: variable, constant, `_`, or pattern.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum AtomArg {
     Var(Variable),
     Const(Constant),
     Placeholder,
+    /// `$Cst(x)`, a variant with arguments: the column is that variant, and
+    /// each argument says of its field what an atom's argument says of its
+    /// column. Rule construction takes every other expression out of the
+    /// arguments, and every variant out of a negated atom, so in a rule
+    /// this stands in a positive atom, and each argument is a variable, a
+    /// constant, a `_`, or a variant that is a pattern in turn.
+    Pattern(VariantExpr),
 }
 
 impl fmt::Display for AtomArg {
@@ -30,6 +41,7 @@ impl fmt::Display for AtomArg {
             Self::Var(v) => write!(f, "{v}"),
             Self::Const(c) => write!(f, "{c}"),
             Self::Placeholder => write!(f, "_"),
+            Self::Pattern(pattern) => write!(f, "{pattern}"),
         }
     }
 }
@@ -63,6 +75,12 @@ impl Lexeme for AtomArg {
         Ok(match inner.rule() {
             Rule::variable => Self::Var(inner.text().into()),
             Rule::constant => Self::Const(inner.lower()?),
+            Rule::variant => match lower_variant(inner)? {
+                Factor::Const(constant) => Self::Const(constant),
+                Factor::Variant(pattern) => Self::Pattern(pattern),
+                // `lower_variant` makes one of the two above.
+                other => return Err(grammar_bug(format!("`{other}` lowered from a variant"))),
+            },
             Rule::placeholder => Self::Placeholder,
             _ => {
                 return Err(ParseError::Syntax {
@@ -142,13 +160,45 @@ impl Atom {
         &mut self.arguments
     }
 
-    /// Variable names among the arguments, in source order, repeats
-    /// included; constants and placeholders name nothing.
-    pub fn vars(&self) -> impl Iterator<Item = &Variable> {
+    /// The patterns among the arguments, in source order.
+    pub fn patterns(&self) -> impl Iterator<Item = &VariantExpr> {
         self.arguments.iter().filter_map(|arg| match arg {
-            AtomArg::Var(v) => Some(v),
-            AtomArg::Const(_) | AtomArg::Placeholder => None,
+            AtomArg::Pattern(pattern) => Some(pattern),
+            AtomArg::Var(_) | AtomArg::Const(_) | AtomArg::Placeholder => None,
         })
+    }
+
+    pub(crate) fn patterns_mut(&mut self) -> impl Iterator<Item = &mut VariantExpr> {
+        self.arguments.iter_mut().filter_map(|arg| match arg {
+            AtomArg::Pattern(pattern) => Some(pattern),
+            AtomArg::Var(_) | AtomArg::Const(_) | AtomArg::Placeholder => None,
+        })
+    }
+
+    /// Variables the atom names, in source order, repeats included: its
+    /// variable arguments and those of its patterns. A positive atom binds
+    /// every one of them.
+    pub fn vars(&self) -> impl Iterator<Item = &Variable> {
+        self.arguments.iter().flat_map(|arg| match arg {
+            AtomArg::Var(var) => vec![var],
+            AtomArg::Pattern(pattern) => pattern.vars(),
+            AtomArg::Const(_) | AtomArg::Placeholder => vec![],
+        })
+    }
+
+    /// Calls `visit` on every variable [`Self::vars`] returns.
+    pub(crate) fn for_each_var_mut(&mut self, visit: &mut impl FnMut(&mut Variable)) {
+        for arg in &mut self.arguments {
+            match arg {
+                AtomArg::Var(var) => visit(var),
+                AtomArg::Pattern(pattern) => {
+                    for field in pattern.args_mut() {
+                        field.for_each_var_mut(visit);
+                    }
+                }
+                AtomArg::Const(_) | AtomArg::Placeholder => {}
+            }
+        }
     }
 
     /// Number of arguments.
@@ -258,6 +308,7 @@ mod tests {
     #[case("?True", AtomArg::Var("?True".into()))]
     #[case("_", AtomArg::Placeholder)]
     #[case("42", AtomArg::Const(Constant::new(DataType::IntLit, "42")))]
+    #[case("$Pos()", AtomArg::Const(Constant::new(DataType::VariantLit, "Pos")))]
     fn atom_arg_parses_each_variant(
         #[values(Rule::atom_arg, Rule::call_arg)] start_rule: Rule,
         #[case] src: &str,
@@ -273,6 +324,33 @@ mod tests {
     fn expression_arguments_cannot_be_lowered_as_atom_arguments(#[case] source: &str) {
         let node = Node::new(parse_pair(Rule::call_arg, source), FileId::new(0));
         assert_err!(node.lower::<AtomArg>(), ParseError::Syntax { .. });
+    }
+
+    #[rstest]
+    fn a_variant_with_arguments_is_a_pattern(
+        #[values(Rule::atom_arg, Rule::call_arg)] start_rule: Rule,
+    ) {
+        let node = Node::new(parse_pair(start_rule, "$Cst(x, _)"), FileId::new(0));
+        let AtomArg::Pattern(pattern) = node.lower::<AtomArg>().unwrap() else {
+            panic!("expected a pattern");
+        };
+        assert_eq!(pattern.to_string(), "$Cst(x, _)");
+    }
+
+    /// An atom names its variable arguments and, at any depth, those of
+    /// its patterns; a constant and a `_` name nothing.
+    // Cases: atom, its variables.
+    #[rstest]
+    #[case::no_pattern("Edge(x, 1, _)", &["x"])]
+    #[case::a_pattern("Edge(x, $Pair(y, _))", &["x", "y"])]
+    #[case::a_pattern_in_a_pattern("Edge($Two($Cst(n), 3), n)", &["n", "n"])]
+    fn an_atom_names_the_variables_of_its_patterns(
+        #[case] source: &str,
+        #[case] expected: &[&str],
+    ) {
+        let atom: Atom = parse_node(Rule::atom, source);
+        let vars: Vec<String> = atom.vars().map(ToString::to_string).collect();
+        assert_eq!(vars, expected);
     }
 
     #[test]

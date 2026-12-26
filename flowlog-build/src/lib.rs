@@ -22,35 +22,14 @@
 //! let results = engine.run()?;
 //! ```
 //!
-//! # Input files
-//!
-//! A batch engine reads the text files its program's `.input` directives
-//! name from the directory `load_inputs` gives, as the compiler binary
-//! reads its fact directory, with each directive's `delimiter` and
-//! `header`. Rows staged with `insert_*` are loaded beside them:
-//!
-//! ```ignore
-//! let mut engine = BatchEngine::new(4);
-//! engine.load_inputs("facts"); // `.input Edge` reads facts/Edge.facts
-//! engine.insert_edge(vec![(3, 4)]);
-//! let results = engine.run()?;
-//! ```
-//!
-//! `run` returns `RuntimeError::Run` if a file cannot be opened or holds a
-//! row that cannot be decoded. As in the binary, each worker stops at the
-//! first file it cannot read and names it: a missing file is named once,
-//! and a file with bad rows once for each worker whose share holds one.
-//! Every batch engine has `load_inputs`, but it reads only text files: a
-//! SQLite input is still staged with `insert_*`. An incremental engine has
-//! no `load_inputs`, so its inputs are all staged with `insert_*`.
-//!
 //! # Recursion limit
 //!
 //! A loop runs until its rows stop changing, and fails the run if it still
 //! changes after `RecursionLimit::MAX` iterations: `run` or `commit`
-//! returns `RuntimeError::Run`, naming the relation. Pass a lower limit to
-//! fail sooner, or to return what its iterations derive, with a warning for
-//! each relation still changing when its loop stopped:
+//! returns `RuntimeError::RunFailed`, whose `errors` hold a
+//! `RuntimeError::RecursionLimit` for each relation still changing. Pass a
+//! lower limit to fail sooner, or to return what its iterations derive,
+//! with a warning for each such relation instead:
 //!
 //! ```ignore
 //! use std::num::NonZero;
@@ -69,6 +48,19 @@
 //! rules, may be missing too, and a lattice value or a negation that reads
 //! it may be wrong. The results name their warnings `warnings`,
 //! so no output relation can.
+//!
+//! # Compile warnings
+//!
+//! A program can compile and still deserve a look: a relation no output
+//! needs is pruned, and a negation inside a recursion may never reach a
+//! fixpoint. The compile prints each such warning as `cargo:warning`
+//! lines, which `cargo build` shows under your crate's name on every build
+//! while the program warns: the message first, then the source it points
+//! at.
+//!
+//! ```text
+//! warning: my-crate@0.1.0: pruned dead components
+//! ```
 //!
 //! # Structured errors
 //!
@@ -124,7 +116,7 @@ pub fn compile<P: AsRef<Path>>(program_path: P) -> io::Result<()> {
         .compile_one(program_path.as_ref(), &out_dir, &mut sm)
         .map_err(|err| {
             let mut buf = Vec::new();
-            let _ = emit(&err, &sm, &mut buf);
+            let _ = emit(err.as_ref(), &sm, &mut buf);
             io::Error::other(String::from_utf8_lossy(&buf).into_owned())
         })
 }
@@ -134,7 +126,6 @@ pub fn compile<P: AsRef<Path>>(program_path: P) -> io::Result<()> {
 #[derive(Default)]
 pub struct Builder {
     pub(crate) string_intern: bool,
-    pub(crate) optimize_layouts: bool,
     pub(crate) profile: bool,
     pub(crate) include_dirs: Vec<PathBuf>,
     pub(crate) udf_file: Option<PathBuf>,
@@ -146,14 +137,6 @@ impl Builder {
     /// interning is applied at `insert_<rel>` / drain.
     pub fn string_intern(mut self, enabled: bool) -> Self {
         self.string_intern = enabled;
-        self
-    }
-
-    /// Search for column orders and join directions that sort less, and
-    /// plan the program with them. Experimental: the search knows no row
-    /// counts and does not promise a faster program.
-    pub fn optimize_layouts(mut self, enabled: bool) -> Self {
-        self.optimize_layouts = enabled;
         self
     }
 

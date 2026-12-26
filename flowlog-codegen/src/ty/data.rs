@@ -7,7 +7,10 @@
 //! lowers them to Rust row types in two shapes: the internal one the
 //! dataflow holds and the one users see.
 
+use std::sync::Arc;
+
 use flowlog_parser::DataType;
+use flowlog_parser::VariantPart;
 use flowlog_planner::planner::ArithmeticArgument;
 use flowlog_planner::planner::FactorArgument;
 use flowlog_planner::planner::ProgramPlanner;
@@ -204,6 +207,7 @@ impl Codegen {
                 .map(|e| e.ret_type())
                 .ok_or_else(|| CodegenError::internal(format!("UDF `{name}` not declared"))),
             FactorArgument::Builtin { op, .. } => Ok(op.ret_type()),
+            FactorArgument::Variant { adt, .. } => Ok(DataType::Adt(Arc::clone(adt))),
             FactorArgument::Group(a) => self.infer_expr_type(a, left_type, right_type),
             FactorArgument::Tuple { fields } => {
                 let dts = fields
@@ -212,6 +216,21 @@ impl Codegen {
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(DataType::FixedTuple(dts))
             }
+            FactorArgument::VariantRead {
+                adt, name, part, ..
+            } => match part {
+                VariantPart::Is => Ok(DataType::Bool),
+                VariantPart::Field(index) => adt
+                    .variant(name)
+                    .and_then(|declared| declared.fields().get(*index))
+                    .cloned()
+                    .ok_or_else(|| {
+                        CodegenError::internal(format!(
+                            "`{}` has no field {index} of a variant `{name}`",
+                            adt.name()
+                        ))
+                    }),
+            },
             FactorArgument::TupleProj { tuple, index } => {
                 match self.infer_expr_type(tuple, left_type, right_type)? {
                     DataType::FixedTuple(fields) => fields.get(*index).cloned().ok_or_else(|| {

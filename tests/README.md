@@ -40,7 +40,8 @@ pins; a fixture without that file fails on any warning
 `recursion_limit_delta` pin theirs). A run that fails, as a loop that errs
 at its recursion limit does, exits 1; its fixture passes only if
 `expected/errors` pins the lines it prints on stderr, warnings aside
-(`recursion_limit_error`, `append_recursion_limit_error`, and
+(`recursion_limit_error`, `mutual_recursion_limit_error`,
+`append_recursion_limit_error`, and
 `append_preload_recursion_limit_error` pin theirs). Library mode reads on
 past a commit that fails, the preload included: each later commit must
 fail with the same error, and the engine must then drop.
@@ -50,8 +51,7 @@ SQLite I/O fixtures (`sqlite_*`) follow the same layout, with and without
 file contains the expected JSON rows of that output table, compared without
 row ordering. Empty files assert that the table exists and has no rows.
 The compiler runner sources `fixtures/sqlite_helper.sh` for these steps.
-The library runner skips them: a library engine reads text files, not
-SQLite databases.
+The library runner skips them because library engines use host I/O.
 
 ## How to run
 
@@ -69,10 +69,6 @@ bash tests/fixtures/run.sh -m lib recursive_tc_delta   # one fixture, one mode
 
 # Fixtures compiled with -P: each run's profile must match its plan
 bash tests/fixtures/run.sh -m compiler --profile -j 8
-
-# Fixtures compiled with --optimize-layouts (off by default); outputs
-# without order_by are then compared as sorted lines
-bash tests/fixtures/run.sh --optimize-layouts -j 8
 
 # Soufflé oracle, both lowering paths by default
 make oracle CONFIG=tests/oracle/config.txt

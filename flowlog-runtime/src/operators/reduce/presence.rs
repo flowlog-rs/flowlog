@@ -14,12 +14,14 @@ use differential_dataflow::VecCollection;
 use differential_dataflow::hashable::Hashable;
 use differential_dataflow::lattice::Lattice;
 use differential_dataflow::operators::ThresholdTotal;
+use differential_dataflow::trace::implementations::KeyBatcher;
 use timely::order::TotalOrder;
 use timely::progress::Timestamp;
 
 use super::accumulator::Accumulator;
 use crate::diff;
 use crate::diff::Presence;
+use crate::operators::arrange::arrange_keys;
 use crate::operators::map::map;
 
 /// Converts each row to a group key weighted by its contribution. A row
@@ -58,11 +60,13 @@ where
 {
     // Unchanged weights carry no new answer. Suppressing them avoids
     // restating a contribution downstream at later timestamps.
-    weights.threshold_semigroup(|_key, new, current| {
-        current
-            .is_none_or(|current| new.supersedes(current))
-            .then(|| new.clone())
-    })
+    arrange_keys(weights, "Arrange: ThresholdTotal", KeyBatcher::new).threshold_semigroup(
+        |_key, new, current| {
+            current
+                .is_none_or(|current| new.supersedes(current))
+                .then(|| new.clone())
+        },
+    )
 }
 
 /// Converts settled weights back into output rows with `diff::Static`.

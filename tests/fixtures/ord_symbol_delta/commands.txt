@@ -1,0 +1,12 @@
+begin
+insert first x
+insert first y
+insert edge 1,2
+insert edge 2,3
+insert edge 3,1
+commit
+begin
+insert source 13
+insert source 99
+commit
+quit

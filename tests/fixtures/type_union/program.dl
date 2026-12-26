@@ -3,7 +3,8 @@
 // Feature : union types, `.type U = A | B`
 // Covers  : members widening into a union column, a union joined with and
 //           negated against a member, as() narrowing a union to a member,
-//           a union of a union, a primitive member
+//           in a head and in an equality, a union of a union, a primitive
+//           member
 // =============================================================================
 
 .type City <: symbol
@@ -67,3 +68,8 @@ Levels(v) :- Highs(v).
 Readings(v) :- Levels(v).
 Readings(v + 1) :- Lows(v).
 .output Readings
+
+// R5: as() compares a union with a member
+.decl SameCities(name: City)
+SameCities(c) :- Cities(c), Visited(v), c = as(v, City).
+.output SameCities

@@ -23,6 +23,7 @@ use std::sync::Mutex;
 use std::sync::MutexGuard;
 
 use crate::Failure;
+use crate::RuntimeError;
 use crate::time;
 use crate::time::Iteration;
 
@@ -131,7 +132,7 @@ impl Loops {
                 format!(
                     "recursion through `{relation_name}` stopped at {}, before \
                      reaching a fixpoint: results may be incomplete or wrong",
-                    self.ran(last_iteration)
+                    ran(iterations_through(last_iteration), self.limit.iterations)
                 )
             })
             .collect()
@@ -151,31 +152,36 @@ impl Loops {
     /// still changed in `last_iteration`, its last.
     pub(crate) fn reached_limit(&self, relation_name: &'static str, last_iteration: Iteration) {
         match self.limit.at_limit {
-            AtLimit::Error => self.failure.record(format!(
-                "recursion through `{relation_name}` did not reach a fixpoint within {}",
-                self.ran(last_iteration)
-            )),
+            AtLimit::Error => self.failure.record(RuntimeError::RecursionLimit {
+                relation: relation_name,
+                iterations: iterations_through(last_iteration),
+                limit: self.limit.iterations,
+            }),
             AtLimit::Return => {
                 self.cut().insert(relation_name, last_iteration);
             }
         }
     }
 
-    /// Returns the iterations of a loop that ran through `last_iteration`,
-    /// in words: the recursion limit, or fewer for a loop that cannot
-    /// count that far.
-    #[must_use]
-    fn ran(&self, last_iteration: Iteration) -> String {
-        let iterations = NonZero::<Iteration>::MIN.saturating_add(last_iteration);
-        if iterations == self.limit.iterations {
-            format!("the recursion limit of {}", count(iterations))
-        } else {
-            format!("{}, the most its loop can count", count(iterations))
-        }
-    }
-
     fn cut(&self) -> MutexGuard<'_, BTreeMap<&'static str, Iteration>> {
         self.cut.lock().expect("loops poisoned")
+    }
+}
+
+/// Returns the iterations a loop ran if `last_iteration` was its last.
+#[must_use]
+fn iterations_through(last_iteration: Iteration) -> NonZero<Iteration> {
+    NonZero::<Iteration>::MIN.saturating_add(last_iteration)
+}
+
+/// Returns the `iterations` a loop ran, in words: the recursion `limit`,
+/// or fewer for a loop that cannot count that far.
+#[must_use]
+pub(crate) fn ran(iterations: NonZero<Iteration>, limit: NonZero<Iteration>) -> String {
+    if iterations == limit {
+        format!("the recursion limit of {}", count(iterations))
+    } else {
+        format!("{}, the most its loop can count", count(iterations))
     }
 }
 
@@ -207,12 +213,11 @@ mod tests {
         let loops = Loops::new(RecursionLimit::default(), &failure);
         loops.reached_limit("Nat", 65_534);
         loops.reached_limit("Nat", 65_534);
+        let error = failure.check().expect_err("a loop reached its limit");
         assert_eq!(
-            failure.messages(),
-            [
-                "recursion through `Nat` did not reach a fixpoint within the recursion limit \
-              of 65535 iterations"
-            ]
+            error.to_string(),
+            "recursion through `Nat` did not reach a fixpoint within the recursion limit of \
+             65535 iterations"
         );
         assert!(loops.warnings().is_empty());
     }
@@ -246,12 +251,37 @@ mod tests {
         let failure = Failure::new();
         let loops = Loops::new(RecursionLimit::default(), &failure);
         loops.reached_limit("Nat", loops.last_iteration(2));
+        let error = failure.check().expect_err("a loop reached its limit");
         assert_eq!(
-            failure.messages(),
-            [
-                "recursion through `Nat` did not reach a fixpoint within 65534 iterations, the \
-              most its loop can count"
-            ]
+            error.to_string(),
+            "recursion through `Nat` did not reach a fixpoint within 65534 iterations, the \
+             most its loop can count"
+        );
+    }
+
+    /// The iterations and the limit differ here: a loop of two relations
+    /// cannot count to the default limit.
+    #[test]
+    fn an_error_holds_the_relation_its_iterations_and_the_limit() {
+        let failure = Failure::new();
+        let loops = Loops::new(RecursionLimit::default(), &failure);
+        loops.reached_limit("Nat", 65_533);
+        let Err(RuntimeError::RunFailed { errors }) = failure.check() else {
+            panic!("a loop reached its limit");
+        };
+        let [
+            RuntimeError::RecursionLimit {
+                relation,
+                iterations: ran_through,
+                limit,
+            },
+        ] = &errors[..]
+        else {
+            panic!("{errors:?}");
+        };
+        assert_eq!(
+            (*relation, *ran_through, *limit),
+            ("Nat", iterations(65_534), iterations(65_535))
         );
     }
 

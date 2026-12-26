@@ -114,8 +114,6 @@ run_lib_task() {
     # build.rs.
     LIB_RUNNER_STR_INTERN=0
     fixture_has_compile_flag "$test_dir" --str-intern && LIB_RUNNER_STR_INTERN=1
-    LIB_RUNNER_OPTIMIZE_LAYOUTS=0
-    optimizes_layouts "$test_dir" && LIB_RUNNER_OPTIMIZE_LAYOUTS=1
     local env_lines
     if ! env_lines=$(lib_env_for "$test_dir"); then
         fail_task "unsupported runtime_flags (library mode takes -w N and a recursion limit)" \

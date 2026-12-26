@@ -67,28 +67,6 @@ The generated module exposes one `insert_<relation>` method per input
 relation declared in the `.dl` program, plus a `run()` that returns all
 output relations, or a `RuntimeError` if the run fails.
 
-## Input Files
-
-A batch engine reads the text files its program's `.input` directives name
-from the directory `load_inputs` gives, as the `flowlog-compiler` binary
-reads its fact directory, with each directive's `delimiter` and `header`.
-Rows staged with `insert_<relation>` are loaded beside them:
-
-```rust,ignore
-let mut engine = BatchEngine::new(4);
-engine.load_inputs("facts"); // `.input Edge` reads facts/Edge.facts
-engine.insert_edge(vec![(3, 4)]);
-let results = engine.run()?;
-```
-
-`run()` returns a `RuntimeError` if a file cannot be opened or holds a row
-that cannot be decoded. As in the binary, each worker stops at the first
-file it cannot read and names it: a missing file is named once, and a file
-with bad rows once for each worker whose share holds one. Every batch
-engine has `load_inputs`, but it reads only text files: a SQLite input is
-still staged with `insert_<relation>`. An incremental engine has no
-`load_inputs`, so its inputs are all staged with `insert_<relation>`.
-
 ## Advanced Options
 
 Use `Builder` when you need multiple programs, include directories, UDFs,
@@ -125,8 +103,9 @@ lower limit to fail sooner, or to return what its iterations derive:
 use std::num::NonZero;
 use flowlog_runtime::RecursionLimit;
 
-// `run()` returns `RuntimeError::Run`, naming the relation, once a loop
-// needs more iterations.
+// `run()` returns `RuntimeError::RunFailed` once a loop needs more
+// iterations: its `errors` hold a `RuntimeError::RecursionLimit` for each
+// relation still changing.
 let limit = RecursionLimit::error_at(NonZero::new(100).unwrap());
 
 // `run()` returns, and `results.warnings` names each relation still changing.

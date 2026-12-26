@@ -58,12 +58,15 @@ impl fmt::Display for DirectiveKind {
     }
 }
 
-/// Which body predicate carried an unsafe variable. Only affects the
-/// rendered wording; both kinds share the same range-restriction rule.
+/// Where in a rule's body an unsafe variable stands. Only affects the
+/// rendered wording; every kind shares the same range-restriction rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnsafePredicateKind {
     Negation,
     Comparison,
+    /// A computed argument of a pattern in a positive atom: `x + 1` in
+    /// `R($B(x + 1))`.
+    PatternArgument,
 }
 
 impl fmt::Display for UnsafePredicateKind {
@@ -71,6 +74,7 @@ impl fmt::Display for UnsafePredicateKind {
         f.write_str(match self {
             Self::Negation => "negated atom",
             Self::Comparison => "comparison",
+            Self::PatternArgument => "pattern argument",
         })
     }
 }
@@ -128,6 +132,10 @@ pub enum ParseError {
         prior: Span,
         name: String,
     },
+
+    /// An `.extern fn` has the name of a built-in function.
+    #[error("`{name}` is a built-in function and cannot name an extern function")]
+    ReservedExternFnName { span: Span, name: String },
 
     /// Two attributes in one `.decl` share a name (or case-colliding raw names).
     #[error("duplicate attribute `{name}` in relation `{relation}`")]
@@ -280,12 +288,70 @@ pub enum ParseError {
     )]
     AdtSubtypeDecl { span: Span, name: String },
 
-    /// `.type T = A { x: number }`: a variant that declares fields.
-    #[error("variant `{variant}` of `{name}` has fields, which a variant cannot hold yet")]
-    AdtVariantFields {
+    /// `.type T = A { x: U }` where field type `U` is undeclared.
+    #[error("variant `{variant}` field `{field}` references unknown type `{field_type}`")]
+    AdtFieldUnknownType {
         span: Span,
-        name: String,
         variant: String,
+        field: String,
+        field_type: String,
+    },
+
+    /// `.type T = A { x: (a: number) }`: a variant's field that is a
+    /// tuple, written in place or by the name of a tuple type.
+    #[error("variant `{variant}` field `{field}` is a tuple, which a variant cannot hold yet")]
+    AdtFieldTuple {
+        span: Span,
+        variant: String,
+        field: String,
+    },
+
+    /// `.type T = Nil {} | Cons { head: number, tail: T }`: a variant
+    /// with a field of its own type.
+    #[error(
+        "algebraic data type `{name}` is recursive; recursive algebraic data types are not supported yet"
+    )]
+    RecursiveAdt { span: Span, name: String },
+
+    /// An `.input` relation holds an algebraic data type one of whose
+    /// variants has fields, alone or inside another type.
+    #[error(
+        "column `{column}` of the input `{relation}` holds an algebraic data type with fields, which cannot be read yet"
+    )]
+    AdtFieldsInput {
+        span: Span,
+        relation: String,
+        column: String,
+    },
+
+    /// `$B(1, 2)` where the variant `B` declares another number of fields.
+    #[error("variant `{variant}` has {expected} field(s) but got {found}")]
+    VariantArity {
+        span: Span,
+        variant: String,
+        expected: usize,
+        found: usize,
+    },
+
+    /// `v = $B(x)` or `R($B(x))` where the value matched against the
+    /// variant `B` is not of the type that declares it.
+    #[error("pattern `${variant}` matches a `{expected}` but got `{found}`")]
+    VariantPatternType {
+        span: Span,
+        variant: String,
+        expected: DataType,
+        found: DataType,
+    },
+
+    /// `$B(x)` where `x` is not of the type the variant `B` declares for
+    /// the field at `index`, counted from 0.
+    #[error("variant `{variant}` field {index} expects `{expected}` but got `{found}`")]
+    VariantFieldType {
+        span: Span,
+        variant: String,
+        index: usize,
+        expected: DataType,
+        found: DataType,
     },
 
     /// An instantiated component declares an algebraic data type. A
@@ -714,6 +780,20 @@ pub enum ParseError {
         found: String,
     },
 
+    /// `$B(x)` where `x` is of a type that does not widen into the one the
+    /// variant `B` declares for the field at `index`, counted from 0: a
+    /// sibling subtype, or the parent of the field's.
+    #[error(
+        "variant `{variant}` field {index} expects `{expected}` but receives `{found}` (use `as(expr, {expected})` to narrow)"
+    )]
+    VariantFieldSubtype {
+        span: Span,
+        variant: String,
+        index: usize,
+        expected: String,
+        found: String,
+    },
+
     /// `as(expr, T)` where source and target have different primitive roots.
     #[error("illegal cast: cannot cast `{from}` to `{to}` (different primitive roots)")]
     IllegalCast {
@@ -735,16 +815,28 @@ pub enum ParseError {
         var: Variable,
     },
 
-    /// A variable in a negated atom or a comparison (UDF filters included)
-    /// is bound by no positive body atom and no aggregate, nor assigned a
-    /// value over variables they bind, breaking the range-restriction rule
-    /// of Datalog with negation.
+    /// A variable in a negated atom, in a comparison (UDF filters included)
+    /// or in a computed argument of a pattern is bound by no positive body
+    /// atom and no aggregate, nor assigned a value over variables they
+    /// bind, breaking the range-restriction rule of Datalog with negation.
     #[error("unsafe variable `{var}` in {kind} `{predicate}`")]
     UnsafeVariable {
         kind: UnsafePredicateKind,
         /// Display form of the offending predicate.
         predicate: String,
         predicate_span: Span,
+        rule_span: Span,
+        var: Variable,
+    },
+
+    /// A variant in a negated atom holds a `_` or a variable that nothing
+    /// binds: `!R($B(_))`. A negated atom binds nothing, so the variant is
+    /// a value to look up, all of it known.
+    #[error("variant `{variant}` in a negated atom holds `{var}`, which nothing binds")]
+    UnboundNegatedVariant {
+        /// Display form of the variant.
+        variant: String,
+        variant_span: Span,
         rule_span: Span,
         var: Variable,
     },
@@ -773,8 +865,8 @@ pub enum ParseError {
     /// Every variable of an aggregate's target is bound outside the
     /// aggregate, so the target has one value per group and the aggregate
     /// nothing to range over. Souffle instead reads such a target variable
-    /// as a fresh one, local to the aggregate; FlowLog keeps one meaning per
-    /// name in a rule.
+    /// as a fresh one, local to the aggregate; FlowLog reads the variable
+    /// the rule, or an aggregate around this one, binds.
     #[error("aggregate target `{target}` is fixed outside the aggregate")]
     FixedAggregateTarget {
         span: Span,
@@ -788,6 +880,11 @@ pub enum ParseError {
     /// constant condition, as one match when the condition holds.
     #[error("aggregate braces read no relation and no variable of the rule")]
     EmptyAggregateBraces { span: Span, rule_span: Span },
+
+    /// An aggregate needs its own value before it can be computed: it reads
+    /// itself, or each of `through` in turn and the last reads it.
+    #[error("aggregate depends on its own value")]
+    AggregateCycle { span: Span, through: Vec<Span> },
 
     /// A relation declares more than one lattice column. A lattice merges
     /// one value per combination of the other columns.
@@ -907,6 +1004,12 @@ impl Diagnostic for ParseError {
             | ParseError::DuplicateExternFn { span, prior, .. } => {
                 base.with_labels(dup_labels(*span, *prior, "redeclared here", "first declared here"))
             }
+
+            ParseError::ReservedExternFnName { span, .. } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![
+                    "a call by this name reaches the built-in, so the extern function would never run".into(),
+                ]),
 
             ParseError::DuplicateDirective { span, prior, .. } => base.with_labels(dup_labels(
                 *span,
@@ -1117,9 +1220,58 @@ impl Diagnostic for ParseError {
                     "`<:` names one parent; define the data type with `=`".into(),
                 ]),
 
-            ParseError::AdtVariantFields { span, variant, .. } => base
+            ParseError::AdtFieldUnknownType {
+                span, field_type, ..
+            } => base.with_labels(primary_only(*span)).with_notes(vec![format!(
+                "either use a built-in primitive or declare `{field_type}` with a `.type`"
+            )]),
+
+            ParseError::AdtFieldTuple { span, .. } => base
                 .with_labels(primary_only(*span))
-                .with_notes(vec![format!("declare the variant as `{variant} {{}}`")]),
+                .with_notes(vec![
+                    "a field is a primitive, a subtype or union of one, or another algebraic data type"
+                        .into(),
+                ]),
+
+            ParseError::RecursiveAdt { span, name } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![format!("a field of this variant is a `{name}` itself")]),
+
+            ParseError::AdtFieldsInput { span, .. } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![
+                    "fill the relation from rules of the program instead".into(),
+                ]),
+
+            ParseError::VariantPatternType {
+                span,
+                expected,
+                found,
+                ..
+            } => base.with_labels(labels(
+                *span,
+                format!("the value it is matched against is a `{found}`, not a `{expected}`"),
+            )),
+
+            ParseError::VariantArity {
+                span,
+                variant,
+                expected,
+                found,
+            } => base.with_labels(labels(
+                *span,
+                format!("`{variant}` has {expected} field(s), got {found}"),
+            )),
+
+            ParseError::VariantFieldType {
+                span,
+                expected,
+                found,
+                ..
+            } => base.with_labels(labels(
+                *span,
+                format!("expected `{expected}`, got `{found}`"),
+            )),
 
             ParseError::AdtInComponent { span, .. } => base
                 .with_labels(primary_only(*span))
@@ -1485,6 +1637,16 @@ impl Diagnostic for ParseError {
                         .into(),
                 ]),
 
+            ParseError::VariantFieldSubtype {
+                span,
+                expected,
+                found,
+                ..
+            } => base.with_labels(labels(
+                *span,
+                format!("expected `{expected}`, found `{found}`"),
+            )),
+
             ParseError::IllegalCast { span, from, to } => base
                 .with_labels(labels(*span, format!("`{from}` cannot be cast to `{to}`")))
                 .with_notes(vec![
@@ -1516,6 +1678,27 @@ impl Diagnostic for ParseError {
                 .with_notes(vec![
                     "every variable in the rule head must appear in a positive body \
                      atom or be an aggregate's value, so it is determined during evaluation"
+                        .into(),
+                ]),
+
+            ParseError::UnboundNegatedVariant {
+                variant_span,
+                rule_span,
+                var,
+                ..
+            } => base
+                .with_labels(dup_labels(
+                    *variant_span,
+                    *rule_span,
+                    &format!("`{var}` has no value here"),
+                    "in this rule",
+                ))
+                .with_notes(vec![
+                    "a negated atom binds nothing, so a variant in it is a value to look up: \
+                     a positive atom or an aggregate has to bind each variable in it"
+                        .into(),
+                    "to test that no such value is there, match it in a rule of its own and \
+                     negate that rule's relation"
                         .into(),
                 ]),
 
@@ -1568,8 +1751,8 @@ impl Diagnostic for ParseError {
                 ))
                 .with_notes(vec![format!(
                     "bind `{var}` with a positive atom outside the aggregate, so each value \
-                     selects one group; a name used in two aggregates is one variable, so \
-                     rename it in one of them if they are meant to be independent"
+                     selects one group; if the aggregate is to range over it instead, \
+                     rename it inside the aggregate"
                 )]),
 
             ParseError::FixedAggregateTarget {
@@ -1601,6 +1784,15 @@ impl Diagnostic for ParseError {
                      them"
                         .into(),
                 ]),
+
+            ParseError::AggregateCycle { span, through } => {
+                let mut cycle = labels(*span, "this aggregate needs its own value");
+                let through = through.iter().filter_map(|&span| secondary_label(span));
+                cycle.extend(through.map(|label| label.with_message("through this aggregate")));
+                base.with_labels(cycle).with_notes(vec![
+                    "an aggregate is computed once every value it reads is known".into(),
+                ])
+            }
 
             ParseError::MultipleLatticeColumns { span, .. } => base
                 .with_labels(primary_only(*span))
@@ -1692,7 +1884,6 @@ pub fn grammar_bug(detail: impl Into<String>) -> ParseError {
 
 #[cfg(test)]
 mod tests {
-    use flowlog_common::BoxError;
     use flowlog_common::SourceMap;
     use flowlog_common::emit;
 
@@ -1705,7 +1896,6 @@ mod tests {
     }
 
     fn render(err: ParseError, sm: &SourceMap) -> String {
-        let err: BoxError = err.into();
         let mut buf: Vec<u8> = Vec::new();
         emit(&err, sm, &mut buf).unwrap();
         String::from_utf8(buf).unwrap()
@@ -1842,6 +2032,23 @@ mod tests {
     }
 
     #[test]
+    fn reserved_extern_fn_name_says_the_built_in_would_win() {
+        let (sm, f) = make_sm_with(".extern fn strlen(s: string) -> int32\n");
+        let out = render(
+            ParseError::ReservedExternFnName {
+                span: Span::new(f, 0, 37),
+                name: "strlen".into(),
+            },
+            &sm,
+        );
+        assert!(
+            out.contains("`strlen` is a built-in function"),
+            "got: {out}"
+        );
+        assert!(out.contains("would never run"), "got: {out}");
+    }
+
+    #[test]
     fn undeclared_in_directive_includes_help_note() {
         let (sm, f) = make_sm_with(".input Bar(filename=\"b.csv\")\n");
         let out = render(
@@ -1962,5 +2169,27 @@ mod tests {
         );
         assert!(out.contains("never bound in a positive atom"), "got: {out}");
         assert!(out.contains("in this rule"), "got: {out}");
+    }
+
+    /// The label names the unbound part of the variant, and a note says
+    /// how to test that no such value is there.
+    #[test]
+    fn unbound_negated_variant_labels_the_variant_and_notes_the_way_out() {
+        let (sm, f) = make_sm_with("Safe(x) :- Lit(x), !Vals(x, $Cst(_)).\n");
+        let out = render(
+            ParseError::UnboundNegatedVariant {
+                variant: "$Cst(_)".into(),
+                variant_span: Span::new(f, 29, 36),
+                rule_span: Span::new(f, 0, 38),
+                var: Variable::Anonymous(0),
+            },
+            &sm,
+        );
+        assert!(
+            out.contains("variant `$Cst(_)` in a negated atom holds `_`, which nothing binds"),
+            "got: {out}"
+        );
+        assert!(out.contains("`_` has no value here"), "got: {out}");
+        assert!(out.contains("in a rule of its own"), "got: {out}");
     }
 }

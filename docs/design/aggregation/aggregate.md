@@ -31,13 +31,18 @@ call, and the grammar parses it without backtracking.
 
 ## Semantics
 
-A name means one variable throughout a rule, inside braces or out. A
-variable inside the braces is **correlated** if it also occurs outside
-them, and **local** otherwise. Every correlated variable must be bound by
-a body around the aggregate, the rule's or an enclosing aggregate's;
-Soufflé rejects the same program ("witness problem"). The target must read
-a local variable: with every target variable fixed outside, each group has
-one value and there is nothing to aggregate (`FixedAggregateTarget`).
+A name belongs to the outermost place that uses it outside the aggregates
+that place holds: the rule, or else an aggregate. The aggregates held there
+share the name, and one that only they use belongs to each of them. A
+variable inside the braces is **correlated** if it belongs to the rule or to
+an enclosing aggregate, and **local** otherwise. Two sibling aggregates may
+thus each have a local of the same name, in
+`a = count : N(n), b = count : M(n)`, while `K(n)` beside them makes the two
+`n` one correlated variable. Every correlated variable must be bound by a
+body around the aggregate, the rule's or an enclosing aggregate's; Soufflé
+rejects the same program ("witness problem"). The target must read a local
+variable: with every target variable fixed outside, each group has one value
+and there is nothing to aggregate (`FixedAggregateTarget`).
 
 For each binding of the correlated variables, the inner body's **matches**
 are the distinct bindings of its named variables. `_` names nothing and
@@ -56,6 +61,10 @@ Over `T = {(1,10,a), (1,10,b), (1,20,a)}` with `x = 1`:
 | `sum y : T(x, y, _)` | 30 | `y in {10, 20}` |
 | `sum y : T(x, y, z)` | 40 | `(10,a), (10,b), (20,a)` |
 
+A pattern names its fields as an atom names its columns: over
+`V = {$Pair(1,a), $Pair(1,b), $Pair(2,c)}`, `sum n : V($Pair(n, _))` is 3,
+its matches being `n in {1, 2}`, and `sum n : V($Pair(n, s))` is 4.
+
 A distinct-value aggregate projects by writing `_`; a per-tuple aggregate
 names the columns. Both are one expression, which is why the rule is "named
 variables decide": the opposite rule, aggregating head-aligned rows as main
@@ -65,6 +74,20 @@ With no matches, `count` and `sum` are `0`, and `min`, `max` and `mean` have
 no value, so the rule derives nothing for that binding. `mean` answers a
 float whatever its target's type, `float64` unless a use of it fixes the
 width; the others answer in the target's.
+
+A `count`, a `mean`, or an aggregate of literals has no width of its own and
+takes the one its uses ask for: the column it fills, or the terms it is added
+to or compared with. A width asked of one aggregate holds for every other
+that has to agree with it, in whatever order the rule writes them, and the
+defaults fill in only what nothing asks for:
+
+```
+.decl Out(d: int64)
+Out(d) :- c = count : A(_), d = count : B(_), c > d.   // both int64
+```
+
+An aggregate may read the value of another aggregate of its rule, but not,
+directly or through others, its own (`AggregateCycle`).
 
 Aggregate expressions are stratified: every relation inside the braces must
 be complete before the rule runs, as for negation. The rule itself may be
@@ -84,10 +107,7 @@ recursion is a lattice column's job.
   `sum y : { T(x, y, _), V(y) }` is 30 in both.
 - **Scoping.** Soufflé reads a target variable as fresh even when the rule
   binds it outside, so `E(d, w), s = sum w : E(d, w)` sums every `w` of
-  `d` there, and FlowLog rejects it (`FixedAggregateTarget`). Soufflé also
-  keeps a local name in two sibling aggregates apart; FlowLog reads the
-  two as one variable, which no body around them binds, and rejects the
-  rule (`UngroundedAggregateVariable`) until one is renamed. A target
+  `d` there, and FlowLog rejects it (`FixedAggregateTarget`). A target
   reading a correlated variable beside a local one, `sum y + c`, is
   ungrounded in Soufflé and ordinary here.
 - **Braces reading nothing.** Soufflé answers `count : { 1 < 2 }` as one
@@ -183,11 +203,12 @@ answers: one row per group, (key..., value); one row without groups
 
   Floating-point `sum` and `mean` use the same append path as integer
   aggregates. Their additions round, so changing batch boundaries,
-  compaction, worker scheduling, or execution strategy may change the
-  result. Bitwise reproducibility across runs or agreement with a batch
-  recomputation is not guaranteed. This trades a fixed summation order
-  for incremental work proportional to the new contributions rather than
-  the group's history. It does not use compensated summation.
+  compaction, worker scheduling, execution strategy, or the column orders
+  the planner selects may change the result. Bitwise reproducibility
+  across runs or agreement with a batch recomputation is not guaranteed.
+  This trades a fixed summation order for incremental work proportional to
+  the new contributions rather than the group's history. It does not use
+  compensated summation.
 
   The aggregated column is read out of a match's value by its own
   closure, so two matches with equal targets both count. A `count` or

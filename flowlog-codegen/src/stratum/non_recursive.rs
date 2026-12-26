@@ -100,8 +100,8 @@ mod tests {
     use super::*;
     use crate::test_harness::codegen;
 
-    /// Binding mutation belongs to the planner, so an existing reversed
-    /// projection supplies the collapse while the export restores its input.
+    /// The planner makes bindings, so a planned projection stands in for a
+    /// collapse, beside an export written here that reverses its columns.
     #[test]
     fn a_nonrecursive_binding_registers_its_collapse_before_export() {
         let mut codegen = codegen(
@@ -145,14 +145,14 @@ mod tests {
             codegen.find_global_type(collapse.fingerprint()).unwrap(),
             &(
                 Vec::new(),
-                vec![DataType::Int64, DataType::String, DataType::Int32]
+                vec![DataType::Int32, DataType::Int64, DataType::String]
             ),
         );
         assert_eq!(
             codegen.find_global_type(relation).unwrap(),
             &(
                 Vec::new(),
-                vec![DataType::Int32, DataType::String, DataType::Int64]
+                vec![DataType::String, DataType::Int64, DataType::Int32]
             ),
         );
     }

@@ -1,0 +1,31 @@
+// ============================================================================
+// Suite   : aggregate_column_width
+// Feature : a column gives a count that fills it, or has to agree with one
+//           that does, the width of its type
+// Covers  : a count read in the int16 column of an atom in another count's
+//           braces, which the generated crate could not compare with the
+//           column while the count stayed an int32; and two counts in one
+//           comparison, the first written taking the int64 of the head
+//           column the second fills (issue #744)
+// ============================================================================
+
+.decl Node(x: int16)
+.input Node(IO="file", filename="Node.csv", delimiter=",")
+
+.decl Edge(x: int16, y: int16)
+.input Edge(IO="file", filename="Edge.csv", delimiter=",")
+
+// `nodes` is 3, and the braces of the second count read it in `Edge`'s
+// int16 column: node 3 has 2 edges.
+.decl EdgesOfLast(n: int32)
+EdgesOfLast(n) :- nodes = count : { Node(x) }, n = count : { Edge(nodes, y) }.
+.output EdgesOfLast
+
+// `edges` fills an int64 column, and the comparison holds `nodes`, written
+// before it, to the same width.
+.decl Edges(n: int64)
+Edges(edges) :-
+    nodes = count : { Node(x) },
+    edges = count : { Edge(a, b) },
+    nodes + edges > 0.
+.output Edges
