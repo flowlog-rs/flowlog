@@ -2,8 +2,11 @@
 // Suite   : txn_file_missing
 // Feature : file command whose file cannot be opened
 // Covers  : the commit fails and names the file, in the binary and in a
-//           library engine, whose `insert_data_file` stages it. By
-//           convention, no system has a `/nonexistent`.
+//           library engine, whose `insert_data_file` stages it, and the
+//           commit before it keeps its output. A profiled binary writes
+//           its tables as an epoch ends, so that first commit also leaves
+//           `--profile` tables to check. By convention, no system has a
+//           `/nonexistent`.
 // ============================================================================
 
 .decl Data(id: int32) mutable

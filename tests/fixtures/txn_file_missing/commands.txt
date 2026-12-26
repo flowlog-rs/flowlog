@@ -1,4 +1,7 @@
 begin
+insert data 1
+commit
+begin
 insert data @/nonexistent/Data.csv
 commit
 quit
