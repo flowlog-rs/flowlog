@@ -232,15 +232,15 @@ fn keeps_declared_row(layout: &[TransformationArgument]) -> bool {
 /// Returns the relation's `Stored` row type and the `restore` that turns a
 /// stored row back into its declared row. `layout` places each declared
 /// column in a key or value slot; with no layout, or one that keeps the
-/// declared row, the relation stores its `Tuple` itself. `adts` declares
-/// the algebraic data types among its columns.
+/// declared row, the relation stores its `Tuple` itself. `adt_decls` holds
+/// the declarations of the algebraic data types among its columns.
 ///
 /// # Errors
 ///
 /// Returns an internal error if `layout` names a join slot, has the wrong
 /// length, or does not give each declared column its own slot.
 fn gen_storage(
-    adts: &BTreeMap<Arc<str>, Arc<AdtType>>,
+    adt_decls: &BTreeMap<Arc<str>, Arc<AdtType>>,
     relation: &Relation,
     layout: Option<&[TransformationArgument]>,
     string_intern: bool,
@@ -251,7 +251,7 @@ fn gen_storage(
     let Some(layout) =
         layout.filter(|layout| layout.len() != types.len() || !keeps_declared_row(layout))
     else {
-        let copy = if row_is_copy(adts, &types, string_intern) {
+        let copy = if row_is_copy(adt_decls, &types, string_intern) {
             quote! { *row }
         } else {
             quote! { row.clone() }
@@ -306,7 +306,7 @@ fn gen_storage(
                 quote! { row.#value_side.#position }
             }
         };
-        fields.push(if column_is_copy(adts, data_type, string_intern) {
+        fields.push(if column_is_copy(adt_decls, data_type, string_intern) {
             access
         } else {
             quote! { #access.clone() }

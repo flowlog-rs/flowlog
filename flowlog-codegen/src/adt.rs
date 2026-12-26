@@ -35,18 +35,20 @@ use crate::ty::data::internal_column_tokens;
 /// `Symbol`.
 #[must_use]
 pub fn gen_adt_types(program: &Program, string_intern: bool) -> Option<TokenStream> {
-    let adts = program.adts();
-    if adts.is_empty() {
+    let adt_decls = program.adts();
+    if adt_decls.is_empty() {
         return None;
     }
-    let enums = adts.values().map(|adt| gen_adt(adts, adt, string_intern));
+    let enums = adt_decls
+        .values()
+        .map(|adt| gen_adt(adt_decls, adt, string_intern));
     Some(quote! { #(#enums)* })
 }
 
-/// Returns the enum for `adt`, one of the types `adts` declares, with its
+/// Returns the enum for `adt`, one of the types in `adt_decls`, with its
 /// `Adt` and `Display` impls.
 fn gen_adt(
-    adts: &BTreeMap<Arc<str>, Arc<AdtType>>,
+    adt_decls: &BTreeMap<Arc<str>, Arc<AdtType>>,
     adt: &AdtType,
     string_intern: bool,
 ) -> TokenStream {
@@ -95,11 +97,13 @@ fn gen_adt(
             }
         }
     };
-    let value_cmp = string_intern.then(|| gen_value_cmp(adts, adt)).flatten();
+    let value_cmp = string_intern
+        .then(|| gen_value_cmp(adt_decls, adt))
+        .flatten();
     // A type that holds a `String` is cloned where every other is copied.
     let mut fields = variants.iter().flat_map(Variant::fields);
     let copy = fields
-        .all(|field| column_is_copy(adts, field, string_intern))
+        .all(|field| column_is_copy(adt_decls, field, string_intern))
         .then(|| quote! { Copy, });
     // Every path is absolute: the program may name a type `Option`.
     quote! {
@@ -184,11 +188,14 @@ fn field_type_tokens(field: &DataType, string_intern: bool) -> TokenStream {
 /// Returns the override of `Adt::value_cmp` for `adt` when strings are
 /// interned, which compares an interned string by its text where the
 /// derived order would compare the strings' keys. `None` if no variant
-/// holds a string: the derived order is then the one. `adts` declares
-/// `adt` and the types its fields hold.
-fn gen_value_cmp(adts: &BTreeMap<Arc<str>, Arc<AdtType>>, adt: &AdtType) -> Option<TokenStream> {
+/// holds a string: the derived order is then the one. `adt_decls` holds
+/// the declaration of `adt` and of the types its fields hold.
+fn gen_value_cmp(
+    adt_decls: &BTreeMap<Arc<str>, Arc<AdtType>>,
+    adt: &AdtType,
+) -> Option<TokenStream> {
     let variants = adt.variants().iter();
-    let compare = variants.filter_map(|variant| variant_value_cmp(adts, variant));
+    let compare = variants.filter_map(|variant| variant_value_cmp(adt_decls, variant));
     let arms: Vec<TokenStream> = compare.collect();
     if arms.is_empty() {
         return None;
@@ -210,13 +217,14 @@ fn gen_value_cmp(adts: &BTreeMap<Arc<str>, Arc<AdtType>>, adt: &AdtType) -> Opti
 /// Returns the `match` arm of `Adt::value_cmp` that compares two values of
 /// `variant` when strings are interned: their fields in turn, an interned
 /// string by its text. `None` if `variant` holds no string, in a field of
-/// its own or of a type it holds, as `adts` declares that type.
+/// its own or of a type it holds, which `adt_decls` holds the declaration of.
 fn variant_value_cmp(
-    adts: &BTreeMap<Arc<str>, Arc<AdtType>>,
+    adt_decls: &BTreeMap<Arc<str>, Arc<AdtType>>,
     variant: &Variant,
 ) -> Option<TokenStream> {
-    let holds_string =
-        |field: &DataType| field.any_scalar(adts, &|scalar| matches!(scalar, DataType::String));
+    let holds_string = |field: &DataType| {
+        field.any_scalar(adt_decls, &|scalar| matches!(scalar, DataType::String))
+    };
     if !variant.fields().iter().any(holds_string) {
         return None;
     }
@@ -448,9 +456,9 @@ mod tests {
     /// last, as text.
     fn last_enum(types: &str, string_intern: bool) -> String {
         let program = program(types);
-        let adts = program.adts();
-        let adt = adts.values().next_back().expect("a type");
-        gen_adt(adts, adt, string_intern).to_string()
+        let adt_decls = program.adts();
+        let adt = adt_decls.values().next_back().expect("a type");
+        gen_adt(adt_decls, adt, string_intern).to_string()
     }
 
     /// A field is stored as a column of its type is, a value prints its

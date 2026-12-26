@@ -366,24 +366,24 @@ pub(crate) fn user_column_tokens(dt: &DataType) -> TokenStream {
 /// Returns `true` if a column of `data_type` lowers to a `Copy` Rust type
 /// (see [`internal_column_tokens`]): a raw `String` leaf is the only
 /// non-`Copy` lowering, and interning replaces those with `Symbol` keys.
-/// `adts` declares the algebraic data types the column holds, a field of
-/// which may be such a leaf.
+/// `adt_decls` holds the declarations of the algebraic data types the column
+/// holds, a field of which may be such a leaf.
 pub(crate) fn column_is_copy(
-    adts: &BTreeMap<Arc<str>, Arc<AdtType>>,
+    adt_decls: &BTreeMap<Arc<str>, Arc<AdtType>>,
     data_type: &DataType,
     string_intern: bool,
 ) -> bool {
-    string_intern || !data_type.any_scalar(adts, &|l| matches!(l, DataType::String))
+    string_intern || !data_type.any_scalar(adt_decls, &|l| matches!(l, DataType::String))
 }
 
 /// Returns `true` if every column of `types` is `Copy` ([`column_is_copy`]).
 pub(crate) fn row_is_copy(
-    adts: &BTreeMap<Arc<str>, Arc<AdtType>>,
+    adt_decls: &BTreeMap<Arc<str>, Arc<AdtType>>,
     types: &[DataType],
     string_intern: bool,
 ) -> bool {
     let mut columns = types.iter();
-    columns.all(|column| column_is_copy(adts, column, string_intern))
+    columns.all(|column| column_is_copy(adt_decls, column, string_intern))
 }
 
 /// Returns a column's internal Rust type: a float wrapped in `OrderedFloat`

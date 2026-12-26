@@ -319,17 +319,17 @@ fn check_mutability_on_edbs_only(program: &Program) -> Result<(), ParseError> {
 // decodes a variant's fields from a file's cell, a shell's tuple, and a
 // SQLite column.
 fn check_no_fielded_adt_inputs(program: &Program) -> Result<(), ParseError> {
-    let adts = program.adts();
+    let adt_decls = program.adts();
     let has_fields = |scalar: &DataType| {
         let DataType::Adt(name) = scalar else {
             return false;
         };
-        adts.get(name).is_some_and(|adt| !adt.is_fieldless())
+        adt_decls.get(name).is_some_and(|adt| !adt.is_fieldless())
     };
     let inputs = program.relations().iter().filter(|rel| rel.has_input());
     for rel in inputs {
         for attribute in rel.attributes() {
-            if attribute.data_type().any_scalar(adts, &has_fields) {
+            if attribute.data_type().any_scalar(adt_decls, &has_fields) {
                 return Err(ParseError::AdtFieldsInput {
                     span: attribute.type_span(),
                     relation: rel.raw_name().to_string(),

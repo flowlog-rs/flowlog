@@ -144,16 +144,16 @@ impl DataType {
     /// type itself if it is a scalar, any scalar reached through
     /// (possibly nested) tuple fields, and, for an algebraic data type,
     /// any scalar reached through a field of one of its variants.
-    /// `adts` holds the declarations to look into, by name, as
+    /// `adt_decls` holds the declarations to look into, by name, as
     /// [`Program::adts`](crate::Program::adts) gives them: of a type it
     /// does not hold, `pred` is asked of the type alone.
     #[must_use]
     pub fn any_scalar(
         &self,
-        adts: &BTreeMap<Arc<str>, Arc<AdtType>>,
+        adt_decls: &BTreeMap<Arc<str>, Arc<AdtType>>,
         pred: &impl Fn(&DataType) -> bool,
     ) -> bool {
-        self.any_unseen_scalar(adts, pred, &mut Vec::new())
+        self.any_unseen_scalar(adt_decls, pred, &mut Vec::new())
     }
 
     /// [`Self::any_scalar`], looking into each algebraic data type once:
@@ -162,24 +162,24 @@ impl DataType {
     // A type reaches few others, so their names are scanned, not hashed.
     fn any_unseen_scalar<'a>(
         &'a self,
-        adts: &'a BTreeMap<Arc<str>, Arc<AdtType>>,
+        adt_decls: &'a BTreeMap<Arc<str>, Arc<AdtType>>,
         pred: &impl Fn(&DataType) -> bool,
         seen: &mut Vec<&'a str>,
     ) -> bool {
         match self {
             DataType::FixedTuple(fields) => fields
                 .iter()
-                .any(|field| field.any_unseen_scalar(adts, pred, seen)),
+                .any(|field| field.any_unseen_scalar(adt_decls, pred, seen)),
             DataType::Adt(name) => {
                 let name: &str = name;
                 if seen.contains(&name) {
                     return false;
                 }
                 seen.push(name);
-                let declared = adts.get(name);
+                let declared = adt_decls.get(name);
                 let variants = declared.into_iter().flat_map(|adt| adt.variants());
                 let mut fields = variants.flat_map(Variant::fields);
-                pred(self) || fields.any(|field| field.any_unseen_scalar(adts, pred, seen))
+                pred(self) || fields.any(|field| field.any_unseen_scalar(adt_decls, pred, seen))
             }
             DataType::IntLit
             | DataType::FloatLit
@@ -591,10 +591,10 @@ mod tests {
         let val_type = val.data_type();
         let wrap = adt("Wrap", &[("W", slice::from_ref(&val_type))]);
         let row = DataType::FixedTuple(vec![DataType::Bool, wrap.data_type()]);
-        let adts = by_name(vec![val, wrap]);
-        assert!(row.any_scalar(&adts, &|scalar| scalar == &DataType::String));
-        assert!(row.any_scalar(&adts, &|scalar| scalar == &val_type));
-        assert!(!row.any_scalar(&adts, &DataType::is_float));
+        let adt_decls = by_name(vec![val, wrap]);
+        assert!(row.any_scalar(&adt_decls, &|scalar| scalar == &DataType::String));
+        assert!(row.any_scalar(&adt_decls, &|scalar| scalar == &val_type));
+        assert!(!row.any_scalar(&adt_decls, &DataType::is_float));
     }
 
     /// A type several variants hold is looked into once: a chain of 21
@@ -610,9 +610,9 @@ mod tests {
             held = shared.data_type();
             chain.push(shared);
         }
-        let adts = by_name(chain);
+        let adt_decls = by_name(chain);
         let asked = std::cell::Cell::new(0);
-        let found = held.any_scalar(&adts, &|_| {
+        let found = held.any_scalar(&adt_decls, &|_| {
             asked.set(asked.get() + 1);
             false
         });
@@ -620,8 +620,8 @@ mod tests {
         assert_eq!(asked.get(), 23);
     }
 
-    /// `adts` has no variants of such a type to look into, so the type
-    /// alone is asked of.
+    /// No declaration gives such a type variants to look into, so the
+    /// type alone is asked of.
     #[test]
     fn any_scalar_does_not_look_into_an_adt_that_is_not_declared() {
         let val = adt("Val", &[("Cst", &[DataType::String])]).data_type();
