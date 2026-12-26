@@ -14,8 +14,10 @@
 mod display;
 mod fact;
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 pub use fact::InlineFact;
 
@@ -278,10 +280,12 @@ impl Program {
 
     // --- Types ---
 
-    /// Every algebraic data type the program declares, in declaration
-    /// order, whether or not a relation holds it.
+    /// Every algebraic data type the program declares, by its name as
+    /// written, whether or not a relation holds it. A
+    /// [`DataType::Adt`](crate::DataType::Adt) holds the name of one.
     #[must_use]
-    pub fn adts(&self) -> Vec<&AdtType> {
+    #[inline]
+    pub fn adts(&self) -> &BTreeMap<Arc<str>, Arc<AdtType>> {
         self.type_registry.adts()
     }
 

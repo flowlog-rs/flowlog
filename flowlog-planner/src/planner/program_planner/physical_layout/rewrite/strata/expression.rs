@@ -191,15 +191,12 @@ mod tests {
     }
 
     /// Returns the algebraic data type `Val`. Only a parsed program holds
-    /// one, so it is read off a column.
+    /// one, so it is read off the program that declares it.
     fn val() -> Arc<AdtType> {
         let program = program(
             ".type Val = Top {} | Cst { n: int32 }\n.decl R(v: Val)\nR($Top()).\n.output R\n",
         );
-        let DataType::Adt(adt) = program.relations()[0].data_type().remove(0) else {
-            panic!("`R`'s column is an algebraic data type");
-        };
-        adt
+        Arc::clone(&program.adts()["Val"])
     }
 
     /// Returns the variant expression `$Cst(...)` of `args`.

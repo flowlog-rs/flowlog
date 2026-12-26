@@ -166,7 +166,7 @@ impl Constant {
                 found: 0,
             });
         }
-        self.ty = DataType::Adt(adt);
+        self.ty = adt.data_type();
         Ok(())
     }
 }

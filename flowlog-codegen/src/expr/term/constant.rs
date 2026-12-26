@@ -75,7 +75,7 @@ pub(crate) fn const_to_token(
                 "tuple-typed constant `{text}` cannot appear as a literal"
             )));
         }
-        DataType::Adt(adt) => adt_variant_tokens(adt, text),
+        DataType::Adt(name) => adt_variant_tokens(name, text),
         DataType::VariantLit => {
             return Err(CodegenError::internal(format!(
                 "variant constant `{text}` reached codegen without its type; \

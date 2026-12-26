@@ -65,7 +65,7 @@ impl Codegen {
         // `*row = <projection>` typechecks.
         let identity_projection = is_identity_row_projection(flow.value(), input_arity);
         let has_predicate = !flow.compares().is_empty() || !flow.constraints().is_empty();
-        let row_copy = row_is_copy(row_types, si);
+        let row_copy = row_is_copy(self.program.adts(), row_types, si);
         let is_alias = identity_projection && !has_predicate;
         let is_filter = identity_projection && has_predicate && row_copy;
         let type_preserving = !identity_projection

@@ -7,6 +7,7 @@
 //!   compile-time phantom types.
 
 use std::cmp::Reverse;
+use std::collections::BTreeMap;
 use std::collections::BinaryHeap;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -90,6 +91,17 @@ pub(crate) struct TypeRegistry {
     /// replaced by the types that one holds, none listed twice, and none
     /// that refines another of them.
     unions: HashMap<TypeId, Vec<TypeId>>,
+    /// The declaration of each algebraic data type in `types`, by its
+    /// name as written: its row there lowers to that name alone.
+    // Ordered, where the tables beside it are hashed: what walks the
+    // declarations meets them in the same order on every run, as
+    // generated code with one enum for each needs, and a hash map's order
+    // changes from run to run.
+    //
+    // Shared: each variant expression holds the type that declares its
+    // variant, and a copy of the declaration for each would grow with the
+    // type's variants times its uses.
+    adts: BTreeMap<Arc<str>, Arc<AdtType>>,
     /// Each variant of every algebraic data type, by its name as written.
     /// A variant constant names only its variant, so one name is one
     /// variant across the whole program, as in Souffle.
@@ -106,6 +118,7 @@ impl TypeRegistry {
             aliases: HashMap::new(),
             tuples: HashMap::new(),
             unions: HashMap::new(),
+            adts: BTreeMap::new(),
             variants: HashMap::new(),
         };
         for (i, (prim, names)) in PRIM_NAMES.iter().enumerate() {
@@ -436,14 +449,17 @@ impl TypeRegistry {
             };
             self.variants.insert(variant.name.clone(), def);
         }
+        // As written, where the row's own name is lowercased: this is the
+        // name the type is printed by.
+        let name: Arc<str> = Arc::from(name);
+        let adt = AdtType::new(Arc::clone(&name), lowered);
         self.types.push(TypeDef {
             name: canonical.clone(),
             parent: None,
-            // As written, where the row's own name is lowercased: this is
-            // the name the type is printed by.
-            root_primitive: DataType::Adt(Arc::new(AdtType::new(name.to_string(), lowered))),
+            root_primitive: adt.data_type(),
             span,
         });
+        self.adts.insert(name, Arc::new(adt));
         self.by_name.insert(canonical, id);
         Ok(id)
     }
@@ -492,17 +508,11 @@ impl TypeRegistry {
         Ok(ids)
     }
 
-    /// Every algebraic data type, in declaration order.
+    /// Every algebraic data type, by its name as written.
     #[must_use]
-    pub(crate) fn adts(&self) -> Vec<&AdtType> {
-        let roots = self.types.iter().map(|def| &def.root_primitive);
-        let adts = roots.filter_map(|root| {
-            let DataType::Adt(adt) = root else {
-                return None;
-            };
-            Some(adt.as_ref())
-        });
-        adts.collect()
+    #[inline]
+    pub(crate) fn adts(&self) -> &BTreeMap<Arc<str>, Arc<AdtType>> {
+        &self.adts
     }
 
     /// The algebraic data type `variant` is a variant of; `None` when no
@@ -511,11 +521,11 @@ impl TypeRegistry {
     pub(crate) fn variant_adt(&self, variant: &str) -> Option<Arc<AdtType>> {
         let def = self.variants.get(variant)?;
         // `register_adt` alone fills `variants`, each with the row it gave
-        // an algebraic data type, so the row lowers to one.
-        let DataType::Adt(adt) = &self.types[def.adt.0].root_primitive else {
+        // an algebraic data type, so the row lowers to one's name.
+        let DataType::Adt(name) = &self.types[def.adt.0].root_primitive else {
             return None;
         };
-        Some(Arc::clone(adt))
+        self.adts.get(name).cloned()
     }
 
     /// Registers a fixed tuple type `.type T = (f0: T0, ..., fk: Tk)`.
@@ -1250,11 +1260,6 @@ mod tests {
         names.iter().map(variant).collect()
     }
 
-    /// The type `Sign = Neg {} | Pos {}`, as a registry lowers it.
-    fn sign() -> DataType {
-        DataType::Adt(Arc::new(AdtType::fieldless("Sign", &["Neg", "Pos"])))
-    }
-
     /// The type is found by its name in any case, and keeps the spelling
     /// it was declared with.
     #[test]
@@ -1264,29 +1269,37 @@ mod tests {
             .register_adt("Sign", &variants(&["Neg", "Pos"]), Span::DUMMY)
             .unwrap();
         assert_eq!(r.lookup("sign"), Some(id));
-        assert_eq!(r.root_primitive(id), sign());
+        let sign = AdtType::fieldless("Sign", &["Neg", "Pos"]);
+        assert_eq!(r.root_primitive(id), sign.data_type());
     }
 
+    /// The order is that of the names, whichever type registers first.
     #[test]
-    fn adts_are_listed_once_each_in_declaration_order() {
+    fn adts_are_listed_once_each_in_the_order_of_their_names() {
         let mut r = TypeRegistry::new();
-        r.register_adt("Parity", &variants(&["Even", "Odd"]), Span::DUMMY)
-            .unwrap();
-        r.register_subtype("Id", "number", Span::DUMMY).unwrap();
         r.register_adt("Sign", &variants(&["Neg", "Pos"]), Span::DUMMY)
             .unwrap();
+        r.register_subtype("Id", "number", Span::DUMMY).unwrap();
+        r.register_adt("Parity", &variants(&["Even", "Odd"]), Span::DUMMY)
+            .unwrap();
         r.register_alias("Signum", "Sign", Span::DUMMY).unwrap();
-        let names: Vec<&str> = r.adts().into_iter().map(AdtType::name).collect();
+        let declared = r.adts().values();
+        let names: Vec<&str> = declared.map(|adt| adt.name()).collect();
         assert_eq!(names, ["Parity", "Sign"]);
     }
 
     #[test]
     fn each_variant_resolves_to_the_adt_that_declares_it() {
         let mut r = TypeRegistry::new();
+        r.register_adt("Parity", &variants(&["Even", "Odd"]), Span::DUMMY)
+            .unwrap();
         r.register_adt("Sign", &variants(&["Neg", "Pos"]), Span::DUMMY)
             .unwrap();
-        assert_eq!(r.variant_adt("Neg").map(DataType::Adt), Some(sign()));
-        assert_eq!(r.variant_adt("Pos").map(DataType::Adt), Some(sign()));
+        let parity = AdtType::fieldless("Parity", &["Even", "Odd"]);
+        let sign = AdtType::fieldless("Sign", &["Neg", "Pos"]);
+        assert_eq!(r.variant_adt("Odd").as_deref(), Some(&parity));
+        assert_eq!(r.variant_adt("Neg").as_deref(), Some(&sign));
+        assert_eq!(r.variant_adt("Pos").as_deref(), Some(&sign));
     }
 
     /// A variant is spelled exactly as declared, unlike a type's name.

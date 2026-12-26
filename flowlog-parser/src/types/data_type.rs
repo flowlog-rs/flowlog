@@ -3,15 +3,15 @@
 //! - [`DataType`]: the type vocabulary and its compatibility algebra.
 //!   After type checking only the concrete types remain; codegen,
 //!   planner, and storage work in those exclusively.
-//! - [`AdtType`]: an algebraic data type, which a [`DataType`] carries
-//!   whole, as it has no registry downstream to look its variants up in.
+//! - [`AdtType`]: the declaration of an algebraic data type, which a
+//!   [`DataType`] names; [`Program::adts`](crate::Program::adts) holds a
+//!   program's, by name.
 //! - [`Variant`]: one variant of such a type.
 
-use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::hash::Hash;
 use std::hash::Hasher;
-use std::ptr;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -55,17 +55,24 @@ pub enum DataType {
     Bool,
     /// Fixed-arity tuple column; fields may nest but not recurse.
     FixedTuple(Vec<DataType>),
-    /// An algebraic data type, whose values are its variants. Two such
-    /// types are equal when they are one declaration; `<` does not order
-    /// a type's values.
+    /// An algebraic data type, whose values are its variants, by the name
+    /// its declaration gives it: a program declares one type of a name,
+    /// and [`Program::adts`](crate::Program::adts) holds the declarations
+    /// by name. `<` does not order a type's values.
+    // The name, not the declaration. A variant's field has a type of its
+    // own, so a type that held its declaration would hold that of every
+    // type its fields reach, and an order over types would compare each
+    // of them along every path to it. A name is compared alone. The cost
+    // is that what looks into a type has to be given the program's
+    // declarations, and finds no variants under a name they lack.
+    //
     // Shared, where every other type owns what it holds. Each constant
-    // and each column of the type carries it, and each stage clones them,
-    // so an owned copy of the variant list per clone would grow with the
-    // type's variants times its uses. The registry makes one, and a clone
-    // counts a reference. It also keeps a `DataType` to three words,
-    // which `ParseError`, holding two by value, needs to stay under the
-    // size clippy's `result_large_err` allows.
-    Adt(Arc<AdtType>),
+    // and each column of the type carries the name, and each stage clones
+    // them, so a clone counts a reference where an owned name would be
+    // copied. It also keeps a `DataType` to three words: an owned name
+    // makes it four, and `ParseError`, whose largest variants hold two
+    // types, the 128 bytes clippy's `result_large_err` rejects.
+    Adt(Arc<str>),
 }
 
 /// Surface spellings for each primitive, the single source of truth for
@@ -137,8 +144,16 @@ impl DataType {
     /// type itself if it is a scalar, any scalar reached through
     /// (possibly nested) tuple fields, and, for an algebraic data type,
     /// any scalar reached through a field of one of its variants.
-    pub fn any_scalar(&self, pred: &impl Fn(&DataType) -> bool) -> bool {
-        self.any_unseen_scalar(pred, &mut Vec::new())
+    /// `adts` holds the declarations to look into, by name, as
+    /// [`Program::adts`](crate::Program::adts) gives them: of a type it
+    /// does not hold, `pred` is asked of the type alone.
+    #[must_use]
+    pub fn any_scalar(
+        &self,
+        adts: &BTreeMap<Arc<str>, Arc<AdtType>>,
+        pred: &impl Fn(&DataType) -> bool,
+    ) -> bool {
+        self.any_unseen_scalar(adts, pred, &mut Vec::new())
     }
 
     /// [`Self::any_scalar`], looking into each algebraic data type once:
@@ -147,18 +162,24 @@ impl DataType {
     // A type reaches few others, so their names are scanned, not hashed.
     fn any_unseen_scalar<'a>(
         &'a self,
+        adts: &'a BTreeMap<Arc<str>, Arc<AdtType>>,
         pred: &impl Fn(&DataType) -> bool,
         seen: &mut Vec<&'a str>,
     ) -> bool {
         match self {
-            DataType::FixedTuple(fields) => fields.iter().any(|f| f.any_unseen_scalar(pred, seen)),
-            DataType::Adt(adt) => {
-                if seen.contains(&adt.name()) {
+            DataType::FixedTuple(fields) => fields
+                .iter()
+                .any(|field| field.any_unseen_scalar(adts, pred, seen)),
+            DataType::Adt(name) => {
+                let name: &str = name;
+                if seen.contains(&name) {
                     return false;
                 }
-                seen.push(adt.name());
-                let mut fields = adt.variants().iter().flat_map(Variant::fields);
-                pred(self) || fields.any(|field| field.any_unseen_scalar(pred, seen))
+                seen.push(name);
+                let declared = adts.get(name);
+                let variants = declared.into_iter().flat_map(|adt| adt.variants());
+                let mut fields = variants.flat_map(Variant::fields);
+                pred(self) || fields.any(|field| field.any_unseen_scalar(adts, pred, seen))
             }
             DataType::IntLit
             | DataType::FloatLit
@@ -266,7 +287,7 @@ impl fmt::Display for DataType {
             Self::IntLit => write!(f, "integer literal"),
             Self::FloatLit => write!(f, "float literal"),
             Self::VariantLit => write!(f, "variant constant"),
-            Self::Adt(adt) => write!(f, "{}", adt.name()),
+            Self::Adt(name) => write!(f, "{name}"),
             Self::FixedTuple(fields) => {
                 let inner = fields
                     .iter()
@@ -301,16 +322,18 @@ impl fmt::Display for DataType {
 // AdtType
 // =============================================================================
 
-/// An algebraic data type, `.type Val = Top {} | Cst { v: number }`: its
-/// name and its variants, each as written and in declaration order.
-#[derive(Clone, PartialEq, Eq)]
+/// The declaration of an algebraic data type,
+/// `.type Val = Top {} | Cst { v: number }`: its name and its variants,
+/// each as written and in declaration order.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct AdtType {
-    name: String,
+    /// Shared with each [`DataType::Adt`] that names the type.
+    name: Arc<str>,
     variants: Vec<Variant>,
 }
 
 impl AdtType {
-    pub(crate) fn new(name: String, variants: Vec<Variant>) -> Self {
+    pub(crate) fn new(name: Arc<str>, variants: Vec<Variant>) -> Self {
         Self { name, variants }
     }
 
@@ -320,13 +343,20 @@ impl AdtType {
         let variants = variants
             .iter()
             .map(|variant| Variant::new(variant.to_string(), Vec::new()));
-        Self::new(name.to_string(), variants.collect())
+        Self::new(Arc::from(name), variants.collect())
     }
 
     #[must_use]
     #[inline]
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The type of a column that holds a value of this type.
+    #[must_use]
+    #[inline]
+    pub fn data_type(&self) -> DataType {
+        DataType::Adt(Arc::clone(&self.name))
     }
 
     #[must_use]
@@ -354,29 +384,11 @@ impl AdtType {
 
 impl Hash for AdtType {
     /// Hashes the name alone. A program declares one type of a name, so
-    /// two equal types hash alike, and a constant's hash does not read
-    /// every variant of its type, as the derived one would.
+    /// two equal types hash alike, and the hash of an expression that
+    /// holds the type does not read every variant of it, as the derived
+    /// one would.
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.name.hash(state);
-    }
-}
-
-impl Ord for AdtType {
-    /// Orders by name, then by the variants in turn. A type equals itself
-    /// without a look at its variants: the derived order would compare a
-    /// type that several variants hold once along every path to it.
-    fn cmp(&self, other: &Self) -> Ordering {
-        if ptr::eq(self, other) {
-            return Ordering::Equal;
-        }
-        let by_name = self.name.cmp(&other.name);
-        by_name.then_with(|| self.variants.cmp(&other.variants))
-    }
-}
-
-impl PartialOrd for AdtType {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
     }
 }
 
@@ -428,6 +440,7 @@ impl Variant {
 #[cfg(test)]
 mod tests {
     use std::hash::DefaultHasher;
+    use std::slice;
     use std::str::FromStr;
     use std::sync::Arc;
 
@@ -503,7 +516,7 @@ mod tests {
     #[case(DataType::Bool, (false, false, false, false, false, false))]
     #[case(DataType::FixedTuple(vec![DataType::Int32]), (false, false, false, false, true, false))]
     #[case(
-        DataType::Adt(Arc::new(AdtType::fieldless("Sign", &["Neg"]))),
+        AdtType::fieldless("Sign", &["Neg"]).data_type(),
         (false, false, false, false, false, false)
     )]
     // The public predicates answer for concrete types only; the lit
@@ -527,7 +540,7 @@ mod tests {
     /// one, and of no other type, whatever its variants are called.
     #[test]
     fn an_adt_fits_itself_and_no_other_type() {
-        let adt = |name: &str| DataType::Adt(Arc::new(AdtType::fieldless(name, &["Neg", "Pos"])));
+        let adt = |name: &str| AdtType::fieldless(name, &["Neg", "Pos"]).data_type();
         assert!(adt("Sign").fits(&adt("Sign")));
         assert!(!adt("Sign").fits(&adt("Charge")));
         assert!(!adt("Sign").fits(&DataType::Int32));
@@ -549,22 +562,39 @@ mod tests {
 
     #[test]
     fn an_adt_is_printed_by_its_name_as_written() {
-        let sign = DataType::Adt(Arc::new(AdtType::fieldless("Sign", &["Neg", "Pos"])));
-        assert_eq!(sign.to_string(), "Sign");
-        assert_eq!(format!("{sign:?}"), "Adt(Sign)");
+        let sign = AdtType::fieldless("Sign", &["Neg", "Pos"]);
+        assert_eq!(sign.data_type().to_string(), "Sign");
+        assert_eq!(format!("{sign:?}"), "Sign");
     }
 
-    /// Returns the last of `types` algebraic data types, each of which
-    /// holds the one before it twice, and the first two numbers.
-    fn chain_of_shared_adts(types: usize) -> DataType {
-        let mut held = DataType::Int32;
-        for depth in 0..types {
-            let variants = ["L", "R"]
-                .map(|side| Variant::new(side.to_string(), vec![held.clone()]))
-                .to_vec();
-            held = DataType::Adt(Arc::new(AdtType::new(format!("T{depth}"), variants)));
-        }
-        held
+    /// The type `name`, each of whose `variants` has the fields given
+    /// with it.
+    fn adt(name: &str, variants: &[(&str, &[DataType])]) -> Arc<AdtType> {
+        let variants = variants
+            .iter()
+            .map(|(variant, fields)| Variant::new(variant.to_string(), fields.to_vec()));
+        Arc::new(AdtType::new(Arc::from(name), variants.collect()))
+    }
+
+    /// `types`, each under its name.
+    fn by_name(types: Vec<Arc<AdtType>>) -> BTreeMap<Arc<str>, Arc<AdtType>> {
+        let named = types.into_iter().map(|adt| (Arc::clone(&adt.name), adt));
+        named.collect()
+    }
+
+    #[test]
+    fn any_scalar_looks_into_the_fields_of_an_adt_at_any_depth() {
+        let val = adt(
+            "Val",
+            &[("Top", &[]), ("Cst", &[DataType::Int32, DataType::String])],
+        );
+        let val_type = val.data_type();
+        let wrap = adt("Wrap", &[("W", slice::from_ref(&val_type))]);
+        let row = DataType::FixedTuple(vec![DataType::Bool, wrap.data_type()]);
+        let adts = by_name(vec![val, wrap]);
+        assert!(row.any_scalar(&adts, &|scalar| scalar == &DataType::String));
+        assert!(row.any_scalar(&adts, &|scalar| scalar == &val_type));
+        assert!(!row.any_scalar(&adts, &DataType::is_float));
     }
 
     /// A type several variants hold is looked into once: a chain of 21
@@ -572,9 +602,17 @@ mod tests {
     /// walk of every path would ask over four million times.
     #[test]
     fn any_scalar_looks_into_a_shared_adt_once() {
-        let held = chain_of_shared_adts(21);
+        let mut chain = Vec::new();
+        let mut held = DataType::Int32;
+        for depth in 0..21 {
+            let fields = [held.clone()];
+            let shared = adt(&format!("T{depth}"), &[("L", &fields), ("R", &fields)]);
+            held = shared.data_type();
+            chain.push(shared);
+        }
+        let adts = by_name(chain);
         let asked = std::cell::Cell::new(0);
-        let found = held.any_scalar(&|_| {
+        let found = held.any_scalar(&adts, &|_| {
             asked.set(asked.get() + 1);
             false
         });
@@ -582,20 +620,21 @@ mod tests {
         assert_eq!(asked.get(), 23);
     }
 
-    /// A type is ordered against itself without a walk of its variants:
-    /// the last of 64 chained types reaches the first along 2^63 paths,
-    /// each of which the derived order would compare.
+    /// `adts` has no variants of such a type to look into, so the type
+    /// alone is asked of.
     #[test]
-    fn an_adt_is_ordered_against_itself_without_a_walk() {
-        let held = chain_of_shared_adts(64);
-        let again = held.clone();
-        assert_eq!(held.cmp(&again), Ordering::Equal);
+    fn any_scalar_does_not_look_into_an_adt_that_is_not_declared() {
+        let val = adt("Val", &[("Cst", &[DataType::String])]).data_type();
+        let none = BTreeMap::new();
+        assert!(val.any_scalar(&none, &|scalar| scalar == &val));
+        assert!(!val.any_scalar(&none, &|scalar| scalar == &DataType::String));
     }
 
     #[test]
     fn any_scalar_applies_predicate_to_a_scalar_type() {
-        assert!(DataType::Float32.any_scalar(&DataType::is_float));
-        assert!(!DataType::Int32.any_scalar(&DataType::is_float));
+        let none = BTreeMap::new();
+        assert!(DataType::Float32.any_scalar(&none, &DataType::is_float));
+        assert!(!DataType::Int32.any_scalar(&none, &DataType::is_float));
     }
 
     #[test]
@@ -605,11 +644,12 @@ mod tests {
             DataType::FixedTuple(vec![DataType::Int32, DataType::String]),
             DataType::Float64,
         ]);
-        assert!(nested.any_scalar(&DataType::is_float));
-        assert!(nested.any_scalar(&|l| matches!(l, DataType::String)));
-        assert!(!nested.any_scalar(&|l| matches!(l, DataType::Bool)));
+        let none = BTreeMap::new();
+        assert!(nested.any_scalar(&none, &DataType::is_float));
+        assert!(nested.any_scalar(&none, &|l| matches!(l, DataType::String)));
+        assert!(!nested.any_scalar(&none, &|l| matches!(l, DataType::Bool)));
         // Zero fields reach no scalar: vacuously false for any predicate.
-        assert!(!DataType::FixedTuple(vec![]).any_scalar(&|_| true));
+        assert!(!DataType::FixedTuple(vec![]).any_scalar(&none, &|_| true));
     }
 
     /// Fixtures pin only `merge`'s rejection paths; a regression that
