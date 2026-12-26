@@ -4,6 +4,10 @@
 //! the bottom fix that for each closure shape.
 //! [`Codegen::factor_to_display_token`] lowers a `cat` argument to text.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use flowlog_parser::AdtType;
 use flowlog_parser::ArithmeticOperator;
 use flowlog_parser::DataType;
 use flowlog_parser::VariantPart;
@@ -48,8 +52,10 @@ fn is_call_form(op: &ArithmeticOperator) -> bool {
 }
 
 /// Returns `tokens` as the binding of slot `idx` of `types`' keys
-/// (`is_key`) or values.
+/// (`is_key`) or values. `adts` declares the algebraic data types among
+/// them.
 fn slot_binding(
+    adts: &BTreeMap<Arc<str>, Arc<AdtType>>,
     tokens: TokenStream,
     types: &KvTypes,
     is_key: bool,
@@ -59,7 +65,7 @@ fn slot_binding(
     let column = slot_type(types, is_key, idx)?;
     Ok(Binding {
         tokens,
-        is_copy: column_is_copy(column, string_intern),
+        is_copy: column_is_copy(adts, column, string_intern),
     })
 }
 
@@ -112,7 +118,7 @@ impl Codegen {
     /// Returns an argument's expression, folding its steps left to right and
     /// lowering each variable it reads through `resolve_var`.
     pub(super) fn arithmetic_to_token<F>(
-        &mut self,
+        &self,
         expr: &ArithmeticArgument,
         string_intern: bool,
         resolve_var: &F,
@@ -152,7 +158,7 @@ impl Codegen {
     /// caller adds: [`Self::arithmetic_to_token`]'s, except that a lone group
     /// or cast keeps none of the parentheses it carries as an operand.
     pub(super) fn arithmetic_to_argument<F>(
-        &mut self,
+        &self,
         expr: &ArithmeticArgument,
         string_intern: bool,
         resolve_var: &F,
@@ -170,7 +176,7 @@ impl Codegen {
     /// Returns a factor as a whole function argument: a group's expression
     /// and a cast bare, any other factor as [`Self::factor_to_token`] does.
     fn factor_to_argument<F>(
-        &mut self,
+        &self,
         factor: &FactorArgument,
         string_intern: bool,
         resolve_var: &F,
@@ -197,7 +203,7 @@ impl Codegen {
 
     /// Returns a factor as a value expression.
     fn factor_to_token<F>(
-        &mut self,
+        &self,
         factor: &FactorArgument,
         string_intern: bool,
         resolve_var: &F,
@@ -220,7 +226,7 @@ impl Codegen {
                 })
             }
             FactorArgument::Variant { adt, name, args } => {
-                let build = adt_variant_tokens(adt, name);
+                let build = adt_variant_tokens(adt.name(), name);
                 let arg_tokens = args
                     .iter()
                     .map(|arg| self.arithmetic_to_argument(arg, string_intern, resolve_var))
@@ -252,7 +258,7 @@ impl Codegen {
     /// variant, or one field of it. `factor` is a
     /// [`FactorArgument::VariantRead`].
     fn variant_read_to_token<F>(
-        &mut self,
+        &self,
         factor: &FactorArgument,
         string_intern: bool,
         resolve_var: &F,
@@ -279,7 +285,7 @@ impl Codegen {
             quote! { (#read) }
         };
         Ok(match part {
-            VariantPart::Is => adt_is_variant_tokens(adt, name, &read),
+            VariantPart::Is => adt_is_variant_tokens(adt.name(), name, &read),
             VariantPart::Field(index) => adt_field_tokens(name, *index, &read),
         })
     }
@@ -288,7 +294,7 @@ impl Codegen {
     /// `format!` can display: an interned string resolves to its text.
     /// Typecheck makes every `cat` argument a string.
     pub(super) fn factor_to_display_token<F>(
-        &mut self,
+        &self,
         factor: &FactorArgument,
         string_intern: bool,
         resolve_var: &F,
@@ -382,7 +388,15 @@ impl Codegen {
                         fields.len()
                     ))
                 })?;
-                slot_binding(quote! { #ident }, input_type, false, *idx, string_intern)
+                let adts = self.program.adts();
+                slot_binding(
+                    adts,
+                    quote! { #ident },
+                    input_type,
+                    false,
+                    *idx,
+                    string_intern,
+                )
             }
             TransformationArgument::Jn(_) => Err(CodegenError::internal(format!(
                 "join argument {arg:?} in a row expression"
@@ -414,6 +428,7 @@ impl Codegen {
                     quote! { v }
                 };
                 slot_binding(
+                    self.program.adts(),
                     quote! { #side.#i },
                     input_type,
                     *is_key,
@@ -444,7 +459,15 @@ impl Codegen {
                 };
                 // Join parameters are references, which a term reads in
                 // place or copies or clones a value out of.
-                slot_binding(quote! { #side.#i }, types, *is_key, *idx, string_intern)
+                let adts = self.program.adts();
+                slot_binding(
+                    adts,
+                    quote! { #side.#i },
+                    types,
+                    *is_key,
+                    *idx,
+                    string_intern,
+                )
             }
             TransformationArgument::KV(_) => Err(CodegenError::internal(format!(
                 "key-value argument {arg:?} in a join expression"
@@ -741,9 +764,7 @@ mod tests {
         let source = ".type Val = Top {} | Pair { a: int32, b: int32 }\n\
                       .decl R(v: Val)\nR($Top()).\n.output R\n";
         let mut codegen = codegen(source);
-        let DataType::Adt(adt) = codegen.program.relations()[0].data_type().remove(0) else {
-            panic!("expected `R`'s column to be an algebraic data type");
-        };
+        let adt = Arc::clone(&codegen.program.adts()["Val"]);
         let sum = expr(value(0), vec![(ArithmeticOperator::BitAnd, value(1))]);
         let pair = FactorArgument::Variant {
             adt,
@@ -789,16 +810,13 @@ mod tests {
                       .decl R(v: Val)\nR($Top()).\n.output R\n";
         let mut codegen = codegen(source);
         let column = codegen.program.relations()[0].data_type().remove(0);
-        let DataType::Adt(adt) = &column else {
-            panic!("expected `R`'s column to be an algebraic data type");
-        };
         let read = FactorArgument::VariantRead {
             value: Box::new(read_value),
-            adt: Arc::clone(adt),
+            adt: Arc::clone(&codegen.program.adts()["Val"]),
             name: "Pair".to_string(),
             part,
         };
-        let input_type: KvTypes = (Vec::new(), vec![column.clone()]);
+        let input_type: KvTypes = (Vec::new(), vec![column]);
         let tokens = codegen
             .kv_arithmetic(&expr(read, Vec::new()), false, &input_type)
             .expect("variant read");

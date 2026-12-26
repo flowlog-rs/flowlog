@@ -8,7 +8,8 @@
 //           field of another algebraic data type; a value compared whole
 //           with `=` and `!=`; a value assigned to a variable; a join and a
 //           count grouped on a column of the type; the type as a tuple's
-//           field; output as `$B(3)`
+//           field; a rule that only filters rows whose one string is a
+//           value's field; output as `$B(3)`
 // =============================================================================
 
 .type Val = Top {} | Cst { v: number } | Pair { a: number, s: symbol }
@@ -60,3 +61,12 @@ PerVal(v, c) :- Vals(_, v), c = count : { Vals(y, v) }.
 .decl TaggedLit(p: Tagged)
 TaggedLit(p) :- Vals(x, v), Lit(x, n), p = (v, n).
 .output TaggedLit
+
+// R8: a rule that only filters. `Numbered` has no string column, so only
+// the declaration of `Val` says that a row holds a string and is cloned,
+// where a row of numbers is filtered in place.
+.decl Numbered(n: number, v: Val)
+Numbered(n, v) :- Lit(x, n), Vals(x, v).
+.decl Low(n: number, v: Val)
+Low(n, v) :- Numbered(n, v), n < 1.
+.output Low

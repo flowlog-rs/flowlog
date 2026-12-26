@@ -179,8 +179,6 @@ fn bool_eq(op: &ComparisonOperator, eq: bool) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use rstest::rstest;
 
     use super::*;
@@ -191,7 +189,7 @@ mod tests {
     }
 
     fn sign() -> DataType {
-        DataType::Adt(Arc::new(AdtType::fieldless("Sign", &["Neg", "Pos"])))
+        AdtType::fieldless("Sign", &["Neg", "Pos"]).data_type()
     }
 
     #[rstest]

@@ -27,7 +27,7 @@ impl Codegen {
     /// is set. A built-in that [`lowers_to_cast`] is returned without
     /// parentheses.
     pub(super) fn builtin_to_token<F>(
-        &mut self,
+        &self,
         op: BuiltinOperator,
         args: &[ArithmeticArgument],
         string_intern: bool,
@@ -76,7 +76,7 @@ impl Codegen {
     /// Returns a string built-in's result as [`Text`], or an internal error
     /// for a built-in that returns no string.
     fn builtin_text<F>(
-        &mut self,
+        &self,
         op: BuiltinOperator,
         args: &[ArithmeticArgument],
         string_intern: bool,
@@ -151,7 +151,7 @@ impl Codegen {
     /// other's [`Text`] as it is. Typecheck makes every `cat` argument a
     /// string, so a built-in that returns no string is an internal error.
     pub(super) fn builtin_display<F>(
-        &mut self,
+        &self,
         op: BuiltinOperator,
         args: &[ArithmeticArgument],
         string_intern: bool,
@@ -182,7 +182,7 @@ impl Codegen {
     /// Appends the display text of a `cat` argument to `parts`: a nested
     /// `cat`'s arguments one by one, any other factor as one part.
     fn cat_parts<F>(
-        &mut self,
+        &self,
         arg: &ArithmeticArgument,
         string_intern: bool,
         resolve_var: &F,
@@ -217,7 +217,7 @@ impl Codegen {
     /// with the suffix, anything else is cast whole, in one pair of
     /// parentheses.
     fn index_operand<F>(
-        &mut self,
+        &self,
         arg: &ArithmeticArgument,
         string_intern: bool,
         resolve_var: &F,
@@ -240,7 +240,7 @@ impl Codegen {
     /// Returns a built-in's `N` string arguments, each as
     /// [`Self::str_operand`] reads it.
     fn str_operands<F, const N: usize>(
-        &mut self,
+        &self,
         op: BuiltinOperator,
         args: &[ArithmeticArgument],
         string_intern: bool,
@@ -263,7 +263,7 @@ impl Codegen {
     /// none made a value only to be read; any other string is a value,
     /// resolved when interned.
     fn str_operand<F>(
-        &mut self,
+        &self,
         arg: &ArithmeticArgument,
         string_intern: bool,
         resolve_var: &F,

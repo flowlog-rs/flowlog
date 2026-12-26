@@ -24,7 +24,7 @@ impl Codegen {
     /// call's argument count differs from the declaration's: the typechecker
     /// checks both.
     pub(super) fn fncall_to_token<F>(
-        &mut self,
+        &self,
         name: &str,
         args: &[ArithmeticArgument],
         string_intern: bool,
