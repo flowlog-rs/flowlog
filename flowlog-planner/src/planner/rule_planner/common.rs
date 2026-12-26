@@ -22,6 +22,7 @@ use crate::catalog::ArithmeticPos;
 use crate::catalog::AtomArgumentSignature;
 use crate::catalog::AtomSignature;
 use crate::catalog::Catalog;
+use crate::catalog::ComparisonExprPos;
 use crate::catalog::JoinPredicates;
 use crate::catalog::KvPredicates;
 use crate::planner::KeyValueLayout;
@@ -50,12 +51,9 @@ impl RulePlanner {
     /// column joins along with that atom's rows, and an antijoin reading it
     /// waits until an atom holds it.
     ///
-    /// The reason why we try comparison pushdown first is that it can avoid fuse a comparison
-    /// with a neg join producer, which is undefined in my understanding.
-    ///
-    /// WARNING: this method should be called as a total instead of calling individual
-    /// semijoin or comparison methods, because they may interfere with each other in fuse logic,
-    /// as the reason showed above.
+    /// Comparisons go first, since an antijoin takes none: a comparison
+    /// applied after one costs a step of its own. Call this method rather
+    /// than one of its steps, which alone would not keep that order.
     ///
     /// Returns `true` if any optimization was applied, `false` otherwise.
     pub(super) fn apply_semijoin(&mut self, catalog: &mut Catalog) -> Result<bool, PlanError> {
@@ -471,19 +469,20 @@ impl RulePlanner {
         rhs_pos_idx: usize,
     ) -> Result<bool, PlanError> {
         let assignment = catalog.resolve_assignment(rhs_pos_idx, lhs_comp_idx)?;
-        self.create_shadow_column_premap(catalog, rhs_pos_idx, vec![assignment])?;
+        self.create_shadow_column_premap(catalog, rhs_pos_idx, vec![assignment], Vec::new())?;
         catalog.consume_comparisons(&[lhs_comp_idx])?;
         Ok(true)
     }
 
-    /// Premaps a positive atom to a copy that keeps its columns and appends
-    /// one shadow column per `(name, expr)`: the keys equijoin fusion joins
-    /// on, or the variable of an assignment.
+    /// Premaps a positive atom to its rows that satisfy every one of
+    /// `filters`, each with the atom's columns and then one shadow column
+    /// per `(name, expr)`, the value of `expr` under `name`.
     pub(super) fn create_shadow_column_premap(
         &mut self,
         catalog: &mut Catalog,
         atom_idx: usize,
         shadows: Vec<(Variable, ArithmeticPos)>,
+        filters: Vec<ComparisonExprPos>,
     ) -> Result<(), PlanError> {
         let current_transformation_index = self.transformation_infos.len();
         let atom_fp = catalog.positive_atom_fingerprint(atom_idx)?;
@@ -495,7 +494,17 @@ impl RulePlanner {
         )?;
 
         let input_name = catalog.positive_atom_name(atom_idx)?.to_string();
-        let new_name = Self::shadow_name(&input_name, &shadows);
+        let predicates = KvPredicates {
+            compare_exprs: filters,
+            ..Default::default()
+        };
+        let mut new_name = input_name.clone();
+        if !predicates.is_empty() {
+            new_name = Self::filter_name(&new_name, &predicates.to_string());
+        }
+        if !shadows.is_empty() {
+            new_name = Self::shadow_name(&new_name, &shadows);
+        }
         let (names, exprs): (Vec<Variable>, Vec<ArithmeticPos>) = shadows.into_iter().unzip();
 
         // Output layout: the atom's columns in order, then the shadow columns.
@@ -514,7 +523,7 @@ impl RulePlanner {
             catalog.original_atom_fingerprints().contains(&atom_fp),
             KeyValueLayout::new(Vec::new(), in_vals),
             KeyValueLayout::new(Vec::new(), out_vals),
-            KvPredicates::default(),
+            predicates,
         );
 
         let new_fp = tx.output_info_fp();
@@ -748,7 +757,7 @@ impl RulePlanner {
     }
 
     /// Label for a shadow-column premap: all input columns plus one computed
-    /// `expr->name` column per fused equality side.
+    /// `expr->name` column per entry of `shadows`.
     #[inline]
     pub(super) fn shadow_name(input_name: &str, shadows: &[(Variable, ArithmeticPos)]) -> String {
         let bindings: Vec<String> = shadows

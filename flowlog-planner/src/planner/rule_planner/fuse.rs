@@ -123,6 +123,21 @@ impl RulePlanner {
                 );
                 continue;
             }
+            // Nor if it compares the columns of an antijoin, which takes no
+            // comparison of its own. Prepare applies a rule's comparisons
+            // before any antijoin, but a join step can derive another: of
+            // `z = x, z = y` it keys on `z = x` and filters by `x = y`.
+            let reads_antijoin = self
+                .producer_indices(*input_info_fp)?
+                .iter()
+                .any(|&producer| self.transformation_infos[producer].is_neg_join());
+            if reads_antijoin && !predicates.compare_exprs.is_empty() {
+                trace!(
+                    "[fuse_map] skip at idx {}: input {:#018x} comes from an antijoin",
+                    index, *input_info_fp
+                );
+                continue;
+            }
 
             let input_fp = *input_info_fp;
             let output_fp = *output_info_fp;
@@ -134,19 +149,16 @@ impl RulePlanner {
             let mut input_producer_output_fp = 0u64;
             for &input_producer_index in &input_producer_indices {
                 let producer_tx = &self.transformation_infos[input_producer_index];
-                // Prepare applies equalities, then comparisons, before any
-                // semijoin or antijoin (rules 1 and 2 above), and a join
-                // takes no equality and an antijoin no comparison. A map
-                // carrying one and reading a join means a later pass broke
-                // that order; naming both sides points at the pass.
-                let equality = !predicates.const_eq.is_empty() || !predicates.var_eq.is_empty();
-                let comparison = !predicates.compare_exprs.is_empty();
-                if (equality && !producer_tx.is_map()) || (comparison && producer_tx.is_neg_join())
-                {
+                // Prepare applies base filters, a constant or a repeated
+                // variable in an atom, before any semijoin or antijoin
+                // (rule 1 above), and a join takes none. A map carrying one
+                // and reading a join means a later pass broke that order;
+                // naming both sides points at the pass.
+                let base_filter = !predicates.const_eq.is_empty() || !predicates.var_eq.is_empty();
+                if base_filter && !producer_tx.is_map() {
                     return Err(PlanError::internal(format!(
                         "fuse_map: {fused_map_name} filters with {predicates} but reads {} {}; \
-                         an equality applies before any join or antijoin, a comparison before \
-                         any antijoin",
+                         a base filter applies before any join or antijoin",
                         producer_tx.operation(),
                         producer_tx.output_name(),
                     )));
@@ -412,10 +424,11 @@ impl RulePlanner {
             }
 
             // A keyed output is the shape a join, an antijoin, or an
-            // aggregate reads, and codegen arranges each one. Only maps
-            // read a producer that fuse could not merge into its several
-            // readers, as the keys an aggregate's braces start from and the
-            // groups taken beside them, so it writes rows instead.
+            // aggregate reads, and codegen arranges each one. A producer
+            // that only maps read writes rows instead. Fuse leaves one
+            // where several maps read it, as the keys an aggregate's braces
+            // start from and the groups taken beside them, and where a map
+            // compares the columns of an antijoin.
             let rows = consumers
                 .iter()
                 .all(|&consumer| self.transformation_infos[consumer].is_map());
@@ -874,7 +887,7 @@ mod tests {
     /// second application of `!U` between the two filters on `P`, where
     /// pushdown once placed its copy (issue #409).
     #[test]
-    fn a_filter_reading_an_antijoin_is_an_internal_error() {
+    fn a_constant_filter_reading_an_antijoin_is_an_internal_error() {
         let (mut planner, mut catalog) = rule_planner(
             ".decl P(x: symbol, t: symbol, k: symbol, d: symbol)\n.input P\n\
              .decl A(x: symbol)\n.input A\n\
@@ -944,14 +957,20 @@ mod tests {
     /// reads. When an aggregate's braces read an outer variable, fuse
     /// leaves the collection their keys come from unmerged, and only maps
     /// read it: the braces' first step and the groups taken beside it. It
-    /// is written as rows, whether an atom or a join produces it, and a
-    /// collection a join reads stays keyed.
+    /// is written as rows, whether an atom or a join produces it. So is an
+    /// antijoin that fuse leaves unmerged for a map comparing its columns.
+    /// A collection a join reads stays keyed.
     // Cases: rule, collection, written as rows.
     #[rstest]
     #[case::atom_only_maps_read("Out(d, n) :- K(d), n = count : { T(a), d > 1 }.", "k", true)]
     #[case::join_only_maps_read(
         "Out(d, n) :- K(d), J(d, _), n = count : { T(a), d > 1 }.",
         "(k \u{22c9}[d] \u{3c0}[d](j))",
+        true
+    )]
+    #[case::antijoin_a_comparison_filters(
+        "Out(d, e) :- J(d, e), !K(d), T(a), a = d, a = e.",
+        "(k \u{25b7}[d] j)",
         true
     )]
     #[case::read_by_a_join("Out(d, n) :- K(d), n = count : { J(d, _) }.", "k", false)]
