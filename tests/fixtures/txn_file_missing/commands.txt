@@ -1,0 +1,4 @@
+begin
+insert data @/nonexistent/Data.csv
+commit
+quit

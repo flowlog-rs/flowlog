@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 #
 # Lib-mode runner crate synthesis; shared between fixture (L1) and oracle
-# (L2) test runners. The library API has no file I/O, so each test driver
-# synthesizes a small Rust crate that uses `flowlog-build` to compile the
-# .dl into a typed engine, parses CSVs, drives the engine, and writes
-# outputs.
+# (L2) test runners. Each test driver synthesizes a small Rust crate that
+# uses `flowlog-build` to compile the .dl into a typed engine, drives the
+# engine over the fixture's input files, and writes outputs. An engine
+# reads them itself, as the binary does: a batch engine from `data/`, and
+# an incremental one relative to the crate root, both the `IO="file"`
+# inputs its preload loads and each file a command names. The incremental
+# driver still parses the tuple a command gives, and counts the rows of a
+# file a command names for a nullary relation, which has no file method.
 #
 # Caller contract:
 #
@@ -61,21 +65,6 @@ parse_input_relations() {
             | awk '{ name = tolower($2); gsub(/\./, "·", name); print name }'
     done < <(all_dl_files "$dl_file") \
         | sort -u
-}
-
-# Resolve the data filename for `.input <rel>` across the .dl + every
-# sibling include file. Wraps [`input_filename_for`] from `tests/lib/shared.sh`
-# with the include-walk; falls back to `<rel>.csv` if no .input is found.
-parse_input_filename() {
-    local dl_file="$1" rel="$2"
-    while IFS= read -r f; do
-        [[ -f "$f" ]] || continue
-        if grep -qiE "^[[:space:]]*\.input[[:space:]]+${rel}([[:space:]]|\\()" "$f" 2>/dev/null; then
-            input_filename_for "$f" "$rel"
-            return 0
-        fi
-    done < <(all_dl_files "$dl_file")
-    echo "${rel}.csv"
 }
 
 # Extract `.output` relation names (lowercase, one per line) from a .dl file
@@ -454,87 +443,6 @@ EOF
 # main.rs synthesis
 ###############################################################################
 
-# Emit a block that reads `data/<csv>`, parses each line into the relation's
-# user struct, and pushes the resulting Vec through `insert_batch_<rel>`.
-gen_csv_loader() {
-    local dl_file="$1"
-    local lower_name="$2"
-    local csv="$3"
-
-    local typed_fields
-    typed_fields=$(parse_decl_typed_fields "$dl_file" "$lower_name") || {
-        echo "// no decl for $lower_name" >&2
-        return 1
-    }
-
-    local pascal
-    pascal=$(pascal_case "$lower_name")
-
-    # Build a positional row literal: `(parse_col_0, parse_col_1, ...)`, or
-    # `RowN(...)` past 12 columns. The user-facing type `rel::<Pascal>` is a
-    # row alias; no named fields, no keyword-collision concerns.
-    local tuple_exprs=""
-    local first=1
-    local arity=0
-    for pair in $typed_fields; do
-        local dltype="${pair#*:}"
-        local expr
-        expr=$(parse_col_expr "$dl_file" "cols.next().unwrap()" "$dltype")
-        if (( first )); then
-            tuple_exprs="${expr}"
-            first=0
-        else
-            tuple_exprs+=", ${expr}"
-        fi
-        arity=$((arity + 1))
-    done
-    # A nullary relation has no rows to push: every line decodes as the
-    # fact, a blank one included, as in the binary, so a file with any line
-    # sets it.
-    if (( arity == 0 )); then
-        cat <<EOF
-    {
-        let __src = std::fs::read_to_string("data/${csv}")
-            .expect("read data/${csv}");
-        if __src.lines().next().is_some() {
-            engine.set_${lower_name}();
-        }
-    }
-EOF
-        return 0
-    fi
-    if (( arity == 1 )); then
-        tuple_exprs+=","
-    fi
-
-    # Splice the .input `delimiter=` value directly into a Rust char literal.
-    # Both flowlog `.dl` source and Rust use the same `\t`/`\n`/`\r`/`\\`/`\0`
-    # escape spelling, so the raw param is already valid Rust char syntax.
-    local delim
-    delim=$(input_delimiter_for "$dl_file" "$lower_name")
-
-    # Rows split as the binary's reader splits them: a line ends at `\n` and
-    # drops one `\r` before it, or at the end of the file, where
-    # `str::lines` would keep it. An empty line is skipped, but a line of
-    # white space is a row.
-    cat <<EOF
-    {
-        let __src = std::fs::read_to_string("data/${csv}")
-            .expect("read data/${csv}");
-        let __items: Vec<${pascal}> = __src
-            .split_terminator('\n')
-            .map(|l| l.strip_suffix('\r').unwrap_or(l))
-            .filter(|l| !l.is_empty())
-            .map(|l| {
-                let mut cols = l.split('${delim}');
-                $(_row_ctor "$arity")(${tuple_exprs})
-            })
-            .collect();
-        engine.insert_${lower_name}(__items);
-    }
-EOF
-}
-
 # Build the writer block for one output relation.
 #
 # The caller controls the output filename via `output_basename` (3rd arg).
@@ -653,18 +561,6 @@ write_main_rs() {
     local dl_file="$1"
     local main_rs="${LIB_RUNNER_DIR}/src/main.rs"
 
-    # Inputs: for each .input relation, find its data file (honouring any
-    # `filename="..."` override on the .input directive) and emit a loader.
-    local load_calls=""
-    while IFS= read -r rel; do
-        [[ -n "$rel" ]] || continue
-        local declared_csv csv_path
-        declared_csv=$(parse_input_filename "$dl_file" "$rel")
-        csv_path=$(find_csv_case_insensitive "${LIB_RUNNER_DIR}/data" "$declared_csv")
-        [[ -n "$csv_path" ]] || continue
-        load_calls+=$(gen_csv_loader "$dl_file" "$rel" "$(basename "$csv_path")")$'\n'
-    done < <(parse_input_relations "$dl_file")
-
     # Output writers; one block per `.output` relation. File name
     # is the case-preserved `<RawName>.csv` (via output_filename_for), matching
     # the compiler's Souffle-compat convention that compare_expected_outputs
@@ -703,7 +599,9 @@ fn main() {
         .unwrap_or(1);
 
     let mut engine = BatchEngine::with_recursion_limit(workers, recursion_limit());
-${load_calls}
+    // Reads each .input file from data/ with the filename, delimiter, and
+    // header its directive gives, as the binary reads its fact directory.
+    engine.load_inputs("data");
     // A failed run prints its error and exits 1, as the binary does.
     let results = engine.run().unwrap_or_else(|error| {
         eprintln!("{error}");
@@ -829,7 +727,7 @@ _inc_file_arm_nullary() {
     local rel="$1"
     cat <<EOF
                     "${rel}" => {
-                        for _ in content.lines() {
+                        for _ in std::fs::read_to_string(path).expect("read file").lines() {
                             if insert {
                                 engine.set_${rel}();
                             } else {
@@ -841,41 +739,16 @@ EOF
 }
 
 # Match arm for `insert <rel> @<path>` / `delete <rel> @<path>` on a
-# relation of positive arity, its rows split as `gen_csv_loader` splits them.
+# relation of positive arity: the engine reads the file at the commit, as
+# the binary does.
 _inc_file_arm_nonnullary() {
-    local dl_file="$1" rel="$2"
-    local typed_fields arity=0 parse_lines=""
-    typed_fields=$(parse_decl_typed_fields "$dl_file" "$rel") || return 1
-    local i=0
-    for pair in $typed_fields; do
-        local dltype="${pair#*:}"
-        local parse_expr
-        parse_expr=$(parse_col_expr "$dl_file" "cols[${i}]" "$dltype")
-        (( arity > 0 )) && parse_lines+=$'\n'
-        parse_lines+="                                ${parse_expr},"
-        arity=$((arity + 1))
-        i=$((i + 1))
-    done
-    local tuple_ty
-    tuple_ty=$(_inc_tuple_ty "$dl_file" "$rel")
-
+    local rel="$1"
     cat <<EOF
                     "${rel}" => {
-                        let items: Vec<${tuple_ty}> = content
-                            .split_terminator('\n')
-                            .map(|l| l.strip_suffix('\r').unwrap_or(l))
-                            .filter(|l| !l.is_empty())
-                            .map(|l| {
-                                let cols: Vec<&str> = l.split(',').collect();
-                                $(_row_ctor "$arity")(
-${parse_lines}
-                                )
-                            })
-                            .collect();
                         if insert {
-                            engine.insert_${rel}(items);
+                            engine.insert_${rel}_file(path);
                         } else {
-                            engine.remove_${rel}(items);
+                            engine.remove_${rel}_file(path);
                         }
                     }
 EOF
@@ -898,7 +771,7 @@ EOF
 # becomes the refusal the binary gives it.
 _inc_append_only() {
     local rel="$1"
-    sed -E "s/engine\.(remove|unset)_${rel}\(.*\);/eprintln!(\"relation ${rel} is append and accepts no deletion\");/"
+    sed -E "s/engine\.(remove|unset)_${rel}(_file)?\(.*\);/eprintln!(\"relation ${rel} is append and accepts no deletion\");/"
 }
 
 # Prints the mutability `rel`'s `.decl` declares, `static`, `append`, or
@@ -1046,7 +919,7 @@ write_main_rs_inc() {
                 ;;
             append:*)
                 put_arms+=$(_inc_put_arm_nonnullary "$dl_file" "$rel" | _inc_append_only "$rel")$'\n'
-                file_arms+=$(_inc_file_arm_nonnullary "$dl_file" "$rel" | _inc_append_only "$rel")$'\n'
+                file_arms+=$(_inc_file_arm_nonnullary "$rel" | _inc_append_only "$rel")$'\n'
                 ;;
             mutable:)
                 put_arms+=$(_inc_put_arm_nullary "$rel")$'\n'
@@ -1054,7 +927,7 @@ write_main_rs_inc() {
                 ;;
             mutable:*)
                 put_arms+=$(_inc_put_arm_nonnullary "$dl_file" "$rel")$'\n'
-                file_arms+=$(_inc_file_arm_nonnullary "$dl_file" "$rel")$'\n'
+                file_arms+=$(_inc_file_arm_nonnullary "$rel")$'\n'
                 ;;
         esac
     done < <(parse_input_relations "$dl_file")
@@ -1072,9 +945,11 @@ write_main_rs_inc() {
     # preload commit before the first user command (loading the declared
     # files and inline facts into the engine) and surfaces the result as
     # `<rel>_t1`. We mirror that here by injecting an explicit
-    # first-commit block so fixture commit indices stay aligned; the
-    # engine applies inline facts at its first commit on its own.
-    local preload_inserts="" preload_block=""
+    # first-commit block so fixture commit indices stay aligned.
+    # `load_inputs` stages the declared files, under the crate root, where
+    # `stage_fixture` copies an incremental fixture's data, and the engine
+    # applies inline facts at its first commit on its own.
+    local preload_block=""
     local needs_preload=0
     # An inline fact is a whole line `Name(...).` with no `:-`.
     if grep -qE '^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*\([^:]*\)[[:space:]]*\.[[:space:]]*$' "$dl_file"; then
@@ -1082,62 +957,16 @@ write_main_rs_inc() {
     fi
     while IFS= read -r rel; do
         [[ -n "$rel" ]] || continue
-        local fname
-        fname=$(file_backed_filename "$dl_file" "$rel") || continue
-        needs_preload=1
-        fields=$(parse_decl_fields "$dl_file" "$rel") || true
-        # Each row of a nullary relation's file asserts the fact once, a
-        # blank one included, as in the binary.
-        if [[ -z "$fields" ]]; then
-            preload_inserts+=$(cat <<EOF
-        if let Ok(content) = std::fs::read_to_string("${fname}") {
-            for _ in content.lines() {
-                engine.set_${rel}();
-            }
-        }
-EOF
-)$'\n'
-            continue
+        if file_backed_filename "$dl_file" "$rel" > /dev/null; then
+            needs_preload=1
         fi
-        local typed_fields
-        typed_fields=$(parse_decl_typed_fields "$dl_file" "$rel")
-        local parse_lines="" i=0
-        for pair in $typed_fields; do
-            local dltype="${pair#*:}"
-            local parse_expr
-            parse_expr=$(parse_col_expr "$dl_file" "cols[${i}]" "$dltype")
-            (( i > 0 )) && parse_lines+=$'\n'
-            parse_lines+="                    ${parse_expr},"
-            i=$((i + 1))
-        done
-        local tuple_ty
-        tuple_ty=$(_inc_tuple_ty "$dl_file" "$rel")
-        preload_inserts+=$(cat <<EOF
-        if let Ok(content) = std::fs::read_to_string("${fname}") {
-            let items: Vec<${tuple_ty}> = content
-                .split_terminator('\n')
-                .map(|l| l.strip_suffix('\r').unwrap_or(l))
-                .filter(|l| !l.is_empty())
-                .map(|l| {
-                    let cols: Vec<&str> = l.split(',').collect();
-                    $(_row_ctor "$i")(
-${parse_lines}
-                    )
-                })
-                .collect();
-            if !items.is_empty() {
-                engine.insert_${rel}(items);
-            }
-        }
-EOF
-)$'\n'
     done < <(parse_input_relations "$dl_file")
 
     if (( needs_preload )); then
         preload_block=$(cat <<EOF
     {
         engine.begin();
-${preload_inserts}
+        engine.load_inputs(".");
         commit_num += 1;
         match engine.commit() {
             Ok(results) => {
@@ -1215,7 +1044,6 @@ ${delta_blocks}
                 let arg = parts.get(2).copied().unwrap_or("");
                 match arg.strip_prefix('@') {
                     Some(path) => {
-                        let content = std::fs::read_to_string(path).expect("read file");
                         match rel {
 ${file_arms}                            _ => eprintln!("unknown rel: {}", rel),
                         }

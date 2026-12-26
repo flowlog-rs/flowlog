@@ -2,15 +2,17 @@
 //!
 //! The generated engine is a host-side buffer with a terminal `run()`
 //! method. Users stage typed tuples via `insert_<rel>(Vec<rel::Foo>)` (or
-//! `set_<rel>()` for nullary presence facts); `run()` spins up timely
+//! `set_<rel>()` for nullary presence facts), and text files by their
+//! paths via `insert_<rel>_file` or `load_inputs`; `run()` spins up timely
 //! workers, builds the dataflow, steps to fixpoint, and drains the shared
-//! output buffers into `BatchResults`, beside the warnings of any loop that
-//! returned at the recursion limit, or returns the error of one that failed
-//! at it.
+//! output buffers into `BatchResults`, beside the warnings of any loop
+//! that returned at the recursion limit. It returns the error of a loop
+//! that failed at it, or of a file that could not be read.
 //!
-//! Runtime loaders partition and convert the staged rows on each worker.
-//! Library mode has no file I/O; users load their own data. See the
-//! top-level crate docs for the typical `build.rs` + `include!()` pattern.
+//! Runtime loaders partition and convert the staged rows on each worker,
+//! and read each worker's share of a staged file as the compiler binary's
+//! loaders do. See the top-level crate docs for the typical `build.rs` +
+//! `include!()` pattern.
 
 use flowlog_codegen::Skeleton;
 use flowlog_codegen::input_field_ident;
@@ -24,6 +26,14 @@ use proc_macro2::TokenStream;
 use quote::format_ident;
 use quote::quote;
 
+use super::staged_file::declared_files;
+use super::staged_file::gen_insert_weight;
+use super::staged_file::gen_loads;
+use super::staged_file::gen_stage;
+use super::staged_file::gen_staged_file;
+use crate::bindings::collect_file_rels;
+use crate::bindings::insert_file_ident;
+use crate::bindings::insert_ident;
 use crate::bindings::printsize_field_ident;
 use crate::bindings::results_field_ident;
 use crate::bindings::user_tuple_ident;
@@ -35,13 +45,33 @@ pub(crate) fn gen_lib_engine(
     skeleton: &Skeleton,
 ) -> TokenStream {
     let edbs = program.edbs();
+    let file_rels = collect_file_rels(program);
+    let declared = declared_files(program);
+    // Only an engine with a method that stages a file keeps any.
+    let stages_files = !file_rels.is_empty() || !declared.is_empty();
 
-    let struct_def = gen_engine_struct(&edbs);
-    let new_body = gen_new_body(&edbs);
+    let staged_file = stages_files.then(gen_staged_file);
+    let struct_def = gen_engine_struct(&edbs, stages_files);
+    let new_body = gen_new_body(&edbs, stages_files);
     let method_blocks = edbs.iter().map(|rel| gen_one_rel_methods(rel));
-    let run_body = gen_run_body(program, &edbs, skeleton, uses_ord);
+    let file_methods = file_rels.iter().map(|rel| gen_file_method(rel));
+    let load_inputs = gen_load_inputs(&declared);
+    // Only an engine that stages files can fail to read one.
+    let file_errors = stages_files.then(|| {
+        quote! {
+            ///
+            /// Returns `RuntimeError::RunFailed` too if a staged file cannot
+            /// be opened, or holds a row that cannot be decoded. As in the
+            /// compiler binary, each worker stops at the first file it
+            /// cannot read, in the order staged, and the `errors` hold its
+            /// `RuntimeError::Load`.
+        }
+    });
+    let run_body = gen_run_body(program, &edbs, stages_files, skeleton, uses_ord);
 
     quote! {
+        #staged_file
+
         #struct_def
 
         impl BatchEngine {
@@ -65,6 +95,10 @@ pub(crate) fn gen_lib_engine(
 
             #(#method_blocks)*
 
+            #(#file_methods)*
+
+            #load_inputs
+
             /// Runs the dataflow over the staged inputs, each loop to its
             /// fixpoint or its recursion limit, and returns every output.
             ///
@@ -80,6 +114,7 @@ pub(crate) fn gen_lib_engine(
             /// `RecursionLimit::error_at`: it needs more iterations to
             /// reach its fixpoint, or never reaches one. Its `errors` hold
             /// a `RuntimeError::RecursionLimit` for each such relation.
+            #file_errors
             ///
             /// # Panics
             ///
@@ -101,7 +136,7 @@ pub(crate) fn gen_lib_engine(
 // Staged inputs
 // =============================================================================
 
-fn gen_engine_struct(edbs: &[&Relation]) -> TokenStream {
+fn gen_engine_struct(edbs: &[&Relation], stages_files: bool) -> TokenStream {
     let fields: Vec<TokenStream> = edbs
         .iter()
         .map(|rel| {
@@ -110,17 +145,19 @@ fn gen_engine_struct(edbs: &[&Relation]) -> TokenStream {
             quote! { #field: Vec<#tuple_ty> }
         })
         .collect();
+    let staged_files = stages_files.then(|| quote! { staged_files: Vec<StagedFile>, });
 
     quote! {
         pub struct BatchEngine {
             #(#fields,)*
+            #staged_files
             workers: usize,
             recursion_limit: ::flowlog_runtime::RecursionLimit,
         }
     }
 }
 
-fn gen_new_body(edbs: &[&Relation]) -> TokenStream {
+fn gen_new_body(edbs: &[&Relation], stages_files: bool) -> TokenStream {
     let inits: Vec<TokenStream> = edbs
         .iter()
         .map(|rel| {
@@ -128,9 +165,11 @@ fn gen_new_body(edbs: &[&Relation]) -> TokenStream {
             quote! { #f: Vec::new() }
         })
         .collect();
+    let staged_files = stages_files.then(|| quote! { staged_files: Vec::new(), });
     quote! {
         Self {
             #(#inits,)*
+            #staged_files
             workers,
             recursion_limit,
         }
@@ -138,7 +177,7 @@ fn gen_new_body(edbs: &[&Relation]) -> TokenStream {
 }
 
 // =============================================================================
-// Per-relation user API
+// Input methods
 // =============================================================================
 
 fn gen_one_rel_methods(rel: &Relation) -> TokenStream {
@@ -157,12 +196,63 @@ fn gen_one_rel_methods(rel: &Relation) -> TokenStream {
     }
 
     let struct_ident = user_tuple_ident(rel);
-    let insert = format_ident!("insert_{}", name);
+    let insert = insert_ident(rel);
     quote! {
         /// Appends typed rows to this relation's staged input.
         /// Rows are loaded when `run()` starts the workers.
         pub fn #insert(&mut self, items: Vec<rel::#struct_ident>) {
             self.#data.extend(items);
+        }
+    }
+}
+
+/// `insert_<rel>_file`, which stages a text file of `rel`'s rows.
+fn gen_file_method(rel: &Relation) -> TokenStream {
+    let insert_file = insert_file_ident(rel);
+    let stage = gen_stage(
+        rel,
+        quote! { path.as_ref().to_path_buf() },
+        gen_insert_weight(),
+    );
+    quote! {
+        /// Stages a text file of this relation's rows, beside any staged
+        /// with `insert_*`. Each worker reads its share of the file when
+        /// `run()` starts the workers, as the compiler binary's workers
+        /// read a fact file.
+        pub fn #insert_file(&mut self, path: impl AsRef<std::path::Path>) {
+            #stage
+        }
+    }
+}
+
+/// `load_inputs`, which every batch engine has, as every compiler binary
+/// takes a fact directory: a host need not know whether its program reads
+/// a file, and still builds after an edit leaves it none to read.
+fn gen_load_inputs(declared: &[(&Relation, &str)]) -> TokenStream {
+    if declared.is_empty() {
+        return quote! {
+            /// Stages nothing: no `.input` of the program names a text
+            /// file.
+            pub fn load_inputs(&mut self, _fact_dir: impl AsRef<std::path::Path>) {}
+        };
+    }
+    let stages = declared.iter().map(|(rel, filename)| {
+        gen_stage(
+            rel,
+            quote! { fact_dir.join(#filename) },
+            gen_insert_weight(),
+        )
+    });
+    quote! {
+        /// Stages the text file each `.input` names, under `fact_dir`, as
+        /// the compiler binary reads its fact directory: each relation
+        /// whose `.input` reads a text file gets the rows of that file
+        /// when `run()` starts the workers, beside any staged otherwise.
+        /// A relation read from SQLite is still staged with `insert_*`.
+        /// Each call stages the files again.
+        pub fn load_inputs(&mut self, fact_dir: impl AsRef<std::path::Path>) {
+            let fact_dir = fact_dir.as_ref();
+            #(#stages)*
         }
     }
 }
@@ -174,6 +264,7 @@ fn gen_one_rel_methods(rel: &Relation) -> TokenStream {
 fn gen_run_body(
     program: &Program,
     edbs: &[&Relation],
+    stages_files: bool,
     skeleton: &Skeleton,
     uses_ord: bool,
 ) -> TokenStream {
@@ -195,16 +286,24 @@ fn gen_run_body(
         .has_inputs()
         .then(|| quote! { worker.peers(), worker.index(), #uses_ord, });
     let typed_ingest = gen_typed_ingest(edbs);
+    // A worker that cannot read a file still closes its inputs, all static
+    // in a batch engine, and drains like the others: closing them is what
+    // lets the dataflow drain. `run` returns the error after.
+    let file_loads = stages_files.then(|| gen_loads(quote! { &staged_files }));
     let drain_locals = gen_drain_blocks(program);
     let result_fields = gen_result_fields(program);
     let warnings = warnings_field_ident();
     // Only a dataflow with loops names them.
     let capture_loops = has_loops.then(|| quote! { let loops = loops.clone(); });
+    let take_files = stages_files.then(|| quote! { let staged_files = self.staged_files; });
+    // Only a worker that reads files records a failure itself.
+    let capture_failure = stages_files.then(|| quote! { let failure = failure.clone(); });
 
     quote! {
         let workers = self.workers;
         let recursion_limit = self.recursion_limit;
         #(#staged_inputs)*
+        #take_files
         let failure = ::flowlog_runtime::Failure::new();
         let loops = ::flowlog_runtime::Loops::new(recursion_limit, &failure);
 
@@ -218,6 +317,7 @@ fn gen_run_body(
         // https://github.com/TimelyDataflow/timely-dataflow/tree/da506a1
         let guards = ::flowlog_runtime::timely::execute(::flowlog_runtime::timely::Config::process(workers), {
             #capture_loops
+            #capture_failure
             #emitter_captures
 
             move |worker| {
@@ -229,6 +329,7 @@ fn gen_run_body(
                     #(#inputs_new_args,)* #coordinates
                 ).expect("invalid input worker coordinates");
                 #(#typed_ingest)*
+                #file_loads
                 inputs.apply_inline_all();
                 inputs.close_static();
 
@@ -318,4 +419,57 @@ fn gen_drain_blocks(program: &Program) -> Vec<TokenStream> {
 
 fn data_field_ident(rel: &Relation) -> Ident {
     format_ident!("{}_data", rel.name())
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use flowlog_parser::test_harness::program;
+    use rstest::rstest;
+
+    use super::*;
+
+    fn engine(source: &str) -> String {
+        let skeleton = Skeleton {
+            declarations: TokenStream::new(),
+            emitters: TokenStream::new(),
+            emitter_captures: TokenStream::new(),
+            worker_init: TokenStream::new(),
+            dataflow: TokenStream::new(),
+            has_loops: false,
+            step_and_publish: TokenStream::new(),
+        };
+        gen_lib_engine(&program(source), /* uses_ord */ false, &skeleton).to_string()
+    }
+
+    /// Every batch engine has `load_inputs`, but only an engine that
+    /// stages a file keeps any: `load_inputs` stages one for a nullary
+    /// relation, which has no file method, and none for a command input,
+    /// which has one.
+    // Cases: the input `E`, (has a file method, `load_inputs` stages its
+    // file, the engine keeps staged files).
+    #[rstest]
+    #[case::text_file(".decl E(x: int32)\n.input E", (true, true, true))]
+    #[case::command(".decl E(x: int32)\n.input E(IO=\"command\")", (true, false, true))]
+    #[case::nullary_text_file(".decl E()\n.input E", (false, true, true))]
+    #[case::sqlite(".decl E(x: int32)\n.input E(IO=\"sqlite\")", (false, false, false))]
+    fn an_engine_keeps_staged_files_only_where_a_method_stages_one(
+        #[case] input: &str,
+        #[case] expected: (bool, bool, bool),
+    ) {
+        let engine = engine(&format!("{input}\n.output E\n"));
+        assert!(engine.contains("fn load_inputs"), "{engine}");
+        assert_eq!(
+            (
+                engine.contains("fn insert_e_file"),
+                engine.contains("fact_dir . join (\"E.facts\")"),
+                engine.contains("staged_files : Vec < StagedFile >"),
+            ),
+            expected,
+            "{engine}",
+        );
+    }
 }

@@ -22,6 +22,37 @@
 //! let results = engine.run()?;
 //! ```
 //!
+//! # Input files
+//!
+//! An engine reads a text file a host stages by its path, as the compiler
+//! binary reads one, with the `delimiter` and `header` of the relation's
+//! `.input`. `insert_<rel>_file` stages one file, and `load_inputs` the
+//! file each `.input` names, under the directory it is given, as the
+//! binary reads its fact directory. Rows staged with `insert_*` are loaded
+//! beside them:
+//!
+//! ```ignore
+//! let mut engine = BatchEngine::new(4);
+//! engine.load_inputs("facts"); // `.input Edge` reads facts/Edge.facts
+//! engine.insert_edge_file("more/edges.csv");
+//! engine.insert_edge(vec![(3, 4)]);
+//! let results = engine.run()?;
+//! ```
+//!
+//! An incremental engine reads its staged files at the next `commit`, and
+//! `remove_<rel>_file` stages a file of rows to retract from a mutable
+//! relation. Its `load_inputs` stages for the first commit only, as the
+//! binary loads its fact directory before its first transaction.
+//!
+//! `run` or `commit` returns `RuntimeError::RunFailed` if a file cannot be
+//! opened or holds a row that cannot be decoded. As in the binary, each
+//! worker stops at the first file it cannot read, and the `errors` hold
+//! its `RuntimeError::Load`: one for a missing file, and for a file with
+//! bad rows one for each worker whose share holds one.
+//! Only a text file is read: a SQLite input is still staged with
+//! `insert_*`. A nullary relation has no file method, though `load_inputs`
+//! reads the file its `.input` names.
+//!
 //! # Recursion limit
 //!
 //! A loop runs until its rows stop changing, and fails the run if it still

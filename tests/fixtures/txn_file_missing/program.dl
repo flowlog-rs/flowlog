@@ -1,0 +1,14 @@
+// ============================================================================
+// Suite   : txn_file_missing
+// Feature : file command whose file cannot be opened
+// Covers  : the commit fails and names the file, in the binary and in a
+//           library engine, whose `insert_data_file` stages it. By
+//           convention, no system has a `/nonexistent`.
+// ============================================================================
+
+.decl Data(id: int32) mutable
+.input Data(IO="command", delimiter=",")
+
+.decl Out(id: int32)
+Out(id) :- Data(id).
+.output Out

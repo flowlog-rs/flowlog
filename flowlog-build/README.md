@@ -67,6 +67,36 @@ The generated module exposes one `insert_<relation>` method per input
 relation declared in the `.dl` program, plus a `run()` that returns all
 output relations, or a `RuntimeError` if the run fails.
 
+## Input Files
+
+An engine reads a text file a host stages by its path, as the
+`flowlog-compiler` binary reads one, with the `delimiter` and `header` of
+the relation's `.input`. `insert_<relation>_file` stages one file, and
+`load_inputs` the file each `.input` names, under the directory it is
+given, as the binary reads its fact directory. Rows staged with
+`insert_<relation>` are loaded beside them:
+
+```rust,ignore
+let mut engine = BatchEngine::new(4);
+engine.load_inputs("facts"); // `.input Edge` reads facts/Edge.facts
+engine.insert_edge_file("more/edges.csv");
+engine.insert_edge(vec![(3, 4)]);
+let results = engine.run()?;
+```
+
+An incremental engine reads its staged files at the next `commit()`, and
+`remove_<relation>_file` stages a file of rows to retract from a mutable
+relation. Its `load_inputs` stages for the first commit only, as the
+binary loads its fact directory before its first transaction.
+
+`run()` or `commit()` returns a `RuntimeError` if a file cannot be opened
+or holds a row that cannot be decoded. As in the binary, each worker stops
+at the first file it cannot read and names it: a missing file is named
+once, and a file with bad rows once for each worker whose share holds one.
+Only a text file is read: a SQLite input is still staged with
+`insert_<relation>`. A nullary relation has no file method, though
+`load_inputs` reads the file its `.input` names.
+
 ## Advanced Options
 
 Use `Builder` when you need multiple programs, include directories, UDFs,
