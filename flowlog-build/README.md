@@ -95,7 +95,8 @@ at the first file it cannot read and names it: a missing file is named
 once, and a file with bad rows once for each worker whose share holds one.
 Only a text file is read: a SQLite input is still staged with
 `insert_<relation>`. A nullary relation has no file method, though
-`load_inputs` reads the file its `.input` names.
+`load_inputs` reads the file its `.input` names. Neither has a relation
+with a tuple column, which no text decodes.
 
 ## Advanced Options
 

@@ -133,11 +133,14 @@ fn collect_user_rels(program: &Program) -> Vec<&Relation> {
 // =============================================================================
 
 /// Includes each input relation a host can stage a text file for: one of
-/// positive arity that is not read from SQLite. As in the binary, where a
-/// command may name a file for any input, the relation's `.input` need not
-/// name one. A SQLite input is left out because its reader needs the
-/// runtime's `sqlite` feature, which a library crate may not enable, and a
-/// nullary one because its fact is staged with `set_*`.
+/// positive arity that is not read from SQLite and has no tuple column. As
+/// in the binary, where a command may name a file for any input, the
+/// relation's `.input` need not name one. A SQLite input is left out
+/// because its reader needs the runtime's `sqlite` feature, which a library
+/// crate may not enable, a nullary one because its fact is staged with
+/// `set_*`, and one with a tuple column because no text decodes as a
+/// tuple: the parser refuses its `.input` alike, and a host fills it with
+/// typed rows.
 pub(super) fn collect_file_rels(program: &Program) -> Vec<&Relation> {
     program
         .edbs()
@@ -146,6 +149,11 @@ pub(super) fn collect_file_rels(program: &Program) -> Vec<&Relation> {
         .filter(|rel| match rel.input() {
             Some(InputSource::Sqlite { .. }) => false,
             Some(InputSource::File { .. } | InputSource::Command { .. }) | None => true,
+        })
+        .filter(|rel| {
+            !rel.attributes()
+                .iter()
+                .any(|attribute| attribute.data_type().is_tuple())
         })
         .collect()
 }
@@ -316,7 +324,8 @@ mod tests {
     #[case::inline_facts(".decl E(x: int32)\nE(1).", true)]
     #[case::sqlite(".decl E(x: int32)\n.input E(IO=\"sqlite\")", false)]
     #[case::nullary(".decl E()\n.input E", false)]
-    fn a_file_is_staged_for_every_input_but_a_sqlite_or_nullary_one(
+    #[case::tuple_column(".type P = (a: int32, b: int32)\n.decl E(p: P)", false)]
+    fn a_file_is_staged_for_every_input_but_a_sqlite_nullary_or_tuple_one(
         #[case] source: &str,
         #[case] staged: bool,
     ) {

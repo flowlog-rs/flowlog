@@ -1,0 +1,16 @@
+// ============================================================================
+// Suite   : tuple_edb
+// Feature : a tuple-column relation that no rule derives
+// Covers  : the relation is an input no text can fill, since `.input` is
+//           refused on a tuple column, so it stays empty. A library engine
+//           gives it `insert_pending` for typed rows and no
+//           `insert_pending_file`, whose loader would not compile.
+// ============================================================================
+
+.type Pair = (a: int32, b: int32)
+
+.decl Pending(p: Pair)
+
+.decl Out(p: Pair)
+Out(p) :- Pending(p).
+.output Out
