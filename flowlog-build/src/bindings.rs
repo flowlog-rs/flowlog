@@ -1,15 +1,16 @@
 //! Library-mode Rust bindings.
 //!
-//! Relation names determine the generated `rel` tuple aliases and result
-//! fields. Validation rejects names that Rust cannot represent or that
-//! collide after conversion. Runtime loaders and emitters convert between
-//! engine storage and these public tuple types.
+//! Relation names determine the generated `rel` tuple aliases, result
+//! fields and input methods. Validation rejects names that Rust cannot
+//! represent or that collide after conversion. Runtime loaders and
+//! emitters convert between engine storage and these public tuple types.
 
 use std::collections::HashMap;
 use std::io;
 
 use flowlog_codegen::user_tuple_tokens;
 use flowlog_common::is_plain_rust_ident;
+use flowlog_parser::InputSource;
 use flowlog_parser::Program;
 use flowlog_parser::Relation;
 use proc_macro2::Ident;
@@ -33,6 +34,19 @@ pub(super) fn results_field_ident(rel: &Relation) -> Ident {
 /// Gives a `.printsize` results field its `<name>_size` suffix.
 pub(super) fn printsize_field_ident(rel: &Relation) -> Ident {
     format_ident!("{}_size", rel.name())
+}
+
+/// Names the method that stages rows for an input of positive arity.
+pub(super) fn insert_ident(rel: &Relation) -> Ident {
+    format_ident!("insert_{}", rel.name())
+}
+
+/// Names the method that stages a text file for an input: its row
+/// method's name with a `_file` suffix.
+///
+/// Requires [`validate_api_surface`] to have accepted the program.
+pub(super) fn insert_file_ident(rel: &Relation) -> Ident {
+    format_ident!("insert_{}_file", rel.name())
 }
 
 /// The results field of the recursion limit's warnings, which every
@@ -115,6 +129,36 @@ fn collect_user_rels(program: &Program) -> Vec<&Relation> {
 }
 
 // =============================================================================
+// File methods
+// =============================================================================
+
+/// Includes each input relation a host can stage a text file for: one of
+/// positive arity that is not read from SQLite and has no tuple column. As
+/// in the binary, where a command may name a file for any input, the
+/// relation's `.input` need not name one. A SQLite input is left out
+/// because its reader needs the runtime's `sqlite` feature, which a library
+/// crate may not enable, a nullary one because its fact is staged with
+/// `set_*`, and one with a tuple column because no text decodes as a
+/// tuple: the parser refuses its `.input` alike, and a host fills it with
+/// typed rows.
+pub(super) fn collect_file_rels(program: &Program) -> Vec<&Relation> {
+    program
+        .edbs()
+        .into_iter()
+        .filter(|rel| rel.arity() > 0)
+        .filter(|rel| match rel.input() {
+            Some(InputSource::Sqlite { .. }) => false,
+            Some(InputSource::File { .. } | InputSource::Command { .. }) | None => true,
+        })
+        .filter(|rel| {
+            !rel.attributes()
+                .iter()
+                .any(|attribute| attribute.data_type().is_tuple())
+        })
+        .collect()
+}
+
+// =============================================================================
 // Name validation
 // =============================================================================
 
@@ -123,7 +167,8 @@ fn collect_user_rels(program: &Program) -> Vec<&Relation> {
 /// Result fields preserve canonical relation names; tuple aliases use
 /// PascalCase. Neither escapes Rust keywords. Output and `.printsize`
 /// fields share one namespace, beside the warnings field, while tuple
-/// aliases have their own.
+/// aliases have their own. So have the methods that stage an input's rows
+/// and its text files.
 pub(super) fn validate_api_surface(program: &Program) -> Result<(), BuildError> {
     // Both directives add fields to the same result struct, so a size
     // field must also be checked against ordinary output fields.
@@ -148,6 +193,20 @@ pub(super) fn validate_api_surface(program: &Program) -> Result<(), BuildError> 
         let stem = pascal_case(rel.name());
         ensure_plain_ident(&stem, rel.raw_name(), "a `rel::` type alias")?;
         ensure_unique(&mut aliases, stem, rel.raw_name(), "`rel::` type alias")?;
+    }
+
+    // A file method is a row method's name with a suffix, which the name
+    // of another relation may end in. An incremental engine's `remove_*`
+    // methods collide only where these do.
+    let mut methods: HashMap<String, String> = HashMap::new();
+    let row_rels = program.edbs().into_iter().filter(|rel| rel.arity() > 0);
+    for rel in row_rels {
+        let method = insert_ident(rel).to_string();
+        ensure_unique(&mut methods, method, rel.raw_name(), "input method")?;
+    }
+    for rel in collect_file_rels(program) {
+        let method = insert_file_ident(rel).to_string();
+        ensure_unique(&mut methods, method, rel.raw_name(), "input method")?;
     }
 
     Ok(())
@@ -216,12 +275,30 @@ mod tests {
 
     use super::*;
 
+    // Cases: relation, [input field, results field, size field, tuple alias,
+    // row method, file method].
     #[rstest]
-    #[case("Edge", ["in_edge", "edge", "edge_size", "Edge"])]
-    #[case("method_lookup", ["in_method_lookup", "method_lookup", "method_lookup_size", "MethodLookup"])]
-    #[case("type_", ["in_type_", "type_", "type__size", "Type"])]
-    #[case("crate_", ["in_crate_", "crate_", "crate__size", "Crate"])]
-    fn relation_names_define_rust_bindings(#[case] name: &str, #[case] expected: [&str; 4]) {
+    #[case("Edge", ["in_edge", "edge", "edge_size", "Edge", "insert_edge", "insert_edge_file"])]
+    #[case(
+        "method_lookup",
+        [
+            "in_method_lookup",
+            "method_lookup",
+            "method_lookup_size",
+            "MethodLookup",
+            "insert_method_lookup",
+            "insert_method_lookup_file",
+        ]
+    )]
+    #[case(
+        "type_",
+        ["in_type_", "type_", "type__size", "Type", "insert_type_", "insert_type__file"]
+    )]
+    #[case(
+        "crate_",
+        ["in_crate_", "crate_", "crate__size", "Crate", "insert_crate_", "insert_crate__file"]
+    )]
+    fn relation_names_define_rust_bindings(#[case] name: &str, #[case] expected: [&str; 6]) {
         let program = program(&format!(
             ".decl {name}(x: int32)\n.input {name}\n.output {name}\n.printsize {name}\n"
         ));
@@ -233,9 +310,32 @@ mod tests {
                 results_field_ident(rel).to_string(),
                 printsize_field_ident(rel).to_string(),
                 user_tuple_ident(rel).to_string(),
+                insert_ident(rel).to_string(),
+                insert_file_ident(rel).to_string(),
             ],
             expected,
         );
+    }
+
+    // Cases: the input `E`, whether a file can be staged for it.
+    #[rstest]
+    #[case::text_file(".decl E(x: int32)\n.input E", true)]
+    #[case::command(".decl E(x: int32)\n.input E(IO=\"command\")", true)]
+    #[case::inline_facts(".decl E(x: int32)\nE(1).", true)]
+    #[case::sqlite(".decl E(x: int32)\n.input E(IO=\"sqlite\")", false)]
+    #[case::nullary(".decl E()\n.input E", false)]
+    #[case::tuple_column(".type P = (a: int32, b: int32)\n.decl E(p: P)", false)]
+    fn a_file_is_staged_for_every_input_but_a_sqlite_nullary_or_tuple_one(
+        #[case] source: &str,
+        #[case] staged: bool,
+    ) {
+        let program = program(&format!("{source}\n.output E\n"));
+        let names: Vec<&str> = collect_file_rels(&program)
+            .into_iter()
+            .map(Relation::name)
+            .collect();
+        let expected: &[&str] = if staged { &["e"] } else { &[] };
+        assert_eq!(names, expected);
     }
 
     #[rstest]
@@ -264,6 +364,7 @@ mod tests {
         );
     }
 
+    // Cases: program, error.
     #[rstest]
     #[case(
         ".decl self(x: int32)\n.input self\n.printsize self\n",
@@ -282,6 +383,12 @@ mod tests {
          .decl x_size(v: int32)\n.input x_size\n.output x_size\n",
         "relations `x_size` and `x` would both surface as the \
          results field `x_size` in the generated library API: rename one of them"
+    )]
+    #[case(
+        ".decl x(v: int32)\n.input x\n.output x\n\
+         .decl x_file(v: int32)\n.input x_file\n.output x_file\n",
+        "relations `x_file` and `x` would both surface as the \
+         input method `insert_x_file` in the generated library API: rename one of them"
     )]
     fn converted_name_conflicts_are_rejected(#[case] source: &str, #[case] expected: &str) {
         let program = program(source);

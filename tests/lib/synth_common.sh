@@ -9,9 +9,9 @@
 # synthesizer in flowlog-bench will want the same primitives — and
 # because `runner_synth.sh` itself benefits from the separation.
 #
-# Resolve `.input` filenames, find datasets case-insensitively, map
-# FlowLog data types to Rust types, and pascal-case relation names.
-# Pure stateless functions — no globals, no side effects.
+# Read `.input` and `.output` directive parameters, and map FlowLog data
+# types to Rust types. Pure stateless functions: no globals, no side
+# effects.
 
 [[ -n "${FLOWLOG_LIB_SYNTH_COMMON_LOADED:-}" ]] && return 0
 FLOWLOG_LIB_SYNTH_COMMON_LOADED=1
@@ -21,8 +21,7 @@ FLOWLOG_LIB_SYNTH_COMMON_LOADED=1
 ###############################################################################
 
 # Echo the filename when the relation is declared with `IO="file"`; exit 1
-# (empty stdout) otherwise. Unlike [`input_filename_for`], this never
-# synthesizes a default — callers use it to decide whether to emit a
+# (empty stdout) otherwise. Callers use it to decide whether to emit a
 # preload epoch for that EDB.
 file_backed_filename() {
     local dl_file="$1" rel="$2"
@@ -37,7 +36,7 @@ file_backed_filename() {
 
 # Echo the value of `<param>="…"` from a `.<directive> <rel>(…)` line.
 # Empty stdout (and non-zero status) when the directive line or param is
-# missing. Used by the `*_for` accessors below to share the same regex.
+# missing. Used by `output_delimiter_for` below.
 _extract_directive_param() {
     local dl_file="$1" directive="$2" rel="$3" param="$4"
     local line
@@ -49,29 +48,13 @@ _extract_directive_param() {
     echo "$val"
 }
 
-# Echo the data filename declared by `.input <Rel>(filename="X.csv", …)` —
-# falls back to `<rel>.csv` when no `filename=` parameter is set.
-input_filename_for() {
-    local dl_file="$1" rel="$2"
-    _extract_directive_param "$dl_file" "input" "$rel" "filename" 2>/dev/null \
-        || echo "${rel}.csv"
-}
-
-# Echo the raw delimiter declared by `.input <Rel>(delimiter="…", …)`.
+# Echo the raw delimiter declared by `.output <Rel>(delimiter="...", ...)`.
 # The returned string is the source form, so escape sequences (`\t`, `\n`,
-# `\r`, `\\`, `\0`) are intact — callers that need a single byte interpret
-# them. Defaults to `,` when no delimiter parameter is set. Rust's char/str
-# escape syntax matches our `.dl` convention, so callers emitting Rust source
-# can splice the value into a `'…'` or `"…"` literal verbatim.
-input_delimiter_for() {
-    local dl_file="$1" rel="$2"
-    _extract_directive_param "$dl_file" "input" "$rel" "delimiter" 2>/dev/null \
-        || echo ","
-}
-
-# As [`input_delimiter_for`] but for `.output <Rel>(delimiter="…", …)`.
-# Defaults to TAB (`\t`) when no delimiter is set, matching the compiler's
-# Soufflé-compat output convention (`<RawName>.csv`, TAB-separated).
+# `\r`, `\\`, `\0`) are intact. Rust's char/str escape syntax matches our
+# `.dl` convention, so callers emitting Rust source can splice the value
+# into a literal verbatim. Defaults to TAB (`\t`) when no delimiter is set,
+# matching the compiler's Souffle-compat output convention
+# (`<RawName>.csv`, TAB-separated).
 output_delimiter_for() {
     local dl_file="$1" rel="$2"
     _extract_directive_param "$dl_file" "output" "$rel" "delimiter" 2>/dev/null \
@@ -79,28 +62,7 @@ output_delimiter_for() {
 }
 
 ###############################################################################
-# Filesystem
-###############################################################################
-
-# Echo the data-file path in `dir` whose basename matches `wanted`
-# case-insensitively (handles on-disk casing drift). Walks `.csv`, `.tsv`, and
-# `.facts` files — non-comma delimiters use `.tsv`, DOOP datasets use `.facts`.
-# Empty if no match.
-find_csv_case_insensitive() {
-    local dir="$1" wanted="$2"
-    local f base
-    for f in "${dir}"/*.csv "${dir}"/*.tsv "${dir}"/*.facts; do
-        [[ -f "$f" ]] || continue
-        base="$(basename "$f")"
-        if [[ "${base,,}" == "${wanted,,}" ]]; then
-            echo "$f"
-            return 0
-        fi
-    done
-}
-
-###############################################################################
-# Type / name codegen
+# Type codegen
 ###############################################################################
 
 # Map a FlowLog `.decl` data type to its Rust equivalent. Aliases mirror
@@ -123,25 +85,4 @@ dl_to_rust_type() {
         bool)                       echo "bool" ;;
         *)                          echo "$1" ;;
     esac
-}
-
-# Convert a snake_case / lowercase name to PascalCase, mirroring
-# `flowlog-build/src/build/bindings.rs::pascal_case`. Capitalize
-# the first character and any character after `_` / `-`, dropping separators.
-pascal_case() {
-    local input="$1"
-    local out=""
-    local cap=1 i c
-    for (( i=0; i<${#input}; i++ )); do
-        c="${input:$i:1}"
-        if [[ "$c" == "_" || "$c" == "-" ]]; then
-            cap=1
-        elif (( cap )); then
-            out+="${c^^}"
-            cap=0
-        else
-            out+="$c"
-        fi
-    done
-    printf '%s' "$out"
 }
