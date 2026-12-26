@@ -82,7 +82,7 @@ impl fmt::Display for UnsafePredicateKind {
 /// Returns the types a built-in parameter accepts, as diagnostics spell them:
 /// `scalars` joined by `|`, then `tuple` when the parameter takes any tuple.
 fn builtin_param_types(op: BuiltinOperator, index: usize, scalars: &[DataType]) -> String {
-    let mut types: Vec<String> = scalars.iter().map(|t| format!("{t:?}")).collect();
+    let mut types: Vec<String> = scalars.iter().map(DataType::to_string).collect();
     if op.param_accepts_tuple(index) {
         types.push("tuple".to_owned());
     }
@@ -584,7 +584,7 @@ pub enum ParseError {
 
     // --- Semantic (type-check) errors ---
     /// A variable is bound to one type and later reused with another.
-    #[error("variable `{var}` bound as `{first_ty:?}` but used as `{later_ty:?}`")]
+    #[error("variable `{var}` bound as `{first_ty}` but used as `{later_ty}`")]
     TypeMismatch {
         var: Variable,
         first_ty: DataType,
@@ -594,7 +594,7 @@ pub enum ParseError {
     },
 
     /// Two factors of a single arithmetic expression have different types.
-    #[error("mixed types in arithmetic expression: `{left:?}` and `{right:?}`")]
+    #[error("mixed types in arithmetic expression: `{left}` and `{right}`")]
     ArithmeticTypeMismatch {
         span: Span,
         left: DataType,
@@ -602,7 +602,7 @@ pub enum ParseError {
     },
 
     /// An arithmetic operator applied to an incompatible type.
-    #[error("arithmetic operator `{op}` is not allowed on `{ty:?}`")]
+    #[error("arithmetic operator `{op}` is not allowed on `{ty}`")]
     ArithmeticOpNotAllowed {
         span: Span,
         op: ArithmeticOperator,
@@ -610,7 +610,7 @@ pub enum ParseError {
     },
 
     /// The two sides of a comparison have different types.
-    #[error("comparison sides disagree: `{left:?}` {op} `{right:?}`")]
+    #[error("comparison sides disagree: `{left}` {op} `{right}`")]
     ComparisonTypeMismatch {
         span: Span,
         op: ComparisonOperator,
@@ -620,7 +620,7 @@ pub enum ParseError {
 
     /// An ordering comparison (`<`, `<=`, `>`, `>=`) applied to a type
     /// with no natural order (`Bool`).
-    #[error("comparison operator `{op}` is not allowed on `{ty:?}`")]
+    #[error("comparison operator `{op}` is not allowed on `{ty}`")]
     ComparisonOpNotAllowed {
         span: Span,
         op: ComparisonOperator,
@@ -629,7 +629,7 @@ pub enum ParseError {
 
     /// A constant in an atom or head position doesn't fit the declared
     /// column family (`5.0` into `Int32`, `"x"` into `Bool`, ...).
-    #[error("literal `{literal}` does not fit column type `{expected:?}`")]
+    #[error("literal `{literal}` does not fit column type `{expected}`")]
     LiteralColumnMismatch {
         span: Span,
         literal: String,
@@ -659,7 +659,7 @@ pub enum ParseError {
     },
 
     /// A UDF argument's type doesn't match the declared parameter.
-    #[error("UDF `{name}` parameter `{param}` expects `{expected:?}` but got `{found:?}`")]
+    #[error("UDF `{name}` parameter `{param}` expects `{expected}` but got `{found}`")]
     UdfArgType {
         span: Span,
         name: String,
@@ -675,7 +675,7 @@ pub enum ParseError {
     /// `to_string`); a parameter that also takes any tuple says so through
     /// [`BuiltinOperator::param_accepts_tuple`].
     #[error(
-        "built-in `{op}` argument {arg_index} expects `{}` but got `{found:?}`",
+        "built-in `{op}` argument {arg_index} expects `{}` but got `{found}`",
         builtin_param_types(*.op, *.arg_index, .expected)
     )]
     BuiltinArgType {
@@ -710,7 +710,7 @@ pub enum ParseError {
     TupleConstruct { span: Span, detail: String },
 
     /// `sum` / `mean` / `min` / `max` applied to a non-numeric input.
-    #[error("aggregation `{op:?}` requires a numeric input but got `{ty:?}`")]
+    #[error("aggregation `{op}` requires a numeric input but got `{ty}`")]
     AggregationInputNotNumeric {
         span: Span,
         op: AggregationOperator,
@@ -718,7 +718,7 @@ pub enum ParseError {
     },
 
     /// A head column's type disagrees with the relation's `.decl`.
-    #[error("head column {col} of `{rel}` expects `{expected:?}` but produces `{found:?}`")]
+    #[error("head column {col} of `{rel}` expects `{expected}` but produces `{found}`")]
     HeadColumnType {
         span: Span,
         rel: String,
@@ -1410,11 +1410,11 @@ impl Diagnostic for ParseError {
             } => {
                 let mut label_vec = Vec::new();
                 if let Some(l) = primary_label(*later_span) {
-                    label_vec.push(l.with_message(format!("`{var}` used as `{later_ty:?}` here")));
+                    label_vec.push(l.with_message(format!("`{var}` used as `{later_ty}` here")));
                 }
                 if let Some(l) = secondary_label(*first_span) {
                     label_vec
-                        .push(l.with_message(format!("`{var}` first bound as `{first_ty:?}`")));
+                        .push(l.with_message(format!("`{var}` first bound as `{first_ty}`")));
                 }
                 base.with_labels(label_vec).with_notes(vec![
                     "a variable's type is fixed by its first positive-atom occurrence; \
@@ -1426,16 +1426,16 @@ impl Diagnostic for ParseError {
             ParseError::ArithmeticTypeMismatch { span, left, right } => {
                 base.with_labels(labels(
                     *span,
-                    format!("`{left:?}` and `{right:?}` cannot be combined"),
+                    format!("`{left}` and `{right}` cannot be combined"),
                 ))
             }
 
             ParseError::ArithmeticOpNotAllowed { span, op, ty } => base
-                .with_labels(labels(*span, format!("`{op}` cannot apply to `{ty:?}`")))
+                .with_labels(labels(*span, format!("`{op}` cannot apply to `{ty}`")))
                 .with_notes(vec![
                     "numeric operators (`+`, `-`, `*`, `/`, `%`, `^`) require numeric factors; \
                      bitwise operators (`band`, `bor`, `bxor`, `bshl`, `bshr`, `bshru`) require \
-                     integers; `cat` requires strings; `Bool` has no arithmetic"
+                     integers; `cat` requires strings; `bool` has no arithmetic"
                         .into(),
                 ]),
 
@@ -1443,11 +1443,11 @@ impl Diagnostic for ParseError {
                 span, left, right, ..
             } => base.with_labels(labels(
                 *span,
-                format!("`{left:?}` cannot be compared with `{right:?}`"),
+                format!("`{left}` cannot be compared with `{right}`"),
             )),
 
             ParseError::ComparisonOpNotAllowed { span, op, ty } => base
-                .with_labels(labels(*span, format!("`{op}` cannot apply to `{ty:?}`")))
+                .with_labels(labels(*span, format!("`{op}` cannot apply to `{ty}`")))
                 .with_notes(vec![
                     "ordering comparisons (`<`, `<=`, `>`, `>=`) require numeric or \
                      string operands; `=` and `!=` work on any matching types"
@@ -1479,7 +1479,7 @@ impl Diagnostic for ParseError {
                 found,
             } => base.with_labels(labels(
                 *span,
-                format!("`{name}` param `{param}`: expected `{expected:?}`, got `{found:?}`"),
+                format!("`{name}` param `{param}`: expected `{expected}`, got `{found}`"),
             )),
 
             ParseError::BuiltinArgType {
@@ -1493,7 +1493,7 @@ impl Diagnostic for ParseError {
                 base.with_labels(labels(
                     *span,
                     format!(
-                        "built-in `{op}` arg {arg_index}: expected `{expected}`, got `{found:?}`"
+                        "built-in `{op}` arg {arg_index}: expected `{expected}`, got `{found}`"
                     ),
                 ))
             }
@@ -1525,7 +1525,7 @@ impl Diagnostic for ParseError {
             ParseError::AggregationInputNotNumeric { span, op, ty } => {
                 base.with_labels(labels(
                     *span,
-                    format!("`{op:?}` requires a numeric column but found `{ty:?}`"),
+                    format!("`{op}` requires a numeric column but found `{ty}`"),
                 ))
             }
 
@@ -1537,7 +1537,7 @@ impl Diagnostic for ParseError {
                 found,
             } => base.with_labels(labels(
                 *span,
-                format!("`{rel}` column {col} expects `{expected:?}`, got `{found:?}`"),
+                format!("`{rel}` column {col} expects `{expected}`, got `{found}`"),
             )),
 
             ParseError::HeadArity {
@@ -1562,7 +1562,7 @@ impl Diagnostic for ParseError {
                 expected,
             } => base.with_labels(labels(
                 *span,
-                format!("`{literal}` does not fit `{expected:?}`"),
+                format!("`{literal}` does not fit `{expected}`"),
             )),
 
             ParseError::GroupedPlaceholder { span } => base
@@ -1916,7 +1916,7 @@ mod tests {
             &sm,
         );
         assert!(
-            out.contains("built-in `ord` argument 0 expects `String | tuple`"),
+            out.contains("built-in `ord` argument 0 expects `string | tuple`"),
             "got: {out}"
         );
     }
