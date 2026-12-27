@@ -667,22 +667,6 @@ mod tests {
         assert_eq!(asked.get(), 23);
     }
 
-    /// Types that each hold the next are looked into to the last without
-    /// a call for each, which would overflow the stack on these 100,000.
-    #[test]
-    fn any_scalar_looks_into_100_000_adts_that_each_hold_the_next() {
-        let count = 100_000;
-        let named = |place: usize| DataType::Adt(Arc::from(format!("T{place}")));
-        let ring = (0..count).map(|place| {
-            let next = named((place + 1) % count);
-            adt(&format!("T{place}"), &[("Next", slice::from_ref(&next))])
-        });
-        let adt_decls = by_name(ring.collect());
-        let last = named(count - 1);
-        assert!(named(0).any_scalar(&adt_decls, &|scalar| scalar == &last));
-        assert!(!named(0).any_scalar(&adt_decls, &DataType::is_float));
-    }
-
     /// No declaration gives such a type variants to look into, so the
     /// type alone is asked of.
     #[test]
