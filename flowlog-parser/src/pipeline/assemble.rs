@@ -413,9 +413,9 @@ mod tests {
             FileId::new(0),
         )
         .unwrap();
-        let values: Vec<&str> = program.facts()["r"]
+        let values: Vec<String> = program.facts()["r"]
             .iter()
-            .map(|fact| fact.columns[0].text())
+            .map(|fact| fact.columns[0].to_string())
             .collect();
         assert_eq!(values, ["2", "1"]);
     }

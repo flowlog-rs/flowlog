@@ -385,17 +385,31 @@ mod tests {
     fn repeated_facts_are_listed_once() {
         let program =
             pruned(".decl R(x: int32)\nR(1).\nR(2).\nR(01).\n.output R\n").expect("valid program");
-        let columns: Vec<_> = program.facts()["r"]
+        let values: Vec<_> = program.facts()["r"]
             .iter()
-            .map(|fact| fact.columns.clone())
+            .map(|fact| fact.columns[0].as_const())
             .collect();
         assert_eq!(
-            columns,
-            vec![
-                vec![Constant::new(DataType::Int32, "1")],
-                vec![Constant::new(DataType::Int32, "2")],
+            values,
+            [
+                Some(&Constant::new(DataType::Int32, "1")),
+                Some(&Constant::new(DataType::Int32, "2")),
             ]
         );
+    }
+
+    /// A variant written twice is one value, however a literal in it is
+    /// spelled.
+    #[test]
+    fn a_repeated_fact_of_a_variant_is_listed_once() {
+        let program = pruned(
+            ".type List = Nil {} | Cons { head: int32, tail: List }\n\
+             .decl R(l: List)\n\
+             R($Cons(1, $Nil())).\nR($Cons(01, $Nil())).\n\
+             .output R\n",
+        )
+        .expect("valid program");
+        assert_eq!(program.facts()["r"].len(), 1);
     }
 
     #[test]
