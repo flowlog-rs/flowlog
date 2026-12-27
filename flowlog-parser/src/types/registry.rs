@@ -1008,9 +1008,9 @@ fn circular_type_decl(
 
 impl PartialEq for TypeRegistry {
     /// Structural equality on the type list: same length, each row
-    /// agreeing on name and parent, each union on the types it holds, and
-    /// each variant on its type. Spans and cached erasures are
-    /// identity-irrelevant.
+    /// agreeing on name and parent, each union on the types it holds,
+    /// each variant on its type, and each algebraic data type on its
+    /// declaration. Spans and cached erasures are identity-irrelevant.
     fn eq(&self, other: &Self) -> bool {
         let same_variants = self.variants.len() == other.variants.len()
             && self.variants.iter().all(|(name, def)| {
@@ -1018,6 +1018,10 @@ impl PartialEq for TypeRegistry {
                 theirs.is_some_and(|theirs| theirs.adt == def.adt)
             });
         same_variants
+            // A column names its type and does not hold the declaration,
+            // so this alone tells apart two declarations of one name that
+            // differ in a field's type or in the order of the variants.
+            && self.adts == other.adts
             && self.unions == other.unions
             && self.types.len() == other.types.len()
             && self
@@ -1203,6 +1207,25 @@ mod tests {
             .register_subtype("Bar", "number", Span::DUMMY)
             .unwrap();
         assert_ne!(sub("Foo", "number"), longer);
+    }
+
+    /// Registries are unequal if they declare an algebraic data type of
+    /// one name differently, in the type of a field or in the order of
+    /// the variants. Two programs may differ in nothing else: a column
+    /// names its type and does not hold the declaration.
+    // Cases: the other declaration of `Val`.
+    #[rstest]
+    #[case::in_a_field_type(".type Val = Top {} | Cst { v: symbol }")]
+    #[case::in_the_order_of_variants(".type Val = Cst { v: number } | Top {}")]
+    fn registries_that_declare_an_adt_differently_are_unequal(#[case] other: &str) {
+        let registry_of = |source: &str| {
+            let mut r = TypeRegistry::new();
+            r.register_all(&decls(&[source])).unwrap();
+            r
+        };
+        let val = ".type Val = Top {} | Cst { v: number }";
+        assert_eq!(registry_of(val), registry_of(val));
+        assert_ne!(registry_of(val), registry_of(other));
     }
 
     // --- Unions ---
