@@ -154,15 +154,18 @@ impl DataType {
         adt_decls: &BTreeMap<Arc<str>, Arc<AdtType>>,
         pred: &impl Fn(&DataType) -> bool,
     ) -> bool {
-        // The types still to look at, and the algebraic data types looked
-        // into, which several variants or types may hold. A call for each
-        // type held would overflow the stack on types that each hold the
-        // next: in a debug build, on 4,000 of them.
+        // The types still to look at, the next one last, and the algebraic
+        // data types looked into, which several variants or types may hold.
+        // A call for each type held would overflow the stack on types that
+        // each hold the next: in a debug build, on 4,000 of them. Fields go
+        // on `pending` last one first, to be looked at in the order written:
+        // a scalar is then found before the types written after it are
+        // looked into.
         let mut pending = vec![self];
         let mut seen: BTreeSet<&str> = BTreeSet::new();
         while let Some(data_type) = pending.pop() {
             match data_type {
-                DataType::FixedTuple(fields) => pending.extend(fields),
+                DataType::FixedTuple(fields) => pending.extend(fields.iter().rev()),
                 DataType::Adt(name) => {
                     let name: &str = name;
                     if !seen.insert(name) {
@@ -173,7 +176,7 @@ impl DataType {
                     }
                     let declared = adt_decls.get(name);
                     let variants = declared.into_iter().flat_map(|adt| adt.variants());
-                    pending.extend(variants.flat_map(Variant::fields));
+                    pending.extend(variants.flat_map(Variant::fields).rev());
                 }
                 DataType::IntLit
                 | DataType::FloatLit
