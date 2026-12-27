@@ -16,7 +16,6 @@ use super::Arithmetic;
 use super::Atom;
 use super::AtomArg;
 use super::ComparisonOperator;
-use super::Constant;
 use super::Factor;
 use super::Head;
 use super::HeadArg;
@@ -250,32 +249,6 @@ impl FlowLogRule {
     #[inline]
     pub(crate) fn set_unread_values(&mut self, values: Vec<Arithmetic>) {
         self.unread_values = values;
-    }
-
-    /// Extract constants from a fact's head.
-    ///
-    /// Returns [`ParseError::GroundRuleNotConst`] if any head argument is
-    /// not a simple constant, e.g. an unbound variable (`k(E).`), an
-    /// aggregate, or a non-constant arithmetic expression.
-    pub fn extract_constants_from_head(&self) -> Result<Vec<Constant>, ParseError> {
-        let args = self.head.head_arguments();
-        let mut out = Vec::with_capacity(args.len());
-        let not_const = || ParseError::GroundRuleNotConst {
-            span: self.head.span(),
-        };
-        for arg in args {
-            let HeadArg::Arith(arith) = arg else {
-                return Err(not_const());
-            };
-            let Factor::Const(c) = arith.init() else {
-                return Err(not_const());
-            };
-            if !arith.is_const() {
-                return Err(not_const());
-            }
-            out.push(c.clone());
-        }
-        Ok(out)
     }
 
     /// Parses a `rule` node into the rules it denotes.
@@ -840,15 +813,11 @@ mod tests {
     use pest::Parser as _;
     use rstest::rstest;
 
-    use super::Constant;
     use super::*;
     use crate::FlowLogParser;
     use crate::assert_err;
-    use crate::ast::Arithmetic;
-    use crate::ast::Factor;
     use crate::test_harness::parse_pair;
     use crate::test_harness::parse_rule;
-    use crate::types::DataType;
 
     // `.plan` operates on a built `FlowLogRule`, so `parse_rule` produces the
     // input by parsing one; the producer under test is then called directly.
@@ -927,52 +896,6 @@ mod tests {
             .collect();
         assert_eq!(names, ["c", "a", "b"]);
         assert!(rule.plan_pinned());
-    }
-
-    fn head_const(v: Constant) -> HeadArg {
-        HeadArg::Arith(Arithmetic::new(Factor::Const(v), vec![]))
-    }
-
-    #[test]
-    fn extract_constants() {
-        let head = Head::new(
-            "facts".into(),
-            vec![
-                head_const(Constant::new(DataType::IntLit, "42")),
-                head_const(Constant::new(DataType::String, "hello")),
-            ],
-        );
-        let r = FlowLogRule::new(head, vec![]);
-        let c = r.extract_constants_from_head().expect("all-const head");
-        assert_eq!(
-            c,
-            vec![
-                Constant::new(DataType::IntLit, "42"),
-                Constant::new(DataType::String, "hello"),
-            ]
-        );
-    }
-
-    /// A head argument that is not a bare constant (a variable or an
-    /// arithmetic expression with operators) must yield `GroundRuleNotConst`,
-    /// not a panic.
-    fn assert_head_arg_rejected(invalid: HeadArg) {
-        let head = Head::new(
-            "invalid".into(),
-            vec![head_const(Constant::new(DataType::IntLit, "1")), invalid],
-        );
-        let err = FlowLogRule::new(head, vec![])
-            .extract_constants_from_head()
-            .expect_err("non-constant head arg must be rejected");
-        assert!(
-            matches!(err, ParseError::GroundRuleNotConst { .. }),
-            "expected GroundRuleNotConst, got {err:?}"
-        );
-    }
-
-    #[test]
-    fn extract_constants_rejects_var() {
-        assert_head_arg_rejected(HeadArg::Var("X".into()));
     }
 
     /// Multi-head rules and body disjunctions expand by cross-product:

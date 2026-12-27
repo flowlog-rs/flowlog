@@ -53,6 +53,7 @@ pub fn fold_constants(program: &mut Program) -> Result<(), ParseError> {
 mod tests {
     use rstest::rstest;
 
+    use crate::Arithmetic;
     use crate::Constant;
     use crate::DataType;
     use crate::Factor;
@@ -196,7 +197,8 @@ mod tests {
         );
         let facts = program.facts().get("out").expect("Out should have a fact");
         assert_eq!(facts.len(), 1);
-        assert_eq!(facts[0].columns, vec![Constant::new(DataType::Int32, "5")]);
+        let columns: Vec<_> = facts[0].columns.iter().map(Arithmetic::as_const).collect();
+        assert_eq!(columns, [Some(&Constant::new(DataType::Int32, "5"))]);
     }
 
     /// An expression with a variable is never folded.
@@ -230,7 +232,26 @@ mod tests {
         )
         .expect("program type-checks");
         let facts = program.facts().get("p").expect("P should have a fact");
-        assert_eq!(facts[0].columns, vec![Constant::new(DataType::Int32, "3")]);
+        let columns: Vec<_> = facts[0].columns.iter().map(Arithmetic::as_const).collect();
+        assert_eq!(columns, [Some(&Constant::new(DataType::Int32, "3"))]);
+    }
+
+    /// A rule that assigns its head a variant of constants is a fact too.
+    #[test]
+    fn a_rule_emptied_by_the_assignment_of_a_variant_folds_to_a_fact() {
+        let program = folded(
+            "\
+            .type List = Nil {} | Cons { head: int32, tail: List }\n\
+            .decl P(l: List)\n\
+            .output P\n\
+            P(l) :- l = $Cons(1 + 2, $Nil()).\n",
+        )
+        .expect("program type-checks");
+        assert!(program.rules().is_empty());
+        assert_eq!(
+            program.facts()["p"][0].columns[0].to_string(),
+            "$Cons(3, $Nil())"
+        );
     }
 
     /// After substitution empties the body, a head that does not fold to a constant

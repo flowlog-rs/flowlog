@@ -560,10 +560,11 @@ pub enum ParseError {
     #[error("`.plan` lists positive-atom index {index} more than once")]
     PlanDuplicateIndex { span: Span, index: usize },
 
-    /// Assignment substitution emptied a rule's body, but the head could not be
-    /// reduced to constants (an unbound head variable, or a non-integer
-    /// expression). The planner requires at least one positive atom, so the rule
-    /// is rejected during constant folding rather than panicking downstream.
+    /// Assignment substitution emptied a rule's body, but the head could
+    /// not be reduced to constants and variants of them (an unbound head
+    /// variable, or a non-integer expression). The planner requires at
+    /// least one positive atom, so the rule is rejected during constant
+    /// folding rather than panicking downstream.
     #[error("rule body reduces to nothing but its head is not a constant fact")]
     GroundRuleNotConst { span: Span },
 
