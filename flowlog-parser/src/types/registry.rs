@@ -126,7 +126,8 @@ impl<'decl> AliasDecl<'decl> {
 /// another such group, and the declaration that makes it wait.
 #[derive(Debug, Clone, Copy)]
 struct Awaited {
-    /// The group waited for, as the index of its first declaration.
+    /// The group waited for, as the index of the first algebraic data
+    /// type in it, or of the declaration that is alone.
     group: usize,
     /// The index of the declaration, one of the waiting group, that
     /// refers to it.
@@ -232,7 +233,8 @@ impl TypeRegistry {
     /// after those it refers to, and otherwise in the order of `decls`.
     /// Algebraic data types that hold one another, each in a field of the
     /// next, are a cycle and register together, at the place of the first.
-    /// A field may name the next by an alias, which registers with them.
+    /// A field may name the next by an alias, which registers with them
+    /// wherever it is written.
     ///
     /// # Errors
     ///
@@ -272,11 +274,10 @@ impl TypeRegistry {
             refers_to.push(referred.collect());
         }
 
-        // The declarations that register together, listed at the first of
-        // them: algebraic data types that hold one another, and the
-        // aliases they do so through. An alias stands for the type it
-        // names, so a type that names one in a field holds that type.
-        // Every other declaration is alone.
+        // The declarations that register together: algebraic data types
+        // that hold one another, and the aliases they do so through. An
+        // alias stands for the type it names, so a type that names one in
+        // a field holds that type. Every other declaration is alone.
         let as_adt: Vec<Option<AdtDecl>> = decls.iter().map(AdtDecl::of).collect();
         let as_alias: Vec<Option<AliasDecl>> = decls.iter().map(AliasDecl::of).collect();
         let is_adt_or_alias = |index: usize| as_adt[index].is_some() || as_alias[index].is_some();
@@ -291,17 +292,22 @@ impl TypeRegistry {
             }
         }
         let first_of_cycle = first_of_cycles(&holds);
-        // Aliases that name one another, with no algebraic data type among
-        // them, stand for no type: each stays alone, waits for the next,
-        // and never registers.
-        let mut has_adt = vec![false; decls.len()];
+        // A group is listed at the first algebraic data type of its cycle
+        // and registers at that place: an alias written before the type
+        // does not move it ahead of other declarations. Aliases that name
+        // one another, with no algebraic data type among them, stand for
+        // no type: each stays alone, waits for the next, and never
+        // registers.
+        let mut first_adt: Vec<Option<usize>> = vec![None; decls.len()];
         for (index, &first) in first_of_cycle.iter().enumerate() {
-            has_adt[first] |= as_adt[index].is_some();
+            if as_adt[index].is_some() {
+                first_adt[first].get_or_insert(index);
+            }
         }
         let first_of_group: Vec<usize> = first_of_cycle
             .iter()
             .enumerate()
-            .map(|(index, &first)| if has_adt[first] { first } else { index })
+            .map(|(index, &first)| first_adt[first].unwrap_or(index))
             .collect();
         let mut groups: Vec<Vec<usize>> = vec![Vec::new(); decls.len()];
         for (index, &first) in first_of_group.iter().enumerate() {
@@ -1032,8 +1038,9 @@ fn first_of_cycles(holds: &[Vec<usize>]) -> Vec<usize> {
 
 /// Returns the error for a cycle among the groups of `decls` that never
 /// registered, found from `start`, one of them. A group is the
-/// declarations that register together, known by the index of the first:
-/// algebraic data types that hold one another, or one declaration alone.
+/// declarations that register together: algebraic data types that hold
+/// one another with the aliases they do so through, known by the index
+/// of the first of the types, or one declaration alone.
 /// `waits_for` holds what each group waits for, and `waiting_on` how many
 /// of those never registered. The error names, of each group in the
 /// cycle, the declaration that refers to the next group.
@@ -2046,22 +2053,40 @@ mod tests {
         assert!(recurs("MkC"));
     }
 
-    /// `Wrap` leads to the cycle at `Odd`, its last type, and the cycle
-    /// still registers at the place of `Even`, its first: before `Mid`.
-    /// `Wrap`, written first, is ready as soon as the cycle is.
-    #[test]
-    fn a_cycle_reached_through_its_holder_registers_at_its_first_type() {
-        let mut r = TypeRegistry::new();
-        r.register_all(&decls(&[
+    /// A cycle registers at the place of its first type, whatever leads
+    /// to it from before that place. `Wrap` leads to the cycle at `Odd`,
+    /// its last type, and the cycle is still at the place of `Even`,
+    /// before `Mid`; `Wrap`, written first, is ready as soon as the cycle
+    /// is. `Rest` is of the cycle of `List` and adds no type, so `Flag`
+    /// keeps the place before `List`.
+    // Cases: sources, the types in the order they register.
+    #[rstest]
+    #[case::when_a_type_that_holds_it_is_written_first(
+        &[
             ".type Wrap = W { inner: Odd }",
             ".type Even = Zero {} | SuccOdd { pred: Odd }",
             ".type Mid = M {}",
             ".type Odd = SuccEven { pred: Even }",
-        ]))
-        .unwrap();
-        let ids = ["Even", "Odd", "Wrap", "Mid"].map(|name| r.lookup(name).unwrap());
+        ],
+        &["Even", "Odd", "Wrap", "Mid"]
+    )]
+    #[case::when_an_alias_of_it_is_written_first(
+        &[
+            ".type Rest = List",
+            ".type Flag <: number",
+            ".type List = Nil {} | Cons { tail: Rest }",
+        ],
+        &["Flag", "List"]
+    )]
+    fn a_cycle_registers_at_its_first_type(#[case] sources: &[&str], #[case] in_order: &[&str]) {
+        let mut r = TypeRegistry::new();
+        r.register_all(&decls(sources)).unwrap();
+        let ids: Vec<TypeId> = in_order
+            .iter()
+            .map(|name| r.lookup(name).unwrap())
+            .collect();
         let first = PRIM_NAMES.len();
-        let expected = [first, first + 1, first + 2, first + 3].map(TypeId);
+        let expected: Vec<TypeId> = (first..first + in_order.len()).map(TypeId).collect();
         assert_eq!(ids, expected);
     }
 
