@@ -299,14 +299,13 @@ impl TypeRegistry {
         // no type: each stays alone, waits for the next, and never
         // registers.
         let mut first_adt: Vec<Option<usize>> = vec![None; decls.len()];
-        for (index, &first) in first_of_cycle.iter().enumerate() {
+        let first_of_each = first_of_cycle.iter().enumerate();
+        for (index, &first) in first_of_each.clone() {
             if as_adt[index].is_some() {
                 first_adt[first].get_or_insert(index);
             }
         }
-        let first_of_group: Vec<usize> = first_of_cycle
-            .iter()
-            .enumerate()
+        let first_of_group: Vec<usize> = first_of_each
             .map(|(index, &first)| first_adt[first].unwrap_or(index))
             .collect();
         let mut groups: Vec<Vec<usize>> = vec![Vec::new(); decls.len()];
@@ -2130,11 +2129,18 @@ mod tests {
 
     /// A type holds what an alias it names stands for, itself or another
     /// type, through one alias or a chain of them, wherever they are
-    /// written. The alias is a name for the type and no type of the cycle.
+    /// written and in whatever case an alias spells the type. The alias
+    /// is a name for the type and no type of the cycle.
     // Cases: sources, the alias a field names, the type it stands for, the
     // types of the cycle.
     #[rstest]
     #[case::itself(&[".type A = X { b: B } | Y {}", ".type B = A"], "B", "A", &["A"])]
+    #[case::itself_by_a_name_in_another_case(
+        &[".type A = X { b: B } | Y {}", ".type B = a"],
+        "B",
+        "A",
+        &["A"]
+    )]
     #[case::itself_through_two_aliases(
         &[".type C = B", ".type A = X { b: C } | Y {}", ".type B = A"],
         "C",
