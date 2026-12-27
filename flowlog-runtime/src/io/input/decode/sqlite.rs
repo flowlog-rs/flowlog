@@ -141,8 +141,7 @@ impl ReadSqlite for Symbol {
 }
 
 /// A value of an algebraic data type is the text SQLite output stores
-/// for one without fields, `$` and its variant's name, under either
-/// layout.
+/// for one, under either layout.
 impl<A: Adt> ReadSqlite for A {
     const COLUMNS: usize = 1;
     fn read<const DICTIONARY: bool>(
@@ -151,9 +150,7 @@ impl<A: Adt> ReadSqlite for A {
     ) -> Result<Self, RuntimeError> {
         let (index, value) = cell(row, column)?;
         let read = match value {
-            ValueRef::Text(bytes) => std::str::from_utf8(bytes)
-                .ok()
-                .and_then(|text| A::from_variant(text.strip_prefix('$')?)),
+            ValueRef::Text(bytes) => std::str::from_utf8(bytes).ok().and_then(A::from_text),
             ValueRef::Null | ValueRef::Integer(_) | ValueRef::Real(_) | ValueRef::Blob(_) => None,
         };
         read.ok_or_else(|| refused(index, value, A::NAME))
@@ -213,7 +210,9 @@ mod tests {
 
     use super::*;
     use crate::adt::Sign;
+    use crate::adt::Tag;
     use crate::error::RuntimeError as Error;
+    use crate::intern::intern;
     use crate::intern::resolve;
     use crate::row::Row13;
 
@@ -306,6 +305,17 @@ mod tests {
 
         assert_eq!(read, (7, Sign::Neg));
         assert_eq!(column, 2);
+    }
+
+    /// Output stores a string field quoted, so one that holds what ends a
+    /// field is read back.
+    #[test]
+    fn a_variant_cell_with_a_field_is_read_from_the_text_output_stores() {
+        let connection = Connection::open_in_memory().unwrap();
+        let mut statement = connection.prepare(r#"SELECT '$Named("x, y)")'"#).unwrap();
+        let mut rows = statement.query([]).unwrap();
+        let read = <(Tag,)>::decode(&SqliteRow(rows.next().unwrap().unwrap())).unwrap();
+        assert_eq!(read, (Tag::Named(intern("x, y)")),));
     }
 
     // Cases: stored value, value the error names.

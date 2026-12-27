@@ -1,0 +1,4 @@
+$Cons(2, $Cons(1, $Nil))	$Add($Num(1), $Neg($Var(x)))
+$Nil	$Var(y z)
+$Cons(9,$Nil)	$Neg( $Num( 7 ) )
+$Cons (3 , $Nil )	$Var("a, b")
