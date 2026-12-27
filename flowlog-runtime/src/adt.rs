@@ -41,11 +41,15 @@ pub trait Adt: Clone + Ord + Display + 'static {
     #[must_use]
     fn read_variant<'a>(variant: &str, text: &'a str) -> Option<(Self, &'a str)>;
 
-    /// The value `text` spells from end to end, as [`Display`] prints one
-    /// in either form, or `None`. As Souffle's `readADT` allows,
-    /// whitespace may come between a `$` and the name after it, before
-    /// the `(`, `,` and `)` around the fields, and before a field. None
-    /// may come around the value.
+    /// The value `text` spells from end to end, or `None`. As Souffle's
+    /// `readADT` allows, whitespace may come between a `$` and the name
+    /// after it, before the `(`, `,` and `)` around the fields, and before
+    /// a field. None may come around the value.
+    ///
+    /// The alternate form of [`Display`] reads back as the value it
+    /// printed. The plain form writes a string as its text alone, so it
+    /// does not where a string begins with whitespace or `"` or holds `,`
+    /// or `)`: that reads back as another value, or as none.
     #[must_use]
     fn from_text(text: &str) -> Option<Self> {
         // A value without fields is its name alone, and is read as one
@@ -171,9 +175,9 @@ fn read_value<A: Adt>(text: &str) -> Option<(A, &str)> {
 /// Reads the string field that begins `text`, and returns it with the
 /// text after it. A string that begins with `"` runs to its closing `"`,
 /// escaped as the alternate form of [`Display`] writes one. Any other
-/// runs to the next `,` or `)`, with what whitespace it ends in: output
-/// writes a string as its text alone, so one that holds either is not
-/// read back from it.
+/// runs to the next `,` or `)`, with what whitespace it ends in.
+/// [`Adt::from_text`] says which strings the plain form does not give
+/// back.
 #[must_use]
 fn read_string(text: &str) -> Option<(Cow<'_, str>, &str)> {
     let Some(mut rest) = text.strip_prefix('"') else {
@@ -405,8 +409,8 @@ mod tests {
     }
 
     /// The alternate form quotes a string, so it reads back whatever the
-    /// string holds; the plain form reads back unless the string holds
-    /// what ends a field.
+    /// string holds; the plain form reads back all but the strings
+    /// `Adt::from_text` names.
     // Cases: string.
     #[rstest]
     #[case::plain("read back")]
