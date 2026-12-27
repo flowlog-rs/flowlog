@@ -2131,26 +2131,23 @@ mod tests {
     /// type, through one alias or a chain of them, wherever they are
     /// written and in whatever case an alias spells the type. The alias
     /// is a name for the type and no type of the cycle.
-    // Cases: sources, the alias a field names, the type it stands for, the
-    // types of the cycle.
+    // Cases: sources, for each alias a field names (the alias, the type it
+    // stands for, the variant with the field), the types of the cycle.
     #[rstest]
-    #[case::itself(&[".type A = X { b: B } | Y {}", ".type B = A"], "B", "A", &["A"])]
+    #[case::itself(&[".type A = X { b: B } | Y {}", ".type B = A"], &[("B", "A", "X")], &["A"])]
     #[case::itself_by_a_name_in_another_case(
         &[".type A = X { b: B } | Y {}", ".type B = a"],
-        "B",
-        "A",
+        &[("B", "A", "X")],
         &["A"]
     )]
     #[case::itself_through_two_aliases(
         &[".type C = B", ".type A = X { b: C } | Y {}", ".type B = A"],
-        "C",
-        "A",
+        &[("C", "A", "X")],
         &["A"]
     )]
     #[case::another_type(
         &[".type A = X { b: C } | Y {}", ".type B = Z { a: A }", ".type C = B"],
-        "C",
-        "B",
+        &[("C", "B", "X")],
         &["A", "B"]
     )]
     #[case::another_type_that_holds_it_through_an_alias_too(
@@ -2160,23 +2157,24 @@ mod tests {
             ".type B = Z { a: ToA }",
             ".type ToA = A",
         ],
-        "ToB",
-        "B",
+        &[("ToB", "B", "X"), ("ToA", "A", "Z")],
         &["A", "B"]
     )]
     fn adts_that_hold_one_another_through_an_alias_are_one_cycle(
         #[case] sources: &[&str],
-        #[case] alias: &str,
-        #[case] stands_for: &str,
+        #[case] aliases: &[(&str, &str, &str)],
         #[case] cycle: &[&str],
     ) {
         let mut r = TypeRegistry::new();
         r.register_all(&decls(sources)).unwrap();
-        let stood_for = r.lookup(stands_for).unwrap();
-        assert_eq!(r.lookup(alias), Some(stood_for));
+        for &(alias, stands_for, variant) in aliases {
+            let stood_for = r.lookup(stands_for).unwrap();
+            assert_eq!(r.lookup(alias), Some(stood_for));
+            let held = DataType::Adt(Arc::from(stands_for));
+            let holder = r.adts().values().find_map(|adt| adt.variant(variant));
+            assert_eq!(holder.unwrap().fields(), [held]);
+        }
 
-        let held = DataType::Adt(Arc::from(stands_for));
-        assert_eq!(r.adts()["A"].variant("X").unwrap().fields(), [held]);
         let recursive = r.adts().values().filter(|adt| adt.is_recursive());
         let names: Vec<&str> = recursive.map(|adt| adt.name()).collect();
         assert_eq!(names, cycle);
