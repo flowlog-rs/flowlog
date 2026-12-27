@@ -9,6 +9,7 @@
 //! - [`Variant`]: one variant of such a type.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fmt;
 use std::hash::Hash;
 use std::hash::Hasher;
@@ -153,18 +154,17 @@ impl DataType {
         adt_decls: &BTreeMap<Arc<str>, Arc<AdtType>>,
         pred: &impl Fn(&DataType) -> bool,
     ) -> bool {
-        self.any_unseen_scalar(adt_decls, pred, &mut Vec::new())
+        self.any_unseen_scalar(adt_decls, pred, &mut BTreeSet::new())
     }
 
     /// [`Self::any_scalar`], looking into each algebraic data type once:
     /// `seen` names those already looked into, which several variants or
     /// types may hold.
-    // A type reaches few others, so their names are scanned, not hashed.
     fn any_unseen_scalar<'a>(
         &'a self,
         adt_decls: &'a BTreeMap<Arc<str>, Arc<AdtType>>,
         pred: &impl Fn(&DataType) -> bool,
-        seen: &mut Vec<&'a str>,
+        seen: &mut BTreeSet<&'a str>,
     ) -> bool {
         match self {
             DataType::FixedTuple(fields) => fields
@@ -172,10 +172,9 @@ impl DataType {
                 .any(|field| field.any_unseen_scalar(adt_decls, pred, seen)),
             DataType::Adt(name) => {
                 let name: &str = name;
-                if seen.contains(&name) {
+                if !seen.insert(name) {
                     return false;
                 }
-                seen.push(name);
                 let declared = adt_decls.get(name);
                 let variants = declared.into_iter().flat_map(|adt| adt.variants());
                 let mut fields = variants.flat_map(Variant::fields);
@@ -332,12 +331,14 @@ pub struct AdtType {
     variants: Vec<Variant>,
     /// The types in a cycle with this one, itself among them: each holds
     /// a value of every other, in a field of its own or of a type it
-    /// holds. Empty if no value of the type holds another of it.
-    cycle: Vec<Arc<str>>,
+    /// holds. Empty if no value of the type holds another of it. The
+    /// types of a cycle share one list: a list in each would come to
+    /// 9 million names for 3,000 types.
+    cycle: Arc<[Arc<str>]>,
 }
 
 impl AdtType {
-    pub(crate) fn new(name: Arc<str>, variants: Vec<Variant>, cycle: Vec<Arc<str>>) -> Self {
+    pub(crate) fn new(name: Arc<str>, variants: Vec<Variant>, cycle: Arc<[Arc<str>]>) -> Self {
         Self {
             name,
             variants,
@@ -351,7 +352,7 @@ impl AdtType {
         let variants = variants
             .iter()
             .map(|variant| Variant::new(variant.to_string(), Vec::new()));
-        Self::new(Arc::from(name), variants.collect(), Vec::new())
+        Self::new(Arc::from(name), variants.collect(), Arc::from([]))
     }
 
     #[must_use]
@@ -595,7 +596,7 @@ mod tests {
     #[test]
     fn an_adt_recurs_in_a_field_of_a_type_of_its_cycle() {
         let named = |name: &str| DataType::Adt(Arc::from(name));
-        let cycle = vec![Arc::from("Tree"), Arc::from("Forest")];
+        let cycle: Arc<[Arc<str>]> = Arc::from([Arc::from("Tree"), Arc::from("Forest")]);
         let tree = AdtType::new(Arc::from("Tree"), Vec::new(), cycle);
         assert!(tree.is_recursive());
         assert!(tree.recurs_in(&named("Tree")));
@@ -617,7 +618,7 @@ mod tests {
         Arc::new(AdtType::new(
             Arc::from(name),
             variants.collect(),
-            Vec::new(),
+            Arc::from([]),
         ))
     }
 

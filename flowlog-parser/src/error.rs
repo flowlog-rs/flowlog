@@ -218,9 +218,11 @@ pub enum ParseError {
     /// `.type` declarations that refer to one another in a cycle, as
     /// `.type A <: B` with `.type B = A`, or one that refers to itself.
     /// `others` holds where the rest of the cycle is declared and the name
-    /// each declares, in the order each refers to the next. The name tells
-    /// apart the types of two instances of one component, which share a
-    /// span.
+    /// each declares, in the order each refers to the next. Algebraic data
+    /// types that hold one another are no cycle by themselves: where a
+    /// cycle passes through them, only the one that refers to a
+    /// declaration outside them is named. The name tells apart the types
+    /// of two instances of one component, which share a span.
     #[error("circular `.type` declaration involving `{name}`")]
     CircularTypeDecl {
         span: Span,

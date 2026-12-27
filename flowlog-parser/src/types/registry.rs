@@ -95,6 +95,17 @@ impl<'decl> AdtDecl<'decl> {
     }
 }
 
+/// What a group of declarations that register together waits for:
+/// another such group, and the declaration that makes it wait.
+#[derive(Debug, Clone, Copy)]
+struct Awaited {
+    /// The group waited for, as the index of its first declaration.
+    group: usize,
+    /// The index of the declaration, one of the waiting group, that
+    /// refers to it.
+    referring: usize,
+}
+
 /// Interned table of every type the program can refer to.
 ///
 /// Built during parsing, each type after those it refers to
@@ -255,14 +266,17 @@ impl TypeRegistry {
         // and what refers to any of them waits for the group. It does not
         // wait for another declaration of its own; a declaration that
         // still refers to itself waits for itself, and never registers.
-        let mut waits_for: Vec<Vec<usize>> = vec![Vec::new(); decls.len()];
+        let mut waits_for: Vec<Vec<Awaited>> = vec![Vec::new(); decls.len()];
         let mut awaited_by: Vec<Vec<usize>> = vec![Vec::new(); decls.len()];
         for (index, referred) in refers_to.iter().enumerate() {
             let group = first_of_group[index];
             let apart = |other: usize| other == index || first_of_group[other] != group;
             let awaited = referred.iter().copied().filter(|&other| apart(other));
             for other in awaited {
-                waits_for[group].push(first_of_group[other]);
+                waits_for[group].push(Awaited {
+                    group: first_of_group[other],
+                    referring: index,
+                });
                 awaited_by[first_of_group[other]].push(group);
             }
         }
@@ -564,9 +578,13 @@ impl TypeRegistry {
         // Phase 3: each declaration, with the cycle it is in. Several
         // types come here only as one, and a type alone is in one if a
         // field of it names it.
-        let cycle = if recursive { names.clone() } else { Vec::new() };
+        let cycle: Arc<[Arc<str>]> = if recursive {
+            Arc::from(names.as_slice())
+        } else {
+            Arc::from([])
+        };
         for (name, variants) in names.into_iter().zip(lowered) {
-            let adt = AdtType::new(Arc::clone(&name), variants, cycle.clone());
+            let adt = AdtType::new(Arc::clone(&name), variants, Arc::clone(&cycle));
             self.adts.insert(name, Arc::new(adt));
         }
         Ok(())
@@ -936,20 +954,24 @@ fn first_of_cycles(holds: &[Vec<usize>]) -> Vec<usize> {
     first
 }
 
-/// Returns the error for a cycle among the declarations of `decls` that
-/// never registered, found from `start`, one of them. `waiting_on` holds,
-/// for each declaration, how many of those it refers to (`refers_to`)
-/// never registered.
+/// Returns the error for a cycle among the groups of `decls` that never
+/// registered, found from `start`, one of them. A group is the
+/// declarations that register together, known by the index of the first:
+/// algebraic data types that hold one another, or one declaration alone.
+/// `waits_for` holds what each group waits for, and `waiting_on` how many
+/// of those never registered. The error names, of each group in the
+/// cycle, the declaration that refers to the next group.
 #[must_use]
 fn circular_type_decl(
     decls: &[TypeDecl],
-    refers_to: &[Vec<usize>],
+    waits_for: &[Vec<Awaited>],
     waiting_on: &[usize],
     start: usize,
 ) -> ParseError {
-    // Each declaration left refers to another that is left, so a walk
-    // along such references comes back to a declaration it has passed,
-    // and from that one on it is a cycle.
+    // Each group left waits for another that is left, so a walk from one
+    // to one it waits for comes back to a group it has passed, and from
+    // that one on it is a cycle. `walk` holds, of each group passed, the
+    // declaration that refers to the next.
     let mut walk: Vec<usize> = Vec::new();
     let mut passed_at: Vec<Option<usize>> = vec![None; decls.len()];
     let mut current = start;
@@ -957,22 +979,23 @@ fn circular_type_decl(
         if let Some(at) = passed_at[current] {
             break at;
         }
-        passed_at[current] = Some(walk.len());
-        walk.push(current);
-        let mut left = refers_to[current]
+        let mut left = waits_for[current]
             .iter()
-            .filter(|&&other| waiting_on[other] > 0);
-        let Some(&next) = left.next() else {
+            .filter(|awaited| waiting_on[awaited.group] > 0);
+        let Some(&Awaited { group, referring }) = left.next() else {
             return grammar_bug(format!(
                 "type `{}` did not register, yet all it refers to did",
                 decls[current].name()
             ));
         };
-        current = next;
+        passed_at[current] = Some(walk.len());
+        walk.push(referring);
+        current = group;
     };
 
-    // The walk came back to `current`; the rest of the cycle follows it.
-    let head = &decls[current];
+    // The walk came back to the group passed at `cycle_start`; the rest
+    // of the cycle follows it.
+    let head = &decls[walk[cycle_start]];
     let others = walk[cycle_start + 1..]
         .iter()
         .map(|&index| (decls[index].span(), decls[index].name().to_string()));
@@ -2085,7 +2108,10 @@ mod tests {
 
     /// Declarations that name one another in a cycle are reported at one
     /// of them, with the others in the order each names the next. A
-    /// declaration that only names one of them is not of the cycle.
+    /// declaration that only names one of them is not of the cycle. Of
+    /// algebraic data types that hold one another, which are no cycle by
+    /// themselves, the one that names a declaration outside them is
+    /// reported: `B`, and not `A`, which does not mention `C`.
     // Cases: sources, index of the declaration reported, indices of the
     // others of its cycle.
     #[rstest]
@@ -2096,6 +2122,11 @@ mod tests {
     #[case::three_types(&[".type A <: C", ".type B <: A", ".type C <: B"], 0, &[2, 1])]
     #[case::a_type_that_names_one_of_a_cycle(
         &[".type D <: A", ".type A <: B", ".type B <: A"],
+        1,
+        &[2]
+    )]
+    #[case::adts_that_hold_one_another_and_an_alias_of_one(
+        &[".type A = X { b: B } | Y {}", ".type B = Z { a: A, c: C }", ".type C = B"],
         1,
         &[2]
     )]
