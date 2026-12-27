@@ -230,7 +230,17 @@ fn gen_value_cmp(
     // are in the derived order. A type's only variant leaves no such pair.
     let derived =
         (adt.variants().len() > 1).then(|| quote! { _ => ::core::cmp::Ord::cmp(self, other), });
+    // A type whose only variant begins with the type itself has no value,
+    // and its comparison begins with a call of itself whatever it is
+    // given, which rustc warns of. The declaration causes that, so the
+    // lint is allowed on the comparison of such a type alone.
+    let always_recurs = match adt.variants() {
+        [only] => only.fields().first() == Some(&adt.data_type()),
+        _ => false,
+    };
+    let allow = always_recurs.then(|| quote! { #[allow(unconditional_recursion)] });
     Some(quote! {
+        #allow
         fn value_cmp(&self, other: &Self) -> ::core::cmp::Ordering {
             match (self, other) {
                 #(#arms)*
@@ -722,6 +732,29 @@ mod tests {
             Some(body) => assert!(generated.contains(&body.to_string()), "{generated}"),
             None => assert!(!generated.contains("value_cmp"), "{generated}"),
         }
+    }
+
+    /// A type whose only variant begins with the type itself has a
+    /// comparison that never returns without a call of itself, and one
+    /// with another variant, or with another field first, does not.
+    // Cases: types, whether the lint is allowed on the comparison.
+    #[rstest]
+    #[case::the_only_variant_begins_with_the_type(
+        ".type Loop = More { next: Loop, label: string }",
+        true
+    )]
+    #[case::the_only_variant_holds_the_type_later(
+        ".type Loop = More { label: string, next: Loop }",
+        false
+    )]
+    #[case::another_variant(".type Names = More { rest: Names, name: string } | End {}", false)]
+    fn an_adt_whose_comparison_always_recurs_allows_the_lint(
+        #[case] types: &str,
+        #[case] allowed: bool,
+    ) {
+        let generated = last_enum(types, true);
+        let allow = quote! { #[allow(unconditional_recursion)] }.to_string();
+        assert_eq!(generated.contains(&allow), allowed, "{generated}");
     }
 
     /// With no variant its name alone spells, the type reads no value

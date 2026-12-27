@@ -6,10 +6,12 @@
 //           string its tail holds, not by that string's interned key: the
 //           lists of a key have the same first name, and the one whose
 //           second name was interned first is not the one whose second
-//           name is least
+//           name is least; a type with no value, whose only variant begins
+//           with the type itself, compiles
 // =============================================================================
 
 .type Names = End {} | More { name: symbol, rest: Names }
+.type Loop = Forever { next: Loop, label: symbol }
 
 .decl Name(k: number, s: symbol)
 .input Name(IO="file", filename="Name.csv", delimiter=",")
