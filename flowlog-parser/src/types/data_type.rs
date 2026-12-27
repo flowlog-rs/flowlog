@@ -154,48 +154,49 @@ impl DataType {
         adt_decls: &BTreeMap<Arc<str>, Arc<AdtType>>,
         pred: &impl Fn(&DataType) -> bool,
     ) -> bool {
-        self.any_unseen_scalar(adt_decls, pred, &mut BTreeSet::new())
-    }
-
-    /// [`Self::any_scalar`], looking into each algebraic data type once:
-    /// `seen` names those already looked into, which several variants or
-    /// types may hold.
-    fn any_unseen_scalar<'a>(
-        &'a self,
-        adt_decls: &'a BTreeMap<Arc<str>, Arc<AdtType>>,
-        pred: &impl Fn(&DataType) -> bool,
-        seen: &mut BTreeSet<&'a str>,
-    ) -> bool {
-        match self {
-            DataType::FixedTuple(fields) => fields
-                .iter()
-                .any(|field| field.any_unseen_scalar(adt_decls, pred, seen)),
-            DataType::Adt(name) => {
-                let name: &str = name;
-                if !seen.insert(name) {
-                    return false;
+        // The types still to look at, and the algebraic data types looked
+        // into, which several variants or types may hold. A call for each
+        // type held would overflow the stack on types that each hold the
+        // next: in a debug build, on 4,000 of them.
+        let mut pending = vec![self];
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        while let Some(data_type) = pending.pop() {
+            match data_type {
+                DataType::FixedTuple(fields) => pending.extend(fields),
+                DataType::Adt(name) => {
+                    let name: &str = name;
+                    if !seen.insert(name) {
+                        continue;
+                    }
+                    if pred(data_type) {
+                        return true;
+                    }
+                    let declared = adt_decls.get(name);
+                    let variants = declared.into_iter().flat_map(|adt| adt.variants());
+                    pending.extend(variants.flat_map(Variant::fields));
                 }
-                let declared = adt_decls.get(name);
-                let variants = declared.into_iter().flat_map(|adt| adt.variants());
-                let mut fields = variants.flat_map(Variant::fields);
-                pred(self) || fields.any(|field| field.any_unseen_scalar(adt_decls, pred, seen))
+                DataType::IntLit
+                | DataType::FloatLit
+                | DataType::VariantLit
+                | DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::UInt8
+                | DataType::UInt16
+                | DataType::UInt32
+                | DataType::UInt64
+                | DataType::Float32
+                | DataType::Float64
+                | DataType::String
+                | DataType::Bool => {
+                    if pred(data_type) {
+                        return true;
+                    }
+                }
             }
-            DataType::IntLit
-            | DataType::FloatLit
-            | DataType::VariantLit
-            | DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Float32
-            | DataType::Float64
-            | DataType::String
-            | DataType::Bool => pred(self),
         }
+        false
     }
 
     /// Combines two types that have to be one: equal types combine to
@@ -664,6 +665,22 @@ mod tests {
         });
         assert!(!found);
         assert_eq!(asked.get(), 23);
+    }
+
+    /// Types that each hold the next are looked into to the last without
+    /// a call for each, which would overflow the stack on these 100,000.
+    #[test]
+    fn any_scalar_looks_into_100_000_adts_that_each_hold_the_next() {
+        let count = 100_000;
+        let named = |place: usize| DataType::Adt(Arc::from(format!("T{place}")));
+        let ring = (0..count).map(|place| {
+            let next = named((place + 1) % count);
+            adt(&format!("T{place}"), &[("Next", slice::from_ref(&next))])
+        });
+        let adt_decls = by_name(ring.collect());
+        let last = named(count - 1);
+        assert!(named(0).any_scalar(&adt_decls, &|scalar| scalar == &last));
+        assert!(!named(0).any_scalar(&adt_decls, &DataType::is_float));
     }
 
     /// No declaration gives such a type variants to look into, so the

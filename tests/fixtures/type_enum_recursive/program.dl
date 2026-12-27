@@ -10,7 +10,7 @@
 //           string inside a recursive type; a rule per variant that takes
 //           a value apart, down to its leaves; two types that hold one
 //           another, built and taken apart; a type that holds a recursive
-//           type and is not one
+//           type and is not one. Four workers exchange the values.
 // =============================================================================
 
 .type List = Nil {} | Cons { head: number, tail: List }
