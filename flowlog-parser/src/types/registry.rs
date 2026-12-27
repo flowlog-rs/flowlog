@@ -2152,6 +2152,17 @@ mod tests {
         "B",
         &["A", "B"]
     )]
+    #[case::another_type_that_holds_it_through_an_alias_too(
+        &[
+            ".type A = X { b: ToB } | Y {}",
+            ".type ToB = B",
+            ".type B = Z { a: ToA }",
+            ".type ToA = A",
+        ],
+        "ToB",
+        "B",
+        &["A", "B"]
+    )]
     fn adts_that_hold_one_another_through_an_alias_are_one_cycle(
         #[case] sources: &[&str],
         #[case] alias: &str,
