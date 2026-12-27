@@ -155,7 +155,7 @@ fn fact_value_tokens(value: &Arithmetic, string_intern: bool) -> Result<TokenStr
         .iter()
         .map(|arg| fact_value_tokens(arg, string_intern));
     let args: Vec<TokenStream> = args.collect::<Result<_, _>>()?;
-    adt_value_tokens(adt, variant.name(), &args)
+    adt_value_tokens(adt, variant.name(), &args, string_intern)
 }
 
 /// Returns the column types of the row `relation` is loaded as: its

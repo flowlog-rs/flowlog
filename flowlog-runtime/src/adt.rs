@@ -5,6 +5,10 @@
 //! displays it, which is how Souffle prints one: `$` and the variant's
 //! name, then its fields in parentheses if it has any. Input reads a
 //! value back from that text, each field through [`ReadField`].
+//!
+//! A field of a recursive type that holds a value of the type's own cycle
+//! is an `Arc` of it, or its [`AdtSymbol`](crate::intern::AdtSymbol) when
+//! strings are interned.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -69,8 +73,10 @@ pub trait Adt: Clone + Ord + Display + 'static {
     /// Compares `self` with `other` in the order a choice and an ordered
     /// output rank values by: variants in declaration order, then fields
     /// in turn, a string by its text. The derived order is that one
-    /// unless a field is an interned string, whose key orders by when the
-    /// string was first interned; a type that holds one overrides this.
+    /// unless a field is a [`Symbol`] or an
+    /// [`AdtSymbol`](crate::intern::AdtSymbol), which orders by when its
+    /// string or value was first interned; a type that holds one
+    /// overrides this.
     #[must_use]
     fn value_cmp(&self, other: &Self) -> Ordering {
         self.cmp(other)

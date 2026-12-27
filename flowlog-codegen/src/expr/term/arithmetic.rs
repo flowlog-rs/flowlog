@@ -230,7 +230,7 @@ impl Codegen {
                     .iter()
                     .map(|arg| self.arithmetic_to_argument(arg, string_intern, resolve_var))
                     .collect::<Result<Vec<_>, _>>()?;
-                adt_value_tokens(adt, name, &arg_tokens)
+                adt_value_tokens(adt, name, &arg_tokens, string_intern)
             }
             FactorArgument::Group(a) => {
                 let inner = self.arithmetic_to_token(a, string_intern, resolve_var)?;
