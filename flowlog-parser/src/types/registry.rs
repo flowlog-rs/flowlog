@@ -2144,6 +2144,11 @@ mod tests {
         &[("C", "A", "X")],
         &["A"]
     )]
+    #[case::itself_through_either_of_two_aliases(
+        &[".type A = X { b: B } | Z { c: C } | Y {}", ".type B = A", ".type C = A"],
+        &[("B", "A", "X"), ("C", "A", "Z")],
+        &["A"]
+    )]
     #[case::another_type(
         &[".type A = X { b: C } | Y {}", ".type B = Z { a: A }", ".type C = B"],
         &[("C", "B", "X")],
