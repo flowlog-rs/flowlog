@@ -781,6 +781,32 @@ mod tests {
         assert_eq!(tokens.to_string(), expected.to_string());
     }
 
+    /// An argument for a field of the type's own cycle goes in an `Arc`,
+    /// or is interned when strings are.
+    // Cases: whether strings are interned, the value built.
+    #[rstest]
+    #[case::in_an_arc(false, quote! { adt::List::Cons(v.0, ::std::sync::Arc::new(v.1.clone())) })]
+    #[case::interned(true, quote! { adt::List::Cons(v.0, ::flowlog_runtime::intern::intern_adt(v.1)) })]
+    fn a_variant_expr_holds_an_argument_of_its_own_type_as_the_field_is_stored(
+        #[case] string_intern: bool,
+        #[case] expected: TokenStream,
+    ) {
+        let source = ".type List = Nil {} | Cons { head: int32, tail: List }\n\
+                      .decl R(l: List)\nR($Nil()).\n.output R\n";
+        let mut codegen = codegen(source);
+        let adt = Arc::clone(&codegen.program.adts()["List"]);
+        let input_type: KvTypes = (Vec::new(), vec![DataType::Int32, adt.data_type()]);
+        let cons = FactorArgument::Variant {
+            adt,
+            name: "Cons".to_string(),
+            args: vec![expr(value(0), Vec::new()), expr(value(1), Vec::new())],
+        };
+        let tokens = codegen
+            .kv_arithmetic(&expr(cons, Vec::new()), string_intern, &input_type)
+            .expect("variant expression");
+        assert_eq!(tokens.to_string(), expected.to_string());
+    }
+
     /// A read takes its value as one term: an expression of several
     /// steps is parenthesized.
     // Cases: part, value, tokens.

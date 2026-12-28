@@ -544,24 +544,24 @@ mod tests {
         assert!(generated.contains(&expected.to_string()), "{generated}");
     }
 
-    /// A field that holds the type itself takes its value in an `Arc`, as
-    /// in a value a rule builds.
-    #[test]
-    fn a_fact_of_a_variant_builds_its_value() {
+    /// A field that holds the type itself takes its value in an `Arc`, or
+    /// interned when strings are, as in a value a rule builds.
+    // Cases: whether strings are interned, what holds each tail.
+    #[rstest]
+    #[case::in_an_arc(false, quote! { ::std::sync::Arc::new })]
+    #[case::interned(true, quote! { ::flowlog_runtime::intern::intern_adt })]
+    fn a_fact_of_a_variant_builds_its_value(
+        #[case] string_intern: bool,
+        #[case] held: TokenStream,
+    ) {
         let generated = generate(
             ".type List = Nil {} | Cons { head: int32, tail: List }\n\
              .decl R(l: List)\nR($Cons(1, $Cons(2, $Nil()))).\n.output R\n",
-            false,
+            string_intern,
         );
         let expected = quote! {
             fn facts() -> impl IntoIterator<Item = Self::Tuple> {
-                [(adt::List::Cons(
-                    1i32,
-                    ::std::sync::Arc::new(adt::List::Cons(
-                        2i32,
-                        ::std::sync::Arc::new(adt::List::Nil)
-                    ))
-                ),)]
+                [(adt::List::Cons(1i32, #held(adt::List::Cons(2i32, #held(adt::List::Nil)))),)]
             }
         };
         assert!(generated.contains(&expected.to_string()), "{generated}");
