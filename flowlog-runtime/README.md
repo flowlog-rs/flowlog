@@ -30,8 +30,8 @@ engine does for a few items, such as `initialize` at startup and the
   profiling tables; `ProfilingAlloc` adds heap accounting by operator.
 - `intern` — thread-safe string-interning pool.
 - `txn` - transaction updates (`TxnOp`), the `Request`s an incremental
-  driver makes of its workers, and `Broadcast`, which hands each request to
-  every worker.
+  driver makes of its workers, `Broadcast`, which hands each request to
+  every worker, and `Host`, through which a host program asks the driver.
 - `shell::Shell` (optional `shell` feature) - the interactive shell of
   incremental executables. It reads commands with line editing, history, and
   tab completion, and stages the updates they name into transactions.

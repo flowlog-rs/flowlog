@@ -1,23 +1,30 @@
 //! Transactions, and the sessions that run them on every worker.
 //!
 //! A transaction is a list of [`TxnOp`]s, each naming the [`Rows`] it
-//! inserts or deletes. One party, the driver, decides what the workers do
+//! inserts or deletes. One worker, the driver, decides what the workers do
 //! next and asks it of them as a [`Request`]: to commit a transaction, or
 //! to quit. A [`Broadcast`] runs the session: it hands each request to
 //! every worker, in lock step, and has each worker run its part of it, one
-//! [`Phase`] at a time.
+//! [`Phase`] at a time. A host program asks the driver to make requests
+//! for it, through a [`Host`].
 
+use std::convert::Infallible;
 use std::fmt::Debug;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Barrier;
+use std::sync::Mutex;
 use std::sync::RwLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::sync::mpsc::Receiver;
+use std::sync::mpsc::Sender;
 use std::time::Instant;
 
 use crate::Failure;
+use crate::RuntimeError;
 use crate::time::Epoch;
 
 // =============================================================================
@@ -96,16 +103,16 @@ pub enum Phase<'txn> {
 /// Runs a session: hands every worker each [`Request`] the driver makes, in
 /// lock step, and has each worker run its part of it.
 ///
-/// Every party holds a clone of one broadcast: each worker, and the driver
-/// too when it runs on a thread of its own, as a host. Either one worker
-/// drives, with [`Self::drive`], or a host does, with [`Self::commit`] and
-/// [`Self::quit`]; every other worker runs [`Self::serve`].
+/// Every worker holds a clone of one broadcast. One worker drives and
+/// every other worker runs [`Self::serve`]. The driver makes the requests
+/// itself, with [`Self::drive`], or takes them from a host program, with
+/// [`Self::drive_for_host`].
 ///
 /// A session may start with a preload: the rows every worker loaded
-/// before it, run as the first epoch with no request made. A session a
-/// host drives has none, as the host loads nothing.
+/// before it, run as the first epoch with no request made. A session
+/// with a host has none, as the host loads nothing.
 ///
-/// Parties meet at barriers, and no party passes one before every party
+/// Workers meet at barriers, and no worker passes one before every worker
 /// has reached it. Each request is received at one. A commit that names
 /// updates meets again once every worker has loaded them, to learn whether
 /// they loaded on every worker, and a preload starts at one, to learn the
@@ -114,17 +121,16 @@ pub enum Phase<'txn> {
 ///
 /// A run fails when a worker records a [`Failure`] as it runs, such as a
 /// loop that ran out of iterations. A worker records it before its own run
-/// can end, so every party sees it at the barrier that ends the epoch, and
-/// the session ends there: every worker returns, and a host's later
-/// requests ask nothing.
+/// can end, so every worker sees it at the barrier that ends the epoch, and
+/// the session ends there: every worker returns.
 ///
-/// Parties share it through memory, so it reaches one process's workers.
+/// Workers share it through memory, so it reaches one process's workers.
 /// Should a run span timely processes, requests would have to travel
 /// through a dataflow instead; the interface here would stay, with the
 /// transport behind it replaced.
 #[derive(Clone, Debug)]
 pub struct Broadcast {
-    // Each party owns its handle on a thread of its own, so the barrier and
+    // Each worker owns its handle on a thread of its own, so the barrier and
     // the latest request live behind an `Arc`.
     shared: Arc<Shared>,
     /// The number of the request this handle received last; 0 before its
@@ -133,14 +139,13 @@ pub struct Broadcast {
 }
 
 impl Broadcast {
-    /// Returns a broadcast for `parties` parties: every worker, and the
-    /// driver when it runs on a thread of its own. A run fails when a worker
-    /// records into `failure` as it runs.
+    /// Returns a broadcast for a session of `workers` workers. A run fails
+    /// when a worker records into `failure` as it runs.
     #[must_use]
-    pub fn new(parties: usize, failure: &Failure) -> Self {
+    pub fn new(workers: usize, failure: &Failure) -> Self {
         Self {
             shared: Arc::new(Shared {
-                barrier: Barrier::new(parties),
+                barrier: Barrier::new(workers),
                 latest: RwLock::new(None),
                 failed: AtomicBool::new(false),
                 failure: failure.clone(),
@@ -149,7 +154,7 @@ impl Broadcast {
         }
     }
 
-    /// Runs this worker's part of a session another party drives, from
+    /// Runs this worker's part of a session another worker drives, from
     /// epoch 0 until the driver quits or a run fails.
     ///
     /// `preloaded` is how this worker's preload loaded, or `None` for a
@@ -226,31 +231,26 @@ impl Broadcast {
         }
     }
 
-    /// From a host, asks every worker to commit a transaction whose rows
-    /// reach them another way, and returns once every worker has run it.
-    /// Once a run has failed, the session has ended, and this asks nothing.
-    pub fn commit(&self) {
-        if self.shared.failure.any() {
-            return;
-        }
-        self.publish(Request::Commit(Vec::new()));
-        // A commit without updates has no load to agree on, so the barrier
-        // after the one where the workers receive it is where its epoch has
-        // run.
-        self.wait();
-        self.wait();
-    }
-
-    /// From a host, asks every worker to end the session, and returns once
-    /// every worker has received the request. Each worker then closes its
-    /// inputs without waiting for the others; joining them waits for that.
-    /// Once a run has failed, the session has ended, and this asks nothing.
-    pub fn quit(&self) {
-        if self.shared.failure.any() {
-            return;
-        }
-        self.publish(Request::Quit);
-        self.wait();
+    /// Drives a session for a host program from this worker: makes each
+    /// request the host asks for through its [`Host`], and tells the host
+    /// once every worker has run a commit. Runs this worker's part as
+    /// [`Self::drive`] does, with no preload. No phase can fail: a host's
+    /// commit names no updates to load.
+    pub fn drive_for_host(
+        &mut self,
+        requests: HostRequests,
+        run_phase: impl FnMut(Phase<'_>) -> Result<(), Infallible>,
+    ) {
+        let Ok(()) = self.drive(
+            None,
+            // A host that is gone can ask for nothing more.
+            |_| requests.next.recv().unwrap_or(Request::Quit),
+            |_, _| {
+                // A host that is gone waits on no commit.
+                let _ = requests.committed.send(());
+            },
+            run_phase,
+        );
     }
 
     /// Runs this worker's part of the preload, if the session has one,
@@ -293,7 +293,7 @@ impl Broadcast {
         // Only a commit's updates can fail to load: they are read from text
         // or files, where rows that reach the workers another way arrive
         // typed. The workers agree on a failure before any runs the epoch,
-        // and every party knows from the request whether to meet for it.
+        // and every worker knows from the request whether to meet for it.
         if updates.is_empty() {
             loaded.expect(ONLY_UPDATES_FAIL);
         } else if self.failed_anywhere(loaded.is_err()) {
@@ -313,7 +313,7 @@ impl Broadcast {
         let time = time + 1;
         run_phase(Phase::Run(time)).expect(ONLY_UPDATES_FAIL);
         // A worker records a run's failure before its own run can end, so
-        // the barrier orders every record before any party's read.
+        // the barrier orders every record before any worker's read.
         self.wait();
         if self.shared.failure.any() {
             return ControlFlow::Break(Ok(()));
@@ -321,7 +321,7 @@ impl Broadcast {
         ControlFlow::Continue(time)
     }
 
-    /// Blocks at the next barrier until every party has reached it.
+    /// Blocks at the next barrier until every worker has reached it.
     fn wait(&self) {
         self.shared.barrier.wait();
     }
@@ -397,7 +397,7 @@ struct Shared {
     latest: RwLock<Option<Published>>,
     /// Set once a commit's updates or the preload fail to load on any
     /// worker, which ends the session. A load's failure is the result its
-    /// worker returns, which no other party sees, so the workers agree on
+    /// worker returns, which no other worker sees, so the workers agree on
     /// it here.
     failed: AtomicBool,
     /// What the session's runs failed on, which ends the session once
@@ -413,12 +413,97 @@ struct Published {
 }
 
 // =============================================================================
+// Host
+// =============================================================================
+
+/// Returns the two ends of a session with a host: the [`Host`] through
+/// which the host program asks for requests, and the [`HostRequests`] from
+/// which the driving worker takes them ([`Broadcast::drive_for_host`]).
+/// `failure` is the one the session's [`Broadcast`] holds.
+#[must_use]
+pub fn host(failure: &Failure) -> (Host, HostRequests) {
+    let (requests, next) = mpsc::channel();
+    let (committed, host_committed) = mpsc::channel();
+    let host = Host {
+        requests,
+        committed: Mutex::new(host_committed),
+        failure: failure.clone(),
+    };
+    (host, HostRequests { next, committed })
+}
+
+/// A host program's end of a session: each request it asks for reaches the
+/// driving worker, which makes it of every worker.
+///
+/// The two ends share memory, so the driving worker runs in the host's
+/// process.
+// The host could meet the workers itself, as one more of them wherever
+// they meet. Asking through the driving worker gives every session one
+// shape, a worker that drives, and keeps the host out of what the workers
+// share, which can then change without it. The cost, with more than one
+// worker, is one more thread woken each way per commit.
+#[derive(Debug)]
+pub struct Host {
+    requests: Sender<Request>,
+    /// One message for each commit every worker has run.
+    // A `Receiver` is not `Sync`. Behind a lock the host is, and so is
+    // whatever holds it.
+    committed: Mutex<Receiver<()>>,
+    failure: Failure,
+}
+
+impl Host {
+    /// Asks every worker to commit a transaction whose rows reach them
+    /// another way, and returns once every worker has run it.
+    ///
+    /// Returns at once if the session has ended, or as soon as it ends if
+    /// that is before the commit has run. A session ends before its host
+    /// quits only by failing: on a run, as its [`Failure`] then holds, or
+    /// because the driving worker is gone, as when its thread panicked,
+    /// which this records there as a [`RuntimeError::WorkerPanicked`].
+    pub fn commit(&self) {
+        let ran = {
+            // Held from the request to its answer, so that of two commits
+            // asked for at once each waits for its own.
+            let committed = self.committed.lock().expect("host poisoned");
+            self.requests.send(Request::Commit(Vec::new())).is_ok() && committed.recv().is_ok()
+        };
+        // The driving worker holds the other end until its session ends,
+        // and a session that failed on a run has recorded why. With nothing
+        // recorded the worker is gone, and unrecorded the commit's results
+        // would read as those of a run that derived nothing.
+        if !ran && !self.failure.any() {
+            self.failure.record(RuntimeError::WorkerPanicked);
+        }
+    }
+
+    /// Asks every worker to end the session, and returns without waiting
+    /// for them: joining the workers waits for each to close its inputs. A
+    /// session that has ended is asked nothing. This is the host's last
+    /// request.
+    pub fn quit(&self) {
+        // Only an ended session refuses the request.
+        let _ = self.requests.send(Request::Quit);
+    }
+}
+
+/// The driving worker's end of a session with a host: the requests the
+/// host asks for, and where the host hears of each commit.
+///
+/// Dropping it ends the session for the host: a commit the host waits on
+/// returns.
+#[derive(Debug)]
+pub struct HostRequests {
+    next: Receiver<Request>,
+    committed: Sender<()>,
+}
+
+// =============================================================================
 // Tests
 // =============================================================================
 
 #[cfg(test)]
 mod tests {
-    use std::convert::Infallible;
     use std::num::NonZero;
     use std::sync::atomic::AtomicUsize;
     use std::thread;
@@ -427,7 +512,6 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::RuntimeError;
     use crate::time::Iteration;
 
     /// Both verbs name their relation as the command spelled it.
@@ -516,10 +600,10 @@ mod tests {
                 Err("bad tuple")
             }
             Phase::Run(time) => {
-                // A party that read the count or the failures before every
-                // worker had run could miss a run. The length is picked
-                // arbitrarily: long enough for a party that did not wait to
-                // read first.
+                // A host or a driver that read the count or the failures
+                // before every worker had run could miss a run. The length
+                // is picked arbitrarily: long enough for one that did not
+                // wait to read first.
                 thread::sleep(Duration::from_millis(5));
                 let failing = Fault::Run {
                     worker: index,
@@ -535,8 +619,8 @@ mod tests {
         }
     }
 
-    /// What a session a host drove came to.
-    struct Hosted {
+    /// What a session worker 0 drove for a host came to.
+    struct DrivenForHost {
         /// The phases each worker ran.
         ran: Vec<Vec<Ran>>,
         /// How many runs the workers had finished as each commit returned.
@@ -545,28 +629,37 @@ mod tests {
         failed: Result<(), RuntimeError>,
     }
 
-    /// Has a host commit `commits` times, then quit, failing where `fault`
-    /// says.
-    fn host(commits: usize, fault: Option<Fault>) -> Hosted {
+    /// Has worker 0 drive a session for a host that commits `commits`
+    /// times, then quits, failing where `fault` says.
+    fn drive_for_host(commits: usize, fault: Option<Fault>) -> DrivenForHost {
         let failure = Failure::new();
-        let host = Broadcast::new(WORKERS + 1, &failure);
+        let broadcast = Broadcast::new(WORKERS, &failure);
+        let (host, requests) = host(&failure);
         let runs = AtomicUsize::new(0);
         thread::scope(|scope| {
-            let workers: Vec<_> = (0..WORKERS)
-                .map(|index| {
-                    let mut broadcast = host.clone();
-                    let failure = &failure;
-                    let runs = &runs;
-                    scope.spawn(move || {
-                        let mut ran = Vec::new();
-                        let served = broadcast.serve(None, |phase| {
-                            run_phase(index, fault, failure, runs, &mut ran, phase)
-                        });
-                        assert_eq!(served, Ok(()));
-                        ran
-                    })
+            // Starts worker `index`, which drives if given the host's requests.
+            let start = |index: usize, requests: Option<HostRequests>| {
+                let mut broadcast = broadcast.clone();
+                let failure = &failure;
+                let runs = &runs;
+                scope.spawn(move || {
+                    let mut ran = Vec::new();
+                    let run_phase = |phase: Phase<'_>| -> Result<(), Infallible> {
+                        run_phase(index, fault, failure, runs, &mut ran, phase)
+                            .expect("a host's commit names no updates to load");
+                        Ok(())
+                    };
+                    match requests {
+                        Some(requests) => broadcast.drive_for_host(requests, run_phase),
+                        None => {
+                            let Ok(()) = broadcast.serve(None, run_phase);
+                        }
+                    }
+                    ran
                 })
-                .collect();
+            };
+            let mut workers = vec![start(0, Some(requests))];
+            workers.extend((1..WORKERS).map(|index| start(index, None)));
             let runs_by_commit = (0..commits)
                 .map(|_| {
                     host.commit();
@@ -574,7 +667,7 @@ mod tests {
                 })
                 .collect();
             host.quit();
-            Hosted {
+            DrivenForHost {
                 ran: workers
                     .into_iter()
                     .map(|worker| worker.join().expect("the worker finishes"))
@@ -668,7 +761,7 @@ mod tests {
         Ran::Close(2),
     ])]
     fn a_host_runs_each_commit_on_every_worker(#[case] commits: usize, #[case] expected: Vec<Ran>) {
-        for ran in host(commits, None).ran {
+        for ran in drive_for_host(commits, None).ran {
             assert_eq!(ran, expected);
         }
     }
@@ -677,21 +770,24 @@ mod tests {
     /// worker has run its epoch by then.
     #[test]
     fn a_host_commit_returns_once_every_worker_has_run_it() {
-        assert_eq!(host(2, None).runs_by_commit, [WORKERS, 2 * WORKERS]);
+        assert_eq!(
+            drive_for_host(2, None).runs_by_commit,
+            [WORKERS, 2 * WORKERS]
+        );
     }
 
     /// A failed run ends the session once every worker has run its epoch,
-    /// so the host learns of it as that commit returns. Its later commits
-    /// and its quit then ask nothing and return at once: no worker is left
-    /// to meet them.
+    /// so the host learns of it as that commit returns, and of nothing
+    /// else. Its later commits and its quit then ask nothing and return at
+    /// once: no driver is left to ask.
     #[test]
     fn a_host_asks_nothing_once_a_run_has_failed() {
         let fault = Fault::Run {
             worker: 1,
             epoch: 2,
         };
-        let hosted = host(3, Some(fault));
-        for ran in hosted.ran {
+        let driven = drive_for_host(3, Some(fault));
+        for ran in driven.ran {
             assert_eq!(
                 ran,
                 [
@@ -702,12 +798,69 @@ mod tests {
                 ]
             );
         }
-        assert_eq!(hosted.runs_by_commit, [WORKERS, 2 * WORKERS, 2 * WORKERS]);
+        assert_eq!(driven.runs_by_commit, [WORKERS, 2 * WORKERS, 2 * WORKERS]);
         assert!(matches!(
-            &hosted.failed,
+            &driven.failed,
             Err(RuntimeError::RunFailed { errors })
                 if matches!(errors[..], [RuntimeError::RecursionLimit { relation: "Nat", .. }])
         ));
+    }
+
+    /// Whatever holds a host is `Send` and `Sync` only if the host is.
+    #[test]
+    fn a_host_is_send_and_sync() {
+        fn send_and_sync<T: Send + Sync>() {}
+        send_and_sync::<Host>();
+    }
+
+    /// A session whose workers never started has no driving worker, as
+    /// when the operating system refuses a thread. Unrecorded, a commit
+    /// would read as one that derived nothing.
+    #[test]
+    fn a_host_records_a_session_that_has_no_driving_worker() {
+        let failure = Failure::new();
+        let (host, requests) = host(&failure);
+        drop(requests);
+        host.commit();
+        assert!(matches!(
+            failure.check(),
+            Err(RuntimeError::RunFailed { errors })
+                if matches!(errors[..], [RuntimeError::WorkerPanicked])
+        ));
+    }
+
+    /// A driving worker that panics while a commit runs ends the session
+    /// as it unwinds, so the commit returns, with the panic recorded.
+    #[test]
+    fn a_host_records_a_driving_worker_that_panics_in_a_commit() {
+        let failure = Failure::new();
+        let mut broadcast = Broadcast::new(1, &failure);
+        let (host, requests) = host(&failure);
+        let worker = thread::spawn(move || {
+            broadcast.drive_for_host(requests, |_| panic!("a worker that panics as it loads"));
+        });
+        host.commit();
+        assert!(matches!(
+            failure.check(),
+            Err(RuntimeError::RunFailed { errors })
+                if matches!(errors[..], [RuntimeError::WorkerPanicked])
+        ));
+        assert!(worker.join().is_err());
+    }
+
+    /// A host that is gone asks for nothing more, so its session ends.
+    #[test]
+    fn a_driving_worker_quits_once_its_host_is_gone() {
+        let failure = Failure::new();
+        let mut broadcast = Broadcast::new(1, &failure);
+        let (host, requests) = host(&failure);
+        drop(host);
+        let mut ran = Vec::new();
+        broadcast.drive_for_host(requests, |phase| {
+            ran.push(Ran::from(phase));
+            Ok(())
+        });
+        assert_eq!(ran, [Ran::Close(0)]);
     }
 
     /// The driving worker runs its own requests too. A preload runs first,

@@ -116,6 +116,13 @@ pub(crate) fn gen_lib_incremental_engine(
             /// error alike; dropping the engine frees the rows of the epoch
             /// that failed.
             ///
+            /// Returns it too, its `errors` holding a
+            /// `RuntimeError::WorkerPanicked`, if a worker thread panics.
+            /// The other workers learn nothing of the panic: they wait on
+            /// that worker until the process ends, keeping their rows, and
+            /// with more than one worker `commit` may never return
+            /// instead.
+            ///
             /// # Panics
             ///
             /// Panics if no transaction is active. Call `begin()` or stage
@@ -161,7 +168,7 @@ fn gen_imports() -> TokenStream {
     quote! {
         use std::sync::Arc;
         use ::flowlog_runtime::timely::dataflow::operators::probe::Handle as ProbeHandle;
-        use ::flowlog_runtime::txn::{Broadcast, Phase};
+        use ::flowlog_runtime::txn::{Broadcast, Host, Phase};
     }
 }
 
@@ -233,7 +240,7 @@ fn gen_engine_struct(
             #(#slot_fields,)*
             #(#nullary_slot_fields,)*
 
-            broadcast: Broadcast,
+            host: Host,
             failure: ::flowlog_runtime::Failure,
             loops: ::flowlog_runtime::Loops,
 
@@ -328,7 +335,11 @@ fn gen_new_body(
 
     quote! {
         let failure = ::flowlog_runtime::Failure::new();
-        let broadcast = Broadcast::new(workers + 1, &failure);
+        let broadcast = Broadcast::new(workers, &failure);
+        let (host, host_requests) = ::flowlog_runtime::txn::host(&failure);
+        // The workers share one closure, and only worker 0 takes the
+        // host's requests out of it.
+        let host_requests = ::std::sync::Mutex::new(Some(host_requests));
         let loops = ::flowlog_runtime::Loops::new(recursion_limit, &failure);
 
         #(#slot_inits)*
@@ -337,7 +348,6 @@ fn gen_new_body(
         #emitters
 
         let worker_thread = ::std::thread::spawn({
-            let broadcast = broadcast.clone();
             #capture_loops
             #(#slot_clones_for_thread)*
             #emitter_captures
@@ -357,7 +367,7 @@ fn gen_new_body(
             #(#staged_self_inits,)*
             #(#nullary_staged_self_inits,)*
             #(#slot_struct_inits,)*
-            broadcast,
+            host,
             failure,
             loops,
             #(#emitter_self_inits,)*
@@ -469,7 +479,16 @@ fn gen_worker_closure(
                 }
                 Ok(())
             };
-            let Ok(()) = broadcast.serve(None, run_phase);
+            if index == 0 {
+                let host_requests = host_requests
+                    .lock()
+                    .expect("host requests poisoned")
+                    .take()
+                    .expect("timely starts worker 0 once");
+                broadcast.drive_for_host(host_requests, run_phase);
+            } else {
+                let Ok(()) = broadcast.serve(None, run_phase);
+            }
         }
     }
 }
@@ -554,14 +573,14 @@ fn gen_commit_body(
         self.epoch += 1;
         // Returns once every worker has run the epoch and published its
         // results; a loop at its recursion limit has reported by then.
-        self.broadcast.commit();
+        self.host.commit();
 
         // Workers have finished reading, so committed host rows need not
         // stay allocated while the engine waits for the next transaction.
         #(#release_rows)*
 
-        // A loop that failed at its recursion limit, in this epoch or an
-        // earlier one, ended the session: no result is right.
+        // A session that failed, in this epoch or an earlier one, has
+        // ended: no result is right.
         self.failure.check()?;
 
         #(#drain_blocks)*
@@ -609,7 +628,7 @@ fn gen_result_field_names(program: &Program) -> Vec<TokenStream> {
 fn gen_drop_body() -> TokenStream {
     quote! {
         if let Some(handle) = self.worker_thread.take() {
-            self.broadcast.quit();
+            self.host.quit();
             // Joining waits for every worker to close its inputs.
             let _ = handle.join();
         }
