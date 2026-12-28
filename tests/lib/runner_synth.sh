@@ -651,16 +651,19 @@ EOF
 # from the environment, as `gen_runtime_fns` describes.
 # Echo the recursion limit a library user gives the crate that includes
 # `dl_file`'s module (flowlog-build, "Many algebraic data types"): 128 and
-# four more for each `.type` the program declares, in `dl_file` and any
-# sibling included .dl files. Every `.type` is counted, several on one line
-# and one in a comment too: a limit too high does no harm.
+# four more for each `.type` the program declares. A limit too high does
+# no harm and one too low fails the build, so every `.type` counts,
+# whatever follows it, in every file beside `dl_file` that may be included,
+# whatever its extension: all but the data, the output and the host's own
+# sources.
 host_recursion_limit() {
-    local dl_file="$1" types=0 count f
+    local dl_file="$1" dir types=0 count f
+    dir="$(dirname "$dl_file")"
     while IFS= read -r f; do
-        [[ -f "$f" ]] || continue
-        count=$(grep -oE '\.type([[:space:]]|$)' "$f" | wc -l || true)
+        count=$(grep -o '\.type' "$f" | wc -l || true)
         types=$(( types + count ))
-    done < <(all_dl_files "$dl_file")
+    done < <(find "$dir" -type f \
+        ! -path "$dir/data/*" ! -path "$dir/output/*" ! -path "$dir/src/*" 2>/dev/null)
     printf '%s' "$(( 128 + 4 * types ))"
 }
 
