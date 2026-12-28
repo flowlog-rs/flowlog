@@ -307,14 +307,16 @@ impl<A> Clone for AdtSymbol<A> {
 
 impl<A> Copy for AdtSymbol<A> {}
 
-/// Prints the value, as an `Arc` does.
-///
-/// # Panics
-///
-/// As [`resolve_adt`].
+/// Prints the value, as an `Arc` does, or `AdtSymbol(position)` for a
+/// symbol no value was interned under, as when another process wrote it.
+// A symbol is printed in the message of an assertion or of a panic, where
+// a panic of its own would hide the failure being reported.
 impl<A: InternedAdt + fmt::Debug> fmt::Debug for AdtSymbol<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(resolve_adt(*self), f)
+        match A::interner().resolve(*self) {
+            Some(value) => fmt::Debug::fmt(value, f),
+            None => write!(f, "AdtSymbol({})", self.position),
+        }
     }
 }
 
@@ -377,9 +379,13 @@ pub fn resolve_adt<A: InternedAdt>(key: AdtSymbol<A>) -> &'static A {
 /// first differs from run to run on several workers.
 #[must_use]
 pub fn normalize_zero<F: FloatCore>(value: OrderedFloat<F>) -> OrderedFloat<F> {
-    // By IEEE 754, `-0.0 + 0.0` is `0.0` and any other value plus zero is
-    // itself.
-    OrderedFloat(value.0 + F::zero())
+    // Compared, not added to: `value + 0.0` is `0.0` for either zero as
+    // well, but it also quiets a signaling NaN, which changes its bits.
+    if value.0 == F::zero() {
+        OrderedFloat(F::zero())
+    } else {
+        value
+    }
 }
 
 #[cfg(test)]
@@ -628,6 +634,12 @@ mod tests {
         assert_eq!(format!("{symbol:?}"), "End");
     }
 
+    #[test]
+    fn an_adt_symbol_never_interned_prints_its_position_for_debugging() {
+        let key = AdtSymbol::<Names>::from_index(u32::MAX as usize).expect("fits a symbol");
+        assert_eq!(format!("{key:?}"), "AdtSymbol(4294967295)");
+    }
+
     /// The sign of a zero is all that goes: every other value is itself.
     // Cases: value, value held.
     #[rstest]
@@ -636,6 +648,11 @@ mod tests {
     #[case::a_negative_number(-1.5, -1.5)]
     #[case::the_least_positive_number(f64::from_bits(1), f64::from_bits(1))]
     #[case::negative_infinity(f64::NEG_INFINITY, f64::NEG_INFINITY)]
+    #[case::a_negative_nan(-f64::NAN, -f64::NAN)]
+    #[case::a_signaling_nan(
+        f64::from_bits(0x7ff0_0000_0000_0001),
+        f64::from_bits(0x7ff0_0000_0000_0001)
+    )]
     fn normalize_zero_drops_the_sign_of_a_zero_alone(#[case] value: f64, #[case] held: f64) {
         let normalized = normalize_zero(OrderedFloat(value));
         assert_eq!(normalized.0.to_bits(), held.to_bits());
