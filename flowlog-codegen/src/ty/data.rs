@@ -363,13 +363,16 @@ pub(crate) fn user_column_tokens(dt: &DataType) -> TokenStream {
     }
 }
 
-/// Returns `true` if a column of `data_type` holds what interning replaces
-/// with a symbol: a string, or a value of a recursive algebraic data type.
-/// `adt_decls` holds the declarations of the algebraic data types the
-/// column holds, a field of which may be either.
-pub(crate) fn column_holds_interned(
+/// Returns `true` if a column of `data_type` lowers to a `Copy` Rust type
+/// (see [`internal_column_tokens`]). Two lowerings are not: a raw `String`
+/// leaf, and a recursive algebraic data type, which holds an `Arc`.
+/// Interning replaces both with a symbol. `adt_decls` holds the declarations
+/// of the algebraic data types the column holds, a field of which may be
+/// either.
+pub(crate) fn column_is_copy(
     adt_decls: &BTreeMap<Arc<str>, Arc<AdtType>>,
     data_type: &DataType,
+    string_intern: bool,
 ) -> bool {
     let is_recursive = |scalar: &DataType| {
         let DataType::Adt(name) = scalar else {
@@ -377,21 +380,10 @@ pub(crate) fn column_holds_interned(
         };
         adt_decls.get(name).is_some_and(|adt| adt.is_recursive())
     };
-    data_type.any_scalar(adt_decls, &|scalar| {
-        matches!(scalar, DataType::String) || is_recursive(scalar)
-    })
-}
-
-/// Returns `true` if a column of `data_type` lowers to a `Copy` Rust type
-/// (see [`internal_column_tokens`]). Two lowerings are not: a raw `String`
-/// leaf, and a recursive algebraic data type, which holds an `Arc`
-/// ([`column_holds_interned`]). Interning replaces both with a symbol.
-pub(crate) fn column_is_copy(
-    adt_decls: &BTreeMap<Arc<str>, Arc<AdtType>>,
-    data_type: &DataType,
-    string_intern: bool,
-) -> bool {
-    string_intern || !column_holds_interned(adt_decls, data_type)
+    string_intern
+        || !data_type.any_scalar(adt_decls, &|scalar| {
+            matches!(scalar, DataType::String) || is_recursive(scalar)
+        })
 }
 
 /// Returns `true` if every column of `types` is `Copy` ([`column_is_copy`]).

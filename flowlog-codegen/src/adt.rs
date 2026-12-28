@@ -29,7 +29,6 @@ use quote::format_ident;
 use quote::quote;
 
 use crate::CodegenError;
-use crate::ty::data::column_holds_interned;
 use crate::ty::data::column_is_copy;
 use crate::ty::data::internal_column_tokens;
 
@@ -270,7 +269,17 @@ fn variant_value_cmp(
     adt: &AdtType,
     variant: &Variant,
 ) -> Option<TokenStream> {
-    let holds_interned = |field: &DataType| column_holds_interned(adt_decls, field);
+    let is_recursive = |scalar: &DataType| {
+        let DataType::Adt(name) = scalar else {
+            return false;
+        };
+        adt_decls.get(name).is_some_and(|adt| adt.is_recursive())
+    };
+    let holds_interned = |field: &DataType| {
+        field.any_scalar(adt_decls, &|scalar| {
+            matches!(scalar, DataType::String) || is_recursive(scalar)
+        })
+    };
     if !variant.fields().iter().any(holds_interned) {
         return None;
     }
