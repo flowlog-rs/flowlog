@@ -329,7 +329,10 @@ dl_to_rust_type_deep() {
 # `cols[0]`) as an input column declared `dltype`, by the binary's white
 # space rules: a string is the cell as written, and any other value ignores
 # surrounding white space. A value of an algebraic data type is read as
-# output writes it.
+# output writes it. Under `--str-intern` a string inside such a value is
+# interned here, as the row is staged, and a string column when the engine
+# loads the row: `ord` numbers a fixture that reads both in another order
+# than the binary does.
 parse_col_expr() {
     local dl_file="$1"
     local cell="$2"

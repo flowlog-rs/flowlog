@@ -567,6 +567,30 @@ mod tests {
         assert!(generated.contains(&expected.to_string()), "{generated}");
     }
 
+    /// A string in a variant is held as a string column holds one, at
+    /// whatever depth the variant stands.
+    // Cases: whether strings are interned, the string as it is held.
+    #[rstest]
+    #[case::owned(false, quote! { "x".to_string() })]
+    #[case::interned(true, quote! { ::flowlog_runtime::intern::intern("x") })]
+    fn a_fact_of_a_variant_holds_a_string_as_a_column_does(
+        #[case] string_intern: bool,
+        #[case] held: TokenStream,
+    ) {
+        let generated = generate(
+            ".type Name = Named { s: string }\n\
+             .type Boxed = Wrap { name: Name } | Empty {}\n\
+             .decl R(b: Boxed)\nR($Wrap($Named(\"x\"))).\n.output R\n",
+            string_intern,
+        );
+        let expected = quote! {
+            fn facts() -> impl IntoIterator<Item = Self::Tuple> {
+                [(adt::Boxed::Wrap(adt::Name::Named(#held)),)]
+            }
+        };
+        assert!(generated.contains(&expected.to_string()), "{generated}");
+    }
+
     /// The parser lets nothing but a value into a fact, so the expression
     /// is the head argument of a rule.
     #[test]
