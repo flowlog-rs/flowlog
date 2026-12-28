@@ -128,8 +128,7 @@ impl<A: Clone + Eq + Hash> AdtInterner<A> {
     ///
     /// # Panics
     ///
-    /// If `value` is new and the table already holds 2^32 values, one for
-    /// each position a symbol can name.
+    /// If `value` is new and the table already holds `u32::MAX` values.
     pub(super) fn intern(&self, value: A) -> AdtSymbol<A> {
         if let Some(symbol) = self.symbols.get(&value) {
             return *symbol;
@@ -144,7 +143,7 @@ impl<A: Clone + Eq + Hash> AdtInterner<A> {
                 let symbol = AdtSymbol::from_index(index).unwrap_or_else(|| {
                     panic!(
                         "an algebraic data type's interner cannot hold more than {} values",
-                        u64::from(u32::MAX) + 1
+                        u32::MAX
                     )
                 });
                 vacant.insert(symbol);

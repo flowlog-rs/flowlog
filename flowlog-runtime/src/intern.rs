@@ -245,7 +245,7 @@ pub trait InternedAdt: Adt + Hash {
 }
 
 /// The key of an interned value of `A`: its position in `A`'s interner,
-/// as a [`Symbol`] is the key of an interned string.
+/// plus one, as a [`Symbol`] is the key of an interned string.
 ///
 /// Two symbols are equal exactly when their values are, so they compare
 /// and hash without a look at the values, however deep those are. Symbols
@@ -253,13 +253,17 @@ pub trait InternedAdt: Adt + Hash {
 /// values, not by value: [`AdtSymbol::value_cmp`] gives that order. A
 /// symbol is of one process: another's interner gives the same value
 /// another symbol.
+///
+/// The representation is a `NonZeroU32`, as a `Symbol`'s is, so a variant
+/// without fields takes the zero and adds no room: a list of numbers,
+/// `Nil | Cons(i32, AdtSymbol<Self>)`, is eight bytes.
 // The derives bound `A` by what `InternedAdt` asks of it already. `Clone`
 // and `Copy` are written out: a derived `Copy` would ask `A` to be
 // `Copy`, and no `A` is held here.
 #[derive(PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct AdtSymbol<A> {
-    position: u32,
+    key: NonZeroU32,
     marker: PhantomData<fn() -> A>,
 }
 
@@ -267,16 +271,17 @@ impl<A> AdtSymbol<A> {
     /// Returns the position of the symbol's value in its interner.
     #[must_use]
     fn index(self) -> usize {
-        self.position as usize
+        self.key.get() as usize - 1
     }
 
     /// Returns the symbol of the value at `index`, or `None` if `index`
     /// lies beyond the last position a symbol can name.
     #[must_use]
     fn from_index(index: usize) -> Option<Self> {
-        let position = u32::try_from(index).ok()?;
+        let key = u32::try_from(index).ok()?.checked_add(1)?;
+        let key = NonZeroU32::new(key)?;
         Some(Self {
-            position,
+            key,
             marker: PhantomData,
         })
     }
@@ -315,7 +320,7 @@ impl<A: InternedAdt + fmt::Debug> fmt::Debug for AdtSymbol<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match A::interner().resolve(*self) {
             Some(value) => fmt::Debug::fmt(value, f),
-            None => write!(f, "AdtSymbol({})", self.position),
+            None => write!(f, "AdtSymbol({})", self.index()),
         }
     }
 }
@@ -354,8 +359,7 @@ impl<A: InternedAdt> Display for AdtSymbol<A> {
 ///
 /// # Panics
 ///
-/// If `value` is new and `A`'s interner already holds 2^32 values, one
-/// for each position a symbol can name.
+/// If `value` is new and `A`'s interner already holds `u32::MAX` values.
 #[must_use]
 pub fn intern_adt<A: InternedAdt>(value: A) -> AdtSymbol<A> {
     A::interner().intern(value)
@@ -575,18 +579,22 @@ mod tests {
         assert_eq!(resolve_adt(symbol), &names(&["a", "b"]));
     }
 
-    // A `usize` of 32 bits holds no index past the last symbol's.
-    #[cfg(target_pointer_width = "64")]
     #[test]
     fn the_index_past_the_last_adt_symbol_makes_no_symbol() {
-        let past = u32::MAX as usize + 1;
-        assert!(AdtSymbol::<Names>::from_index(past).is_none());
+        assert!(AdtSymbol::<Names>::from_index(u32::MAX as usize).is_none());
+    }
+
+    /// A variant without fields takes the value no symbol has, so a list
+    /// of numbers is no wider than its one variant with fields.
+    #[test]
+    fn an_adt_symbol_leaves_a_value_for_a_variant_without_fields() {
+        assert_eq!(size_of::<Option<AdtSymbol<Names>>>(), size_of::<u32>());
     }
 
     #[test]
     #[should_panic(expected = "no Names was interned under symbol")]
     fn resolving_an_adt_symbol_never_interned_panics() {
-        let key = AdtSymbol::<Names>::from_index(u32::MAX as usize).expect("fits a symbol");
+        let key = AdtSymbol::<Names>::from_index(u32::MAX as usize - 1).expect("fits a symbol");
         let _ = resolve_adt(key);
     }
 
@@ -637,8 +645,8 @@ mod tests {
 
     #[test]
     fn an_adt_symbol_never_interned_prints_its_position_for_debugging() {
-        let key = AdtSymbol::<Names>::from_index(u32::MAX as usize).expect("fits a symbol");
-        assert_eq!(format!("{key:?}"), "AdtSymbol(4294967295)");
+        let key = AdtSymbol::<Names>::from_index(u32::MAX as usize - 1).expect("fits a symbol");
+        assert_eq!(format!("{key:?}"), "AdtSymbol(4294967294)");
     }
 
     /// The sign of a zero is all that goes: every other value is itself.
