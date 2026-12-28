@@ -54,6 +54,9 @@ pub trait Adt: Clone + Ord + Display + 'static {
     /// printed. The plain form writes a string as its text alone, so it
     /// does not where a string begins with whitespace or `"` or holds `,`
     /// or `)`: that reads back as another value, or as none.
+    ///
+    /// A type that interns its strings or its own values interns each as
+    /// it is read, so those of a text refused further on stay interned.
     #[must_use]
     fn from_text(text: &str) -> Option<Self> {
         // A value without fields is its name alone, and is read as one
