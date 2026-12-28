@@ -91,13 +91,18 @@ impl Interner {
 // =============================================================================
 
 /// A thread-safe table of the values of one algebraic data type, each
-/// stored once and numbered in the order the table first received it.
+/// given one symbol, numbered in the order the table first received it.
 ///
 /// The table never frees a value or reassigns an [`AdtSymbol`], so a
 /// value borrowed from it lives as long as the table.
 // A value no row holds any more stays stored, as a string of `Interner`
 // does: a symbol is then a number that is copied and compared with no
 // count to keep, at the cost of that memory until the table goes.
+//
+// The table holds each value twice, as the key that finds its symbol and
+// in the list that finds it by position, where `Interner` leaks one text
+// for both. A value is its fields inline, numbers and symbols, so the
+// second copy costs its size again.
 pub struct AdtInterner<A> {
     symbols: DashMap<A, AdtSymbol<A>, FxBuildHasher>,
     values: boxcar::Vec<A>,
