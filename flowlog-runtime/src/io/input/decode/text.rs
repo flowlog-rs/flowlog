@@ -140,7 +140,8 @@ impl DecodeCell for Symbol {
 /// A column of an algebraic data type: the cell is what output writes for
 /// a value, with surrounding whitespace ignored. A row is cut at its
 /// delimiter before its columns are read, so under a `,` a value of two or
-/// more fields is cut too, as in Souffle.
+/// more fields is cut too, as in Souffle, and so is a string field that
+/// holds the delimiter or a line break, as a string column is.
 impl<A: Adt> DecodeCell for A {
     #[inline]
     fn decode_cell(cell: &str, row: &TextRow<'_>, column: usize) -> Result<Self, RuntimeError> {

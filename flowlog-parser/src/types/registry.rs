@@ -2057,7 +2057,9 @@ mod tests {
     /// its last type, and the cycle is still at the place of `Even`,
     /// before `Mid`; `Wrap`, written first, is ready as soon as the cycle
     /// is. `Rest` is of the cycle of `List` and adds no type, so `Flag`
-    /// keeps the place before `List`.
+    /// keeps the place before `List`. `Outer` names `List` and nothing
+    /// of the cycle names it, so it is no part of the cycle: `Wrap`,
+    /// which holds it, waits for the place of `Outer`, after `Mid`.
     // Cases: sources, the types in the order they register.
     #[rstest]
     #[case::when_a_type_that_holds_it_is_written_first(
@@ -2076,6 +2078,16 @@ mod tests {
             ".type List = Nil {} | Cons { tail: Rest }",
         ],
         &["Flag", "List"]
+    )]
+    #[case::when_an_alias_outside_it_is_held_first(
+        &[
+            ".type Wrap = W { x: Outer }",
+            ".type List = Nil {} | Cons { tail: Rest }",
+            ".type Mid = M {}",
+            ".type Outer = List",
+            ".type Rest = List",
+        ],
+        &["List", "Mid", "Wrap"]
     )]
     fn a_cycle_registers_at_its_first_type(#[case] sources: &[&str], #[case] in_order: &[&str]) {
         let mut r = TypeRegistry::new();

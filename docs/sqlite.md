@@ -45,7 +45,9 @@ own read snapshot.
 | Output tuple column | Separate scalar columns, e.g. `pair.0`, `pair.1`, `pair.1.0` |
 | Nullary relation or tuple with no scalar leaves | `__flowlog_present` INTEGER, always 1 for each stored row |
 
-NULL, BLOB, non-finite floats, and out-of-range integers are rejected. Numeric
+NULL, BLOB, non-finite floats in a REAL column, and out-of-range integers are
+rejected. A float field of an algebraic data type is part of its text and
+holds what a text file's float column does, `NaN` and `inf` too. Numeric
 text is not parsed into numbers. SQLite's column affinity may convert values
 before FlowLog reads them. Input errors report the relation and database path
 and terminate execution; missing databases are never created. A nullary input
