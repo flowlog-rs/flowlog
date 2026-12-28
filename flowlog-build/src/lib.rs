@@ -62,6 +62,25 @@
 //! warning: my-crate@0.1.0: pruned dead components
 //! ```
 //!
+//! # Many algebraic data types
+//!
+//! rustc follows a type through its fields to the depth of your crate's
+//! `recursion_limit` attribute, 128 by default, and fails past it with
+//! `overflow evaluating the requirement` or `reached the recursion limit`.
+//! Algebraic data types that hold one another take up to four levels each,
+//! so 31 of them in a cycle pass the default. Give the crate that includes
+//! the module 128 and four more for each `.type` the program declares, here
+//! for 40 of them:
+//!
+//! ```ignore
+//! // src/lib.rs
+//! #![recursion_limit = "288"]
+//! ```
+//!
+//! rustc reads the attribute before it expands `include!`, so the module
+//! cannot declare it for you. It is not the limit on a loop's iterations
+//! above.
+//!
 //! # Structured errors
 //!
 //! [`Builder::compile`] returns a [`BoxError`] for callers that want to
