@@ -370,7 +370,9 @@ fn adt_field_ident(variant: &str, index: usize) -> Ident {
 /// Returns the `match` arm that reads a value of `variant`, a variant of
 /// `adt`, from the text after its name: each field in turn between `(`
 /// and `)`, with a `,` before each but the first, and whitespace allowed
-/// before each of the three. It reads what [`variant_display`] writes.
+/// before each of the three. It reads the alternate form
+/// [`variant_display`] writes, and the plain form but where a string
+/// does not read back: `flowlog_runtime::adt::Adt::from_text` says which.
 fn variant_read(adt: &AdtType, variant: &Variant, string_intern: bool) -> TokenStream {
     let name = variant.name();
     let ident = format_ident!("{name}");
