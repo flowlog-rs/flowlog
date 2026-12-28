@@ -1,0 +1,62 @@
+// =============================================================================
+// Suite   : type_enum_recursive_many
+// Feature : forty algebraic data types in one cycle, each holding the next
+// Covers  : rustc follows such a cycle through every type when it checks
+//           the generated code, and from 31 types on that passes its
+//           default recursion limit; the compiled program declares the
+//           limit it needs, and a library user's crate declares its own.
+// =============================================================================
+
+.type T0 = End0 {} | Step0 { next: T1 }
+.type T1 = End1 {} | Step1 { next: T2 }
+.type T2 = End2 {} | Step2 { next: T3 }
+.type T3 = End3 {} | Step3 { next: T4 }
+.type T4 = End4 {} | Step4 { next: T5 }
+.type T5 = End5 {} | Step5 { next: T6 }
+.type T6 = End6 {} | Step6 { next: T7 }
+.type T7 = End7 {} | Step7 { next: T8 }
+.type T8 = End8 {} | Step8 { next: T9 }
+.type T9 = End9 {} | Step9 { next: T10 }
+.type T10 = End10 {} | Step10 { next: T11 }
+.type T11 = End11 {} | Step11 { next: T12 }
+.type T12 = End12 {} | Step12 { next: T13 }
+.type T13 = End13 {} | Step13 { next: T14 }
+.type T14 = End14 {} | Step14 { next: T15 }
+.type T15 = End15 {} | Step15 { next: T16 }
+.type T16 = End16 {} | Step16 { next: T17 }
+.type T17 = End17 {} | Step17 { next: T18 }
+.type T18 = End18 {} | Step18 { next: T19 }
+.type T19 = End19 {} | Step19 { next: T20 }
+.type T20 = End20 {} | Step20 { next: T21 }
+.type T21 = End21 {} | Step21 { next: T22 }
+.type T22 = End22 {} | Step22 { next: T23 }
+.type T23 = End23 {} | Step23 { next: T24 }
+.type T24 = End24 {} | Step24 { next: T25 }
+.type T25 = End25 {} | Step25 { next: T26 }
+.type T26 = End26 {} | Step26 { next: T27 }
+.type T27 = End27 {} | Step27 { next: T28 }
+.type T28 = End28 {} | Step28 { next: T29 }
+.type T29 = End29 {} | Step29 { next: T30 }
+.type T30 = End30 {} | Step30 { next: T31 }
+.type T31 = End31 {} | Step31 { next: T32 }
+.type T32 = End32 {} | Step32 { next: T33 }
+.type T33 = End33 {} | Step33 { next: T34 }
+.type T34 = End34 {} | Step34 { next: T35 }
+.type T35 = End35 {} | Step35 { next: T36 }
+.type T36 = End36 {} | Step36 { next: T37 }
+.type T37 = End37 {} | Step37 { next: T38 }
+.type T38 = End38 {} | Step38 { next: T39 }
+.type T39 = End39 {} | Step39 { next: T0 }
+
+.decl Seed(n: number)
+Seed(1).
+
+// R1: a rule builds a value through three of the types
+.decl Chain(v: T0)
+Chain($Step0($Step1($End2()))) :- Seed(1).
+.output Chain
+
+// R2: a pattern reads it back through them
+.decl Read(n: number)
+Read(n) :- Chain($Step0($Step1($End2()))), Seed(n).
+.output Read
