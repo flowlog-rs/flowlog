@@ -654,16 +654,15 @@ EOF
 # four more for each `.type` the program declares. A limit too high does
 # no harm and one too low fails the build, so every `.type` counts,
 # whatever follows it, in every file beside `dl_file` that may be included,
-# whatever its extension: all but the data, the output and the host's own
-# sources.
+# whatever its folder and extension: all but the data files, and what the
+# build, the run and the host's own sources put there.
 host_recursion_limit() {
-    local dl_file="$1" dir types=0 count f
+    local dl_file="$1" dir types
     dir="$(dirname "$dl_file")"
-    while IFS= read -r f; do
-        count=$(grep -o '\.type' "$f" | wc -l || true)
-        types=$(( types + count ))
-    done < <(find "$dir" -type f \
-        ! -path "$dir/data/*" ! -path "$dir/output/*" ! -path "$dir/src/*" 2>/dev/null)
+    types=$(find "$dir" \
+        \( -path "$dir/target" -o -path "$dir/output" -o -path "$dir/src" \) -prune \
+        -o -type f ! -name '*.csv' ! -name '*.tsv' ! -name '*.facts' \
+        -exec grep -o '\.type' {} + 2>/dev/null | wc -l || true)
     printf '%s' "$(( 128 + 4 * types ))"
 }
 
