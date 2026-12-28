@@ -42,7 +42,9 @@ pub struct Cli {
     /// Intern string columns as compact integer keys at load time for faster
     /// joins, hashing, and lower memory usage. Recommended when the majority
     /// of join keys are string-typed. A recursive algebraic data type then
-    /// holds its own values by key too, each stored once.
+    /// holds its own values by key too, each stored once and kept until the
+    /// program ends, which can take more memory than it saves. A float
+    /// field of a variant then holds a zero without its sign.
     #[arg(long)]
     pub str_intern: bool,
 

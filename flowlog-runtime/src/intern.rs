@@ -343,9 +343,12 @@ impl<A: InternedAdt> Display for AdtSymbol<A> {
 /// has yet.
 ///
 /// Every thread receives the same symbol for equal values. Equal values
-/// may differ in the sign of a float's zero, and both then resolve to the
-/// one interned first: generated code interns a zero without its sign
-/// ([`normalize_zero`]), so it interns no two such values.
+/// may differ in the sign of a float's zero or in the bits of a NaN, and
+/// both then resolve to the one interned first. Generated code interns a
+/// zero without its sign ([`normalize_zero`]), so it interns no two values
+/// that differ in one, and a caller that builds a value itself does the
+/// same. A NaN keeps its bits: every NaN prints and compares alike, so
+/// only a caller that reads the bits can tell which was interned first.
 ///
 /// # Panics
 ///

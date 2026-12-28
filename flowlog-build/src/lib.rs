@@ -154,7 +154,10 @@ pub struct Builder {
 impl Builder {
     /// Enable string interning. User-facing tuple slots stay `String`;
     /// interning is applied at `insert_<rel>` / drain. A recursive
-    /// algebraic data type then holds its own values by key too.
+    /// algebraic data type then holds its own values by key too, each kept
+    /// until the process ends, and a float field of a variant holds a zero
+    /// without its sign: a value you build yourself drops it with
+    /// `flowlog_runtime::intern::normalize_zero`.
     pub fn string_intern(mut self, enabled: bool) -> Self {
         self.string_intern = enabled;
         self

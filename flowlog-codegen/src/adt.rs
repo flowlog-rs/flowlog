@@ -995,11 +995,20 @@ mod tests {
     /// whether the value is built or read.
     // Cases: whether strings are interned, the value built, the value read.
     #[rstest]
-    #[case::not_interned(false, quote! { adt::Val::Num(x) }, quote! { Self::Num(f0) })]
+    #[case::not_interned(
+        false,
+        quote! { adt::Val::Num(x) },
+        quote! { ::core::option::Option::Some((Self::Num(f0), text)) }
+    )]
     #[case::interned(
         true,
         quote! { adt::Val::Num(::flowlog_runtime::intern::normalize_zero(x)) },
-        quote! { Self::Num(::flowlog_runtime::intern::normalize_zero(f0)) }
+        quote! {
+            ::core::option::Option::Some((
+                Self::Num(::flowlog_runtime::intern::normalize_zero(f0)),
+                text
+            ))
+        }
     )]
     fn a_float_field_stores_a_zero_unsigned_when_strings_are_interned(
         #[case] string_intern: bool,
