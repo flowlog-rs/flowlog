@@ -46,6 +46,15 @@ at its recursion limit does, exits 1; its fixture passes only if
 past a commit that fails, the preload included: each later commit must
 fail with the same error, and the engine must then drop.
 
+A fixture's optional `rustc_recursion_limit` holds one number: the
+`recursion_limit` attribute of the crate library mode builds around the
+program, which a library user writes in their own crate for a program of
+many algebraic data types (`flowlog-build`, "Many algebraic data types").
+Without the file the crate keeps rustc's default, 128. It is not the
+recursion limit of a loop, above, and compiler mode does not read it: a
+compiled program declares its own (`type_enum_recursive_many` gives 288
+for its 40 types).
+
 SQLite I/O fixtures (`sqlite_*`) follow the same layout, with and without
 `ord`. Their `sqlite_setup.sql` creates the input database. Each `expected/<table>`
 file contains the expected JSON rows of that output table, compared without
