@@ -354,7 +354,8 @@ impl<A: InternedAdt> Display for AdtSymbol<A> {
 ///
 /// # Panics
 ///
-/// If `value` is new and `A`'s interner already holds `u32::MAX` values.
+/// If `value` is new and `A`'s interner already holds 2^32 values, one
+/// for each position a symbol can name.
 #[must_use]
 pub fn intern_adt<A: InternedAdt>(value: A) -> AdtSymbol<A> {
     A::interner().intern(value)
