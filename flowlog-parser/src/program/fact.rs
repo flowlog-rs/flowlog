@@ -96,6 +96,7 @@ mod tests {
     #[case::an_aggregate("R($Nil(), count : { R(_, _) }).")]
     #[case::a_variable_in_a_variant("R($Cons(x, $Nil()), 1).")]
     #[case::an_expression_in_a_variant("R($Cons(1 + 2, $Nil()), 1).")]
+    #[case::an_aggregate_in_a_variant("R($Cons(count : { R(_, _) }, $Nil()), 1).")]
     fn a_fact_argument_that_is_no_value_is_rejected(#[case] fact: &str) {
         assert_err!(
             assembled(&format!("{DECLS}{fact}")),
