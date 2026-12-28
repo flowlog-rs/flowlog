@@ -557,7 +557,7 @@ pub enum ParseError {
     /// by zero, a call. The planner requires at least one positive atom,
     /// so such a rule is rejected during constant folding rather than
     /// panicking downstream.
-    #[error("rule body reduces to nothing but its head is not a constant fact")]
+    #[error("a fact must hold only constants and variants of them")]
     GroundRuleNotConst { span: Span },
 
     /// A `_` placeholder alone in parentheses. `(_)` is neither grouping
