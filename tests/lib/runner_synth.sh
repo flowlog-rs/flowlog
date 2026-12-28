@@ -652,12 +652,13 @@ EOF
 # Echo the recursion limit a library user gives the crate that includes
 # `dl_file`'s module (flowlog-build, "Many algebraic data types"): 128 and
 # four more for each `.type` the program declares, in `dl_file` and any
-# sibling included .dl files.
+# sibling included .dl files. Every `.type` is counted, several on one line
+# and one in a comment too: a limit too high does no harm.
 host_recursion_limit() {
     local dl_file="$1" types=0 count f
     while IFS= read -r f; do
         [[ -f "$f" ]] || continue
-        count=$(grep -cE '^[[:space:]]*\.type[[:space:]]' "$f" || true)
+        count=$(grep -oE '\.type([[:space:]]|$)' "$f" | wc -l || true)
         types=$(( types + count ))
     done < <(all_dl_files "$dl_file")
     printf '%s' "$(( 128 + 4 * types ))"
