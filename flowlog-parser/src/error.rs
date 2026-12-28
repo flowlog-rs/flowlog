@@ -617,7 +617,8 @@ pub enum ParseError {
     },
 
     /// A constant in an atom or head position doesn't fit the declared
-    /// column family (`5.0` into `Int32`, `"x"` into `Bool`, ...).
+    /// column family (`5.0` into `Int32`, `"x"` into `Bool`, ...), or a
+    /// variant written in a fact is of another type than its column.
     #[error("literal `{literal}` does not fit column type `{expected}`")]
     LiteralColumnMismatch {
         span: Span,
