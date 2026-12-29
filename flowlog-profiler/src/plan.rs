@@ -46,4 +46,5 @@ pub use steps::Answers;
 pub use steps::Groups;
 pub use steps::Merge;
 pub use steps::OutputForm;
+pub use steps::ReferenceStep;
 pub use steps::TimeOrder;

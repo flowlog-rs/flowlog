@@ -1,0 +1,12 @@
+.decl Arc(src: int32, dst: int32)
+.input Arc(IO="file", filename="Arc.csv", delimiter=",")
+
+.decl Tc(src: int32, dst: int32)
+Tc(x,z) :- Arc(x,z).
+Tc(x,z) :- Tc(x,y), Arc(y,z).
+.output Tc
+
+.decl Reverse(src: int32, dst: int32)
+Reverse(x,z) :- Arc(x,z).
+Reverse(x,z) :- Arc(x,y), Reverse(y,z).
+.output Reverse

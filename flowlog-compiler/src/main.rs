@@ -47,7 +47,7 @@ fn main() {
     let mut plan_graph = config
         .profiling_enabled()
         .then(|| PlanGraph::new(program.is_incremental()));
-    let program_planner = ProgramPlanner::from_program(&program, &mut plan_graph)
+    let program_planner = ProgramPlanner::plan(&program, &mut plan_graph, config.join_references)
         .unwrap_or_else(|err| emit_and_exit(err, &sm));
     for warning in program_planner.warnings() {
         emit_to_stderr(warning, &sm);

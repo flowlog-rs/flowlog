@@ -303,6 +303,7 @@ mod tests {
     use flowlog_parser::Variable;
 
     use super::*;
+    use crate::optimizer::Optimizer;
     use crate::test_harness::recursive_rule_planner;
     use crate::test_harness::rule_planner;
     use crate::test_harness::shown;
@@ -399,6 +400,51 @@ mod tests {
                                   .decl edge(x: int32, y: int32)\n.input edge\n\
                                   .decl A(x: int32)\n.input A\n\
                                   path(x, z) :- path(x, y), edge(y, z), A(y).\n";
+
+    #[test]
+    fn key_only_ears_filter_the_parent_before_output_ears_attach() {
+        let (mut planner, mut catalog) = recursive_rule_planner(
+            ".decl path(x: int32, y: int32)\n.output path\n\
+             .decl edge(x: int32, y: int32)\n.input edge\n\
+             .decl allowed(x: int32)\n.input allowed\n\
+             path(x, z) :- path(x, a), edge(a, b), edge(b, z), allowed(b).\n",
+            &["path"],
+        );
+
+        let mut optimizer = Optimizer::new();
+        optimizer.join_references = true;
+        planner.plan_body(&mut catalog, &mut optimizer).unwrap();
+
+        assert_eq!(joins(&planner)[0].input_name(), ("allowed", Some("edge")));
+    }
+
+    // Cases: heads sharing the same recursive body.
+    #[rstest::rstest]
+    #[case("Reachable(t)")]
+    #[case("Call(i,t)")]
+    #[case("Points(h,x)")]
+    fn feedback_filters_invocations_before_static_ears_attach(#[case] head: &str) {
+        let (mut planner, mut catalog) = recursive_rule_planner(
+            &format!(
+                ".decl Reachable(m:int32)\n.input Reachable\n.output Reachable\n\
+                 .decl Instr(i:int32,m:int32)\n.input Instr\n\
+                 .decl Base(i:int32,b:int32)\n.input Base\n\
+                 .decl Points(h:int32,b:int32)\n.input Points\n.output Points\n\
+                 .decl Method(i:int32,t:int32)\n.input Method\n\
+                 .decl Receiver(t:int32,x:int32)\n.input Receiver\n\
+                 .decl Call(i:int32,t:int32)\n.output Call\n\
+                 {head} :- Reachable(m), Instr(i,m), Base(i,b), Points(h,b), Method(i,t), Receiver(t,x).\n"
+            ),
+            &["reachable", "points"],
+        );
+        let mut optimizer = Optimizer::new();
+        optimizer.join_references = true;
+        planner.plan_body(&mut catalog, &mut optimizer).unwrap();
+
+        let steps = joins(&planner);
+        assert_eq!(steps[0].input_name(), ("reachable", Some("instr")));
+        assert_eq!(steps[1].input_name().1, Some("base"));
+    }
 
     #[test]
     fn static_candidate_wins_over_recursive_candidate() {

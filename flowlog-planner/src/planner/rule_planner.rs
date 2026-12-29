@@ -34,11 +34,14 @@ use std::sync::Arc;
 use flowlog_common::MAX_ROW_WIDTH;
 use flowlog_parser::Atom;
 use flowlog_parser::FlowLogRule;
+use flowlog_parser::HeadArg;
 use flowlog_parser::Mutability;
 
 use crate::catalog::Catalog;
 use crate::optimizer::Optimizer;
 use crate::optimizer::PlanDecision;
+use crate::optimizer::join_order;
+use crate::optimizer::join_order::Reduction;
 use crate::planner::Collection;
 use crate::planner::PlanError;
 use crate::planner::Transformation;
@@ -85,6 +88,9 @@ pub struct RulePlanner {
     /// Fingerprints of the body atoms that feed back into the stratum's
     /// fixpoint. Empty for a non-recursive stratum.
     recursive_relations: BTreeSet<u64>,
+
+    /// Number of static output leaves joined after the rest of this body.
+    pub(super) output_leaves: usize,
 }
 
 impl RulePlanner {
@@ -92,6 +98,7 @@ impl RulePlanner {
     pub(crate) fn new(rule: FlowLogRule, recursive_relations: &[u64]) -> Self {
         Self {
             rule,
+            output_leaves: 0,
             transformation_infos: Vec::new(),
             transformations: Vec::new(),
             producer_consumer: HashMap::new(),
@@ -123,14 +130,97 @@ impl RulePlanner {
         catalog: &mut Catalog,
         optimizer: &mut Optimizer,
     ) -> Result<u64, PlanError> {
-        self.prepare(catalog)?;
-        while let Some(decision) = optimizer.plan_rule(catalog)? {
-            match decision {
-                PlanDecision::Join(pair) => self.join(catalog, pair)?,
-                PlanDecision::Aggregate(index) => self.aggregate(catalog, index, optimizer)?,
-            }
+        // Only a whole positive rule can expand references at its head.
+        // Aggregate braces share this planner with the enclosing rule.
+        let references = optimizer.join_references
+            && !self.recursive_relations.is_empty()
+            && self.rule.rhs().len() >= 3
+            && !self.rule.plan_pinned()
+            && self.rule.positive_atom_count() == self.rule.rhs().len()
+            && catalog
+                .head_arguments()
+                .iter()
+                .all(|arg| matches!(arg, HeadArg::Var(_)));
+        let reordered = self.plan_steps(catalog, optimizer, references)?;
+        if reordered && self.output_leaves == 0 {
+            // A static branch can lose its separator before reaching the
+            // loop. Rebuild only that rule so its abandoned join order
+            // cannot prevent sharing with another head.
+            *catalog = Catalog::from_rule(&self.rule, &BTreeSet::new())?;
+            self.transformation_infos.clear();
+            self.producer_consumer.clear();
+            self.plan_steps(catalog, optimizer, /* references */ false)?;
         }
         Ok(catalog.positive_atom_fingerprint(0)?)
+    }
+
+    /// Plans the body and returns whether a reference changed pair selection.
+    fn plan_steps(
+        &mut self,
+        catalog: &mut Catalog,
+        optimizer: &mut Optimizer,
+        references: bool,
+    ) -> Result<bool, PlanError> {
+        // Preparation and every join exhaust semijoins and projection. Only
+        // then can a private head column travel as a reference.
+        self.prepare(catalog)?;
+        let mut reordered = false;
+        let mut attached = false;
+        let mut probes = 0;
+        while !catalog.is_planned() {
+            let reduction = if references {
+                self.next_reduction(catalog, attached || probes > 0)?
+            } else {
+                None
+            };
+            let pair = if let Some(step) = reduction {
+                reordered = true;
+                match step {
+                    Reduction::Attach(pair) => {
+                        attached = true;
+                        pair
+                    }
+                    Reduction::Probe(pair) => {
+                        probes += 1;
+                        pair
+                    }
+                    Reduction::Join(pair) => pair,
+                }
+            } else {
+                match optimizer.plan_rule(catalog)? {
+                    Some(PlanDecision::Join(pair)) => pair,
+                    Some(PlanDecision::Aggregate(index)) => {
+                        self.aggregate(catalog, index, optimizer)?;
+                        continue;
+                    }
+                    None => break,
+                }
+            };
+            self.join(catalog, pair)?;
+        }
+        self.output_leaves = probes;
+        Ok(reordered)
+    }
+
+    /// Finds the next static branch that can contribute deferred head values.
+    fn next_reduction(
+        &self,
+        catalog: &Catalog,
+        has_reference: bool,
+    ) -> Result<Option<Reduction>, PlanError> {
+        let mut recursive = Vec::with_capacity(catalog.positive_atom_number());
+        for i in 0..catalog.positive_atom_number() {
+            recursive.push(self.derives_from_recursive(catalog.positive_atom_fingerprint(i)?));
+        }
+        if !recursive.contains(&true) {
+            return Ok(None);
+        }
+        Ok(join_order::next_reduction(
+            catalog.positive_atom_variables(),
+            &recursive,
+            &catalog.head_variables(),
+            has_reference,
+        ))
     }
 
     /// Checks, in debug builds, what `phase` must leave behind: every info
