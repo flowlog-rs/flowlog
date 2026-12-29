@@ -1,0 +1,30 @@
+// Both sides share the same two-hop static branch.
+.decl Step(a: int32, b: int32)
+.input Step(IO="file", filename="Step.csv", delimiter=",")
+.decl Pair(a: int32, b: int32)
+.input Pair(IO="file", filename="Pair.csv", delimiter=",")
+Pair(x,w) :- Step(c,x), Step(a,c), Pair(a,b), Step(b,d), Step(d,w).
+.output Pair
+
+// Two head columns come from one leaf. Only actual pairs may be emitted.
+.decl Branch(a: int32, x: int32, y: int32)
+.input Branch(IO="file", filename="Branch.csv", delimiter=",")
+.decl Quad(a: int32, b: int32, c: int32, d: int32)
+.input Quad(IO="file", filename="Quad.csv", delimiter=",")
+Quad(x,y,z,w) :- Branch(a,x,y), Step(b,z), Quad(a,b,c,d), Step(c,w), d = 0.
+.output Quad
+
+// A parent already carrying one group can take a second group. Only
+// children of the same Hub row may combine, and both lookups must hit.
+.decl Hub(a: int32, d: int32, e: int32)
+.input Hub(IO="file", filename="Hub.csv", delimiter=",")
+.decl Fork(x: int32, y: int32, z: int32, b: int32)
+.input Fork(IO="file", filename="Fork.csv", delimiter=",")
+Fork(x,y,z,b) :- Fork(a,_,_,b), Hub(a,d,e), Branch(d,x,y), Step(e,z).
+.output Fork
+
+// A key-only feedback row must wait for both static reductions.
+.decl Visit(x: int32, y: int32)
+.input Visit(IO="file", filename="Visit.csv", delimiter=",")
+Visit(x,y) :- Visit(a,_), Hub(a,d,e), Step(d,x), Step(e,y).
+.output Visit

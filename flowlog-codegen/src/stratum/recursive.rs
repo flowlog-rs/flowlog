@@ -19,6 +19,7 @@ use flowlog_planner::planner::Collection;
 use flowlog_planner::planner::FactorArgument;
 use flowlog_planner::planner::Operation;
 use flowlog_planner::planner::RelationBinding;
+use flowlog_planner::planner::Side;
 use flowlog_planner::planner::StratumPlanner;
 use flowlog_planner::planner::Transformation;
 use flowlog_planner::planner::TransformationArgument;
@@ -33,7 +34,9 @@ use quote::quote;
 use crate::Codegen;
 use crate::CodegenError;
 use crate::ident::find_local_ident;
+use crate::ident::index_ident;
 use crate::operator::Loop;
+use crate::operator::Streamed;
 use crate::ty::data::internal_kv_tokens;
 use crate::ty::diff::weight_tokens;
 use crate::ty::time::LoopTime;
@@ -181,10 +184,28 @@ impl Codegen {
         let steps = stratum.recursive_transformations();
         let settled = settled(stratum, &recursion.arranged);
         let variables: HashSet<u64> = recursion.variables.keys().copied().collect();
+        let mut streamed = streamed_outputs(steps, &settled, &variables);
+        if time == LoopTime::Once {
+            for step in steps {
+                if let Some(join) = self.leaf_joins.get(&step.output().fingerprint()) {
+                    let (left, right) = step.binary_input();
+                    let input = match join.rows {
+                        Side::Left => left,
+                        Side::Right => right,
+                    };
+                    let kind = if join.input.iter().any(Option::is_some) {
+                        Streamed::References
+                    } else {
+                        Streamed::Rows
+                    };
+                    streamed.insert(input.fingerprint(), kind);
+                }
+            }
+        }
         let in_loop = Loop {
             time,
-            streamed: streamed_outputs(steps, &settled, &variables),
             settled,
+            streamed,
         };
         let body_stmts: Vec<TokenStream> = steps
             .iter()
@@ -251,6 +272,13 @@ impl Codegen {
         plan_graph: &mut Option<PlanGraph>,
     ) -> Vec<TokenStream> {
         let mut stmts = Vec::new();
+        let indices: HashSet<_> = stratum
+            .recursive_transformations()
+            .iter()
+            .filter_map(|step| self.leaf_joins.get(&step.output().fingerprint()))
+            .filter(|plan| plan.merge && plan.input.iter().chain(&plan.output).any(Option::is_some))
+            .map(|plan| plan.arrangement)
+            .collect();
         for collection in stratum.recursion_enter_collections() {
             let fp = collection.fingerprint();
             let source = self.find_entering_ident(fp);
@@ -260,6 +288,12 @@ impl Codegen {
             // by several recursive blocks. TraceAgent is Rc-backed, so the
             // clone is cheap.
             stmts.push(quote! { let #entered = #source.clone().enter(inner); });
+            if indices.contains(&fp) {
+                let index = index_ident(&entered);
+                stmts.push(quote! {
+                    let #index = ::flowlog_runtime::operators::Arrangement::<#fp>::bind(&#entered);
+                });
+            }
             with_plan_graph(plan_graph, |plan_graph| {
                 plan_graph.enter_operator(source.to_string(), entered.to_string());
             });
@@ -552,20 +586,13 @@ fn settled(stratum: &StratumPlanner, arranged: &HashMap<u64, Ident>) -> HashSet<
         .collect()
 }
 
-/// Returns the keyed outputs of `steps`, a loop's bodies, to stream rather
-/// than arrange: each keys the rows of one of the loop's `variables`, and
-/// every step reading it joins it with a `settled` arrangement.
-// Each such join looks the pairs up in the settled arrangement instead,
-// which finds what the join would: every update there is at the loop's
-// least time, which each pair sees, so a match lands at the pair's time,
-// as the join puts it. All the skipped arrangement would add is to sum
-// equal pairs, and there are none: a variable's rows are distinct at
-// each time, and a keying that keeps every column keeps them so. Other
-// keyed outputs stay arranged, as a join's output repeats a pair for
-// each way it is derived, and a lookup would answer every copy. Any
-// other reader needs its input arranged: it reads the arrangement, or,
-// for a key-only input, the bare keys a streamed collection pairs with
-// `()`.
+/// Returns the keyed outputs of `steps` that can stream into lookups.
+/// Every reader must join the output with a settled arrangement. The
+/// static leaf plan adds streams carrying ranges after this pass.
+// Settled updates are at the loop's least time, so a match lands at
+// the streamed pair's time. Keying a variable without dropping columns
+// preserves its distinct rows. On a static leaf path, repeated matches
+// survive at most until the head's first-occurrence check.
 //
 // A keying that several joins read streams to each of them, and each
 // lookup exchanges and sorts its own copy of the pairs. Measured on the
@@ -576,7 +603,7 @@ fn streamed_outputs(
     steps: &[Transformation],
     settled: &HashSet<u64>,
     variables: &HashSet<u64>,
-) -> HashSet<u64> {
+) -> HashMap<u64, Streamed> {
     // Whether every step reading each collection so far looks it up.
     let mut looked_up: HashMap<u64, bool> = HashMap::new();
     for step in steps {
@@ -585,11 +612,13 @@ fn streamed_outputs(
             *looked_up.entry(fp).or_insert(true) &= lookup == Some(fp);
         }
     }
+    let eligible =
+        |step: &&Transformation| looked_up.get(&step.output().fingerprint()) == Some(&true);
     steps
         .iter()
+        .filter(eligible)
         .filter(|step| keys_variable(step, variables))
-        .map(|step| step.output().fingerprint())
-        .filter(|fp| looked_up.get(fp) == Some(&true))
+        .map(|step| (step.output().fingerprint(), Streamed::Rows))
         .collect()
 }
 
@@ -917,6 +946,236 @@ mod tests {
             (keyings, lookups),
             (vec![&("Map: K:(V0) <- Reach".to_string(), 1)], 2),
             "{nodes:#?}"
+        );
+    }
+
+    // Cases: rules, references enabled, (references, unions, full joins).
+    #[rstest]
+    #[case::static_chain(
+        "Tc(x,y) :- Arc(x,y). Tc(x,y) :- Arc(a,x), Tc(a,b), Arc(b,y).",
+        true, (1, 1, 0)
+    )]
+    #[case::head_comparison(
+        "Tc(x,y) :- Arc(x,y). Tc(x,y) :- Arc(a,x), Tc(a,b), Arc(b,y), x != y.",
+        true, (0, 0, 0)
+    )]
+    #[case::deep_branches(
+        "Tc(x,y) :- Arc(x,y). Tc(x,y) :- Arc(c,x), Arc(a,c), Tc(a,b), Arc(b,d), Arc(d,y).",
+        true, (1,1,0)
+    )]
+    #[case::three_leaves(
+        ".decl Trip(a:int32,b:int32,c:int32)\n.input Trip\n.output Trip\n\
+         Trip(x,y,z) :- Arc(a,x), Arc(b,y), Trip(a,b,c), Arc(c,z).",
+        true, (2,0,1)
+    )]
+    #[case::pinned(
+        "Tc(x,y) :- Arc(x,y). Tc(x,y) :- Arc(a,x), Tc(a,b), Arc(b,y).\n.plan (2,1,3)",
+        true, (0,0,0)
+    )]
+    #[case::cycle_with_two_output_leaves(
+        "Tc(x,y) :- Arc(x,y). Tc(x,y) :- Tc(a,b), Arc(b,c), Arc(c,a), Arc(a,x), Arc(b,y).",
+        true, (1,1,0)
+    )]
+    #[case::retained_key(
+        ".decl Trip(a:int32,b:int32,c:int32)\n.input Trip\n.output Trip\n\
+         Trip(a,x,y) :- Arc(a,x), Trip(a,b,c), Arc(b,y).",
+        true, (1,0,1)
+    )]
+    #[case::two_feedback_inputs(
+        "Tc(x,y) :- Arc(x,y). Tc(x,y) :- Arc(a,x), Tc(a,b), Tc(b,c), Arc(c,y).",
+        true, (1,1,0)
+    )]
+    #[case::shared_keying(
+        ".decl Other(a:int32,b:int32)\n.input Other\n\
+         Tc(x,y) :- Arc(x,y). Tc(x,y) :- Arc(a,x), Tc(a,b), Arc(b,y).\n\
+         Tc(x,b) :- Tc(a,b), Other(a,x).",
+        true, (1,1,0)
+    )]
+    #[case::shared_reference(
+        ".decl Other(a:int32,b:int32)\n.input Other\n\
+         Tc(x,y) :- Arc(x,y). Tc(x,y) :- Arc(a,x), Tc(a,b), Arc(b,y).\n\
+         Tc(x,y) :- Arc(a,x), Tc(a,b), Other(b,y).",
+        true, (1,2,0)
+    )]
+    #[case::shared_with_recursive_join(
+        "Tc(x,y) :- Arc(x,y). Tc(x,y) :- Arc(a,x), Tc(a,b), Arc(b,y).\n\
+         Tc(x,y) :- Tc(x,a), Tc(a,y).",
+        true, (0,0,0)
+    )]
+    #[case::shared_with_scalar_reader(
+        "Tc(x,y) :- Arc(x,y). Tc(x,y) :- Arc(a,x), Tc(a,b), Arc(b,y).\n\
+         Tc(x,y) :- Arc(a,x), Tc(a,b), Arc(b,y), x != y.",
+        true, (0,0,0)
+    )]
+    #[case::recursive_output_leaves(
+        "Tc(x,y) :- Arc(x,y). Tc(x,y) :- Tc(x,a), Arc(a,b), Tc(b,y).",
+        true, (0,0,0)
+    )]
+    #[case::disabled(
+        "Tc(x,y) :- Arc(x,y). Tc(x,y) :- Arc(a,x), Tc(a,b), Arc(b,y).",
+        false, (0, 0, 0)
+    )]
+    #[case::single_join(
+        "Tc(x,y) :- Arc(x,y). Tc(x,y) :- Tc(x,b), Arc(b,y).",
+        true, (0, 0, 0)
+    )]
+    #[case::single_join_reversed(
+        "Tc(x,y) :- Arc(x,y). Tc(x,y) :- Arc(x,b), Tc(b,y).",
+        true, (0, 0, 0)
+    )]
+    #[case::single_join_disabled(
+        "Tc(x,y) :- Arc(x,y). Tc(x,y) :- Tc(x,b), Arc(b,y).",
+        false, (0, 0, 0)
+    )]
+    #[case::single_join_pinned(
+        "Tc(x,y) :- Arc(x,y). Tc(x,y) :- Tc(x,b), Arc(b,y).\n.plan (1,2)",
+        true, (0, 0, 0)
+    )]
+    #[case::single_join_uses_key(
+        ".decl Trip(a:int32,b:int32,c:int32)\n.input Trip\n.output Trip\n\
+         Trip(x,b,y) :- Trip(x,a,b), Arc(b,y).",
+        true, (0, 0, 0)
+    )]
+    #[case::single_join_filtered(
+        "Tc(x,y) :- Arc(x,y). Tc(x,y) :- Tc(x,b), Arc(b,y), x != y.",
+        true, (0, 0, 0)
+    )]
+    #[case::single_join_mutable(
+        "Tc(x,y) :- Edge(x,y). Tc(x,y) :- Tc(x,b), Arc(b,y).",
+        true, (0, 0, 0)
+    )]
+    #[case::append_loop(
+        ".decl Seed(x: int32, y: int32) append\n.input Seed(IO=\"command\")\n\
+         Tc(x,y) :- Seed(x,y). Tc(x,y) :- Arc(a,x), Tc(a,b), Arc(b,y).",
+        true, (0, 0, 0)
+    )]
+    #[case::mutable_loop(
+        "Tc(x,y) :- Edge(x,y). Tc(x,y) :- Arc(a,x), Tc(a,b), Arc(b,y).",
+        true, (0, 0, 0)
+    )]
+    #[case::filtered_groups(
+        "Tc(x,y) :- Arc(x,y). Tc(x,y) :- Arc(a,x), Tc(a,b), Arc(b,y), x != b, y != a.",
+        true, (0, 0, 0)
+    )]
+    fn static_leaves_defer_only_on_paths_that_preserve_their_output_columns(
+        #[case] rules: &str,
+        #[case] enabled: bool,
+        #[case] expected: (usize, usize, usize),
+    ) {
+        let mut codegen = codegen(&format!("{GRAPHS}{rules}\n"));
+        codegen.config.join_references = enabled;
+        let planner = ProgramPlanner::plan(&codegen.program, &mut None, enabled).expect("plans");
+        let dataflow = codegen
+            .generate(&planner, &mut None)
+            .expect("generates")
+            .dataflow
+            .to_string();
+        let calls = |name: &str| {
+            dataflow
+                .matches(&format!(":: operators :: {name} "))
+                .count()
+        };
+        assert_eq!(
+            (
+                calls("reference_join") + calls("reference_groups"),
+                calls("expand_union")
+                    + calls("expand_union_into")
+                    + calls("transpose_expand")
+                    + calls("transpose_expand_into"),
+                calls("expand_join")
+            ),
+            expected,
+            "{dataflow}"
+        );
+    }
+
+    // Cases: rules, references enabled, static attachments.
+    #[rstest]
+    #[case::one_level("Tc(x,y) :- Arc(a,x), Tc(a,b), Arc(b,y).", true, 0)]
+    #[case::shared_two_hop_branch(
+        "Tc(x,y) :- Arc(c,x), Arc(a,c), Tc(a,b), Arc(b,d), Arc(d,y).",
+        true,
+        1
+    )]
+    #[case::three_hops_with_scalar("Tc(x,b) :- Tc(a,b), Arc(a,c), Arc(c,d), Arc(d,x).", true, 2)]
+    #[case::filter_before_attaching_output(
+        "Tc(x,b) :- Tc(a,b), Arc(a,c), Arc(c,x), Block(c).",
+        true,
+        1
+    )]
+    #[case::two_groups_on_one_parent(
+        ".decl Hub(a:int32,d:int32,e:int32)\n.input Hub\n\
+         Tc(x,y) :- Tc(a,_), Hub(a,d,e), Arc(d,x), Arc(e,y).",
+        true,
+        2
+    )]
+    #[case::fixed_order("Tc(x,b) :- Tc(a,b), Arc(a,c), Arc(c,x).\n.plan (1,2,3)", true, 0)]
+    #[case::disabled("Tc(x,b) :- Tc(a,b), Arc(a,c), Arc(c,x).", false, 0)]
+    fn static_ears_attach_before_recursive_lookups(
+        #[case] rules: &str,
+        #[case] enabled: bool,
+        #[case] expected: usize,
+    ) {
+        let mut codegen = codegen(&format!("{GRAPHS}Tc(a,b) :- Arc(a,b).\n{rules}\n"));
+        codegen.config.join_references = enabled;
+        let planner = ProgramPlanner::plan(&codegen.program, &mut None, enabled).expect("plans");
+        let dataflow = codegen
+            .generate(&planner, &mut None)
+            .expect("generates")
+            .dataflow
+            .to_string();
+        assert_eq!(
+            dataflow.matches(":: operators :: attach ").count(),
+            expected,
+            "{dataflow}"
+        );
+    }
+
+    #[rstest]
+    #[case::forward("Tc(x,y) :- Tc(x,b), Arc(b,y).")]
+    #[case::reverse("Tc(x,y) :- Arc(x,b), Tc(b,y).")]
+    fn single_join_keeps_ordinary_lookup_with_references_enabled(#[case] rule: &str) {
+        let generate = |enabled| {
+            let mut codegen = codegen(&format!("{GRAPHS}Tc(x,y) :- Arc(x,y). {rule}\n"));
+            codegen.config.join_references = enabled;
+            let planner =
+                ProgramPlanner::plan(&codegen.program, &mut None, enabled).expect("plans");
+            codegen
+                .generate(&planner, &mut None)
+                .expect("generates")
+                .dataflow
+                .to_string()
+        };
+        let enabled = generate(true);
+        assert_eq!(
+            enabled.matches(":: operators :: lookup ").count(),
+            1,
+            "{enabled}"
+        );
+        assert_eq!(enabled, generate(false));
+    }
+
+    // Cases: second lookup, index bindings.
+    #[rstest]
+    #[case::same_index("Arc(b,y)", 1)]
+    #[case::reversed_index("Arc(y,b)", 2)]
+    fn references_share_a_binding_only_for_the_same_arrangement(
+        #[case] second: &str,
+        #[case] bindings: usize,
+    ) {
+        let mut codegen = codegen(&format!(
+            "{GRAPHS}Tc(x,y) :- Arc(x,y). Tc(x,y) :- Arc(a,x), Tc(a,b), {second}.\n"
+        ));
+        codegen.config.join_references = true;
+        let planner = ProgramPlanner::plan(&codegen.program, &mut None, true).expect("plans");
+        let dataflow = codegen
+            .generate(&planner, &mut None)
+            .expect("generates")
+            .dataflow
+            .to_string();
+        assert_eq!(
+            dataflow.matches(":: operators :: Arrangement ").count(),
+            bindings
         );
     }
 

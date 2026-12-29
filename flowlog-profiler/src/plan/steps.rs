@@ -49,6 +49,32 @@ const THRESHOLD_TOTAL: u32 = 2;
 /// arrangement alone.
 pub(crate) const ARRANGE: u32 = ONE;
 
+/// How one join in a static branch handles its matching groups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReferenceStep {
+    /// Publish a child column, attach its groups and arrange the parent.
+    Attach,
+    /// Publish the first column and probe it by key.
+    Probe,
+    /// Publish and probe the second column, route prefixes and merge.
+    Expand,
+    /// Probe a single column and merge by output prefix.
+    Transpose,
+}
+
+pub(crate) fn reference(step: ReferenceStep) -> u32 {
+    // Binding a column adds one operator. Timely's broadcast adds
+    // FlatMap, Exchange and FlatMap to send each worker a handle.
+    const PUBLISH: u32 = 4 * ONE;
+
+    match step {
+        ReferenceStep::Attach => 2 * ONE + ARRANGE,
+        ReferenceStep::Probe => PUBLISH + ONE,
+        ReferenceStep::Expand => PUBLISH + 3 * ONE,
+        ReferenceStep::Transpose => 2 * ONE,
+    }
+}
+
 /// The form a step leaves its output in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputForm {

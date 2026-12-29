@@ -1,0 +1,24 @@
+.decl Step(a: int32, b: int32)
+.input Step(IO="file", filename="Step.csv", delimiter=",")
+.decl Seed(a: int32, b: int32)
+.input Seed(IO="file", filename="Seed.csv", delimiter=",")
+
+// Both recursive inputs must join before the two static leaves.
+.decl Pair(a: int32, b: int32)
+Pair(a,b) :- Seed(a,b).
+Pair(x,y) :- Step(a,x), Pair(a,b), Pair(b,c), Step(c,y).
+.output Pair
+
+// The two leaves attach to a cycle.
+.decl Cycle(a: int32, b: int32)
+Cycle(a,b) :- Seed(a,b).
+Cycle(x,y) :- Cycle(a,b), Step(b,c), Step(c,a), Step(a,x), Step(b,y).
+.output Cycle
+
+// The first two joins share a reference. The last rule only shares the keying.
+.decl Shared(a: int32, b: int32)
+Shared(a,b) :- Seed(a,b).
+Shared(x,y) :- Step(a,x), Shared(a,b), Step(b,y).
+Shared(x,y) :- Step(a,x), Shared(a,b), Seed(b,y).
+Shared(x,b) :- Shared(a,b), Seed(a,x).
+.output Shared

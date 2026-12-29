@@ -143,7 +143,7 @@ impl RulePlanner {
 // =========================================================================
 impl RulePlanner {
     /// Try to apply any available filter in priority order.
-    fn apply_filter(&mut self, catalog: &mut Catalog) -> Result<bool, PlanError> {
+    pub(super) fn apply_filter(&mut self, catalog: &mut Catalog) -> Result<bool, PlanError> {
         // (1) var == var
         if let Some((&left, &right)) = catalog.filters().var_eq_map().iter().next() {
             let rhs_index = catalog.rhs_index_from_signature(*left.atom_signature())?;
@@ -399,6 +399,21 @@ mod tests {
                                   .decl edge(x: int32, y: int32)\n.input edge\n\
                                   .decl A(x: int32)\n.input A\n\
                                   path(x, z) :- path(x, y), edge(y, z), A(y).\n";
+
+    #[test]
+    fn key_only_ears_filter_the_parent_before_output_ears_attach() {
+        let (mut planner, mut catalog) = recursive_rule_planner(
+            ".decl path(x: int32, y: int32)\n.output path\n\
+             .decl edge(x: int32, y: int32)\n.input edge\n\
+             .decl allowed(x: int32)\n.input allowed\n\
+             path(x, z) :- path(x, a), edge(a, b), edge(b, z), allowed(b).\n",
+            &["path"],
+        );
+
+        planner.plan_output_leaves(&mut catalog).unwrap();
+
+        assert_eq!(joins(&planner)[0].input_name(), ("allowed", Some("edge")));
+    }
 
     #[test]
     fn static_candidate_wins_over_recursive_candidate() {

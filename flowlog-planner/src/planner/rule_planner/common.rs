@@ -87,19 +87,8 @@ impl RulePlanner {
 
         // (2) Positive semijoin
         // The LHS atom folds into one superset and leaves the rule.
-        if let Some((lhs_pos_idx, rhs_pos_idx)) =
-            self.next_superset_pair(catalog, catalog.positive_supersets())?
-        {
-            self.premap_original_atom(catalog, lhs_pos_idx, true)?;
-            self.premap_original_atom(catalog, rhs_pos_idx, true)?;
-            trace!(
-                "Positive semijoin:\n  LHS atom: ({}, {})\n  RHS atom: ({}, {})",
-                catalog.positive_atom_name(lhs_pos_idx)?,
-                catalog.positive_atom_rhs_id(lhs_pos_idx)?,
-                catalog.positive_atom_name(rhs_pos_idx)?,
-                catalog.positive_atom_rhs_id(rhs_pos_idx)?,
-            );
-            return self.apply_positive_semijoin(catalog, lhs_pos_idx, rhs_pos_idx);
+        if let Some((lhs, rhs)) = self.next_superset_pair(catalog, catalog.positive_supersets())? {
+            return self.apply_positive_semijoin(catalog, lhs, rhs);
         }
 
         // (3) Assignment
@@ -161,6 +150,14 @@ impl RulePlanner {
         else {
             return Ok(None);
         };
+        Ok(Some((lhs, self.preferred_superset(catalog, candidates)?)))
+    }
+
+    fn preferred_superset(
+        &self,
+        catalog: &Catalog,
+        candidates: &[usize],
+    ) -> Result<usize, PlanError> {
         let rank = |index: usize| -> Result<(bool, usize), PlanError> {
             let recursive = self.derives_from_recursive(catalog.positive_atom_fingerprint(index)?);
             let arity = catalog.positive_atom_argument_signature(index)?.len();
@@ -177,7 +174,23 @@ impl RulePlanner {
                 rhs_rank = index_rank;
             }
         }
-        Ok(Some((lhs, rhs)))
+        Ok(rhs)
+    }
+
+    /// Fold a key-only ear without consuming the recursive root. The
+    /// root may itself be a subset of a branch with pending children.
+    pub(super) fn reduce_static_filter(
+        &mut self,
+        catalog: &mut Catalog,
+        recursive: &[bool],
+    ) -> Result<bool, PlanError> {
+        for (lhs, candidates) in catalog.positive_supersets().iter().enumerate() {
+            if !recursive[lhs] && !candidates.is_empty() {
+                let rhs = self.preferred_superset(catalog, candidates)?;
+                return self.apply_positive_semijoin(catalog, lhs, rhs);
+            }
+        }
+        Ok(false)
     }
 
     /// Returns `true` if the collection changes inside the stratum's
@@ -227,6 +240,15 @@ impl RulePlanner {
         lhs_pos_idx: usize,
         rhs_pos_idx: usize,
     ) -> Result<bool, PlanError> {
+        self.premap_original_atom(catalog, lhs_pos_idx, true)?;
+        self.premap_original_atom(catalog, rhs_pos_idx, true)?;
+        trace!(
+            "Positive semijoin:\n  LHS atom: ({}, {})\n  RHS atom: ({}, {})",
+            catalog.positive_atom_name(lhs_pos_idx)?,
+            catalog.positive_atom_rhs_id(lhs_pos_idx)?,
+            catalog.positive_atom_name(rhs_pos_idx)?,
+            catalog.positive_atom_rhs_id(rhs_pos_idx)?,
+        );
         let current_transformation_index = self.transformation_infos.len();
 
         // Extract LHS atom information

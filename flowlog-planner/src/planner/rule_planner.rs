@@ -34,11 +34,13 @@ use std::sync::Arc;
 use flowlog_common::MAX_ROW_WIDTH;
 use flowlog_parser::Atom;
 use flowlog_parser::FlowLogRule;
+use flowlog_parser::HeadArg;
 use flowlog_parser::Mutability;
 
 use crate::catalog::Catalog;
 use crate::optimizer::Optimizer;
 use crate::optimizer::PlanDecision;
+use crate::optimizer::join_order;
 use crate::planner::Collection;
 use crate::planner::PlanError;
 use crate::planner::Transformation;
@@ -85,6 +87,9 @@ pub struct RulePlanner {
     /// Fingerprints of the body atoms that feed back into the stratum's
     /// fixpoint. Empty for a non-recursive stratum.
     recursive_relations: BTreeSet<u64>,
+
+    /// Number of static output leaves joined after the rest of this body.
+    pub(super) output_leaves: usize,
 }
 
 impl RulePlanner {
@@ -92,6 +97,7 @@ impl RulePlanner {
     pub(crate) fn new(rule: FlowLogRule, recursive_relations: &[u64]) -> Self {
         Self {
             rule,
+            output_leaves: 0,
             transformation_infos: Vec::new(),
             transformations: Vec::new(),
             producer_consumer: HashMap::new(),
@@ -123,14 +129,96 @@ impl RulePlanner {
         catalog: &mut Catalog,
         optimizer: &mut Optimizer,
     ) -> Result<u64, PlanError> {
-        self.prepare(catalog)?;
+        let output_leaves = if optimizer.join_references {
+            self.plan_output_leaves(catalog)?
+        } else {
+            0
+        };
+        if output_leaves == 0 {
+            self.prepare(catalog)?;
+        }
         while let Some(decision) = optimizer.plan_rule(catalog)? {
             match decision {
                 PlanDecision::Join(pair) => self.join(catalog, pair)?,
                 PlanDecision::Aggregate(index) => self.aggregate(catalog, index, optimizer)?,
             }
         }
+        self.output_leaves = output_leaves;
         Ok(catalog.positive_atom_fingerprint(0)?)
+    }
+
+    /// Peel static branches from their tips. Each join can expose another
+    /// ear or fold a filter, so recompute separators on the current atoms.
+    fn plan_output_leaves(&mut self, catalog: &mut Catalog) -> Result<usize, PlanError> {
+        let atoms = catalog.positive_atom_variables();
+        if self.recursive_relations.is_empty()
+            || atoms.len() < 3
+            || catalog.plan_pinned()
+            || catalog.rule().rhs().len() != atoms.len()
+            || !catalog
+                .head_arguments()
+                .iter()
+                .all(|arg| matches!(arg, HeadArg::Var(_)))
+        {
+            return Ok(0);
+        }
+        while self.apply_filter(catalog)? {}
+        let head = catalog.head_variables();
+        let mut reduced = false;
+        let (markers, mut root) = loop {
+            while self.remove_unused_arguments(catalog)? {}
+            let mut recursive = Vec::with_capacity(catalog.positive_atom_number());
+            for i in 0..catalog.positive_atom_number() {
+                recursive.push(self.derives_from_recursive(catalog.positive_atom_fingerprint(i)?));
+            }
+            if !recursive.contains(&true) {
+                return Ok(0);
+            }
+            if self.reduce_static_filter(catalog, &recursive)? {
+                continue;
+            }
+            let atoms = catalog.positive_atom_variables();
+            if let Some(pair) = join_order::static_reduction(atoms, &recursive, &head) {
+                self.join_pair(catalog, pair)?;
+                reduced = true;
+                continue;
+            }
+            let markers = join_order::output_leaves(atoms, &recursive, &head);
+            let core: Vec<_> = (0..atoms.len())
+                .filter(|&i| atoms[i].is_disjoint(&markers))
+                .collect();
+            if core.len() + markers.len() != atoms.len() {
+                return Ok(0);
+            }
+            if let &[root] = core.as_slice() {
+                if markers.is_empty() || (markers.len() == 1 && !reduced) {
+                    return Ok(0);
+                }
+                break (markers, root);
+            }
+            if self.apply_semijoin(catalog)? {
+                continue;
+            }
+            if markers.is_empty() {
+                return Ok(0);
+            }
+            let Some(pair) = join_order::core_join(catalog.positive_atom_variables(), &core) else {
+                return Ok(0);
+            };
+            self.join_pair(catalog, pair)?;
+        };
+
+        for remaining in (1..=markers.len()).rev() {
+            let atoms = catalog.positive_atom_variables();
+            let leaf = usize::from(root == 0);
+            if atoms.len() != remaining + 1 || atoms[root].is_disjoint(&atoms[leaf]) {
+                return Ok(0);
+            }
+            // Replacing the leaf and removing the root puts their join first.
+            self.join(catalog, (leaf, root))?;
+            root = 0;
+        }
+        Ok(markers.len())
     }
 
     /// Checks, in debug builds, what `phase` must leave behind: every info

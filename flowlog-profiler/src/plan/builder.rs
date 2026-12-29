@@ -13,6 +13,7 @@ use crate::plan::steps::Answers;
 use crate::plan::steps::Groups;
 use crate::plan::steps::Merge;
 use crate::plan::steps::OutputForm;
+use crate::plan::steps::ReferenceStep;
 use crate::plan::steps::TimeOrder;
 
 // =============================================================================
@@ -145,6 +146,24 @@ impl PlanGraph {
             input_variable_names,
             Some(output_variable_name),
             1,
+            Some(fingerprint),
+        );
+    }
+
+    /// Registers the physical operators implementing a static reference join.
+    pub fn reference_operator(
+        &mut self,
+        name: String,
+        inputs: Vec<String>,
+        output: String,
+        fingerprint: u64,
+        step: ReferenceStep,
+    ) {
+        self.push_node(
+            name,
+            inputs,
+            Some(output),
+            steps::reference(step),
             Some(fingerprint),
         );
     }

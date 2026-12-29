@@ -30,6 +30,7 @@ pub use plan::Groups;
 pub use plan::Merge;
 pub use plan::OutputForm;
 pub use plan::PlanGraph;
+pub use plan::ReferenceStep;
 pub use plan::TimeOrder;
 // The record API offered to the producing crates (flowlog-planner and
 // flowlog-codegen); the fallible variant serves recording steps whose
