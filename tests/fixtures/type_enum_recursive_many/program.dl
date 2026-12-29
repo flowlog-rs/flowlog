@@ -4,7 +4,8 @@
 // Covers  : rustc follows such a cycle through every type when it checks
 //           the generated code, and from 31 types on that passes its
 //           default recursion limit; the compiled program declares the
-//           limit it needs, and a library user's crate declares its own.
+//           limit it needs, and a library user's crate declares its own,
+//           here the 288 in `rustc_recursion_limit`.
 // =============================================================================
 
 .type T0 = End0 {} | Step0 { next: T1 }

@@ -994,7 +994,8 @@ fn first_of_cycles(holds: &[Vec<usize>]) -> Vec<usize> {
         // Each declaration on the way from `root`, with how many of the
         // declarations it holds the search has taken.
         let mut walk: Vec<(usize, usize)> = vec![(root, 0)];
-        while let Some(&mut (current, ref mut taken)) = walk.last_mut() {
+        while let Some((current, taken)) = walk.last_mut() {
+            let current = *current;
             let Some(current_at) = seen_at[current] else {
                 seen_at[current] = Some(seen);
                 leads_back_to[current] = seen;

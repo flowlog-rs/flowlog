@@ -16,7 +16,8 @@ use crate::row::row_value;
 
 /// Reads validated dataflow values directly from SQLite columns.
 /// NULL, BLOB, invalid UTF-8, non-finite floats in a REAL column, and
-/// numeric overflow are rejected. Booleans accept only integer 0 or 1.
+/// out-of-range integers are rejected. Booleans accept only integer 0
+/// or 1.
 pub trait ReadSqlite: Sized {
     const COLUMNS: usize;
     /// Converts the cells from `column` on, advancing it past them. Under

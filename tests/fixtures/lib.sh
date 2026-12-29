@@ -114,6 +114,17 @@ run_lib_task() {
     # build.rs.
     LIB_RUNNER_STR_INTERN=0
     fixture_has_compile_flag "$test_dir" --str-intern && LIB_RUNNER_STR_INTERN=1
+    # The fixture's `rustc_recursion_limit` becomes the `recursion_limit`
+    # attribute of the synthesized main.rs, as a library user writes it.
+    LIB_RUNNER_RUSTC_RECURSION_LIMIT=""
+    if [[ -f "$test_dir/rustc_recursion_limit" ]]; then
+        LIB_RUNNER_RUSTC_RECURSION_LIMIT=$(< "$test_dir/rustc_recursion_limit")
+        if [[ ! "$LIB_RUNNER_RUSTC_RECURSION_LIMIT" =~ ^[1-9][0-9]*$ ]]; then
+            fail_task "unsupported rustc_recursion_limit (library mode takes one positive number)" \
+                "$(log_tail "$test_dir/rustc_recursion_limit")"
+            return
+        fi
+    fi
     local env_lines
     if ! env_lines=$(lib_env_for "$test_dir"); then
         fail_task "unsupported runtime_flags (library mode takes -w N and a recursion limit)" \
