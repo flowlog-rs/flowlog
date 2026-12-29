@@ -3,6 +3,10 @@
 //! Loading, the input collections, and the output emitters live in the
 //! sibling modules.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use flowlog_parser::AdtType;
 use flowlog_parser::DataType;
 use flowlog_parser::InputSource;
 use flowlog_parser::OrderKey;
@@ -54,7 +58,7 @@ pub(super) fn gen_relation_declaration(
     let arity = relation.arity();
     let tuple = internal_tuple_tokens(&relation.data_type(), string_intern);
     let loading = gen_loading(relation, layouts.loaded, string_intern)?;
-    let storage = gen_storage(relation, layouts.stored, string_intern)?;
+    let storage = gen_storage(program.adts(), relation, layouts.stored, string_intern)?;
     let input_delimiter = relation
         .input()
         .and_then(|source| source.delim())
@@ -228,13 +232,15 @@ fn keeps_declared_row(layout: &[TransformationArgument]) -> bool {
 /// Returns the relation's `Stored` row type and the `restore` that turns a
 /// stored row back into its declared row. `layout` places each declared
 /// column in a key or value slot; with no layout, or one that keeps the
-/// declared row, the relation stores its `Tuple` itself.
+/// declared row, the relation stores its `Tuple` itself. `adts` declares
+/// the algebraic data types among its columns.
 ///
 /// # Errors
 ///
 /// Returns an internal error if `layout` names a join slot, has the wrong
 /// length, or does not give each declared column its own slot.
 fn gen_storage(
+    adts: &BTreeMap<Arc<str>, Arc<AdtType>>,
     relation: &Relation,
     layout: Option<&[TransformationArgument]>,
     string_intern: bool,
@@ -245,7 +251,7 @@ fn gen_storage(
     let Some(layout) =
         layout.filter(|layout| layout.len() != types.len() || !keeps_declared_row(layout))
     else {
-        let copy = if row_is_copy(&types, string_intern) {
+        let copy = if row_is_copy(adts, &types, string_intern) {
             quote! { *row }
         } else {
             quote! { row.clone() }
@@ -300,7 +306,7 @@ fn gen_storage(
                 quote! { row.#value_side.#position }
             }
         };
-        fields.push(if column_is_copy(data_type, string_intern) {
+        fields.push(if column_is_copy(adts, data_type, string_intern) {
             access
         } else {
             quote! { #access.clone() }
@@ -636,7 +642,8 @@ mod tests {
     /// with strings held by value.
     fn storage(layout: Option<&[TransformationArgument]>) -> Result<String, CodegenError> {
         let program = program(".decl R(a: int32, b: string, c: int64)\n.input R\n.output R\n");
-        gen_storage(&program.relations()[0], layout, false).map(|tokens| tokens.to_string())
+        gen_storage(program.adts(), &program.relations()[0], layout, false)
+            .map(|tokens| tokens.to_string())
     }
 
     /// A relation that is not output, or is output as its declared row,
@@ -659,7 +666,7 @@ mod tests {
     #[test]
     fn a_copy_declared_row_is_copied_out() {
         let program = program(".decl R(a: int32, b: string)\n.input R\n.output R\n");
-        let interned = gen_storage(&program.relations()[0], None, true).unwrap();
+        let interned = gen_storage(program.adts(), &program.relations()[0], None, true).unwrap();
         let expected = quote! {
             type Stored = Self::Tuple;
             fn restore(row: &Self::Stored) -> Self::Tuple {
@@ -704,6 +711,30 @@ mod tests {
             }
         };
         assert_eq!(storage(Some(&layout)).unwrap(), expected.to_string());
+    }
+
+    /// A column of an algebraic data type that holds a string is cloned
+    /// out of its slot, as a string is.
+    #[test]
+    fn a_reordered_adt_that_holds_a_string_is_cloned_out() {
+        let program = program(
+            ".type Tag = Named { name: string } | Anon {}\n\
+             .decl R(a: int32, tag: Tag)\nR(1, $Anon()).\n.output R\n",
+        );
+        let layout = [kv(false, 1), kv(false, 0)];
+        let stored = gen_storage(
+            program.adts(),
+            &program.relations()[0],
+            Some(&layout),
+            false,
+        );
+        let expected = quote! {
+            type Stored = (adt::Tag, i32);
+            fn restore(row: &Self::Stored) -> Self::Tuple {
+                (row.1, row.0.clone())
+            }
+        };
+        assert_eq!(stored.unwrap().to_string(), expected.to_string());
     }
 
     // Cases: layout that does not give each column its own slot.

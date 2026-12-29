@@ -2,6 +2,7 @@
 //! attribute types resolve and its directives are applied. [`Mutability`]
 //! is the keyword a `.decl` may carry.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::fmt;
 
@@ -266,7 +267,9 @@ impl Relation {
     pub fn holds_adt(&self) -> bool {
         let is_adt = |scalar: &DataType| matches!(scalar, DataType::Adt(_));
         let mut columns = self.attributes.iter().map(Attribute::data_type);
-        columns.any(|column| column.any_scalar(&is_adt))
+        // No declarations are passed: a column's own type answers, before
+        // any type a variant's field holds would.
+        columns.any(|column| column.any_scalar(&BTreeMap::new(), &is_adt))
     }
 
     /// The first lattice column and its merge, or `None` for a plain

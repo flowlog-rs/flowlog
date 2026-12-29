@@ -93,7 +93,7 @@ impl Codegen {
                 } else {
                     quote! { (#lowered) }
                 };
-                let guard = adt_is_variant_tokens(adt, variant, &value);
+                let guard = adt_is_variant_tokens(adt.name(), variant, &value);
                 if !parts
                     .iter()
                     .any(|part: &TokenStream| part.to_string() == guard.to_string())
@@ -356,13 +356,11 @@ mod tests {
                       .type Wrap = W { inner: Val }\n\
                       .decl R(x: int32)\nR(1).\n.output R\n";
         let program = codegen(source).program;
-        let [val, wrap] = program.adts()[..] else {
-            panic!("expected the two types");
-        };
-        let read = |value, adt: &AdtType, name: &str, part| {
+        let (val, wrap) = (&program.adts()["Val"], &program.adts()["Wrap"]);
+        let read = |value, adt: &Arc<AdtType>, name: &str, part| {
             arg(FactorArgument::VariantRead {
                 value: Box::new(value),
-                adt: Arc::new(adt.clone()),
+                adt: Arc::clone(adt),
                 name: name.to_string(),
                 part,
             })

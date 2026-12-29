@@ -7,8 +7,11 @@
 //! [`Operator`] says; a keyed output is arranged for the joins that read
 //! it.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use flowlog_parser::AdtType;
 use flowlog_parser::DataType;
 use flowlog_planner::planner::ArithmeticArgument;
 use flowlog_planner::planner::Collection;
@@ -164,7 +167,7 @@ impl Codegen {
                 },
                 streamed,
             )) => {
-                let rows = range_rows(&l, streamed, &left_type.1, si);
+                let rows = range_rows(self.program.adts(), &l, streamed, &left_type.1, si);
                 quote! {
                     ::flowlog_runtime::operators::lookup_range(
                         #rows,
@@ -183,7 +186,7 @@ impl Codegen {
                 },
                 streamed,
             )) => {
-                let rows = range_rows(&r, streamed, &right_type.1, si);
+                let rows = range_rows(self.program.adts(), &r, streamed, &right_type.1, si);
                 quote! {
                     ::flowlog_runtime::operators::lookup_range(
                         #rows,
@@ -428,9 +431,11 @@ struct RangeLookup {
 
 /// Returns the pairs a range lookup reads as its rows from `input`: a
 /// collection when `streamed`, else an arrangement on no key, whose
-/// pairs are copied out, their values of the types `values`.
+/// pairs are copied out, their values of the types `values`. `adts`
+/// declares the algebraic data types among them.
 #[must_use]
 fn range_rows(
+    adts: &BTreeMap<Arc<str>, Arc<AdtType>>,
     input: &Ident,
     streamed: bool,
     values: &[DataType],
@@ -439,7 +444,7 @@ fn range_rows(
     if streamed {
         return quote! { #input.clone() };
     }
-    let value = if row_is_copy(values, string_intern) {
+    let value = if row_is_copy(adts, values, string_intern) {
         quote! { *value }
     } else {
         quote! { value.clone() }
@@ -611,6 +616,14 @@ mod tests {
         ".decl Named(beg: int32, end: int32, name: string)\n.input Named\n\
          .decl Hit(name: string, a: int32)\n.output Hit\n\
          Hit(name, a) :- Named(beg, end, name), Addr(a), beg <= a, a < end.",
+        "value . clone ()"
+    )]
+    #[case::rows_of_an_adt_that_holds_a_string(
+        ".type Tag = Named { name: string } | Anon {}\n\
+         .decl Tagged(beg: int32, end: int32, tag: Tag)\n\
+         Tagged(beg, end, $Anon()) :- Block(beg, end).\n\
+         .decl Hit(tag: Tag, a: int32)\n.output Hit\n\
+         Hit(tag, a) :- Tagged(beg, end, tag), Addr(a), beg <= a, a < end.",
         "value . clone ()"
     )]
     fn a_range_lookup_copies_copy_rows_and_clones_the_others(

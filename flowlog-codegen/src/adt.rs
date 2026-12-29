@@ -12,6 +12,9 @@
 //! [`adt_variant_tokens`] name a type and one of its variants from any
 //! module that has `adt` in scope.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use flowlog_parser::AdtType;
 use flowlog_parser::DataType;
 use flowlog_parser::Program;
@@ -25,7 +28,7 @@ use crate::ty::data::column_is_copy;
 use crate::ty::data::internal_column_tokens;
 
 /// Returns the items of the generated `adt` module: one enum per algebraic
-/// data type `program` declares, in declaration order, each with its
+/// data type `program` declares, in the order of their names, each with its
 /// `::flowlog_runtime::adt::Adt` impl and the `Display` that trait asks
 /// for. `None` when the program declares none, so that no empty module is
 /// emitted. `string_intern` says whether a string field is stored as a
@@ -36,12 +39,17 @@ pub fn gen_adt_types(program: &Program, string_intern: bool) -> Option<TokenStre
     if adts.is_empty() {
         return None;
     }
-    let enums = adts.into_iter().map(|adt| gen_adt(adt, string_intern));
+    let enums = adts.values().map(|adt| gen_adt(adts, adt, string_intern));
     Some(quote! { #(#enums)* })
 }
 
-/// Returns the enum for `adt` with its `Adt` and `Display` impls.
-fn gen_adt(adt: &AdtType, string_intern: bool) -> TokenStream {
+/// Returns the enum for `adt`, one of the types `adts` declares, with its
+/// `Adt` and `Display` impls.
+fn gen_adt(
+    adts: &BTreeMap<Arc<str>, Arc<AdtType>>,
+    adt: &AdtType,
+    string_intern: bool,
+) -> TokenStream {
     let type_name = adt.name();
     let type_ident = format_ident!("{type_name}");
     let variants = adt.variants();
@@ -87,11 +95,11 @@ fn gen_adt(adt: &AdtType, string_intern: bool) -> TokenStream {
             }
         }
     };
-    let value_cmp = string_intern.then(|| gen_value_cmp(adt)).flatten();
+    let value_cmp = string_intern.then(|| gen_value_cmp(adts, adt)).flatten();
     // A type that holds a `String` is cloned where every other is copied.
     let mut fields = variants.iter().flat_map(Variant::fields);
     let copy = fields
-        .all(|field| column_is_copy(field, string_intern))
+        .all(|field| column_is_copy(adts, field, string_intern))
         .then(|| quote! { Copy, });
     // Every path is absolute: the program may name a type `Option`.
     quote! {
@@ -150,8 +158,8 @@ fn variant_declaration(variant: &Variant, string_intern: bool) -> TokenStream {
 /// itself names it: another algebraic data type is its sibling there.
 fn field_type_tokens(field: &DataType, string_intern: bool) -> TokenStream {
     match field {
-        DataType::Adt(adt) => {
-            let ident = format_ident!("{}", adt.name());
+        DataType::Adt(name) => {
+            let ident = format_ident!("{name}");
             quote! { #ident }
         }
         DataType::IntLit
@@ -176,9 +184,11 @@ fn field_type_tokens(field: &DataType, string_intern: bool) -> TokenStream {
 /// Returns the override of `Adt::value_cmp` for `adt` when strings are
 /// interned, which compares an interned string by its text where the
 /// derived order would compare the strings' keys. `None` if no variant
-/// holds a string: the derived order is then the one.
-fn gen_value_cmp(adt: &AdtType) -> Option<TokenStream> {
-    let compare = adt.variants().iter().filter_map(variant_value_cmp);
+/// holds a string: the derived order is then the one. `adts` declares
+/// `adt` and the types its fields hold.
+fn gen_value_cmp(adts: &BTreeMap<Arc<str>, Arc<AdtType>>, adt: &AdtType) -> Option<TokenStream> {
+    let variants = adt.variants().iter();
+    let compare = variants.filter_map(|variant| variant_value_cmp(adts, variant));
     let arms: Vec<TokenStream> = compare.collect();
     if arms.is_empty() {
         return None;
@@ -200,10 +210,13 @@ fn gen_value_cmp(adt: &AdtType) -> Option<TokenStream> {
 /// Returns the `match` arm of `Adt::value_cmp` that compares two values of
 /// `variant` when strings are interned: their fields in turn, an interned
 /// string by its text. `None` if `variant` holds no string, in a field of
-/// its own or of a type it holds.
-fn variant_value_cmp(variant: &Variant) -> Option<TokenStream> {
+/// its own or of a type it holds, as `adts` declares that type.
+fn variant_value_cmp(
+    adts: &BTreeMap<Arc<str>, Arc<AdtType>>,
+    variant: &Variant,
+) -> Option<TokenStream> {
     let holds_string =
-        |field: &DataType| field.any_scalar(&|scalar| matches!(scalar, DataType::String));
+        |field: &DataType| field.any_scalar(adts, &|scalar| matches!(scalar, DataType::String));
     if !variant.fields().iter().any(holds_string) {
         return None;
     }
@@ -335,30 +348,26 @@ fn variant_display(variant: &Variant, string_intern: bool) -> TokenStream {
     }
 }
 
-/// Returns the path of `adt`'s enum, from a module with the generated
-/// `adt` module in scope.
-pub(crate) fn adt_type_tokens(adt: &AdtType) -> TokenStream {
-    let name = format_ident!("{}", adt.name());
+/// Returns the path of the enum of the algebraic data type named `adt`,
+/// from a module with the generated `adt` module in scope.
+pub(crate) fn adt_type_tokens(adt: &str) -> TokenStream {
+    let name = format_ident!("{adt}");
     quote! { adt::#name }
 }
 
-/// Returns the path of `adt`'s variant spelled `variant`, from a module
-/// with the generated `adt` module in scope: the value itself when the
-/// variant has no fields, and otherwise the function that builds a value
-/// from them.
-pub(crate) fn adt_variant_tokens(adt: &AdtType, variant: &str) -> TokenStream {
-    let name = format_ident!("{}", adt.name());
+/// Returns the path of the variant spelled `variant` of the algebraic
+/// data type named `adt`, from a module with the generated `adt` module
+/// in scope: the value itself when the variant has no fields, and
+/// otherwise the function that builds a value from them.
+pub(crate) fn adt_variant_tokens(adt: &str, variant: &str) -> TokenStream {
+    let name = format_ident!("{adt}");
     let variant = format_ident!("{variant}");
     quote! { adt::#name::#variant }
 }
 
-/// Returns the test that `value`, a value of `adt`, is the variant
-/// spelled `variant`, which has fields.
-pub(crate) fn adt_is_variant_tokens(
-    adt: &AdtType,
-    variant: &str,
-    value: &TokenStream,
-) -> TokenStream {
+/// Returns the test that `value`, a value of the algebraic data type
+/// named `adt`, is the variant spelled `variant`, which has fields.
+pub(crate) fn adt_is_variant_tokens(adt: &str, variant: &str, value: &TokenStream) -> TokenStream {
     let path = adt_variant_tokens(adt, variant);
     quote! { ::core::matches!(#value, #path(..)) }
 }
@@ -435,11 +444,13 @@ mod tests {
         assert_eq!(types.to_string(), expected.to_string());
     }
 
-    /// The enum generated for the one type `types` declares last, as text.
+    /// The enum generated for the type `types` declares whose name is the
+    /// last, as text.
     fn last_enum(types: &str, string_intern: bool) -> String {
         let program = program(types);
-        let adt = *program.adts().last().expect("a type");
-        gen_adt(adt, string_intern).to_string()
+        let adts = program.adts();
+        let adt = adts.values().next_back().expect("a type");
+        gen_adt(adts, adt, string_intern).to_string()
     }
 
     /// A field is stored as a column of its type is, a value prints its
@@ -625,14 +636,12 @@ mod tests {
 
     #[test]
     fn a_type_and_its_value_are_named_through_the_adt_module() {
-        let program = program(".type Sign = Neg {} | Pos {}");
-        let adt = program.adts()[0];
         assert_eq!(
-            adt_type_tokens(adt).to_string(),
+            adt_type_tokens("Sign").to_string(),
             quote! { adt::Sign }.to_string()
         );
         assert_eq!(
-            adt_variant_tokens(adt, "Pos").to_string(),
+            adt_variant_tokens("Sign", "Pos").to_string(),
             quote! { adt::Sign::Pos }.to_string()
         );
     }

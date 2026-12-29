@@ -1,7 +1,5 @@
 //! Infer and pin an expression (`Arithmetic`/`Factor`).
 
-use std::sync::Arc;
-
 use flowlog_common::Span;
 
 use crate::Arithmetic;
@@ -231,7 +229,7 @@ fn infer_variant_read(
     bindings: &Bindings,
     udfs: &UdfSigs,
 ) -> Result<DataType, ParseError> {
-    let adt = DataType::Adt(Arc::clone(read.adt()));
+    let adt = read.adt().data_type();
     // An unbound variable is reported by the range-restriction pass.
     if let Some(found) = infer_expr(read.value(), bindings, udfs)?
         && !found.fits(&adt)
@@ -284,7 +282,7 @@ pub(super) fn infer_variant(
             });
         }
     }
-    Ok(DataType::Adt(Arc::clone(variant.adt()?)))
+    Ok(variant.adt()?.data_type())
 }
 
 /// Numeric ops (`+`, `-`, `*`, `/`, `%`, `^`) require numeric factors;
@@ -364,7 +362,7 @@ fn pin_factor(
         Factor::TupleProj { .. } => Ok(()),
         // The value read is of the variant's type, whichever part is read.
         Factor::VariantRead(read) => {
-            let adt = DataType::Adt(Arc::clone(read.adt()));
+            let adt = read.adt().data_type();
             pin_expr(read.value_mut(), &adt, bindings, udfs)
         }
         Factor::Aggregate(aggregate) => Err(grammar_bug(format!(

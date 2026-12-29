@@ -437,8 +437,6 @@ const INLINER_SEP: &str = "\u{b7}";
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use rstest::rstest;
 
     use super::*;
@@ -665,7 +663,7 @@ mod tests {
         let Factor::Const(constant) = arith.init() else {
             panic!("expected a constant, got {arith}");
         };
-        let sign = DataType::Adt(Arc::new(AdtType::fieldless("Sign", &["Neg", "Pos"])));
+        let sign = AdtType::fieldless("Sign", &["Neg", "Pos"]).data_type();
         assert_eq!(constant, &Constant::new(sign, "Pos"));
     }
 

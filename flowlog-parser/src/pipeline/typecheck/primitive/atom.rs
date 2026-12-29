@@ -1,7 +1,6 @@
 //! Bind, check, and pin an atom's arguments against their declared columns.
 
 use std::collections::HashSet;
-use std::sync::Arc;
 
 use flowlog_common::Span;
 
@@ -161,7 +160,7 @@ pub(super) fn check_atom(
                 }
             }
             AtomArg::Pattern(pattern) => {
-                let adt = DataType::Adt(Arc::clone(pattern.adt()?));
+                let adt = pattern.adt()?.data_type();
                 if !col_ty.fits(&adt) {
                     return Err(ParseError::VariantPatternType {
                         span: pattern.span(),
