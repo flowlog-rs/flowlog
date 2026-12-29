@@ -431,11 +431,11 @@ struct RangeLookup {
 
 /// Returns the pairs a range lookup reads as its rows from `input`: a
 /// collection when `streamed`, else an arrangement on no key, whose
-/// pairs are copied out, their values of the types `values`. `adts`
-/// declares the algebraic data types among them.
+/// pairs are copied out, their values of the types `values`. `adt_decls`
+/// holds the declarations of the algebraic data types among them.
 #[must_use]
 fn range_rows(
-    adts: &BTreeMap<Arc<str>, Arc<AdtType>>,
+    adt_decls: &BTreeMap<Arc<str>, Arc<AdtType>>,
     input: &Ident,
     streamed: bool,
     values: &[DataType],
@@ -444,7 +444,7 @@ fn range_rows(
     if streamed {
         return quote! { #input.clone() };
     }
-    let value = if row_is_copy(adts, values, string_intern) {
+    let value = if row_is_copy(adt_decls, values, string_intern) {
         quote! { *value }
     } else {
         quote! { value.clone() }

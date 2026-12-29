@@ -1,0 +1,13 @@
+$More($Node(a, $Empty), $More($Node(a, $Empty), $Empty))
+$More($Node(a, $Empty), $More($Node(b, $Empty), $Empty))
+$More($Node(a, $Empty), $More($Node(c, $Empty), $Empty))
+$More($Node(b, $Empty), $More($Node(a, $Empty), $Empty))
+$More($Node(b, $Empty), $More($Node(b, $Empty), $Empty))
+$More($Node(b, $Empty), $More($Node(c, $Empty), $Empty))
+$More($Node(c, $Empty), $More($Node(a, $Empty), $Empty))
+$More($Node(c, $Empty), $More($Node(b, $Empty), $Empty))
+$More($Node(c, $Empty), $More($Node(c, $Empty), $Empty))
+$More($Node(a, $Empty), $Empty)
+$More($Node(b, $Empty), $Empty)
+$More($Node(c, $Empty), $Empty)
+$Empty

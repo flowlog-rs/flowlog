@@ -23,7 +23,7 @@ use crate::Codegen;
 use crate::CodegenError;
 use crate::adt::adt_field_tokens;
 use crate::adt::adt_is_variant_tokens;
-use crate::adt::adt_variant_tokens;
+use crate::adt::adt_value_tokens;
 use crate::expr::term::Binding;
 use crate::expr::term::builtin::lowers_to_cast;
 use crate::expr::term::constant::const_to_token;
@@ -52,10 +52,10 @@ fn is_call_form(op: &ArithmeticOperator) -> bool {
 }
 
 /// Returns `tokens` as the binding of slot `idx` of `types`' keys
-/// (`is_key`) or values. `adts` declares the algebraic data types among
-/// them.
+/// (`is_key`) or values. `adt_decls` holds the declarations of the
+/// algebraic data types among them.
 fn slot_binding(
-    adts: &BTreeMap<Arc<str>, Arc<AdtType>>,
+    adt_decls: &BTreeMap<Arc<str>, Arc<AdtType>>,
     tokens: TokenStream,
     types: &KvTypes,
     is_key: bool,
@@ -65,7 +65,7 @@ fn slot_binding(
     let column = slot_type(types, is_key, idx)?;
     Ok(Binding {
         tokens,
-        is_copy: column_is_copy(adts, column, string_intern),
+        is_copy: column_is_copy(adt_decls, column, string_intern),
     })
 }
 
@@ -226,12 +226,11 @@ impl Codegen {
                 })
             }
             FactorArgument::Variant { adt, name, args } => {
-                let build = adt_variant_tokens(adt.name(), name);
                 let arg_tokens = args
                     .iter()
                     .map(|arg| self.arithmetic_to_argument(arg, string_intern, resolve_var))
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok(quote! { #build(#(#arg_tokens),*) })
+                adt_value_tokens(adt, name, &arg_tokens)
             }
             FactorArgument::Group(a) => {
                 let inner = self.arithmetic_to_token(a, string_intern, resolve_var)?;
@@ -388,9 +387,9 @@ impl Codegen {
                         fields.len()
                     ))
                 })?;
-                let adts = self.program.adts();
+                let adt_decls = self.program.adts();
                 slot_binding(
-                    adts,
+                    adt_decls,
                     quote! { #ident },
                     input_type,
                     false,
@@ -459,9 +458,9 @@ impl Codegen {
                 };
                 // Join parameters are references, which a term reads in
                 // place or copies or clones a value out of.
-                let adts = self.program.adts();
+                let adt_decls = self.program.adts();
                 slot_binding(
-                    adts,
+                    adt_decls,
                     quote! { #side.#i },
                     types,
                     *is_key,

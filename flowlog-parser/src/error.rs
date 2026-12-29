@@ -218,9 +218,11 @@ pub enum ParseError {
     /// `.type` declarations that refer to one another in a cycle, as
     /// `.type A <: B` with `.type B = A`, or one that refers to itself.
     /// `others` holds where the rest of the cycle is declared and the name
-    /// each declares, in the order each refers to the next. The name tells
-    /// apart the types of two instances of one component, which share a
-    /// span.
+    /// each declares, in the order each refers to the next. Algebraic data
+    /// types that hold one another are no cycle by themselves: where a
+    /// cycle passes through them, only the one that refers to a
+    /// declaration outside them is named. The name tells apart the types
+    /// of two instances of one component, which share a span.
     #[error("circular `.type` declaration involving `{name}`")]
     CircularTypeDecl {
         span: Span,
@@ -305,13 +307,6 @@ pub enum ParseError {
         variant: String,
         field: String,
     },
-
-    /// `.type T = Nil {} | Cons { head: number, tail: T }`: a variant
-    /// with a field of its own type.
-    #[error(
-        "algebraic data type `{name}` is recursive; recursive algebraic data types are not supported yet"
-    )]
-    RecursiveAdt { span: Span, name: String },
 
     /// An `.input` relation holds an algebraic data type one of whose
     /// variants has fields, alone or inside another type.
@@ -1232,10 +1227,6 @@ impl Diagnostic for ParseError {
                     "a field is a primitive, a subtype or union of one, or another algebraic data type"
                         .into(),
                 ]),
-
-            ParseError::RecursiveAdt { span, name } => base
-                .with_labels(primary_only(*span))
-                .with_notes(vec![format!("a field of this variant is a `{name}` itself")]),
 
             ParseError::AdtFieldsInput { span, .. } => base
                 .with_labels(primary_only(*span))

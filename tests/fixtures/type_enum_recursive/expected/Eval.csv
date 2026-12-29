@@ -1,0 +1,12 @@
+$Num(1)	1
+$Num(2)	2
+$Num(3)	3
+$Var(a)	1
+$Var(b)	2
+$Var(c)	3
+$Neg($Var(a))	-1
+$Neg($Var(b))	-2
+$Neg($Var(c))	-3
+$Add($Num(1), $Neg($Var(a)))	0
+$Add($Num(2), $Neg($Var(b)))	0
+$Add($Num(3), $Neg($Var(c)))	0

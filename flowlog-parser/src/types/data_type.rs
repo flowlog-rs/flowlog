@@ -9,6 +9,7 @@
 //! - [`Variant`]: one variant of such a type.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fmt;
 use std::hash::Hash;
 use std::hash::Hasher;
@@ -144,59 +145,61 @@ impl DataType {
     /// type itself if it is a scalar, any scalar reached through
     /// (possibly nested) tuple fields, and, for an algebraic data type,
     /// any scalar reached through a field of one of its variants.
-    /// `adts` holds the declarations to look into, by name, as
+    /// `adt_decls` holds the declarations to look into, by name, as
     /// [`Program::adts`](crate::Program::adts) gives them: of a type it
     /// does not hold, `pred` is asked of the type alone.
     #[must_use]
     pub fn any_scalar(
         &self,
-        adts: &BTreeMap<Arc<str>, Arc<AdtType>>,
+        adt_decls: &BTreeMap<Arc<str>, Arc<AdtType>>,
         pred: &impl Fn(&DataType) -> bool,
     ) -> bool {
-        self.any_unseen_scalar(adts, pred, &mut Vec::new())
-    }
-
-    /// [`Self::any_scalar`], looking into each algebraic data type once:
-    /// `seen` names those already looked into, which several variants or
-    /// types may hold.
-    // A type reaches few others, so their names are scanned, not hashed.
-    fn any_unseen_scalar<'a>(
-        &'a self,
-        adts: &'a BTreeMap<Arc<str>, Arc<AdtType>>,
-        pred: &impl Fn(&DataType) -> bool,
-        seen: &mut Vec<&'a str>,
-    ) -> bool {
-        match self {
-            DataType::FixedTuple(fields) => fields
-                .iter()
-                .any(|field| field.any_unseen_scalar(adts, pred, seen)),
-            DataType::Adt(name) => {
-                let name: &str = name;
-                if seen.contains(&name) {
-                    return false;
+        // The types still to look at, the next one last, and the algebraic
+        // data types looked into, which several variants or types may hold.
+        // A call for each type held would overflow the stack on types that
+        // each hold the next: in a debug build, on 4,000 of them. Fields go
+        // on `pending` last one first, to be looked at in the order written:
+        // a scalar is then found before the types written after it are
+        // looked into.
+        let mut pending = vec![self];
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        while let Some(data_type) = pending.pop() {
+            match data_type {
+                DataType::FixedTuple(fields) => pending.extend(fields.iter().rev()),
+                DataType::Adt(name) => {
+                    let name: &str = name;
+                    if !seen.insert(name) {
+                        continue;
+                    }
+                    if pred(data_type) {
+                        return true;
+                    }
+                    let declared = adt_decls.get(name);
+                    let variants = declared.into_iter().flat_map(|adt| adt.variants());
+                    pending.extend(variants.flat_map(Variant::fields).rev());
                 }
-                seen.push(name);
-                let declared = adts.get(name);
-                let variants = declared.into_iter().flat_map(|adt| adt.variants());
-                let mut fields = variants.flat_map(Variant::fields);
-                pred(self) || fields.any(|field| field.any_unseen_scalar(adts, pred, seen))
+                DataType::IntLit
+                | DataType::FloatLit
+                | DataType::VariantLit
+                | DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::UInt8
+                | DataType::UInt16
+                | DataType::UInt32
+                | DataType::UInt64
+                | DataType::Float32
+                | DataType::Float64
+                | DataType::String
+                | DataType::Bool => {
+                    if pred(data_type) {
+                        return true;
+                    }
+                }
             }
-            DataType::IntLit
-            | DataType::FloatLit
-            | DataType::VariantLit
-            | DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Float32
-            | DataType::Float64
-            | DataType::String
-            | DataType::Bool => pred(self),
         }
+        false
     }
 
     /// Combines two types that have to be one: equal types combine to
@@ -330,11 +333,21 @@ pub struct AdtType {
     /// Shared with each [`DataType::Adt`] that names the type.
     name: Arc<str>,
     variants: Vec<Variant>,
+    /// The types in a cycle with this one, itself among them: each holds
+    /// a value of every other, in a field of its own or of a type it
+    /// holds. Empty if no value of the type holds another of it. The
+    /// types of a cycle share one list: a list in each would come to
+    /// 9 million names for 3,000 types.
+    cycle: Arc<[Arc<str>]>,
 }
 
 impl AdtType {
-    pub(crate) fn new(name: Arc<str>, variants: Vec<Variant>) -> Self {
-        Self { name, variants }
+    pub(crate) fn new(name: Arc<str>, variants: Vec<Variant>, cycle: Arc<[Arc<str>]>) -> Self {
+        Self {
+            name,
+            variants,
+            cycle,
+        }
     }
 
     /// The type `name` whose variants, spelled `variants`, have no fields.
@@ -343,7 +356,7 @@ impl AdtType {
         let variants = variants
             .iter()
             .map(|variant| Variant::new(variant.to_string(), Vec::new()));
-        Self::new(Arc::from(name), variants.collect())
+        Self::new(Arc::from(name), variants.collect(), Arc::from([]))
     }
 
     #[must_use]
@@ -370,6 +383,21 @@ impl AdtType {
     #[must_use]
     pub fn variant(&self, name: &str) -> Option<&Variant> {
         self.variants.iter().find(|variant| variant.name == name)
+    }
+
+    /// Returns `true` if a value of this type can hold another value of
+    /// it, in a field of its own or of a type it holds.
+    #[must_use]
+    #[inline]
+    pub fn is_recursive(&self) -> bool {
+        !self.cycle.is_empty()
+    }
+
+    /// Returns `true` if a field of the type `field` holds this type in
+    /// turn: `field` is one of the types in a cycle with it.
+    #[must_use]
+    pub fn recurs_in(&self, field: &DataType) -> bool {
+        matches!(field, DataType::Adt(name) if self.cycle.contains(name))
     }
 
     /// Returns `true` if a value of the type is a variant's name alone:
@@ -567,13 +595,35 @@ mod tests {
         assert_eq!(format!("{sign:?}"), "Sign");
     }
 
+    /// A type recurs in a field of a type of its cycle, itself among
+    /// them, and in no other.
+    #[test]
+    fn an_adt_recurs_in_a_field_of_a_type_of_its_cycle() {
+        let named = |name: &str| DataType::Adt(Arc::from(name));
+        let cycle: Arc<[Arc<str>]> = Arc::from([Arc::from("Tree"), Arc::from("Forest")]);
+        let tree = AdtType::new(Arc::from("Tree"), Vec::new(), cycle);
+        assert!(tree.is_recursive());
+        assert!(tree.recurs_in(&named("Tree")));
+        assert!(tree.recurs_in(&named("Forest")));
+        assert!(!tree.recurs_in(&named("Sign")));
+        assert!(!tree.recurs_in(&DataType::Int32));
+
+        let sign = AdtType::fieldless("Sign", &["Neg", "Pos"]);
+        assert!(!sign.is_recursive());
+        assert!(!sign.recurs_in(&named("Sign")));
+    }
+
     /// The type `name`, each of whose `variants` has the fields given
     /// with it.
     fn adt(name: &str, variants: &[(&str, &[DataType])]) -> Arc<AdtType> {
         let variants = variants
             .iter()
             .map(|(variant, fields)| Variant::new(variant.to_string(), fields.to_vec()));
-        Arc::new(AdtType::new(Arc::from(name), variants.collect()))
+        Arc::new(AdtType::new(
+            Arc::from(name),
+            variants.collect(),
+            Arc::from([]),
+        ))
     }
 
     /// `types`, each under its name.
@@ -591,10 +641,10 @@ mod tests {
         let val_type = val.data_type();
         let wrap = adt("Wrap", &[("W", slice::from_ref(&val_type))]);
         let row = DataType::FixedTuple(vec![DataType::Bool, wrap.data_type()]);
-        let adts = by_name(vec![val, wrap]);
-        assert!(row.any_scalar(&adts, &|scalar| scalar == &DataType::String));
-        assert!(row.any_scalar(&adts, &|scalar| scalar == &val_type));
-        assert!(!row.any_scalar(&adts, &DataType::is_float));
+        let adt_decls = by_name(vec![val, wrap]);
+        assert!(row.any_scalar(&adt_decls, &|scalar| scalar == &DataType::String));
+        assert!(row.any_scalar(&adt_decls, &|scalar| scalar == &val_type));
+        assert!(!row.any_scalar(&adt_decls, &DataType::is_float));
     }
 
     /// A type several variants hold is looked into once: a chain of 21
@@ -610,9 +660,9 @@ mod tests {
             held = shared.data_type();
             chain.push(shared);
         }
-        let adts = by_name(chain);
+        let adt_decls = by_name(chain);
         let asked = std::cell::Cell::new(0);
-        let found = held.any_scalar(&adts, &|_| {
+        let found = held.any_scalar(&adt_decls, &|_| {
             asked.set(asked.get() + 1);
             false
         });
@@ -620,8 +670,8 @@ mod tests {
         assert_eq!(asked.get(), 23);
     }
 
-    /// `adts` has no variants of such a type to look into, so the type
-    /// alone is asked of.
+    /// No declaration gives such a type variants to look into, so the
+    /// type alone is asked of.
     #[test]
     fn any_scalar_does_not_look_into_an_adt_that_is_not_declared() {
         let val = adt("Val", &[("Cst", &[DataType::String])]).data_type();
