@@ -48,7 +48,8 @@ pub trait Adt: Clone + Ord + Display + 'static {
     /// The value `text` spells from end to end, or `None`. As Souffle's
     /// `readADT` allows, whitespace may come between a `$` and the name
     /// after it, before the `(`, `,` and `)` around the fields, and before
-    /// a field. None may come around the value.
+    /// a field. None may come around the value. A refused value may leave
+    /// interned the strings of the fields read before the refusal.
     ///
     /// The alternate form of [`Display`] reads back as the value it
     /// printed. The plain form writes a string as its text alone, so it
@@ -160,6 +161,13 @@ impl ReadField for Symbol {
     #[inline]
     fn read_field(text: &str) -> Option<(Self, &str)> {
         let (field, rest) = read_string(text.trim_start())?;
+        // Interned before the rest of the value is read: a value refused
+        // after this field leaves the string interned and its ordinal
+        // taken, as a row refused at a later column does, and as
+        // Souffle's `readADT` does. Checking the whole value first would
+        // keep a refused one out, for a second pass over each that is
+        // read: about 30 ns a cell, measured, on about 50 for one string
+        // field already interned and about 155 for a new string.
         Some((intern(&field), rest))
     }
 }
