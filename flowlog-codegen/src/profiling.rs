@@ -26,6 +26,9 @@ pub(crate) struct Profiling {
     /// Part of the skeleton's `worker_init`: binds the worker's `profiler`,
     /// which must be installed before the dataflow is built.
     pub install: TokenStream,
+    /// Inside the skeleton's `step_and_publish`, before each step: the
+    /// step's `idle_park`, cut to the time left until the periodic flush.
+    pub park_bound: TokenStream,
     /// Inside the skeleton's `step_and_publish`, once per step: the
     /// profiler's periodic flush.
     pub periodic_flush: TokenStream,
@@ -48,6 +51,7 @@ impl Codegen {
             return Ok(Profiling {
                 declarations: quote! {},
                 install: quote! {},
+                park_bound: quote! {},
                 periodic_flush: quote! {},
                 metrics_write: quote! {},
             });
@@ -79,6 +83,7 @@ impl Codegen {
                     #flush_interval,
                 );
             },
+            park_bound: quote! { let idle_park = profiler.idle_park(idle_park); },
             periodic_flush: quote! { profiler.flush_if_due(#transaction); },
             metrics_write: quote! { profiler.end_transaction(#transaction); },
         })
@@ -138,6 +143,7 @@ mod tests {
             .expect("nothing to serialize");
         assert!(profiling.declarations.is_empty());
         assert!(profiling.install.is_empty());
+        assert!(profiling.park_bound.is_empty());
         assert!(profiling.periodic_flush.is_empty());
         assert!(profiling.metrics_write.is_empty());
     }

@@ -46,6 +46,7 @@ pub mod arith;
 pub mod diff;
 pub mod error;
 mod failure;
+mod idle;
 mod init;
 pub mod intern;
 pub mod io;
@@ -68,6 +69,7 @@ pub use error::Origin;
 pub use error::Position;
 pub use error::RuntimeError;
 pub use failure::Failure;
+pub use idle::idle_park;
 pub use init::initialize;
 #[doc(hidden)]
 pub use ordered_float;

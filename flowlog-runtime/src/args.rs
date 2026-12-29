@@ -4,6 +4,7 @@
 use std::num::NonZero;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::Arg;
 use clap::ArgAction;
@@ -12,14 +13,19 @@ use clap::CommandFactory;
 use clap::FromArgMatches;
 use clap::Parser;
 use clap::error::ErrorKind;
+use timely::CommunicationConfig;
 
 use crate::RecursionLimit;
+use crate::idle_park;
 use crate::time::Iteration;
 
 /// Resolved startup settings with runtime directory overrides applied.
 #[derive(Debug)]
 pub struct RuntimeArgs {
     pub config: timely::Config,
+    /// How long an idle worker may park in one step: until work arrives
+    /// when `--idle-spin` is given, and [`idle_park`]'s answer otherwise.
+    pub idle_park: Option<Duration>,
     pub fact_dir: PathBuf,
     /// `None` selects stdout.
     pub output_dir: Option<PathBuf>,
@@ -50,11 +56,13 @@ impl RuntimeArgs {
         let cli =
             Cli::from_arg_matches(&command.get_matches_mut()).unwrap_or_else(|error| error.exit());
         let recursion_limit = cli.recursion_limit();
-        let config = timely::Config::from_args(cli.timely.into_args().into_iter())
+        let config = timely::Config::from_args(cli.timely.to_args().into_iter())
             .unwrap_or_else(|error| command.error(ErrorKind::ValueValidation, error).exit());
+        let idle_park = cli.idle_park(threads(&config.communication));
 
         Self {
             config,
+            idle_park,
             fact_dir: cli.fact_dir,
             output_dir: if cli.output_dir == Path::new("-") {
                 None
@@ -63,6 +71,17 @@ impl RuntimeArgs {
             },
             recursion_limit,
         }
+    }
+}
+
+/// Returns the number of workers this process runs.
+fn threads(communication: &CommunicationConfig) -> usize {
+    match communication {
+        CommunicationConfig::Thread => 1,
+        CommunicationConfig::Process(threads) | CommunicationConfig::ProcessBinary(threads) => {
+            *threads
+        }
+        CommunicationConfig::Cluster { threads, .. } => *threads,
     }
 }
 
@@ -104,6 +123,18 @@ impl Cli {
         match self.return_at_recursion_limit {
             Some(iterations) => RecursionLimit::return_at(iterations),
             None => RecursionLimit::error_at(self.error_at_recursion_limit),
+        }
+    }
+
+    /// Returns [`RuntimeArgs::idle_park`] for a process of `threads`
+    /// workers.
+    #[must_use]
+    fn idle_park(&self, threads: usize) -> Option<Duration> {
+        match self.timely.idle_spin {
+            // A time to poll before parking means nothing to a worker that
+            // never parks, so giving one asks for parking.
+            Some(_) => None,
+            None => idle_park(threads),
         }
     }
 }
@@ -148,26 +179,27 @@ struct TimelyArgs {
     #[arg(long, value_name = "MODE")]
     progress_mode: Option<String>,
 
-    /// Microseconds an idle worker polls before parking.
-    #[arg(long, value_name = "MICROS", default_value = "1000")]
+    /// Microseconds an idle worker polls before parking. Without it, a
+    /// worker parks only when the process has more workers than cores.
+    #[arg(long, value_name = "MICROS")]
     idle_spin: Option<String>,
 }
 
 impl TimelyArgs {
     /// Returns the supplied Timely options without adding defaults or
     /// interpreting their values.
-    fn into_args(self) -> Vec<String> {
+    fn to_args(&self) -> Vec<String> {
         let mut args = Vec::new();
         for (flag, value) in [
-            ("--threads", self.threads),
-            ("--process", self.process),
-            ("--processes", self.processes),
-            ("--hostfile", self.hostfile),
-            ("--progress-mode", self.progress_mode),
-            ("--idle-spin", self.idle_spin),
+            ("--threads", &self.threads),
+            ("--process", &self.process),
+            ("--processes", &self.processes),
+            ("--hostfile", &self.hostfile),
+            ("--progress-mode", &self.progress_mode),
+            ("--idle-spin", &self.idle_spin),
         ] {
             if let Some(value) = value {
-                args.extend([flag.to_owned(), value]);
+                args.extend([flag.to_owned(), value.clone()]);
             }
         }
         if self.report {
@@ -185,7 +217,6 @@ mod tests {
     use std::io::Write;
 
     use rstest::rstest;
-    use timely::CommunicationConfig;
 
     use super::*;
 
@@ -235,6 +266,19 @@ mod tests {
         );
     }
 
+    /// A lone worker has a core, so it polls. `--idle-spin` says how long it
+    /// polls before it parks, so with the flag it parks.
+    // Cases: arguments, the longest park.
+    #[rstest]
+    #[case::by_default(&[], Some(Duration::ZERO))]
+    #[case::idle_spin(&["--idle-spin", "10"], None)]
+    fn idle_spin_lets_a_worker_with_a_core_park(
+        #[case] args: &[&str],
+        #[case] park: Option<Duration>,
+    ) {
+        assert_eq!(parse(args).unwrap().idle_park(1), park);
+    }
+
     /// One flag sets the limit, so a run takes at most one.
     #[test]
     fn both_recursion_limit_flags_are_refused() {
@@ -266,7 +310,7 @@ mod tests {
             progress_mode: Some("eager".to_owned()),
             idle_spin: Some("50".to_owned()),
         };
-        let config = timely::Config::from_args(args.into_args().into_iter()).unwrap();
+        let config = timely::Config::from_args(args.to_args().into_iter()).unwrap();
         let CommunicationConfig::Cluster {
             threads,
             process,

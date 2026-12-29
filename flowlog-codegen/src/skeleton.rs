@@ -20,14 +20,18 @@ use crate::profiling::Profiling;
 ///
 /// The fragments name what the frontend must have in scope where it splices
 /// them: `worker` inside the worker closure, `Ts` from `declarations`,
-/// `loops` for a `dataflow` that [has loops](Self::has_loops), and in an
-/// incremental engine `ProbeHandle` for `dataflow` and the epoch's
-/// `time_stamp` for `step_and_publish`.
+/// `loops` for a `dataflow` that [has loops](Self::has_loops), `idle_park`
+/// for `step_and_publish`, and in an incremental engine `ProbeHandle` for
+/// `dataflow` and the epoch's `time_stamp` for `step_and_publish`.
 ///
 /// `loops` is a `flowlog_runtime::Loops` every worker shares, at the run's
 /// recursion limit. A loop still changing at the limit reports into it
 /// before its work is done: as a failure, which fails the run, or as a
 /// warning to pass on with the results.
+///
+/// `idle_park` is the longest an idle worker may park in one step, as
+/// Timely's `step_or_park` takes it; `flowlog_runtime::idle_park` chooses
+/// one for a process.
 pub struct Skeleton {
     /// File-level declarations: `type Ts` when there is a `dataflow`, and the
     /// profiler's plan graph const.
@@ -82,6 +86,7 @@ impl Codegen {
         let Profiling {
             declarations: profiling_declarations,
             install,
+            park_bound,
             periodic_flush,
             metrics_write,
         } = self.gen_profiling(plan_graph.as_ref())?;
@@ -93,7 +98,8 @@ impl Codegen {
         let steps = if self.program.is_incremental() {
             quote! {
                 while probe.less_than(&time_stamp) || !once_probe.done() {
-                    worker.step();
+                    #park_bound
+                    worker.step_or_park(idle_park);
                     #periodic_flush
                 }
             }
@@ -101,7 +107,8 @@ impl Codegen {
             // A fully pruned program has no dataflow to wake a parked worker.
             quote! {
                 while worker.has_dataflows() {
-                    worker.step_or_park(None);
+                    #park_bound
+                    worker.step_or_park(idle_park);
                     #periodic_flush
                 }
             }
@@ -270,7 +277,7 @@ mod tests {
         false,
         quote! {
             while worker.has_dataflows() {
-                worker.step_or_park(None);
+                worker.step_or_park(idle_park);
             }
             local_emitter_p.publish();
         },
@@ -280,7 +287,8 @@ mod tests {
         true,
         quote! {
             while worker.has_dataflows() {
-                worker.step_or_park(None);
+                let idle_park = profiler.idle_park(idle_park);
+                worker.step_or_park(idle_park);
                 profiler.flush_if_due(0);
             }
             profiler.end_transaction(0);
@@ -292,7 +300,8 @@ mod tests {
         true,
         quote! {
             while probe.less_than(&time_stamp) || !once_probe.done() {
-                worker.step();
+                let idle_park = profiler.idle_park(idle_park);
+                worker.step_or_park(idle_park);
                 profiler.flush_if_due(time_stamp - 1);
             }
             profiler.end_transaction(time_stamp - 1);

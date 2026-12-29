@@ -204,21 +204,20 @@ fn gen_run_body(
     quote! {
         let workers = self.workers;
         let recursion_limit = self.recursion_limit;
+        let idle_park = ::flowlog_runtime::idle_park(workers);
         #(#staged_inputs)*
         let failure = ::flowlog_runtime::Failure::new();
         let loops = ::flowlog_runtime::Loops::new(recursion_limit, &failure);
 
         #emitters
 
-        let mut config = ::flowlog_runtime::timely::Config::process(workers);
-        config.worker = config.worker.idle_spin(::std::time::Duration::from_millis(1));
         // With `Config::process`, `execute` fails only when the operating
         // system refuses a thread. Timely then drops the builders of the
         // workers it has not started, so each worker it has started panics
         // on its own thread, finding a channel to one of them closed. See
         // `communication/src/allocator/process.rs` in timely 0.32.0,
         // https://github.com/TimelyDataflow/timely-dataflow/tree/da506a1
-        let guards = ::flowlog_runtime::timely::execute(config, {
+        let guards = ::flowlog_runtime::timely::execute(::flowlog_runtime::timely::Config::process(workers), {
             #capture_loops
             #emitter_captures
 

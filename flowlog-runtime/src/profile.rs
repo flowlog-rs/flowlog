@@ -172,6 +172,19 @@ impl Profiler {
         }
     }
 
+    /// Returns how long this worker may park in one step: `idle_park`, cut
+    /// to the time left until its next periodic flush, so a worker with no
+    /// work still flushes on time. Without a flush interval nothing cuts
+    /// it.
+    #[must_use]
+    pub fn idle_park(&self, idle_park: Option<Duration>) -> Option<Duration> {
+        let Some(interval) = self.flush_interval else {
+            return idle_park;
+        };
+        let until_flush = interval.saturating_sub(self.last_flush.elapsed());
+        Some(idle_park.map_or(until_flush, |park| park.min(until_flush)))
+    }
+
     /// Writes transaction `transaction`'s final tables, then zeroes the time
     /// and channel traffic counters. Heap accounting continues across
     /// transactions. A batch run is the single transaction `0`.
@@ -411,6 +424,47 @@ scope                src   src_port  tgt   tgt_port  batch  sent         recvd
         });
         let table = dir.path().join("metrics/operators_worker_t0_0.log");
         assert_eq!(table.exists(), writes);
+    }
+
+    /// A park is cut to the time left until the next flush, and is as
+    /// `idle_park` says for a worker that never flushes or never parks.
+    // Cases: flush interval, idle park, the longest park.
+    #[rstest]
+    #[case::no_interval(None, None, None)]
+    #[case::flush_due(Some(Duration::ZERO), None, Some(Duration::ZERO))]
+    #[case::never_parks(
+        Some(Duration::from_secs(3600)),
+        Some(Duration::ZERO),
+        Some(Duration::ZERO)
+    )]
+    fn a_park_is_cut_to_the_time_left_until_the_next_flush(
+        #[case] flush_interval: Option<Duration>,
+        #[case] idle_park: Option<Duration>,
+        #[case] park: Option<Duration>,
+    ) {
+        let dir = tempfile::tempdir().expect("creates a temp dir");
+        let log_dir = dir.path().to_path_buf();
+        let bounded = timely::execute_directly(move |worker| {
+            Profiler::install(worker, &log_dir, "{}", flush_interval).idle_park(idle_park)
+        });
+        assert_eq!(bounded, park);
+    }
+
+    /// With its first flush an hour away, a worker that would park until
+    /// work arrives parks for that hour, less the moment since install.
+    #[test]
+    fn a_park_lasts_until_the_next_flush() {
+        let dir = tempfile::tempdir().expect("creates a temp dir");
+        let log_dir = dir.path().to_path_buf();
+        let hour = Duration::from_secs(3600);
+        let park = timely::execute_directly(move |worker| {
+            Profiler::install(worker, &log_dir, "{}", Some(hour)).idle_park(None)
+        })
+        .expect("the flush bounds the park");
+        assert!(
+            (Duration::from_secs(3540)..=hour).contains(&park),
+            "parks for {park:?}"
+        );
     }
 
     /// Arming the differential log, at install and after every step, adds

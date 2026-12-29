@@ -48,7 +48,7 @@ impl Compiler {
         let output_dir = self.program.has_outputs().then(|| quote! { output_dir, });
         quote! {
             let ::flowlog_runtime::RuntimeArgs {
-                config: timely_config, recursion_limit, #fact_dir #output_dir ..
+                config: timely_config, idle_park, recursion_limit, #fact_dir #output_dir ..
             } = ::flowlog_runtime::RuntimeArgs::from_env(#default_fact_dir, #default_output_dir);
         }
     }
