@@ -134,102 +134,70 @@ pub(crate) fn next_join(keys: &AtomKeys) -> Option<(usize, usize)> {
     Some(linked.unwrap_or((0, 1)))
 }
 
-#[derive(Debug)]
-struct Ear {
-    atom: usize,
-    marker: Variable,
-    parents: Vec<usize>,
+/// A static ear can attach to a static parent or supply a final lookup.
+/// A join between two parents leaves their references pending.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Reduction {
+    Attach((usize, usize)),
+    Probe((usize, usize)),
+    Join((usize, usize)),
 }
 
-/// Private head columns travel as a payload. Only variables still
-/// shared with another atom participate in the next separator.
-fn ears(atoms: &[BTreeSet<Variable>], recursive: &[bool], head: &BTreeSet<Variable>) -> Vec<Ear> {
+/// Selects one pair after ordinary semijoins and projections have settled.
+/// An ear contributes private head columns. Its separator must fit in a
+/// single parent so the rest of the body never needs the deferred values.
+pub(crate) fn next_reduction(
+    atoms: &[BTreeSet<Variable>],
+    recursive: &[bool],
+    head: &BTreeSet<Variable>,
+    has_reference: bool,
+) -> Option<Reduction> {
     let mut uses = HashMap::new();
     for variable in atoms.iter().flatten() {
         *uses.entry(variable).or_insert(0usize) += 1;
     }
-    let mut candidates = Vec::new();
+    let mut pending = Vec::new();
     for (i, atom) in atoms.iter().enumerate() {
         if recursive[i] {
             continue;
         }
-        let mut private = atom.iter().filter(|v| uses[*v] == 1);
-        let Some(marker) = private.next() else {
-            continue;
-        };
-        if !head.contains(marker) || !private.all(|v| head.contains(v)) {
+        let (private, shared): (Vec<_>, Vec<_>) = atom.iter().partition(|v| uses[*v] == 1);
+        if private.is_empty() || shared.is_empty() || !private.iter().all(|v| head.contains(*v)) {
             continue;
         }
-        let shared = atom.iter().filter(|v| uses[*v] > 1).collect::<Vec<_>>();
-        if shared.is_empty() {
-            continue;
-        }
-        let parents: Vec<_> = (0..atoms.len())
+        let parent = (0..atoms.len())
             .filter(|&j| i != j && shared.iter().all(|v| atoms[j].contains(*v)))
-            .collect();
-        if !parents.is_empty() {
-            candidates.push(Ear {
-                atom: i,
-                marker: marker.clone(),
-                parents,
-            });
+            .min_by_key(|&j| (!recursive[j], atoms[j].iter().any(|v| uses[v] == 1)));
+        if let Some(parent) = parent {
+            if !recursive[parent] {
+                return Some(Reduction::Attach((i, parent)));
+            }
+            pending.push((i, parent));
         }
     }
-    candidates
-}
+    // One plain lookup cannot defer expansion across another step.
+    // Preserve the ordinary join order, including multi-input recursion.
+    if !has_reference && pending.len() == 1 {
+        return None;
+    }
+    let &first = pending.first()?;
+    if pending.len() + 1 == atoms.len() {
+        return Some(Reduction::Probe(first));
+    }
 
-/// Reduce static branches before the core. If the core already covers
-/// the separator, leave siblings independent until their root probes.
-pub(crate) fn static_reduction(
-    atoms: &[BTreeSet<Variable>],
-    recursive: &[bool],
-    head: &BTreeSet<Variable>,
-) -> Option<(usize, usize)> {
-    let ears = ears(atoms, recursive, head);
-    ears.iter().find_map(|ear| {
-        if ear.parents.iter().any(|&i| recursive[i]) {
-            return None;
-        }
-        ear.parents
-            .iter()
-            .copied()
-            .min_by_key(|parent| ears.iter().any(|other| other.atom == *parent))
-            .map(|parent| (ear.atom, parent))
-    })
-}
-
-/// Marks each output leaf by one private head variable. The variable
-/// survives renumbering when a join also folds a semijoin.
-pub(crate) fn output_leaves(
-    atoms: &[BTreeSet<Variable>],
-    recursive: &[bool],
-    head: &BTreeSet<Variable>,
-) -> BTreeSet<Variable> {
-    let candidates = ears(atoms, recursive, head);
-    // Two leaves with the same separator can appear to parent each
-    // other even when the core cannot supply all their keys.
-    candidates
-        .iter()
-        .filter(|ear| {
-            ear.parents
-                .iter()
-                .any(|parent| !candidates.iter().any(|other| other.atom == *parent))
-        })
-        .map(|ear| ear.marker.clone())
-        .collect()
-}
-
-/// Applies the usual join strategy to the remaining positive atoms,
-/// keeping the catalog positions of the selected pair. An output leaf
-/// cannot connect disconnected components.
-pub(crate) fn core_join(atoms: &[BTreeSet<Variable>], core: &[usize]) -> Option<(usize, usize)> {
-    let keys = core
+    // A reference can cross other lookups but cannot enter an ordinary
+    // arrangement. Contract the pending ears when choosing the next join
+    // and issue their probes once the parents have joined.
+    let live: Vec<_> = (0..atoms.len())
+        .filter(|&i| !pending.iter().any(|&(leaf, _)| leaf == i))
+        .collect();
+    let keys = live
         .iter()
         .map(|&i| atoms[i].iter().cloned().map(JoinKey::Variable).collect())
         .collect();
     let (a, b) = next_join(&AtomKeys::new(keys, HashMap::new()))?;
-    let pair = (core[a], core[b]);
-    (!atoms[pair.0].is_disjoint(&atoms[pair.1])).then_some(pair)
+    let pair = (live[a], live[b]);
+    (!atoms[pair.0].is_disjoint(&atoms[pair.1])).then_some(Reduction::Join(pair))
 }
 
 #[cfg(test)]
@@ -303,23 +271,24 @@ mod tests {
         assert_eq!(keys.shared(1, 2), 1);
     }
 
-    // Each marker uniquely identifies a leaf even if two atoms read the same relation.
+    // Cases: atoms, feedback positions, head, next reduction.
     #[rstest]
-    #[case::delta_in_middle(&["a x","a b","b w"], &[1], "x w", "x w")]
-    #[case::connector_in_head(&["a x","a b","b d","d w"], &[1], "x d w", "x w")]
-    #[case::composite_separator(&["a b x","a b c","c w"], &[1], "x w", "x w")]
-    #[case::cycle_with_leaves(&["a b","b c","c a","a x","b w"], &[0], "x w", "x w")]
-    #[case::multiple_feedbacks(&["a x","a b","b c","c w"], &[1,2], "x w", "x w")]
-    #[case::recursive_leaf(&["a x","a b","b w"], &[0,1], "x w", "w")]
-    #[case::split_separator(&["a x b","a c","c b"], &[1], "x", "")]
-    #[case::mutual_parents(&["a b x","a b y","a c"], &[2], "x y", "")]
-    #[case::shared_parent(&["a b x","a b y","a b c"], &[2], "x y", "x y")]
-    #[case::cross_product(&["a x","a b","c w"], &[1], "x w", "x")]
+    #[case::delta_in_middle(&["a x","a b","b w"], &[1], "x w", Some(Reduction::Probe((0,1))))]
+    #[case::connector_in_head(&["a x","a b","b d","d w"], &[1], "x d w", Some(Reduction::Attach((3,2))))]
+    #[case::composite_separator(&["a b x","a b c","c w"], &[1], "x w", Some(Reduction::Probe((0,1))))]
+    #[case::cycle_with_leaves(&["a b","b c","c a","a x","b w"], &[0], "x w", Some(Reduction::Join((0,1))))]
+    #[case::multiple_feedbacks(&["a x","a b","b c","c w"], &[1,2], "x w", Some(Reduction::Join((1,2))))]
+    #[case::recursive_leaf(&["a x","a b","b w"], &[0,1], "x w", None)]
+    #[case::split_separator(&["a x b","a c","c b"], &[1], "x", None)]
+    #[case::mutual_parents(&["a b x","a b y","a c"], &[2], "x y", Some(Reduction::Attach((0,1))))]
+    #[case::shared_parent(&["a b x","a b y","a b c"], &[2], "x y", Some(Reduction::Probe((0,2))))]
+    #[case::cross_product(&["a x","a b","c w"], &[1], "x w", None)]
+    #[case::only_one_static_leaf(&["a x","a b","b c"], &[1,2], "x c", None)]
     fn only_static_leaves_can_defer_their_private_columns(
         #[case] lists: &[&str],
         #[case] feedback: &[usize],
         #[case] head: &str,
-        #[case] expected: &str,
+        #[case] expected: Option<Reduction>,
     ) {
         let vars = |s: &str| {
             s.split_whitespace()
@@ -329,8 +298,13 @@ mod tests {
         let body: Vec<_> = lists.iter().map(|list| vars(list)).collect();
         let recursive: Vec<_> = (0..lists.len()).map(|i| feedback.contains(&i)).collect();
         assert_eq!(
-            output_leaves(&body, &recursive, &vars(head)),
-            vars(expected)
+            next_reduction(
+                &body,
+                &recursive,
+                &vars(head),
+                /* has_reference */ false
+            ),
+            expected
         );
     }
 

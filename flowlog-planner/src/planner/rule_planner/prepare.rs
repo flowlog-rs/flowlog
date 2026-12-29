@@ -143,7 +143,7 @@ impl RulePlanner {
 // =========================================================================
 impl RulePlanner {
     /// Try to apply any available filter in priority order.
-    pub(super) fn apply_filter(&mut self, catalog: &mut Catalog) -> Result<bool, PlanError> {
+    fn apply_filter(&mut self, catalog: &mut Catalog) -> Result<bool, PlanError> {
         // (1) var == var
         if let Some((&left, &right)) = catalog.filters().var_eq_map().iter().next() {
             let rhs_index = catalog.rhs_index_from_signature(*left.atom_signature())?;
@@ -303,6 +303,7 @@ mod tests {
     use flowlog_parser::Variable;
 
     use super::*;
+    use crate::optimizer::Optimizer;
     use crate::test_harness::recursive_rule_planner;
     use crate::test_harness::rule_planner;
     use crate::test_harness::shown;
@@ -410,9 +411,39 @@ mod tests {
             &["path"],
         );
 
-        planner.plan_output_leaves(&mut catalog).unwrap();
+        let mut optimizer = Optimizer::new();
+        optimizer.join_references = true;
+        planner.plan_body(&mut catalog, &mut optimizer).unwrap();
 
         assert_eq!(joins(&planner)[0].input_name(), ("allowed", Some("edge")));
+    }
+
+    // Cases: heads sharing the same recursive body.
+    #[rstest::rstest]
+    #[case("Reachable(t)")]
+    #[case("Call(i,t)")]
+    #[case("Points(h,x)")]
+    fn feedback_filters_invocations_before_static_ears_attach(#[case] head: &str) {
+        let (mut planner, mut catalog) = recursive_rule_planner(
+            &format!(
+                ".decl Reachable(m:int32)\n.input Reachable\n.output Reachable\n\
+                 .decl Instr(i:int32,m:int32)\n.input Instr\n\
+                 .decl Base(i:int32,b:int32)\n.input Base\n\
+                 .decl Points(h:int32,b:int32)\n.input Points\n.output Points\n\
+                 .decl Method(i:int32,t:int32)\n.input Method\n\
+                 .decl Receiver(t:int32,x:int32)\n.input Receiver\n\
+                 .decl Call(i:int32,t:int32)\n.output Call\n\
+                 {head} :- Reachable(m), Instr(i,m), Base(i,b), Points(h,b), Method(i,t), Receiver(t,x).\n"
+            ),
+            &["reachable", "points"],
+        );
+        let mut optimizer = Optimizer::new();
+        optimizer.join_references = true;
+        planner.plan_body(&mut catalog, &mut optimizer).unwrap();
+
+        let steps = joins(&planner);
+        assert_eq!(steps[0].input_name(), ("reachable", Some("instr")));
+        assert_eq!(steps[1].input_name().1, Some("base"));
     }
 
     #[test]

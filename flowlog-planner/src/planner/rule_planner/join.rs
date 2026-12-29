@@ -32,17 +32,6 @@ impl RulePlanner {
         catalog: &mut Catalog,
         join_tuple_index: (usize, usize),
     ) -> Result<(), PlanError> {
-        self.join_pair(catalog, join_tuple_index)?;
-        self.fold_to_fixpoint(catalog)
-    }
-
-    /// Join just this pair so the caller can choose the next reduction
-    /// before a newly available semijoin consumes its parent.
-    pub(super) fn join_pair(
-        &mut self,
-        catalog: &mut Catalog,
-        join_tuple_index: (usize, usize),
-    ) -> Result<(), PlanError> {
         let lhs_body_index = catalog.positive_atom_rhs_id(join_tuple_index.0)?;
         let rhs_body_index = catalog.positive_atom_rhs_id(join_tuple_index.1)?;
         let lhs_name = catalog.positive_atom_name(join_tuple_index.0)?;
@@ -63,7 +52,8 @@ impl RulePlanner {
         self.apply_join(catalog, join_tuple_index)?;
         trace!("Catalog:\n{}", catalog);
         trace!("{}", "-".repeat(60));
-        Ok(())
+
+        self.fold_to_fixpoint(catalog)
     }
 
     /// Fuse spanning equalities between the two join atoms into shadow-column

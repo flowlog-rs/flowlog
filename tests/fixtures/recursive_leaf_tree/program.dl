@@ -23,7 +23,7 @@ Quad(x,y,z,w) :- Branch(a,x,y), Step(b,z), Quad(a,b,c,d), Step(c,w), d = 0.
 Fork(x,y,z,b) :- Fork(a,_,_,b), Hub(a,d,e), Branch(d,x,y), Step(e,z).
 .output Fork
 
-// A key-only feedback row must wait for both static reductions.
+// Key-only feedback filters Hub before the two output lookups.
 .decl Visit(x: int32, y: int32)
 .input Visit(IO="file", filename="Visit.csv", delimiter=",")
 Visit(x,y) :- Visit(a,_), Hub(a,d,e), Step(d,x), Step(e,y).

@@ -963,6 +963,11 @@ mod tests {
         "Tc(x,y) :- Arc(x,y). Tc(x,y) :- Arc(c,x), Arc(a,c), Tc(a,b), Arc(b,d), Arc(d,y).",
         true, (1,1,0)
     )]
+    #[case::key_only_feedback(
+        ".decl Hub(a:int32,d:int32,e:int32)\n.input Hub\n\
+         Tc(a,b) :- Arc(a,b). Tc(x,y) :- Tc(a,_), Hub(a,d,e), Arc(d,x), Arc(e,y).",
+        true, (1,1,0)
+    )]
     #[case::three_leaves(
         ".decl Trip(a:int32,b:int32,c:int32)\n.input Trip\n.output Trip\n\
          Trip(x,y,z) :- Arc(a,x), Arc(b,y), Trip(a,b,c), Arc(c,z).",
@@ -1103,9 +1108,16 @@ mod tests {
         true,
         1
     )]
-    #[case::two_groups_on_one_parent(
+    #[case::key_only_feedback_filters_hub_first(
         ".decl Hub(a:int32,d:int32,e:int32)\n.input Hub\n\
          Tc(x,y) :- Tc(a,_), Hub(a,d,e), Arc(d,x), Arc(e,y).",
+        true,
+        0
+    )]
+    #[case::two_groups_on_one_parent(
+        ".decl Hub(a:int32,d:int32,e:int32)\n.input Hub\n\
+         .decl Trip(a:int32,b:int32,c:int32)\n.input Trip\n.output Trip\n\
+         Trip(x,y,b) :- Trip(a,_,b), Hub(a,d,e), Arc(d,x), Arc(e,y).",
         true,
         2
     )]
@@ -1153,6 +1165,27 @@ mod tests {
             "{enabled}"
         );
         assert_eq!(enabled, generate(false));
+    }
+
+    // Cases: rules without a usable reference path.
+    #[rstest]
+    #[case::one_static_leaf("Tc(x,y) :- Arc(x,a), Tc(a,b), Tc(b,y).")]
+    #[case::disconnected_branch(
+        ".decl Trip(a:int32,b:int32,c:int32)\n.input Trip\n.output Trip\n\
+         Trip(x,y,z) :- Trip(a,b,z), Arc(a,b), Arc(c,x), Arc(c,y)."
+    )]
+    fn unused_reductions_preserve_the_ordinary_plan(#[case] rule: &str) {
+        let generate = |enabled| {
+            let mut codegen = codegen(&format!("{GRAPHS}Tc(x,y) :- Arc(x,y). {rule}\n"));
+            codegen.config.join_references = enabled;
+            let planner = ProgramPlanner::plan(&codegen.program, &mut None, enabled).unwrap();
+            codegen
+                .generate(&planner, &mut None)
+                .unwrap()
+                .dataflow
+                .to_string()
+        };
+        assert_eq!(generate(true), generate(false));
     }
 
     // Cases: second lookup, index bindings.
