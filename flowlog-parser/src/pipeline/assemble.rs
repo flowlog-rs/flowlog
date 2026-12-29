@@ -413,11 +413,29 @@ mod tests {
             FileId::new(0),
         )
         .unwrap();
-        let values: Vec<&str> = program.facts()["r"]
+        let values: Vec<String> = program.facts()["r"]
             .iter()
-            .map(|fact| fact.columns[0].text())
+            .map(|fact| fact.columns[0].to_string())
             .collect();
         assert_eq!(values, ["2", "1"]);
+    }
+
+    /// Strings are interned as facts load, so a fact of a variant with
+    /// fields loads where it is written, not after the others.
+    #[test]
+    fn a_fact_of_a_variant_keeps_its_place_among_other_facts() {
+        let program = assemble(
+            ".type List = Nil {} | Cons { head: number, tail: List }\n\
+             .decl R(s: symbol, l: List)\n.output R\n\
+             R(\"a\", $Nil()).\nR(\"b\", $Cons(1, $Nil())).\nR(\"c\", $Nil()).",
+            FileId::new(0),
+        )
+        .unwrap();
+        let strings: Vec<String> = program.facts()["r"]
+            .iter()
+            .map(|fact| fact.columns[0].to_string())
+            .collect();
+        assert_eq!(strings, ["\"a\"", "\"b\"", "\"c\""]);
     }
 
     #[test]

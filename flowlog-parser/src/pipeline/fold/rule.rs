@@ -69,8 +69,9 @@ pub(super) enum Disposition {
     /// Drop the rule: an always-false constant comparison makes its body
     /// unsatisfiable, so its contribution is the empty set.
     Remove,
-    /// Replace the rule with the equivalent inline fact: its body holds
-    /// unconditionally (or is empty) and its head is all-constant.
+    /// Replace the rule with the equivalent inline fact: its body is empty
+    /// and its head is all values, or its body holds unconditionally and
+    /// its head is all constants.
     ToFact(String, InlineFact),
 }
 
@@ -101,13 +102,30 @@ pub(super) fn classify(rule: &FlowLogRule) -> Result<Disposition, ParseError> {
     // Always-true sole: no atoms, a non-empty body of only always-true constant
     // comparisons, and an all-constant head. The rule derives its head tuple
     // unconditionally, identical to asserting it as a fact. (A head with a
-    // variable fails `InlineFact::from_rule`; a negative atom is a real runtime
-    // condition, so `has_atom` blocks it; an aggregate's value is known only
-    // at run time too, and `const_compare` never calls it constant.)
+    // variable is no constant; a negative atom is a real runtime condition,
+    // so `has_atom` blocks it; an aggregate's value is known only at run time
+    // too, and `const_compare` never calls it constant.)
+    //
+    // A rule whose head holds a variant stays a rule, though a fact may hold
+    // one. A relation with a lattice column or a choice domain merges its
+    // rules' rows and passes its facts as they are where no rule derives it
+    // (`docs/design/aggregation/lattice.md`, "Open questions"), so a rule
+    // made a fact leaves that merge. A constant head does leave it, and
+    // stays a fact all the same: its relation is an input by that fact, and
+    // starts a session with its row. Keeping the variant heads out costs
+    // each a rule that reads the unit, and keeps their rows merged.
+    // TODO: take every head `InlineFact::from_rule` takes once such a
+    // relation merges its facts.
     let has_atom = rhs
         .iter()
         .any(|p| matches!(p, Predicate::PositiveAtom(_) | Predicate::NegativeAtom(_)));
+    let head_is_constant = rule
+        .head()
+        .head_arguments()
+        .iter()
+        .all(|arg| matches!(arg, HeadArg::Arith(value) if value.is_const()));
     if !has_atom
+        && head_is_constant
         && rhs.iter().all(|p| matches!(const_compare(p), Some(true)))
         && let Ok((name, fact)) = InlineFact::from_rule(rule)
     {

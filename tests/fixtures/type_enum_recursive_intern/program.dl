@@ -7,7 +7,8 @@
 //           lists of a key have the same first name, and the one whose
 //           second name was interned first is not the one whose second
 //           name is least; a type with no value, whose only variant begins
-//           with the type itself, compiles
+//           with the type itself, compiles; a string in a list that a fact
+//           holds is the string an input row holds
 // =============================================================================
 
 .type Names = End {} | More { name: symbol, rest: Names }
@@ -30,3 +31,11 @@ Ranked(l) :- Lists(_, l).
 .decl First(k: number, l: Names) choice-domain k
 First(k, l) :- Lists(k, l).
 .output First
+
+// R4: a list in a fact joins the same list built from input rows
+.decl Known(l: Names)
+Known($More("x", $More("zebra", $End()))).
+Known($More("x", $More("plum", $End()))).
+.decl KnownKey(k: number, l: Names)
+KnownKey(k, l) :- Known(l), Lists(k, l).
+.output KnownKey

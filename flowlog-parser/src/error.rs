@@ -560,11 +560,15 @@ pub enum ParseError {
     #[error("`.plan` lists positive-atom index {index} more than once")]
     PlanDuplicateIndex { span: Span, index: usize },
 
-    /// Assignment substitution emptied a rule's body, but the head could not be
-    /// reduced to constants (an unbound head variable, or a non-integer
-    /// expression). The planner requires at least one positive atom, so the rule
-    /// is rejected during constant folding rather than panicking downstream.
-    #[error("rule body reduces to nothing but its head is not a constant fact")]
+    /// A fact holds what is no value, a constant or a variant of values.
+    /// A written fact holds a variable, an aggregate, or an expression
+    /// with an operator or a call (`R(1 + 2).`), which is not folded
+    /// there. Or assignment substitution emptied a rule's body and its
+    /// head did not fold to values: an unbound head variable, a division
+    /// by zero, a call. The planner requires at least one positive atom,
+    /// so such a rule is rejected during constant folding rather than
+    /// panicking downstream.
+    #[error("a fact must hold only constants and variants of them")]
     GroundRuleNotConst { span: Span },
 
     /// A `_` placeholder alone in parentheses. `(_)` is neither grouping
@@ -624,7 +628,8 @@ pub enum ParseError {
     },
 
     /// A constant in an atom or head position doesn't fit the declared
-    /// column family (`5.0` into `Int32`, `"x"` into `Bool`, ...).
+    /// column family (`5.0` into `Int32`, `"x"` into `Bool`, ...), or a
+    /// variant written in a fact is of another type than its column.
     #[error("literal `{literal}` does not fit column type `{expected}`")]
     LiteralColumnMismatch {
         span: Span,

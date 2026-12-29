@@ -590,6 +590,14 @@ impl Arithmetic {
         self.rest.is_empty().then_some(constant)
     }
 
+    /// [`Self::as_const`], mutably.
+    pub(crate) fn as_const_mut(&mut self) -> Option<&mut Constant> {
+        let Factor::Const(constant) = &mut self.init else {
+            return None;
+        };
+        self.rest.is_empty().then_some(constant)
+    }
+
     /// The fields of the tuple literal this expression consists of, when
     /// it is a lone one with no operators.
     #[must_use]

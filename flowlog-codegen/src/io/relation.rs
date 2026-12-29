@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use flowlog_parser::AdtType;
+use flowlog_parser::Arithmetic;
 use flowlog_parser::DataType;
 use flowlog_parser::InputSource;
 use flowlog_parser::OrderKey;
@@ -18,6 +19,7 @@ use quote::quote;
 use syn::Index;
 
 use crate::CodegenError;
+use crate::adt::adt_value_tokens;
 use crate::const_to_token;
 use crate::internal_tuple_tokens;
 use crate::relation_marker_ident;
@@ -83,7 +85,7 @@ pub(super) fn gen_relation_declaration(
                     Ok(row_tokens(
                         row.columns
                             .iter()
-                            .map(|value| const_to_token(value, string_intern))
+                            .map(|value| fact_value_tokens(value, string_intern))
                             .collect::<Result<Vec<_>, _>>()?,
                     ))
                 })
@@ -127,6 +129,33 @@ pub(super) fn gen_relation_declaration(
             #ordering
         }
     })
+}
+
+/// Returns the value of one column of a fact: a constant, or a variant
+/// built from the values of its arguments.
+///
+/// # Errors
+///
+/// Returns an internal error if `value` is any other expression: the
+/// parser lets none into a fact.
+fn fact_value_tokens(value: &Arithmetic, string_intern: bool) -> Result<TokenStream, CodegenError> {
+    if let Some(constant) = value.as_const() {
+        return const_to_token(constant, string_intern);
+    }
+    let Some(variant) = value.as_variant() else {
+        let detail = format!("a fact holds `{value}`, neither a constant nor a variant");
+        return Err(CodegenError::internal(detail));
+    };
+    let adt = variant.adt().map_err(|unresolved| {
+        let detail = format!("variant `{variant}` reached codegen without its type: {unresolved}");
+        CodegenError::internal(detail)
+    })?;
+    let args = variant
+        .args()
+        .iter()
+        .map(|arg| fact_value_tokens(arg, string_intern));
+    let args: Vec<TokenStream> = args.collect::<Result<_, _>>()?;
+    adt_value_tokens(adt, variant.name(), &args)
 }
 
 /// Returns the column types of the row `relation` is loaded as: its
@@ -400,7 +429,9 @@ fn value_ordered(access: &TokenStream, data_type: &DataType) -> TokenStream {
 
 #[cfg(test)]
 mod tests {
+    use flowlog_parser::HeadArg;
     use flowlog_parser::test_harness::program;
+    use flowlog_parser::test_harness::rule;
     use rstest::rstest;
 
     use super::*;
@@ -511,6 +542,70 @@ mod tests {
             }
         };
         assert!(generated.contains(&expected.to_string()), "{generated}");
+    }
+
+    /// A field that holds the type itself takes its value in an `Arc`, as
+    /// in a value a rule builds.
+    #[test]
+    fn a_fact_of_a_variant_builds_its_value() {
+        let generated = generate(
+            ".type List = Nil {} | Cons { head: int32, tail: List }\n\
+             .decl R(l: List)\nR($Cons(1, $Cons(2, $Nil()))).\n.output R\n",
+            false,
+        );
+        let expected = quote! {
+            fn facts() -> impl IntoIterator<Item = Self::Tuple> {
+                [(adt::List::Cons(
+                    1i32,
+                    ::std::sync::Arc::new(adt::List::Cons(
+                        2i32,
+                        ::std::sync::Arc::new(adt::List::Nil)
+                    ))
+                ),)]
+            }
+        };
+        assert!(generated.contains(&expected.to_string()), "{generated}");
+    }
+
+    /// A string in a variant is held as a string column holds one, at
+    /// whatever depth the variant stands.
+    // Cases: whether strings are interned, the string as it is held.
+    #[rstest]
+    #[case::owned(false, quote! { "x".to_string() })]
+    #[case::interned(true, quote! { ::flowlog_runtime::intern::intern("x") })]
+    fn a_fact_of_a_variant_holds_a_string_as_a_column_does(
+        #[case] string_intern: bool,
+        #[case] held: TokenStream,
+    ) {
+        let generated = generate(
+            ".type Name = Named { s: string }\n\
+             .type Boxed = Wrap { name: Name } | Empty {}\n\
+             .decl R(b: Boxed)\nR($Wrap($Named(\"x\"))).\n.output R\n",
+            string_intern,
+        );
+        let expected = quote! {
+            fn facts() -> impl IntoIterator<Item = Self::Tuple> {
+                [(adt::Boxed::Wrap(adt::Name::Named(#held)),)]
+            }
+        };
+        assert!(generated.contains(&expected.to_string()), "{generated}");
+    }
+
+    /// The parser lets nothing but a value into a fact, so the expression
+    /// is the head argument of a rule.
+    #[test]
+    fn a_fact_value_that_is_an_expression_is_an_internal_error() {
+        let with_sum =
+            rule(".decl Q(x: int32)\n.input Q\n.decl R(x: int32)\nR(x + 1) :- Q(x).\n.output R\n");
+        let HeadArg::Arith(sum) = &with_sum.head().head_arguments()[0] else {
+            panic!("`x + 1` is an expression");
+        };
+        let error = fact_value_tokens(sum, false).expect_err("no value");
+        assert!(matches!(&error, CodegenError::Internal(_)), "{error}");
+        assert!(
+            error.to_string().contains("a fact holds `x + 1`"),
+            "{error}"
+        );
     }
 
     /// Keys compare in order, a `DESC` key with its sides swapped, and an
