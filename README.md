@@ -138,6 +138,7 @@ $ flowlog-compiler <PROGRAM> [OPTIONS]
 - `-B, --build-dir <DIR>` — keep the generated Rust project in this directory for subsequent builds.
 - `-T, --target-dir <DIR>` — share Cargo artifacts across build directories; overrides `CARGO_TARGET_DIR`. Relative paths start at the compiler's working directory.
 - `--str-intern` — intern string columns at load for faster joins and lower memory (off by default).
+- `--join-references` defers expansion of static branches in recursive rules. It is off by default. For example, in `T(x,b) :- T(a,b), S(a,c), S(c,x).`, the planner can attach a reference to each matching group of `x` values before entering the loop. The head can merge groups that share an output prefix. Rules with only one join keep their ordinary plan. Set `FLOWLOG_RUNTIME_PATH="$PWD/flowlog-runtime"` to use the local runtime. Library builds can use `Builder::join_references(true)`.
 - `-P, --profile` — collect execution statistics.
 - `-h, --help` — full help text.
 

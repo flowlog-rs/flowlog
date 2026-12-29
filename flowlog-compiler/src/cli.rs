@@ -45,8 +45,8 @@ pub struct Cli {
     #[arg(long)]
     pub str_intern: bool,
 
-    /// Defer static leaves and merge overlapping matches in eligible
-    /// recursive rules.
+    /// Defer static output branches in recursive rules. Carry matching
+    /// groups through successive joins and expand them at the head.
     #[arg(long)]
     pub join_references: bool,
 

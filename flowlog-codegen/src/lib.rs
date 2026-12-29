@@ -45,6 +45,7 @@ use flowlog_common::Config;
 use flowlog_parser::DataType;
 use flowlog_parser::Mutability;
 use flowlog_parser::Program;
+use flowlog_planner::planner::Attachment;
 use flowlog_planner::planner::LeafJoin;
 use flowlog_planner::planner::ProgramPlanner;
 use flowlog_profiler::PlanGraph;
@@ -84,6 +85,7 @@ pub struct Codegen {
     /// arrangement, even when an earlier stratum builds it.
     leaf_sources: HashSet<u64>,
     leaf_joins: HashMap<u64, LeafJoin>,
+    attachments: HashMap<u64, Attachment>,
 
     /// Fingerprint -> mutability of each emitted collection, a relation's
     /// incomplete bindings among them: each binding of a relation has its own
@@ -110,6 +112,7 @@ impl Codegen {
             outer_fp_to_arrangement: HashMap::new(),
             leaf_sources: HashSet::new(),
             leaf_joins: HashMap::new(),
+            attachments: HashMap::new(),
             global_fp_to_mutability: HashMap::new(),
             incomplete_fp_to_relation: HashMap::new(),
             incomplete_inputs: HashMap::new(),
@@ -132,6 +135,7 @@ impl Codegen {
         self.seed_input_types(program_planner)?;
         self.outer_fp_to_arrangement.clear();
         self.leaf_joins.clear();
+        self.attachments.clear();
         self.leaf_sources.clear();
         if self.config.join_references {
             for stratum in program_planner.strata() {
@@ -139,6 +143,13 @@ impl Codegen {
             }
             self.leaf_sources
                 .extend(self.leaf_joins.values().map(|join| join.arrangement));
+            if !self.leaf_joins.is_empty() {
+                self.attachments = program_planner.static_attachments(&self.leaf_joins);
+                for attachment in self.attachments.values() {
+                    self.leaf_sources
+                        .extend([attachment.parent, attachment.child]);
+                }
+            }
         }
         self.global_fp_to_mutability = self
             .program

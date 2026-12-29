@@ -1,6 +1,5 @@
-//! Merge overlaps while expanding one or two static output leaves.
-//! Both lookups finish before expansion. Each matching delta row
-//! contributes the product of two sorted static ranges.
+//! The join key chooses the worker that probes each static leaf.
+//! Only matched runs are routed by output prefix for the final merge.
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -267,6 +266,7 @@ fn probe_groups<K: Ord, V>(
 struct Packet<X, W> {
     destination: usize,
     time: OnceLoop,
+    functional: bool,
     prefixes: Vec<X>,
     groups: Vec<(Leaf<W>, usize)>,
 }
@@ -292,6 +292,7 @@ where
         "Lookup static groups",
         move |_, _| {
             let mut batches = Vec::new();
+            let mut functional = true;
             let mut pending = BTreeMap::new();
             let mut spare = Vec::new();
             let mut requested = vec![0usize; peers];
@@ -299,11 +300,14 @@ where
             let mut touched = Vec::new();
             move |(input, frontier), (parts, settled), output| {
                 parts.for_each(|_, data| {
-                    batches.extend(data.drain(..).filter_map(|span| span.inner).map(|batch| {
-                        let storage = &batch.inner().storage;
-                        let sparse = storage.vals.vals.0.len() < 2 * storage.keys.0.len();
-                        (Groups::new(batch), sparse)
-                    }));
+                    for span in data.drain(..) {
+                        if let Some(batch) = span.inner {
+                            let storage = &batch.inner().storage;
+                            functional &= batches.is_empty()
+                                && storage.keys.0.len() == storage.vals.vals.0.len();
+                            batches.push(Groups::new(batch));
+                        }
+                    }
                 });
                 input.for_each(|cap, data| {
                     for (pair, time, _) in data.drain(..) {
@@ -318,36 +322,43 @@ where
                 }
                 while let Some(entry) = pending.first_entry() {
                     let time = *entry.key();
-                    if frontier.frontier().less_equal(&time) {
+                    // A single-valued shard can pass a partial round straight
+                    // to the local merge without waiting for more prefixes.
+                    if !functional && frontier.frontier().less_equal(&time) {
                         break;
                     }
                     let (cap, mut pairs) = entry.remove();
                     pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                    let mut packets: Vec<_> = (0..peers)
+                    let destinations = if functional { 1 } else { peers };
+                    let mut packets: Vec<_> = (0..destinations)
                         .map(|destination| Packet {
-                            destination,
+                            destination: if functional { local } else { destination },
                             time,
+                            functional,
                             prefixes: Vec::new(),
                             groups: Vec::new(),
                         })
                         .collect();
                     requested.fill(0);
                     let mut total = 0;
-                    for (batch, sparse) in &batches {
-                        probe_groups(&pairs, &batch.keys, |key, group| {
+                    for batch in &batches {
+                        probe_groups(&pairs, &batch.keys, |slot, group| {
                             for (_, x) in group {
-                                // This worker already owns y. Leave excess demand
-                                // here so the work of a large prefix can be shared.
-                                let mut dest = local;
-                                if !*sparse {
+                                let dest = if functional {
+                                    0
+                                } else {
+                                    // Leave excess work at the key owner when
+                                    // a hot prefix would overload one worker.
                                     let primary = owner(x, peers);
                                     let allowance = 256 + 2 * (total / peers);
                                     total += 1;
                                     requested[primary] += 1;
                                     if requested[primary] <= allowance {
-                                        dest = primary;
+                                        primary
+                                    } else {
+                                        local
                                     }
-                                }
+                                };
                                 if counts[dest] == 0 {
                                     touched.push(dest);
                                 }
@@ -355,7 +366,7 @@ where
                                 packets[dest].prefixes.push(x.clone());
                             }
                             for dest in touched.drain(..) {
-                                let run = batch.leaf(key);
+                                let run = batch.leaf(slot);
                                 packets[dest]
                                     .groups
                                     .push((run, mem::take(&mut counts[dest])));
@@ -452,6 +463,27 @@ pub fn expand_union<'scope, const R: u64, const L: u64, Z, X, W, D>(
     index: BoundArrangement<R, &Arranged<'scope, Entered<Z, W>>>,
     name: &str,
     mut logic: impl FnMut(&X, &W) -> Option<D> + 'static,
+) -> VecCollection<'scope, OnceLoop, D, Static>
+where
+    Z: ExchangeData + Sync + Hashable,
+    X: ExchangeData + Hashable + Sync,
+    W: ExchangeData + Sync,
+    D: Data,
+{
+    expand_union_into(references, index, name, move |x, w, emit| {
+        if let Some(item) = logic(x, w) {
+            emit(item);
+        }
+    })
+}
+
+/// Merges the outer groups before streaming the nested matches.
+#[must_use]
+pub fn expand_union_into<'scope, const R: u64, const L: u64, Z, X, W, D>(
+    references: References<'scope, X, Z, L>,
+    index: BoundArrangement<R, &Arranged<'scope, Entered<Z, W>>>,
+    name: &str,
+    mut logic: impl FnMut(&X, &W, &mut dyn FnMut(D)) + 'static,
 ) -> VecCollection<'scope, OnceLoop, D, Static>
 where
     Z: ExchangeData + Sync + Hashable,
@@ -614,10 +646,10 @@ where
                         });
 
                         let answer = |w: &W| {
-                            if let Some(item) = logic(&group[0].0, w) {
+                            logic(&group[0].0, w, &mut |item| {
                                 fuel = fuel.saturating_sub(1);
                                 session.give((item, time, Static));
-                            }
+                            });
                         };
                         let count: usize = segments.clone().map(|(_, offsets)| offsets.len()).sum();
                         if count == 1 {
@@ -804,15 +836,37 @@ fn union<'a, V: Ord + 'a>(
     }
 }
 
-/// Keeps prefixes together unless demand for their owner is high.
-/// Merges each worker's sorted runs independently. Projection must use
-/// only the prefix and the value, and the head must be idempotent.
+/// Probes by join key, then groups matched runs by output prefix.
+/// Single-valued shards and excess work for a hot prefix stay local.
+/// The projection must use only the prefix and the value. The head must
+/// deduplicate pairs across workers and batches.
 #[must_use]
 pub fn transpose_expand<'scope, Z, X, W, D>(
     rows: VecCollection<'scope, OnceLoop, (Z, X), Static>,
     arranged: Arranged<'scope, Entered<Z, W>>,
     name: &str,
     mut logic: impl FnMut(&X, &W) -> Option<D> + 'static,
+) -> VecCollection<'scope, OnceLoop, D, Static>
+where
+    Z: ExchangeData + Sync + Hashable,
+    X: ExchangeData + Hashable,
+    W: ExchangeData + Sync + Copy,
+    D: Data,
+{
+    transpose_expand_into(rows, arranged, name, move |x, w, emit| {
+        if let Some(item) = logic(x, w) {
+            emit(item);
+        }
+    })
+}
+
+/// Merges the outer groups before streaming the nested matches.
+#[must_use]
+pub fn transpose_expand_into<'scope, Z, X, W, D>(
+    rows: VecCollection<'scope, OnceLoop, (Z, X), Static>,
+    arranged: Arranged<'scope, Entered<Z, W>>,
+    name: &str,
+    mut logic: impl FnMut(&X, &W, &mut dyn FnMut(D)) + 'static,
 ) -> VecCollection<'scope, OnceLoop, D, Static>
 where
     Z: ExchangeData + Sync + Hashable,
@@ -836,8 +890,10 @@ where
                             cap: cap.delayed(&packet.time, 0),
                             pairs: mem::take(&mut spare),
                             runs: Vec::new(),
+                            functional: true,
                             next: 0,
                         });
+                        round.functional &= packet.functional;
                         let mut prefixes = packet.prefixes.into_iter();
                         round.pairs.reserve(prefixes.len());
                         for (run, count) in packet.groups {
@@ -851,7 +907,10 @@ where
                 let mut fuel = if cfg!(test) { 8_usize } else { 131_072 };
                 while let Some(mut entry) = pending.first_entry() {
                     let time = *entry.key();
-                    if frontier.frontier().less_equal(&time) {
+                    // A partial round can receive more runs for a prefix.
+                    // Drain it only when all current output fits in the budget.
+                    let open = frontier.frontier().less_equal(&time);
+                    if open && (!entry.get().functional || entry.get().pairs.len() > fuel) {
                         break;
                     }
                     let round = entry.get_mut();
@@ -864,13 +923,13 @@ where
                     for group in groups {
                         let runs = group.iter().map(|(_, slot)| round.runs[*slot].values());
                         bound_tree(runs, |w| {
-                            if let Some(item) = logic(&group[0].0, w) {
+                            logic(&group[0].0, w, &mut |item| {
                                 fuel = fuel.saturating_sub(1);
                                 session.give((item, time, Static));
-                            }
+                            });
                         });
                         round.next += group.len();
-                        if fuel == 0 {
+                        if fuel == 0 && !open {
                             mem::swap(session.builder(), &mut tail);
                             activator.activate();
                             return;
@@ -890,6 +949,7 @@ struct Delta<X, W> {
     cap: Capability<OnceLoop>,
     pairs: Vec<(X, usize)>,
     runs: Vec<Leaf<W>>,
+    functional: bool,
     next: usize,
 }
 

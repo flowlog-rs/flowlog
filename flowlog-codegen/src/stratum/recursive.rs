@@ -963,6 +963,11 @@ mod tests {
         "Tc(x,y) :- Arc(x,y). Tc(x,y) :- Arc(c,x), Arc(a,c), Tc(a,b), Arc(b,d), Arc(d,y).",
         true, (1,1,0)
     )]
+    #[case::key_only_feedback(
+        ".decl Hub(a:int32,d:int32,e:int32)\n.input Hub\n\
+         Tc(a,b) :- Arc(a,b). Tc(x,y) :- Tc(a,_), Hub(a,d,e), Arc(d,x), Arc(e,y).",
+        true, (1,1,0)
+    )]
     #[case::three_leaves(
         ".decl Trip(a:int32,b:int32,c:int32)\n.input Trip\n.output Trip\n\
          Trip(x,y,z) :- Arc(a,x), Arc(b,y), Trip(a,b,c), Arc(c,z).",
@@ -989,7 +994,7 @@ mod tests {
         ".decl Other(a:int32,b:int32)\n.input Other\n\
          Tc(x,y) :- Arc(x,y). Tc(x,y) :- Arc(a,x), Tc(a,b), Arc(b,y).\n\
          Tc(x,b) :- Tc(a,b), Other(a,x).",
-        true, (1,2,0)
+        true, (1,1,0)
     )]
     #[case::shared_reference(
         ".decl Other(a:int32,b:int32)\n.input Other\n\
@@ -1017,11 +1022,11 @@ mod tests {
     )]
     #[case::single_join(
         "Tc(x,y) :- Arc(x,y). Tc(x,y) :- Tc(x,b), Arc(b,y).",
-        true, (0, 1, 0)
+        true, (0, 0, 0)
     )]
     #[case::single_join_reversed(
         "Tc(x,y) :- Arc(x,y). Tc(x,y) :- Arc(x,b), Tc(b,y).",
-        true, (0, 1, 0)
+        true, (0, 0, 0)
     )]
     #[case::single_join_disabled(
         "Tc(x,y) :- Arc(x,y). Tc(x,y) :- Tc(x,b), Arc(b,y).",
@@ -1078,12 +1083,109 @@ mod tests {
         assert_eq!(
             (
                 calls("reference_join") + calls("reference_groups"),
-                calls("expand_union") + calls("transpose_expand"),
+                calls("expand_union")
+                    + calls("expand_union_into")
+                    + calls("transpose_expand")
+                    + calls("transpose_expand_into"),
                 calls("expand_join")
             ),
             expected,
             "{dataflow}"
         );
+    }
+
+    // Cases: rules, references enabled, static attachments.
+    #[rstest]
+    #[case::one_level("Tc(x,y) :- Arc(a,x), Tc(a,b), Arc(b,y).", true, 0)]
+    #[case::shared_two_hop_branch(
+        "Tc(x,y) :- Arc(c,x), Arc(a,c), Tc(a,b), Arc(b,d), Arc(d,y).",
+        true,
+        1
+    )]
+    #[case::three_hops_with_scalar("Tc(x,b) :- Tc(a,b), Arc(a,c), Arc(c,d), Arc(d,x).", true, 2)]
+    #[case::filter_before_attaching_output(
+        "Tc(x,b) :- Tc(a,b), Arc(a,c), Arc(c,x), Block(c).",
+        true,
+        1
+    )]
+    #[case::key_only_feedback_filters_hub_first(
+        ".decl Hub(a:int32,d:int32,e:int32)\n.input Hub\n\
+         Tc(x,y) :- Tc(a,_), Hub(a,d,e), Arc(d,x), Arc(e,y).",
+        true,
+        0
+    )]
+    #[case::two_groups_on_one_parent(
+        ".decl Hub(a:int32,d:int32,e:int32)\n.input Hub\n\
+         .decl Trip(a:int32,b:int32,c:int32)\n.input Trip\n.output Trip\n\
+         Trip(x,y,b) :- Trip(a,_,b), Hub(a,d,e), Arc(d,x), Arc(e,y).",
+        true,
+        2
+    )]
+    #[case::fixed_order("Tc(x,b) :- Tc(a,b), Arc(a,c), Arc(c,x).\n.plan (1,2,3)", true, 0)]
+    #[case::disabled("Tc(x,b) :- Tc(a,b), Arc(a,c), Arc(c,x).", false, 0)]
+    fn static_ears_attach_before_recursive_lookups(
+        #[case] rules: &str,
+        #[case] enabled: bool,
+        #[case] expected: usize,
+    ) {
+        let mut codegen = codegen(&format!("{GRAPHS}Tc(a,b) :- Arc(a,b).\n{rules}\n"));
+        codegen.config.join_references = enabled;
+        let planner = ProgramPlanner::plan(&codegen.program, &mut None, enabled).expect("plans");
+        let dataflow = codegen
+            .generate(&planner, &mut None)
+            .expect("generates")
+            .dataflow
+            .to_string();
+        assert_eq!(
+            dataflow.matches(":: operators :: attach ").count(),
+            expected,
+            "{dataflow}"
+        );
+    }
+
+    #[rstest]
+    #[case::forward("Tc(x,y) :- Tc(x,b), Arc(b,y).")]
+    #[case::reverse("Tc(x,y) :- Arc(x,b), Tc(b,y).")]
+    fn single_join_keeps_ordinary_lookup_with_references_enabled(#[case] rule: &str) {
+        let generate = |enabled| {
+            let mut codegen = codegen(&format!("{GRAPHS}Tc(x,y) :- Arc(x,y). {rule}\n"));
+            codegen.config.join_references = enabled;
+            let planner =
+                ProgramPlanner::plan(&codegen.program, &mut None, enabled).expect("plans");
+            codegen
+                .generate(&planner, &mut None)
+                .expect("generates")
+                .dataflow
+                .to_string()
+        };
+        let enabled = generate(true);
+        assert_eq!(
+            enabled.matches(":: operators :: lookup ").count(),
+            1,
+            "{enabled}"
+        );
+        assert_eq!(enabled, generate(false));
+    }
+
+    // Cases: rules without a usable reference path.
+    #[rstest]
+    #[case::one_static_leaf("Tc(x,y) :- Arc(x,a), Tc(a,b), Tc(b,y).")]
+    #[case::disconnected_branch(
+        ".decl Trip(a:int32,b:int32,c:int32)\n.input Trip\n.output Trip\n\
+         Trip(x,y,z) :- Trip(a,b,z), Arc(a,b), Arc(c,x), Arc(c,y)."
+    )]
+    fn unused_reductions_preserve_the_ordinary_plan(#[case] rule: &str) {
+        let generate = |enabled| {
+            let mut codegen = codegen(&format!("{GRAPHS}Tc(x,y) :- Arc(x,y). {rule}\n"));
+            codegen.config.join_references = enabled;
+            let planner = ProgramPlanner::plan(&codegen.program, &mut None, enabled).unwrap();
+            codegen
+                .generate(&planner, &mut None)
+                .unwrap()
+                .dataflow
+                .to_string()
+        };
+        assert_eq!(generate(true), generate(false));
     }
 
     // Cases: second lookup, index bindings.

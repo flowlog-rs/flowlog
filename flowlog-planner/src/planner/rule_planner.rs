@@ -41,6 +41,7 @@ use crate::catalog::Catalog;
 use crate::optimizer::Optimizer;
 use crate::optimizer::PlanDecision;
 use crate::optimizer::join_order;
+use crate::optimizer::join_order::Reduction;
 use crate::planner::Collection;
 use crate::planner::PlanError;
 use crate::planner::Transformation;
@@ -129,84 +130,97 @@ impl RulePlanner {
         catalog: &mut Catalog,
         optimizer: &mut Optimizer,
     ) -> Result<u64, PlanError> {
-        self.prepare(catalog)?;
-        let output_leaves = if optimizer.join_references {
-            self.plan_output_leaves(catalog)?
-        } else {
-            0
-        };
-        while let Some(decision) = optimizer.plan_rule(catalog)? {
-            match decision {
-                PlanDecision::Join(pair) => self.join(catalog, pair)?,
-                PlanDecision::Aggregate(index) => self.aggregate(catalog, index, optimizer)?,
-            }
+        // Only a whole positive rule can expand references at its head.
+        // Aggregate braces share this planner with the enclosing rule.
+        let references = optimizer.join_references
+            && !self.recursive_relations.is_empty()
+            && self.rule.rhs().len() >= 3
+            && !self.rule.plan_pinned()
+            && self.rule.positive_atom_count() == self.rule.rhs().len()
+            && catalog
+                .head_arguments()
+                .iter()
+                .all(|arg| matches!(arg, HeadArg::Var(_)));
+        let reordered = self.plan_steps(catalog, optimizer, references)?;
+        if reordered && self.output_leaves == 0 {
+            // A static branch can lose its separator before reaching the
+            // loop. Rebuild only that rule so its abandoned join order
+            // cannot prevent sharing with another head.
+            *catalog = Catalog::from_rule(&self.rule, &BTreeSet::new())?;
+            self.transformation_infos.clear();
+            self.producer_consumer.clear();
+            self.plan_steps(catalog, optimizer, /* references */ false)?;
         }
-        self.output_leaves = output_leaves;
         Ok(catalog.positive_atom_fingerprint(0)?)
     }
 
-    /// Reserve static leaves for the last joins. The remaining atoms can
-    /// include several feedback inputs and need not form a tree.
-    fn plan_output_leaves(&mut self, catalog: &mut Catalog) -> Result<usize, PlanError> {
-        let atoms = catalog.positive_atom_variables();
-        if self.recursive_relations.is_empty()
-            || atoms.len() < 2
-            || catalog.plan_pinned()
-            || catalog.rule().rhs().len() != atoms.len()
-            || !catalog
-                .head_arguments()
-                .iter()
-                .all(|arg| matches!(arg, HeadArg::Var(_)))
-        {
-            return Ok(0);
+    /// Plans the body and returns whether a reference changed pair selection.
+    fn plan_steps(
+        &mut self,
+        catalog: &mut Catalog,
+        optimizer: &mut Optimizer,
+        references: bool,
+    ) -> Result<bool, PlanError> {
+        // Preparation and every join exhaust semijoins and projection. Only
+        // then can a private head column travel as a reference.
+        self.prepare(catalog)?;
+        let mut reordered = false;
+        let mut attached = false;
+        let mut probes = 0;
+        while !catalog.is_planned() {
+            let reduction = if references {
+                self.next_reduction(catalog, attached || probes > 0)?
+            } else {
+                None
+            };
+            let pair = if let Some(step) = reduction {
+                reordered = true;
+                match step {
+                    Reduction::Attach(pair) => {
+                        attached = true;
+                        pair
+                    }
+                    Reduction::Probe(pair) => {
+                        probes += 1;
+                        pair
+                    }
+                    Reduction::Join(pair) => pair,
+                }
+            } else {
+                match optimizer.plan_rule(catalog)? {
+                    Some(PlanDecision::Join(pair)) => pair,
+                    Some(PlanDecision::Aggregate(index)) => {
+                        self.aggregate(catalog, index, optimizer)?;
+                        continue;
+                    }
+                    None => break,
+                }
+            };
+            self.join(catalog, pair)?;
         }
-        let mut recursive = Vec::with_capacity(atoms.len());
-        for i in 0..atoms.len() {
+        self.output_leaves = probes;
+        Ok(reordered)
+    }
+
+    /// Finds the next static branch that can contribute deferred head values.
+    fn next_reduction(
+        &self,
+        catalog: &Catalog,
+        has_reference: bool,
+    ) -> Result<Option<Reduction>, PlanError> {
+        let mut recursive = Vec::with_capacity(catalog.positive_atom_number());
+        for i in 0..catalog.positive_atom_number() {
             recursive.push(self.derives_from_recursive(catalog.positive_atom_fingerprint(i)?));
         }
         if !recursive.contains(&true) {
-            return Ok(0);
+            return Ok(None);
         }
-        let markers = join_order::output_leaves(atoms, &recursive, &catalog.head_variables());
-        if atoms.len() == 2 {
-            // Leave the join order alone. The physical plan checks whether
-            // the head drops the separator and can union the matches.
-            return Ok(markers.len());
-        }
-        if markers.len() < 2 {
-            return Ok(0);
-        }
-
-        // A join can also fold semijoins. Recompute positions from the
-        // surviving columns before choosing each pair.
-        let mut root = loop {
-            let atoms = catalog.positive_atom_variables();
-            let core: Vec<_> = (0..atoms.len())
-                .filter(|&i| atoms[i].is_disjoint(&markers))
-                .collect();
-            if core.len() + markers.len() != atoms.len() {
-                return Ok(0);
-            }
-            if let &[root] = core.as_slice() {
-                break root;
-            }
-            let Some(pair) = join_order::core_join(atoms, &core) else {
-                return Ok(0);
-            };
-            self.join(catalog, pair)?;
-        };
-
-        for remaining in (1..=markers.len()).rev() {
-            let atoms = catalog.positive_atom_variables();
-            let leaf = usize::from(root == 0);
-            if atoms.len() != remaining + 1 || atoms[root].is_disjoint(&atoms[leaf]) {
-                return Ok(0);
-            }
-            // Replacing the leaf and removing the root puts their join first.
-            self.join(catalog, (leaf, root))?;
-            root = 0;
-        }
-        Ok(markers.len())
+        Ok(join_order::next_reduction(
+            catalog.positive_atom_variables(),
+            &recursive,
+            &catalog.head_variables(),
+            has_reference,
+        ))
     }
 
     /// Checks, in debug builds, what `phase` must leave behind: every info

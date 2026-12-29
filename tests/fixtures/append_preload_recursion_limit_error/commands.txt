@@ -1,0 +1,4 @@
+begin
+insert more 8
+commit
+quit

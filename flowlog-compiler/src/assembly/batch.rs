@@ -77,12 +77,12 @@ pub(super) fn gen_batch_main(
                     // what lets the dataflow drain to fixpoint, so a worker
                     // whose load failed closes them and drains like the
                     // others, and returns the error after. It records the
-                    // error first, so the message survives a panic while
+                    // error first, so the failure survives a panic while
                     // draining.
                     #initialize_inputs
                     #load_inputs
                     if let Err(error) = &loaded {
-                        failure.record(error.to_string());
+                        failure.record(error.clone());
                     }
                     inputs.apply_inline_all();
                     inputs.close_static();

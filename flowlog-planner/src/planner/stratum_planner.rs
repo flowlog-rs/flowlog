@@ -35,6 +35,8 @@ mod dedup;
 mod leaf;
 
 pub use binding::RelationBinding;
+pub use leaf::AttachedColumn;
+pub use leaf::Attachment;
 pub use leaf::LeafColumn;
 pub use leaf::LeafJoin;
 

@@ -6,12 +6,15 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use tracing::warn;
+use flowlog_common::Span;
 
 use crate::declaration::Relation;
 use crate::program::Program;
+use crate::warning::ParseWarning;
+use crate::warning::PrunedRelation;
 
 /// Prune dead components, materialize orphans, then drop repeated facts.
+/// What the first drops is recorded on the program's warnings.
 /// Idempotent. Runs after type-check, which pins the literals the fact
 /// comparison reads. Demand starts from the `.output` and `.printsize`
 /// relations, which assembly guarantees exist.
@@ -124,53 +127,57 @@ fn identify_needed_components(
     ((needed_rules, needed_preds), underived)
 }
 
-/// Remove dead rules and relations in place, logging what was dropped.
+/// Removes dead rules and relations in place, recording what was dropped:
+/// a [`ParseWarning::EmptyOutputs`] for the outputs nothing fills, and a
+/// [`ParseWarning::DeadComponents`] for what no output needs.
 fn prune_dead_components(program: &mut Program) {
     let ((needed_rules, needed_preds), underived) = identify_needed_components(program);
 
-    // Collect dead relations and rules for one structured warning.
-    let dead_relations: Vec<_> = program
+    let pruned = |relation: &Relation| PrunedRelation {
+        name: relation.raw_name().to_string(),
+        span: relation.span(),
+    };
+    // A rule kept for another output may still read an output nothing
+    // fills: that one stays, so it is not listed as pruned.
+    let empty_outputs: Vec<PrunedRelation> = program
+        .relations
+        .iter()
+        .filter(|d| underived.contains(d.name()) && !needed_preds.contains(d.name()))
+        .map(pruned)
+        .collect();
+    let dead_relations: Vec<PrunedRelation> = program
         .relations
         .iter()
         .filter(|d| !needed_preds.contains(d.name()) && !underived.contains(d.name()))
-        .map(|d| d.raw_name().to_string())
+        .map(pruned)
         .collect();
-
-    let dead_rules: Vec<_> = program
+    // A clause with several heads or a disjunction is several rules of one
+    // span. It is dead only when all of them are, and is listed once.
+    let live_clauses: HashSet<Span> = program
         .rules
         .iter()
         .enumerate()
-        .filter(|(i, _)| !needed_rules.contains(i))
-        .map(|(i, r)| format!("#{}: {}", i, r))
+        .filter(|(i, _)| needed_rules.contains(i))
+        .map(|(_, r)| r.span())
+        .collect();
+    let mut listed: HashSet<Span> = HashSet::new();
+    let dead_rules: Vec<Span> = program
+        .rules
+        .iter()
+        .map(|r| r.span())
+        .filter(|span| !live_clauses.contains(span) && listed.insert(*span))
         .collect();
 
-    if !underived.is_empty() || !dead_relations.is_empty() || !dead_rules.is_empty() {
-        let mut parts = Vec::new();
-        if !underived.is_empty() {
-            // Display-only: show the user's spelling; `underived` holds
-            // canonical names for the tests above.
-            let mut sorted: Vec<&str> = program
-                .relations
-                .iter()
-                .filter(|r| underived.contains(r.name()))
-                .map(Relation::raw_name)
-                .collect();
-            sorted.sort_unstable();
-            parts.push(format!(
-                "  underived IDBs (declared but no rules): {}",
-                sorted.join(", ")
-            ));
-        }
-        if !dead_relations.is_empty() {
-            parts.push(format!(
-                "  unreachable relations: {}",
-                dead_relations.join(", ")
-            ));
-        }
-        if !dead_rules.is_empty() {
-            parts.push(format!("  unreachable rules: {}", dead_rules.join(", ")));
-        }
-        warn!("Pruned dead components:\n{}", parts.join("\n"));
+    if !empty_outputs.is_empty() {
+        program.warnings.push(ParseWarning::EmptyOutputs {
+            relations: empty_outputs,
+        });
+    }
+    if !dead_relations.is_empty() || !dead_rules.is_empty() {
+        program.warnings.push(ParseWarning::DeadComponents {
+            relations: dead_relations,
+            rules: dead_rules,
+        });
     }
 
     program
@@ -239,7 +246,138 @@ fn dedup_inline_facts(program: &mut Program) {
 mod tests {
     use crate::Constant;
     use crate::DataType;
+    use crate::ParseWarning;
+    use crate::PrunedRelation;
     use crate::test_harness::pruned;
+
+    /// Returns the names `relations` lists, in order.
+    fn names(relations: &[PrunedRelation]) -> Vec<&str> {
+        relations.iter().map(|r| r.name.as_str()).collect()
+    }
+
+    /// A relation no output needs is warned about with the rule that
+    /// derives it.
+    #[test]
+    fn dead_relations_and_rules_are_warned_about_together() {
+        let program = pruned(
+            "
+            .decl Src(x: int32)
+            .decl Out(x: int32)
+            .decl Unused(x: int32)
+            Src(1).
+            Out(x) :- Src(x).
+            Unused(x) :- Src(x).
+            .output Out
+            ",
+        )
+        .expect("valid program");
+        let [ParseWarning::DeadComponents { relations, rules }] = program.warnings() else {
+            panic!("expected one warning, got {:?}", program.warnings());
+        };
+        assert_eq!(names(relations), ["Unused"]);
+        assert_eq!(rules.len(), 1);
+    }
+
+    /// A clause with two heads is two rules of one span. With one head
+    /// needed the clause is not dead, though the other head's relation is.
+    #[test]
+    fn a_clause_with_a_needed_head_is_not_a_dead_rule() {
+        let program = pruned(
+            "
+            .decl Src(x: int32)
+            .decl Out(x: int32)
+            .decl Unused(x: int32)
+            Src(1).
+            Out(x), Unused(x) :- Src(x).
+            .output Out
+            ",
+        )
+        .expect("valid program");
+        let [ParseWarning::DeadComponents { relations, rules }] = program.warnings() else {
+            panic!("expected one warning, got {:?}", program.warnings());
+        };
+        assert_eq!(names(relations), ["Unused"]);
+        assert!(rules.is_empty(), "{rules:?}");
+    }
+
+    /// A dead clause with two heads is two rules, listed as the one clause
+    /// the user wrote.
+    #[test]
+    fn a_dead_clause_with_two_heads_is_listed_once() {
+        let program = pruned(
+            "
+            .decl Src(x: int32)
+            .decl Out(x: int32)
+            .decl A(x: int32)
+            .decl B(x: int32)
+            Src(1).
+            Out(x) :- Src(x).
+            A(x), B(x) :- Src(x).
+            .output Out
+            ",
+        )
+        .expect("valid program");
+        let [ParseWarning::DeadComponents { relations, rules }] = program.warnings() else {
+            panic!("expected one warning, got {:?}", program.warnings());
+        };
+        assert_eq!(names(relations), ["A", "B"]);
+        assert_eq!(rules.len(), 1);
+    }
+
+    /// An output nothing fills stays when a rule kept for another output
+    /// reads it, so it is not reported as pruned.
+    #[test]
+    fn an_empty_output_a_kept_rule_reads_is_not_warned_about() {
+        let program = pruned(
+            "
+            .decl Empty(x: int32)
+            .decl Out(x: int32)
+            Out(x) :- Empty(x).
+            .output Empty
+            .output Out
+            ",
+        )
+        .expect("valid program");
+        assert_eq!(program.warnings(), []);
+        assert_eq!(
+            program
+                .relations()
+                .iter()
+                .map(|r| r.raw_name())
+                .collect::<Vec<_>>(),
+            ["Empty", "Out"]
+        );
+    }
+
+    /// An output nothing fills is its own warning, not a dead component.
+    #[test]
+    fn an_output_nothing_fills_is_warned_about() {
+        let program = pruned(
+            "
+            .decl Src(x: int32)
+            .decl Out(x: int32)
+            .decl Empty(x: int32)
+            Src(1).
+            Out(x) :- Src(x).
+            .output Out
+            .output Empty
+            ",
+        )
+        .expect("valid program");
+        let [ParseWarning::EmptyOutputs { relations }] = program.warnings() else {
+            panic!("expected one warning, got {:?}", program.warnings());
+        };
+        assert_eq!(names(relations), ["Empty"]);
+    }
+
+    #[test]
+    fn a_program_with_nothing_dead_is_not_warned_about() {
+        let program = pruned(
+            ".decl Src(x: int32)\n.decl Out(x: int32)\nSrc(1).\nOut(x) :- Src(x).\n.output Out\n",
+        )
+        .expect("valid program");
+        assert_eq!(program.warnings(), []);
+    }
 
     /// A relation is a set: a repeated fact, by value, is listed once, in
     /// first-written order.

@@ -19,6 +19,7 @@ mod pipeline;
 mod program;
 mod syntax;
 mod types;
+mod warning;
 
 #[cfg(any(test, feature = "_test-harness"))]
 pub mod test_harness;
@@ -83,3 +84,5 @@ pub use types::DataType;
 pub(crate) use types::TypeId;
 pub(crate) use types::TypeRegistry;
 pub use types::Variant;
+pub use warning::ParseWarning;
+pub use warning::PrunedRelation;

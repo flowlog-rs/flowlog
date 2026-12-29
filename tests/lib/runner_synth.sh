@@ -13,6 +13,7 @@
 #
 #   # Optional Builder knobs; unset = default (off). Set to 1 to enable.
 #   LIB_RUNNER_STR_INTERN=1
+#   LIB_RUNNER_JOIN_REFERENCES=1
 #
 #   source "${ROOT_DIR}/tests/lib/runner_synth.sh"
 #
@@ -325,9 +326,11 @@ dl_to_rust_type_deep() {
     fi
 }
 
-# Rust expression that parses `cell` (an expr for a trimmed `&str`, like
-# `cols[0].trim()`) as an input column declared `dltype`. A value of an
-# algebraic data type is read as output writes it, `$` and its variant's name.
+# Rust expression that parses `cell` (an expr for an untrimmed `&str`, like
+# `cols[0]`) as an input column declared `dltype`, by the binary's white
+# space rules: a string is the cell as written, and any other value ignores
+# surrounding white space. A value of an algebraic data type is read as
+# output writes it, `$` and its variant's name.
 parse_col_expr() {
     local dl_file="$1"
     local cell="$2"
@@ -337,10 +340,10 @@ parse_col_expr() {
     if [[ "$rust_ty" == "String" ]]; then
         printf '%s.to_string()' "$cell"
     elif [[ "$rust_ty" == prog::adt::* ]]; then
-        printf '<%s as ::flowlog_runtime::adt::Adt>::from_variant(%s.strip_prefix(%s).expect("bad col")).expect("bad col")' \
+        printf '<%s as ::flowlog_runtime::adt::Adt>::from_variant(%s.trim().strip_prefix(%s).expect("bad col")).expect("bad col")' \
             "$rust_ty" "$cell" "'\$'"
     else
-        printf '%s.parse::<%s>().expect("bad col")' "$cell" "$rust_ty"
+        printf '%s.trim().parse::<%s>().expect("bad col")' "$cell" "$rust_ty"
     fi
 }
 
@@ -383,6 +386,7 @@ EOF
 #
 # Honors optional globals:
 #   LIB_RUNNER_STR_INTERN=1  -> Builder::string_intern(true)
+#   LIB_RUNNER_JOIN_REFERENCES=1  -> Builder::join_references(true)
 #
 # `test_dir` may be empty when called for a warm-up build.
 write_build_rs() {
@@ -402,6 +406,7 @@ write_build_rs() {
 
     local knob_setters=""
     (( ${LIB_RUNNER_STR_INTERN:-0} )) && knob_setters+=$'        .string_intern(true)\n'
+    (( ${LIB_RUNNER_JOIN_REFERENCES:-0} )) && knob_setters+=$'        .join_references(true)\n'
 
     local udf_setter=""
     (( has_udf )) && udf_setter=$'        .udf_file("udf.rs")\n'
@@ -477,7 +482,7 @@ gen_csv_loader() {
     for pair in $typed_fields; do
         local dltype="${pair#*:}"
         local expr
-        expr=$(parse_col_expr "$dl_file" "cols.next().unwrap().trim()" "$dltype")
+        expr=$(parse_col_expr "$dl_file" "cols.next().unwrap()" "$dltype")
         if (( first )); then
             tuple_exprs="${expr}"
             first=0
@@ -511,13 +516,18 @@ EOF
     local delim
     delim=$(input_delimiter_for "$dl_file" "$lower_name")
 
+    # Rows split as the binary's reader splits them: a line ends at `\n` and
+    # drops one `\r` before it, or at the end of the file, where
+    # `str::lines` would keep it. An empty line is skipped, but a line of
+    # white space is a row.
     cat <<EOF
     {
         let __src = std::fs::read_to_string("data/${csv}")
             .expect("read data/${csv}");
         let __items: Vec<${pascal}> = __src
-            .lines()
-            .filter(|l| !l.trim().is_empty())
+            .split_terminator('\n')
+            .map(|l| l.strip_suffix('\r').unwrap_or(l))
+            .filter(|l| !l.is_empty())
             .map(|l| {
                 let mut cols = l.split('${delim}');
                 $(_row_ctor "$arity")(${tuple_exprs})
@@ -697,7 +707,11 @@ fn main() {
 
     let mut engine = BatchEngine::with_recursion_limit(workers, recursion_limit());
 ${load_calls}
-    let results = engine.run();
+    // A failed run prints its error and exits 1, as the binary does.
+    let results = engine.run().unwrap_or_else(|error| {
+        eprintln!("{error}");
+        std::process::exit(1)
+    });
     write_warnings(&results.warnings);
 
 ${writer_blocks}
@@ -768,7 +782,7 @@ _inc_put_arm_nonnullary() {
     for pair in $typed_fields; do
         local dltype="${pair#*:}"
         local parse_expr
-        parse_expr=$(parse_col_expr "$dl_file" "cols[${i}].trim()" "$dltype")
+        parse_expr=$(parse_col_expr "$dl_file" "cols[${i}]" "$dltype")
         (( arity > 0 )) && parse_lines+=$'\n'
         parse_lines+="                        ${parse_expr},"
         arity=$((arity + 1))
@@ -830,7 +844,7 @@ EOF
 }
 
 # Match arm for `insert <rel> @<path>` / `delete <rel> @<path>` on a
-# relation of positive arity.
+# relation of positive arity, its rows split as `gen_csv_loader` splits them.
 _inc_file_arm_nonnullary() {
     local dl_file="$1" rel="$2"
     local typed_fields arity=0 parse_lines=""
@@ -839,7 +853,7 @@ _inc_file_arm_nonnullary() {
     for pair in $typed_fields; do
         local dltype="${pair#*:}"
         local parse_expr
-        parse_expr=$(parse_col_expr "$dl_file" "cols[${i}].trim()" "$dltype")
+        parse_expr=$(parse_col_expr "$dl_file" "cols[${i}]" "$dltype")
         (( arity > 0 )) && parse_lines+=$'\n'
         parse_lines+="                                ${parse_expr},"
         arity=$((arity + 1))
@@ -851,8 +865,9 @@ _inc_file_arm_nonnullary() {
     cat <<EOF
                     "${rel}" => {
                         let items: Vec<${tuple_ty}> = content
-                            .lines()
-                            .filter(|l| !l.trim().is_empty())
+                            .split_terminator('\n')
+                            .map(|l| l.strip_suffix('\r').unwrap_or(l))
+                            .filter(|l| !l.is_empty())
                             .map(|l| {
                                 let cols: Vec<&str> = l.split(',').collect();
                                 $(_row_ctor "$arity")(
@@ -1009,6 +1024,9 @@ EOF
 # inputs, and writes to `output/`; but drives `Transaction`-scoped commits
 # from `commands.txt` and emits per-commit delta files keyed to the
 # commit index, and each commit's warnings, as the binary prints them.
+# A commit that fails, the preload's included, prints its error, as the
+# binary does, and the transcript reads on: each later commit must fail
+# with the same error, and the engine must drop before the run exits 1.
 write_main_rs_inc() {
     local dl_file="$1"
     local main_rs="${LIB_RUNNER_DIR}/src/main.rs"
@@ -1090,7 +1108,7 @@ EOF
         for pair in $typed_fields; do
             local dltype="${pair#*:}"
             local parse_expr
-            parse_expr=$(parse_col_expr "$dl_file" "cols[${i}].trim()" "$dltype")
+            parse_expr=$(parse_col_expr "$dl_file" "cols[${i}]" "$dltype")
             (( i > 0 )) && parse_lines+=$'\n'
             parse_lines+="                    ${parse_expr},"
             i=$((i + 1))
@@ -1100,8 +1118,9 @@ EOF
         preload_inserts+=$(cat <<EOF
         if let Ok(content) = std::fs::read_to_string("${fname}") {
             let items: Vec<${tuple_ty}> = content
-                .lines()
-                .filter(|l| !l.trim().is_empty())
+                .split_terminator('\n')
+                .map(|l| l.strip_suffix('\r').unwrap_or(l))
+                .filter(|l| !l.is_empty())
                 .map(|l| {
                     let cols: Vec<&str> = l.split(',').collect();
                     $(_row_ctor "$i")(
@@ -1123,9 +1142,13 @@ EOF
         engine.begin();
 ${preload_inserts}
         commit_num += 1;
-        let results = engine.commit();
-        write_warnings(&results.warnings);
+        match engine.commit() {
+            Ok(results) => {
+                write_warnings(&results.warnings);
 ${delta_blocks}
+            }
+            Err(error) => record_failure(&mut failure, error),
+        }
     }
 EOF
 )
@@ -1158,6 +1181,7 @@ fn main() {
 ${prev_decls}
 
     let mut commit_num: u32 = 0;
+    let mut failure: Option<String> = None;
 
 ${preload_block}
 
@@ -1173,9 +1197,14 @@ ${preload_block}
             "begin" | "txn" => engine.begin(),
             "commit" | "done" => {
                 commit_num += 1;
-                let results = engine.commit();
-                write_warnings(&results.warnings);
+                match engine.commit() {
+                    Ok(results) => {
+                        assert!(failure.is_none(), "commit {commit_num} succeeded after a failed run");
+                        write_warnings(&results.warnings);
 ${delta_blocks}
+                    }
+                    Err(error) => record_failure(&mut failure, error),
+                }
             }
             "abort" | "rollback" => engine.abort(),
             "insert" | "delete" => {
@@ -1205,6 +1234,26 @@ ${put_arms}                            _ => eprintln!("unknown rel: {}", rel),
             "quit" | "exit" | "q" => break,
             _ => {}
         }
+    }
+
+    // Dropping a failed engine must return, as for any other.
+    drop(engine);
+    if failure.is_some() {
+        std::process::exit(1);
+    }
+}
+
+/// Records a failed commit's error. The first is printed, as the binary
+/// prints it before it quits; a failed engine fails every later commit
+/// alike, so each later error must match the first.
+fn record_failure(failure: &mut Option<String>, error: flowlog_runtime::RuntimeError) {
+    let error = error.to_string();
+    match failure {
+        None => {
+            eprintln!("{error}");
+            *failure = Some(error);
+        }
+        Some(first) => assert_eq!(*first, error, "a later commit failed with another error"),
     }
 }
 

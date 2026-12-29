@@ -1,0 +1,8 @@
+// Two branches share a value and a key, then meet again in the next round.
+.decl Step(src: string, dst: string)
+.input Step(IO="file", filename="Step.csv", delimiter=",")
+
+.decl Pair(x: string, y: string)
+.input Pair(IO="file", filename="Pair.csv", delimiter=",")
+Pair(x, y) :- Step(a, x), Pair(a, b), Step(b, y).
+.output Pair

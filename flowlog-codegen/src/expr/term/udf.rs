@@ -10,6 +10,7 @@ use quote::quote;
 
 use crate::Codegen;
 use crate::CodegenError;
+use crate::expr::term::Binding;
 
 impl Codegen {
     /// Returns a call to `udf::<name>`, each argument passed as an owned
@@ -30,7 +31,7 @@ impl Codegen {
         resolve_var: &F,
     ) -> Result<TokenStream, CodegenError>
     where
-        F: Fn(&TransformationArgument) -> Result<TokenStream, CodegenError>,
+        F: Fn(&TransformationArgument) -> Result<Binding, CodegenError>,
     {
         let udf = self
             .program
@@ -140,7 +141,10 @@ mod tests {
             &|arg| match arg {
                 KV((false, idx)) => {
                     let i = Index::from(*idx);
-                    Ok(quote! { v.#i.clone() })
+                    Ok(Binding {
+                        tokens: quote! { v.#i },
+                        is_copy: false,
+                    })
                 }
                 other => Err(CodegenError::internal(format!("unexpected {other:?}"))),
             },
@@ -166,14 +170,17 @@ mod tests {
         .fncall_to_token("f", &[strlen, value(1)], false, &|arg| match arg {
             KV((false, idx)) => {
                 let i = Index::from(*idx);
-                Ok(quote! { v.#i.clone() })
+                Ok(Binding {
+                    tokens: quote! { v.#i },
+                    is_copy: false,
+                })
             }
             other => Err(CodegenError::internal(format!("unexpected {other:?}"))),
         })
         .expect("declared UDF");
         assert_eq!(
             call.to_string(),
-            quote! { udf::f(v.0.clone().as_str().chars().count() as i32, v.1.clone()) }.to_string()
+            quote! { udf::f(v.0.as_str().chars().count() as i32, v.1.clone()) }.to_string()
         );
     }
 }

@@ -6,6 +6,7 @@
 
 use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 
 use differential_dataflow::difference::Semigroup;
 use differential_dataflow::input::InputSession;
@@ -115,7 +116,7 @@ impl<R: Relation, T: Timestamp, D: Semigroup + 'static> Loader<R, T, D> {
             return Ok(());
         };
         validate_delimiter(R::INPUT_DELIMITER)?;
-        let file = File::open(path).map_err(RuntimeError::CannotOpen)?;
+        let file = File::open(path).map_err(|error| RuntimeError::CannotOpen(Arc::new(error)))?;
         let reader = FileReader::open(
             file,
             R::ARITY == 0,

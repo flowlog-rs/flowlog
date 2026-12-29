@@ -25,14 +25,19 @@ pub use self::found::lookup;
 pub use self::found::lookup_range;
 pub use self::reference::Arrangement;
 pub use self::reference::BoundArrangement;
+pub use self::reference::Group;
+pub use self::reference::GroupReader;
 pub use self::reference::Leaf;
 pub use self::reference::References;
 pub use self::reference::arrange_leaf;
+pub use self::reference::attach;
 pub use self::reference::expand_join;
 pub use self::reference::expand_union;
+pub use self::reference::expand_union_into;
 pub use self::reference::reference_groups;
 pub use self::reference::reference_join;
 pub use self::reference::transpose_expand;
+pub use self::reference::transpose_expand_into;
 use crate::time::TotalClock;
 
 // =============================================================================

@@ -72,3 +72,15 @@ every crate in the workspace.
     (`assert!(v.is_sorted(), "v should be sorted")`) is noise; a comment
     above an assertion belongs in the message instead, where it reaches
     the log.
+
+13. **A warning is a value; a log line is for developers.** What the user
+    should see but that does not stop the compile is a warning type of
+    the crate that finds it (`ParseWarning`, `PlanWarning`), carrying its
+    spans and implementing `flowlog_common::Diagnostic` like an error. The
+    stage records it on what it returns (`Program::warnings`,
+    `ProgramPlanner::warnings`), and the caller decides how to show it:
+    the compiler binary on stderr, `flowlog-build` as `cargo:warning`
+    lines. Never `tracing::warn!` or `tracing::error!`: an event reaches
+    only whoever installed a subscriber, and a build script has none.
+    `tracing` is for `debug!` and `trace!`, read by whoever debugs
+    FlowLog; clippy's `disallowed-macros` holds the line.

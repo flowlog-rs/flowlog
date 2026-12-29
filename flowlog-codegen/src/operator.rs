@@ -129,6 +129,14 @@ impl Codegen {
                 Streamed::References => Lookup::Expand,
                 Streamed::Rows if streamed == Some(Streamed::References) => Lookup::Reference,
                 Streamed::Rows if merge => Lookup::Transpose,
+                Streamed::Rows
+                    if self
+                        .leaf_joins
+                        .get(&output.fingerprint())
+                        .is_some_and(|plan| self.attachments.contains_key(&plan.arrangement)) =>
+                {
+                    Lookup::Expand
+                }
                 Streamed::Rows => Lookup::Rows,
             };
             (side, kind)
@@ -164,6 +172,7 @@ impl Codegen {
             Some((_, Lookup::Expand)) => "ExpandJoin",
             Some((_, Lookup::Transpose)) => "TransposeExpand",
             Some((_, Lookup::Rows)) => "Lookup",
+            None if self.attachments.contains_key(&output.fingerprint()) => "Attach",
             None if streamed.is_some() => "Map",
             None => transformation.profile_operation_name(),
         };

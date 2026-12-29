@@ -1,6 +1,7 @@
 //! A static leaf contributes a range of one arranged column. The next
 //! lookup carries that range alongside its scalar keys until projection.
 
+mod attach;
 mod batch;
 mod union;
 
@@ -24,14 +25,19 @@ use timely::dataflow::channels::pact::Pipeline;
 use timely::dataflow::operators::generic::Operator;
 use timely::progress::Timestamp;
 
+pub use self::attach::Group;
+pub use self::attach::GroupReader;
+pub use self::attach::attach;
 use self::batch::Entered;
 pub use self::batch::arrange_leaf;
 pub use self::union::Arrangement;
 pub use self::union::BoundArrangement;
 pub use self::union::References;
 pub use self::union::expand_union;
+pub use self::union::expand_union_into;
 pub use self::union::reference_groups;
 pub use self::union::transpose_expand;
+pub use self::union::transpose_expand_into;
 use crate::diff::Static;
 use crate::time::OnceLoop;
 
@@ -56,8 +62,13 @@ impl<V> Leaf<V> {
     /// Returns the sorted values of the matched key.
     #[must_use]
     pub fn values(&self) -> &[V] {
-        let slot = self.slot;
-        match self.column.as_ref() {
+        self.column.values(self.slot)
+    }
+}
+
+impl<V> Column<V> {
+    fn values(&self, slot: usize) -> &[V] {
+        match self {
             Column::Arranged { values, offsets } => {
                 &values[offsets.index(slot)..offsets.index(slot + 1)]
             }
@@ -139,7 +150,7 @@ impl Fences {
     }
 }
 
-/// Only the probing worker needs the key column.
+/// The key column and its search bounds stay on the probing worker.
 #[derive(Debug)]
 struct Groups<K, V> {
     fences: Fences,
@@ -158,6 +169,10 @@ impl<K: ExchangeData, V: ExchangeData> Groups<K, V> {
                 offsets: Arc::clone(&storage.vals.offs.0),
             }),
         }
+    }
+
+    fn slot(&self, key: &K) -> Option<usize> {
+        self.fences.seek(&self.keys, key)
     }
 
     fn leaf(&self, slot: usize) -> Leaf<V> {
@@ -256,7 +271,7 @@ where
                     mem::swap(session.builder(), &mut tail);
                     for ((key, row), time, _) in &mut pairs {
                         for (ordinal, batch) in batches.iter().enumerate() {
-                            if let Some(slot) = batch.fences.seek(&batch.keys, &key) {
+                            if let Some(slot) = batch.slot(&key) {
                                 let id = source + ordinal * peers;
                                 visit(&key, &row, batch, id, slot, &mut |item| {
                                     fuel = fuel.saturating_sub(1);
@@ -569,41 +584,59 @@ mod tests {
     }
 
     #[test]
-    fn prefixes_on_different_workers_share_a_key_and_merge_overlapping_runs() {
-        let mut seen: Vec<_> = timely::execute(timely::Config::process(4), |worker| {
+    fn singleton_probes_emit_before_the_round_closes_and_accept_more_input() {
+        timely::execute_directly(|worker| {
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let sink = Rc::clone(&seen);
+            let mut input = worker.dataflow::<(), _, _>(|scope| {
+                let edges = [((1, 10), (), Static)]
+                    .into_iter()
+                    .to_stream(scope)
+                    .as_collection();
+                let leaf = arrange_leaf(edges, "Edges");
+                scope.scoped::<OnceLoop, _, _>("Iterations", |inner| {
+                    let (input, rows) = inner.new_collection::<(i32, i32), Static>();
+                    transpose_expand(rows, leaf.enter(inner), "TransposeExpand", |x, w| {
+                        Some(x + w)
+                    })
+                    .inspect(move |&(n, t, _)| sink.borrow_mut().push((t.inner, n)));
+                    input
+                })
+            });
+            input.update((1, 1), Static);
+            input.flush();
+            worker.step_while(|| seen.borrow().is_empty());
+            input.update((1, 2), Static);
+            input.advance_to(OnceLoop::new((), 1));
+            input.update((1, 3), Static);
+            input.close();
+            while worker.step() {}
+            assert_eq!(*seen.borrow(), [(0, 11), (0, 12), (1, 13)]);
+        });
+    }
+
+    #[test]
+    fn sparse_rounds_skip_missing_keys_without_losing_later_matches() {
+        let mut seen: Vec<_> = timely::execute(timely::Config::process(3), |worker| {
             let source = worker.index();
             let output = Rc::new(RefCell::new(Vec::new()));
             let sink = Rc::clone(&output);
             worker.dataflow::<(), _, _>(|scope| {
-                let edges: VecCollection<'_, (), (i32, i32), Static> =
-                    [(1, 2), (1, 7), (3, 4), (3, 7)]
-                        .into_iter()
-                        .enumerate()
-                        .filter(move |(i, _)| i % 4 == source)
-                        .map(|(_, edge)| (edge, (), Static))
-                        .to_stream(scope)
-                        .as_collection();
+                let edges = [(1_u16, 10), (6, 60)]
+                    .into_iter()
+                    .filter(move |_| source == 0)
+                    .map(|pair| (pair, (), Static))
+                    .to_stream(scope)
+                    .as_collection();
                 let leaf = arrange_leaf(edges, "Right");
                 scope.scoped::<OnceLoop, _, _>("Iterations", |inner| {
-                    let rows: VecCollection<'_, OnceLoop, (i32, i32), Static> = [
-                        (1, 10, 1),
-                        (1, 20, 1),
-                        (3, 10, 1),
-                        (2, 30, 1),
-                        (3, 40, 1),
-                        (1, 10, 2),
-                        (3, 20, 2),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    .filter(move |(i, _)| i % 4 == source)
-                    .map(|(_, (y, x, t))| ((y, x), OnceLoop::new((), t), Static))
-                    .to_stream(inner)
-                    .as_collection();
-                    transpose_expand(rows, leaf.enter(inner), "TransposeExpand", |x, w| {
-                        Some((*x, *w))
-                    })
-                    .inspect(move |&((x, w), t, _)| sink.borrow_mut().push((t.inner, x, w)));
+                    let rows = (1_u16..=96)
+                        .filter(move |t| usize::from(*t) % 3 == source)
+                        .map(|t| ((t % 8, 42_i32), OnceLoop::new((), t), Static))
+                        .to_stream(inner)
+                        .as_collection();
+                    transpose_expand(rows, leaf.enter(inner), "TransposeExpand", |_, w| Some(*w))
+                        .inspect(move |&(w, t, _)| sink.borrow_mut().push((t.inner, w)));
                 });
             });
             while worker.step() {}
@@ -615,20 +648,113 @@ mod tests {
         .flat_map(Result::unwrap)
         .collect();
         seen.sort_unstable();
+        let expected: Vec<_> = (0..12)
+            .flat_map(|i| [(8 * i + 1, 10), (8 * i + 6, 60)])
+            .collect();
+        assert_eq!(seen, expected);
+    }
+
+    // Pick the workers explicitly so placement is independent of the hash seed.
+    #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+    struct JoinKey(u64);
+
+    impl Hashable for JoinKey {
+        type Output = u64;
+
+        fn hashed(&self) -> u64 {
+            // Prefix 30 belongs to the missing key 2. Hashing it would
+            // route a prefix before the last lookup has succeeded.
+            assert_ne!(self.0, 30);
+            self.0
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::one_leaf(false)]
+    #[case::two_leaves(true)]
+    fn only_matched_runs_reach_the_output_prefix_worker(#[case] two_leaves: bool) {
+        let mut seen: Vec<_> = timely::execute(timely::Config::process(4), move |worker| {
+            let source = worker.index();
+            let output = Rc::new(RefCell::new(Vec::new()));
+            let sink = Rc::clone(&output);
+            worker.dataflow::<(), _, _>(|scope| {
+                let edges = [(1, 2), (1, 7), (3, 4), (3, 7), (5, 7), (5, 9)]
+                    .into_iter()
+                    .enumerate()
+                    .filter(move |(i, _)| i % 4 == source)
+                    .map(|(_, (y, w))| ((JoinKey(y), w), (), Static))
+                    .to_stream(scope)
+                    .as_collection();
+                let right = arrange_leaf(edges, "Right");
+                let left = [10, 20, 30, 40]
+                    .into_iter()
+                    .filter(move |_| source == 0)
+                    .map(|x| ((JoinKey(4 * x), JoinKey(x)), (), Static))
+                    .to_stream(scope)
+                    .as_collection();
+                let left = arrange_leaf(left, "Left");
+                scope.scoped::<OnceLoop, _, _>("Iterations", |inner| {
+                    let rows = [
+                        (1, 10, 1),
+                        (1, 20, 1),
+                        (3, 10, 1),
+                        (2, 30, 1),
+                        (3, 40, 1),
+                        (5, 10, 1),
+                        (1, 10, 2),
+                        (3, 20, 2),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .filter(move |(i, _)| i % 4 == source)
+                    .map(|(_, (y, x, t))| ((JoinKey(y), JoinKey(x)), OnceLoop::new((), t), Static))
+                    .to_stream(inner)
+                    .as_collection();
+                    let right = right.enter(inner);
+                    let pairs = if two_leaves {
+                        let left = left.enter(inner);
+                        let refs = reference_groups(
+                            rows.map(|(y, x)| (JoinKey(4 * x.0), y)),
+                            Arrangement::<1>::bind(&left),
+                            "First",
+                        );
+                        expand_union(refs, Arrangement::<2>::bind(&right), "Second", |x, w| {
+                            Some((*x, *w))
+                        })
+                    } else {
+                        transpose_expand(rows, right, "TransposeExpand", |x, w| Some((*x, *w)))
+                    };
+                    pairs.inspect(move |&((x, w), t, _)| {
+                        sink.borrow_mut().push((source, t.inner, x.0, w))
+                    });
+                });
+            });
+            while worker.step() {}
+            output.take()
+        })
+        .unwrap()
+        .join()
+        .into_iter()
+        .flat_map(Result::unwrap)
+        .collect();
+        seen.sort_unstable();
+        // Keys 1, 3 and 5 live on two workers. Their three witnesses
+        // for (10, 7) reach worker 2 and merge before head dedup.
         assert_eq!(
             seen,
             [
-                (1, 10, 2),
-                (1, 10, 4),
-                (1, 10, 7),
-                (1, 20, 2),
-                (1, 20, 7),
-                (1, 40, 4),
-                (1, 40, 7),
-                (2, 10, 2),
-                (2, 10, 7),
-                (2, 20, 4),
-                (2, 20, 7),
+                (0, 1, 20, 2),
+                (0, 1, 20, 7),
+                (0, 1, 40, 4),
+                (0, 1, 40, 7),
+                (0, 2, 20, 4),
+                (0, 2, 20, 7),
+                (2, 1, 10, 2),
+                (2, 1, 10, 4),
+                (2, 1, 10, 7),
+                (2, 1, 10, 9),
+                (2, 2, 10, 2),
+                (2, 2, 10, 7),
             ]
         );
     }

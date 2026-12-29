@@ -54,24 +54,21 @@ impl Compiler {
     }
 }
 
-/// Reports what failed the run, each distinct message once, and
-/// exits with status 1 on any, before output is written.
+/// If the run failed, reports each error that failed it, one per line, and
+/// exits with status 1, before output is written.
 fn exit_on_worker_error() -> TokenStream {
     quote! {
         for result in guards.join() {
             match result {
                 Ok(Ok(())) => {}
                 // A batch worker records its error before returning it,
-                // too; the set keeps one copy.
-                Ok(Err(error)) => failure.record(error.to_string()),
-                Err(_) => failure.record("a worker thread panicked".to_string()),
+                // too; the record keeps one copy.
+                Ok(Err(error)) => failure.record(error),
+                Err(_) => failure.record(::flowlog_runtime::RuntimeError::WorkerPanicked),
             }
         }
-        let messages = failure.messages();
-        if !messages.is_empty() {
-            for message in &messages {
-                eprintln!("{message}");
-            }
+        if let Err(error) = failure.check() {
+            eprintln!("{error}");
             std::process::exit(1);
         }
     }

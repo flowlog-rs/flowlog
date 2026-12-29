@@ -6,10 +6,12 @@
 //! only the values inside. A keyed output can travel as references if
 //! each reader expands them against a settled arrangement.
 
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 
 use flowlog_parser::DataType;
 use flowlog_planner::planner::ArithmeticArgument;
+use flowlog_planner::planner::Attachment;
 use flowlog_planner::planner::Collection;
 use flowlog_planner::planner::ComparisonExprArgument;
 use flowlog_planner::planner::End;
@@ -19,7 +21,9 @@ use flowlog_planner::planner::Range;
 use flowlog_planner::planner::Side;
 use flowlog_planner::planner::TransformationArgument;
 use flowlog_planner::planner::TransformationFlow;
+use flowlog_profiler::OutputForm;
 use flowlog_profiler::PlanGraph;
+use flowlog_profiler::ReferenceStep;
 use flowlog_profiler::with_plan_graph;
 use proc_macro2::Ident;
 use proc_macro2::TokenStream;
@@ -55,8 +59,8 @@ impl Codegen {
     ///
     /// A reference join carries ranges from static leaves through the
     /// remaining lookups. The head expands each leaf once per product.
-    /// When the head drops the join key, a single lookup or a two-leaf
-    /// expansion can merge overlapping runs by prefix.
+    /// A two-leaf expansion can merge overlapping runs by prefix when
+    /// the head keeps only the leaves' values.
     ///
     /// A join on no key whose comparisons hold a settled input's values in
     /// a range looks each pair of the other input up in that range, where
@@ -145,29 +149,74 @@ impl Codegen {
         with_plan_graph(plan_graph, |plan_graph| {
             let inputs = vec![l.to_string(), r.to_string()];
             let fp = output.fingerprint();
-            let arranged = arrange.is_some().then(|| output.is_k_only());
-            let variable = match arranged {
-                Some(_) => arrangement_ident(&out).to_string(),
-                None => out.to_string(),
+            let (variable, form) = match arrange.as_deref() {
+                Some(_) => (arrangement_ident(&out).to_string(), OutputForm::Arrangement),
+                None => (out.to_string(), OutputForm::Collection),
             };
-            if merge && matches!(looked_up, Some((_, Lookup::Expand | Lookup::Transpose))) {
-                let prefixes = matches!(looked_up, Some((_, Lookup::Expand)));
-                plan_graph.expand_union_operator(name, inputs, variable, fp, prefixes);
+            let step = if self.attachments.contains_key(&fp) {
+                Some(ReferenceStep::Attach)
+            } else if merge {
+                match looked_up {
+                    Some((_, Lookup::Reference)) => Some(ReferenceStep::Probe),
+                    Some((_, Lookup::Expand)) => Some(ReferenceStep::Expand),
+                    Some((_, Lookup::Transpose)) => Some(ReferenceStep::Transpose),
+                    Some((_, Lookup::Rows)) | None => None,
+                }
+            } else {
+                None
+            };
+            if let Some(step) = step {
+                plan_graph.reference_operator(name, inputs, variable, fp, step);
                 return;
             }
-            match (&range, arranged) {
-                (Some((_, streamed)), arranged) => plan_graph.range_lookup_operator(
-                    name, inputs, variable, fp, /* copied */ !streamed, arranged,
+            match (&range, form) {
+                (Some((_, streamed)), form) => plan_graph.range_lookup_operator(
+                    name, inputs, variable, fp, /* copied */ !streamed, form,
                 ),
-                (None, Some(key_only)) => {
-                    plan_graph.map_join_arrange_operator(name, inputs, variable, fp, key_only);
+                (None, OutputForm::Arrangement) => {
+                    plan_graph.map_join_arrange_operator(name, inputs, variable, fp)
                 }
-                (None, None) => plan_graph.map_join_operator(name, inputs, variable, fp),
+                (None, OutputForm::Collection) => {
+                    plan_graph.map_join_operator(name, inputs, variable, fp)
+                }
             }
         });
 
         let arrange_stmt =
             self.register_arrangement(arranged_map, output, &out, arrange.as_deref());
+        let fp = output.fingerprint();
+        if let Some(plan) = self.attachments.get(&fp) {
+            let (parent, child, row) = match plan.rows {
+                Side::Left => (&l, &r, &jn_lv),
+                Side::Right => (&r, &l, &jn_rv),
+            };
+            let reader = reader_ident(fp);
+            let arrangement = plan.child;
+            let mut fields = Vec::new();
+            for (i, arg) in flow.value().iter().enumerate() {
+                let plan = &self.attachments[&fp];
+                let field = match plan.columns[i] {
+                    Some(slot) if group_position(plan, slot.producer) != i => quote! { () },
+                    Some(slot) if slot.producer == fp => quote! { group },
+                    Some(slot) => {
+                        let parent = &self.attachments[&plan.parent];
+                        let pos = syn::Index::from(group_position(parent, slot.producer));
+                        quote! { #row.#pos }
+                    }
+                    None => self.join_arithmetic(arg, si, &left_type, &right_type)?,
+                };
+                fields.push(field);
+            }
+            let payload = row_tokens(fields);
+            let key = self.join_projection(flow.key(), si, &left_type, &right_type)?;
+            return Ok(quote! {
+                let (#out, #reader) = ::flowlog_runtime::operators::attach::<#arrangement, _, _, _, _>(
+                    #parent.clone(), #child.clone(), #literal,
+                    |#jn_k, #row, group| (#key, #payload),
+                );
+                #arrange_stmt
+            });
+        }
         // A lookup hands its closure the streamed pair's value before the
         // arranged one's, whichever side of the join each is on, and emits
         // a key's pairs in the join's order, its left input's outer, so the
@@ -228,6 +277,12 @@ impl Codegen {
                     };
                     let index = index_ident(values);
                     match lookup {
+                        Lookup::Transpose if !self.has_nested_leaf(fp) => quote! {
+                            ::flowlog_runtime::operators::transpose_expand(
+                                #rows.clone(), #values.clone(), #literal,
+                                |#row,#value| { #body },
+                            )
+                        },
                         Lookup::Rows => quote! {
                             ::flowlog_runtime::operators::lookup(
                                 #rows.clone(),
@@ -238,18 +293,12 @@ impl Codegen {
                                 |#jn_k, #row, #value| { #body },
                             )
                         },
-                        Lookup::Transpose => quote! {
-                            ::flowlog_runtime::operators::transpose_expand(
-                                #rows.clone(), #values.clone(), #literal,
-                                |#row,#value| { #body },
-                            )
-                        },
                         Lookup::Reference if merge => quote! {
                             ::flowlog_runtime::operators::reference_groups(
                                 #rows.clone(), #index, #literal,
                             )
                         },
-                        Lookup::Expand if merge => quote! {
+                        Lookup::Expand if merge && !self.has_nested_leaf(fp) => quote! {
                             ::flowlog_runtime::operators::expand_union(
                                 #rows.clone(), #index, #literal,
                                 |#row,#value| { #body },
@@ -280,30 +329,55 @@ impl Codegen {
                                 )
                             }
                         }
-                        Lookup::Expand => {
-                            let input = self.leaf_joins[&output.fingerprint()].input.clone();
-                            let mut groups = std::collections::BTreeMap::new();
-                            for (i, slot) in input.iter().enumerate() {
-                                if let Some(slot) = slot {
-                                    groups
-                                        .entry(slot.leaf)
-                                        .or_insert_with(|| syn::Index::from(i));
+                        Lookup::Expand | Lookup::Transpose => {
+                            let plan = &self.leaf_joins[&fp];
+                            let input = plan.input.clone();
+                            let last = plan.arrangement;
+                            let mut expansion = Expansion::default();
+                            if !merge {
+                                for (i, slot) in input.iter().enumerate() {
+                                    if let Some(slot) = slot {
+                                        let leaf = quote::format_ident!("leaf_{}", slot.leaf);
+                                        let pos = syn::Index::from(i);
+                                        expansion.bind(leaf, quote! { #row.#pos.values() });
+                                    }
                                 }
+                                expansion.bind(
+                                    quote::format_ident!("{}", value.to_string()),
+                                    quote! { last },
+                                );
                             }
                             let mut fields = Vec::new();
                             for arg in flow.value().iter() {
                                 let (left, key, i) = join_column(arg)?;
-                                if !key
-                                    && left == (side == Side::Left)
-                                    && let Some(slot) = input[i]
-                                {
-                                    let leaf = quote::format_ident!("leaf_{}", slot.leaf);
-                                    let field = syn::Index::from(slot.column);
+                                let from_row = left == (side == Side::Left);
+                                let source = if key {
+                                    None
+                                } else if from_row {
+                                    input.get(i).copied().flatten().map(|slot| {
+                                        let leaf = if merge {
+                                            row.clone()
+                                        } else {
+                                            let name = quote::format_ident!("leaf_{}", slot.leaf);
+                                            quote! { #name }
+                                        };
+                                        (slot.arrangement, leaf, slot.column)
+                                    })
+                                } else {
+                                    Some((last, value.clone(), i))
+                                };
+                                if let Some((arrangement, leaf, column)) = source {
+                                    let field = expansion.field(
+                                        &self.attachments,
+                                        arrangement,
+                                        leaf,
+                                        column,
+                                    );
                                     let types = if left { &left_type } else { &right_type };
                                     fields.push(if column_is_copy(&types.1[i], si) {
-                                        quote! { #leaf.#field }
+                                        field
                                     } else {
-                                        quote! { #leaf.#field.clone() }
+                                        quote! { #field.clone() }
                                     });
                                 } else {
                                     fields.push(self.join_arithmetic(
@@ -315,16 +389,25 @@ impl Codegen {
                                 }
                             }
                             let head = row_tokens(fields);
-                            let mut product = quote! { for #value in last { emit(#head); } };
-                            for (group, position) in groups.into_iter().rev() {
-                                let leaf = quote::format_ident!("leaf_{}", group);
-                                product =
-                                    quote! { for #leaf in #row.#position.values() { #product } };
-                            }
+                            let (operator, args) = if matches!(lookup, Lookup::Transpose) {
+                                (
+                                    quote! { transpose_expand_into },
+                                    quote! { #row, #value, emit },
+                                )
+                            } else if merge {
+                                (quote! { expand_union_into }, quote! { #row, #value, emit })
+                            } else {
+                                (quote! { expand_join }, quote! { #jn_k, #row, last, emit })
+                            };
+                            let closure = expansion.closure(args, head);
+                            let leaf = if merge && matches!(lookup, Lookup::Expand) {
+                                quote! { #index }
+                            } else {
+                                quote! { #values.clone() }
+                            };
                             quote! {
-                                ::flowlog_runtime::operators::expand_join(
-                                    #rows.clone(), #values.clone(), #literal,
-                                    |#jn_k,#row,last,emit| { #product },
+                                ::flowlog_runtime::operators::#operator(
+                                    #rows.clone(), #leaf, #literal, #closure,
                                 )
                             }
                         }
@@ -336,6 +419,16 @@ impl Codegen {
             let #out = #step;
             #arrange_stmt
         })
+    }
+
+    fn has_nested_leaf(&self, fp: u64) -> bool {
+        let plan = &self.leaf_joins[&fp];
+        self.attachments.contains_key(&plan.arrangement)
+            || plan
+                .input
+                .iter()
+                .flatten()
+                .any(|slot| self.attachments.contains_key(&slot.arrangement))
     }
 
     /// Returns the range lookup that stands for a join on no key filtered
@@ -489,8 +582,7 @@ impl Codegen {
             let filter = left.mutability();
             if arrange.is_some() {
                 let arr = arrangement_ident(&out).to_string();
-                let k_only = output.is_k_only();
-                plan_graph.anti_join_arrange_operator(name, inputs, arr, fp, k_only, filter, order);
+                plan_graph.anti_join_arrange_operator(name, inputs, arr, fp, filter, order);
             } else {
                 plan_graph.anti_join_operator(name, inputs, out.to_string(), fp, filter, order);
             }
@@ -619,6 +711,69 @@ fn reference_field(
     })
 }
 
+fn reader_ident(fp: u64) -> Ident {
+    quote::format_ident!("groups_{}", fp)
+}
+
+fn group_position(plan: &Attachment, producer: u64) -> usize {
+    plan.columns
+        .iter()
+        .position(|slot| slot.is_some_and(|s| s.producer == producer))
+        .expect("a forwarded group has a slot in its parent")
+}
+
+/// Each path from an outer leaf to a child group gets one loop. Two
+/// columns on the same path read the same row, even across rekeyings.
+#[derive(Default)]
+struct Expansion {
+    readers: BTreeSet<u64>,
+    loops: Vec<(Ident, TokenStream)>,
+}
+
+impl Expansion {
+    fn bind(&mut self, name: Ident, values: TokenStream) {
+        if !self.loops.iter().any(|(id, _)| id == &name) {
+            self.loops.push((name, values));
+        }
+    }
+
+    fn field(
+        &mut self,
+        attachments: &HashMap<u64, Attachment>,
+        mut arrangement: u64,
+        mut row: TokenStream,
+        mut column: usize,
+    ) -> TokenStream {
+        while let Some(plan) = attachments.get(&arrangement)
+            && let Some(slot) = plan.columns[column]
+        {
+            let index = group_position(plan, slot.producer);
+            let pos = syn::Index::from(index);
+            let child = quote::format_ident!("{}_group_{}", row.to_string(), index);
+            self.readers.insert(slot.producer);
+            let reader = reader_ident(slot.producer);
+            self.bind(child.clone(), quote! { #reader.values(#row.#pos) });
+            row = quote! { #child };
+            arrangement = attachments[&slot.producer].child;
+            column = slot.column;
+        }
+        let pos = syn::Index::from(column);
+        quote! { #row.#pos }
+    }
+
+    fn closure(self, args: TokenStream, head: TokenStream) -> TokenStream {
+        let mut product = quote! { emit(#head); };
+        for (name, values) in self.loops.into_iter().rev() {
+            product = quote! { for #name in #values { #product } };
+        }
+        let readers: Vec<_> = self.readers.into_iter().map(reader_ident).collect();
+        quote! {{
+            #(let #readers = #readers.clone();)*
+            move |#args| { #product }
+        }}
+    }
+}
+
 fn join_column(arg: &ArithmeticArgument) -> Result<(bool, bool, usize), CodegenError> {
     if let FactorArgument::Var(TransformationArgument::Jn(slot)) = arg.init() {
         return Ok(*slot);
@@ -647,19 +802,19 @@ mod tests {
                            Reach(y) :- Edge(x, y).\n";
 
     /// An antijoin whose filter grows dedups what it keeps at its time's
-    /// order: in a mutable loop the order is partial, which costs one more
-    /// operator than the total order outside a loop. An antijoin whose
-    /// output a later join reads also arranges it, here key-only, for two
+    /// order: in a mutable loop the order is partial, which costs two more
+    /// operators than the total order outside a loop. An antijoin whose
+    /// output a later join reads also arranges it, here key-only, for one
     /// more.
     // Cases: rule, operators of its only antijoin.
     #[rstest]
     #[case::in_a_mutable_loop("Reach(y) :- Reach(x), Edge(x, y), !Blocked(y).", 10)]
-    #[case::outside_a_loop("Reach(y) :- Edge(x, y), !Blocked(y).", 9)]
+    #[case::outside_a_loop("Reach(y) :- Edge(x, y), !Blocked(y).", 8)]
     #[case::arranged_in_a_mutable_loop(
         "Reach(z) :- Reach(y), Edge(x, y), !Blocked(x), Edge(y, z).",
-        12
+        11
     )]
-    #[case::arranged_outside_a_loop("Reach(z) :- Edge(x, y), !Blocked(x), Edge(y, z).", 11)]
+    #[case::arranged_outside_a_loop("Reach(z) :- Edge(x, y), !Blocked(x), Edge(y, z).", 9)]
     fn an_antijoin_dedups_at_its_times_order(#[case] rule: &str, #[case] expected: usize) {
         let mut codegen = codegen(&format!("{PROGRAM}{rule}\n"));
         let mut plan_graph = Some(PlanGraph::new(/* incremental */ true));

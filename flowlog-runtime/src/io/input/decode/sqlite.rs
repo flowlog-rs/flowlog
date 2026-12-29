@@ -350,9 +350,11 @@ mod tests {
 
         let error = i64::read::<false>(row, &mut column).unwrap_err();
 
-        assert!(
-            matches!(error, RuntimeError::Sqlite(rusqlite::Error::InvalidColumnIndex(actual)) if actual == index)
-        );
+        assert!(matches!(
+            error,
+            RuntimeError::Sqlite(source)
+                if matches!(*source, rusqlite::Error::InvalidColumnIndex(actual) if actual == index)
+        ));
         assert_eq!(column, index);
     }
 

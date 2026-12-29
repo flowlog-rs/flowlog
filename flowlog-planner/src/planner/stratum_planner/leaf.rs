@@ -9,6 +9,7 @@ use super::StratumPlanner;
 use crate::planner::ArithmeticArgument;
 use crate::planner::FactorArgument;
 use crate::planner::Operation;
+use crate::planner::ProgramPlanner;
 use crate::planner::Side;
 use crate::planner::Transformation;
 use crate::planner::TransformationArgument;
@@ -18,13 +19,14 @@ use crate::planner::TransformationArgument;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LeafColumn {
     pub leaf: usize,
+    pub arrangement: u64,
     pub column: usize,
 }
 
 /// One step from a recursive rule's joined rows to its head.
 #[derive(Debug, PartialEq, Eq)]
 pub struct LeafJoin {
-    /// Equal answers can be merged by prefix before projection.
+    /// The final expansion can merge equal answers by prefix.
     pub merge: bool,
     /// The input derived from one or more feedback relations.
     pub rows: Side,
@@ -34,6 +36,135 @@ pub struct LeafJoin {
     pub input: Vec<Option<LeafColumn>>,
     /// Positions in the outgoing value tuple occupied by references.
     pub output: Vec<Option<LeafColumn>>,
+}
+
+/// A column from a group attached by an earlier static join. The
+/// producer distinguishes two occurrences of the same arrangement.
+#[derive(Clone, Copy, Debug)]
+pub struct AttachedColumn {
+    pub producer: u64,
+    pub column: usize,
+}
+
+/// A static join that keeps one row per parent and matching child group.
+#[derive(Debug)]
+pub struct Attachment {
+    pub rows: Side,
+    pub parent: u64,
+    pub child: u64,
+    /// Slots from the same producer share one physical handle.
+    pub columns: Vec<Option<AttachedColumn>>,
+}
+
+impl ProgramPlanner {
+    /// Work back from the recursive lookups after sharing and layout
+    /// selection. A shared branch needs a scalar representation if any
+    /// reader uses it outside a reference path.
+    #[must_use]
+    pub fn static_attachments(&self, leaves: &HashMap<u64, LeafJoin>) -> HashMap<u64, Attachment> {
+        let mut readers: HashMap<_, Vec<_>> = HashMap::new();
+        for stratum in self.strata() {
+            for step in stratum
+                .non_recursive_transformations()
+                .chain(stratum.recursive_transformations())
+            {
+                for input in step.input_fingerprints() {
+                    readers.entry(input).or_default().push(step);
+                }
+            }
+        }
+
+        let mut selected = HashSet::new();
+        let mut required: HashMap<u64, HashSet<usize>> = HashMap::new();
+        let mut branches = Vec::new();
+        for step in self
+            .strata()
+            .iter()
+            .rev()
+            .flat_map(|s| s.non_recursive_static_transformations().iter().rev())
+        {
+            let output = step.output();
+            let fp = output.fingerprint();
+            if step.operation() != Operation::JoinToKv || output.is_k_only() || !plain_join(step) {
+                continue;
+            }
+            let Some(uses) = readers.get(&fp) else {
+                continue;
+            };
+            if !uses.iter().all(|reader| {
+                let id = reader.output().fingerprint();
+                selected.contains(&id) || leaves.get(&id).is_some_and(|leaf| leaf.arrangement == fp)
+            }) {
+                continue;
+            }
+            let (left, right) = step.binary_input();
+            if left.arity().0 == 0 || left.is_k_only() || right.is_k_only() {
+                continue;
+            }
+            // A scalar may travel through several projections before
+            // becoming a key. Follow those slots back to the parent.
+            let flow = step.flow();
+            let needed = required.remove(&fp).unwrap_or_default();
+            let keys: Vec<_> = flow
+                .key()
+                .iter()
+                .chain(needed.iter().map(|&i| &flow.value()[i]))
+                .filter_map(column)
+                .filter(|&(_, key, _)| !key)
+                .collect();
+            let Some(rows) = [Side::Left, Side::Right].into_iter().find(|&side| {
+                keys.iter().all(|&(left, ..)| left == (side == Side::Left))
+                    && flow
+                        .value()
+                        .iter()
+                        .filter_map(column)
+                        .any(|(left, key, _)| !key && left != (side == Side::Left))
+            }) else {
+                continue;
+            };
+            let (parent, child) = match rows {
+                Side::Left => (left.fingerprint(), right.fingerprint()),
+                Side::Right => (right.fingerprint(), left.fingerprint()),
+            };
+            required
+                .entry(parent)
+                .or_default()
+                .extend(keys.iter().map(|&(_, _, i)| i));
+            selected.insert(fp);
+            branches.push((step, rows, parent, child));
+        }
+
+        // Walk forward once to carry existing handles through rekeying.
+        let mut result: HashMap<u64, Attachment> = HashMap::new();
+        for (step, rows, parent, child) in branches.into_iter().rev() {
+            let producer = step.output().fingerprint();
+            let columns = step
+                .flow()
+                .value()
+                .iter()
+                .map(|arg| {
+                    let (left, key, column) = column(arg)?;
+                    if key {
+                        None
+                    } else if left == (rows == Side::Left) {
+                        result.get(&parent)?.columns[column]
+                    } else {
+                        Some(AttachedColumn { producer, column })
+                    }
+                })
+                .collect();
+            result.insert(
+                producer,
+                Attachment {
+                    rows,
+                    parent,
+                    child,
+                    columns,
+                },
+            );
+        }
+        result
+    }
 }
 
 impl StratumPlanner {
@@ -63,9 +194,16 @@ impl StratumPlanner {
         let mut paths = Vec::new();
         for (&(relation, index), &count) in &self.leaf_counts {
             let contributor = &self.relation_bindings[&relation].input_contributors()[index];
-            let Some(&head) = producers.get(&contributor.fingerprint()) else {
+            let Some(mut head) = producers.get(&contributor.fingerprint()).copied() else {
                 continue;
             };
+            // Layout selection can put a final column permutation after
+            // the join. It still receives ordinary rows after expansion.
+            while head.operation() == Operation::RowToRow
+                && let Some(&input) = producers.get(&head.unary_input().fingerprint())
+            {
+                head = input;
+            }
             if head.operation() != Operation::JoinToRow {
                 continue;
             }
@@ -181,7 +319,7 @@ fn column(arg: &ArithmeticArgument) -> Option<(bool, bool, usize)> {
 fn plan_path(path: &[(&Transformation, Side, u64)]) -> Option<HashMap<u64, LeafJoin>> {
     let mut origins = Vec::new();
     let mut layouts = Vec::new();
-    for (leaf, &(step, rows, _)) in path.iter().enumerate() {
+    for (leaf, &(step, rows, arrangement)) in path.iter().enumerate() {
         let source = |arg: &ArithmeticArgument| {
             let (left, key, column) = column(arg)?;
             if key {
@@ -189,7 +327,11 @@ fn plan_path(path: &[(&Transformation, Side, u64)]) -> Option<HashMap<u64, LeafJ
             } else if left == (rows == Side::Left) {
                 origins.get(column).copied().flatten()
             } else {
-                Some(LeafColumn { leaf, column })
+                Some(LeafColumn {
+                    leaf,
+                    arrangement,
+                    column,
+                })
             }
         };
         if step.flow().key().iter().any(|arg| source(arg).is_some()) {
@@ -216,21 +358,13 @@ fn plan_path(path: &[(&Transformation, Side, u64)]) -> Option<HashMap<u64, LeafJ
                 .all(|(i, arg)| column(arg) == Some((from == Side::Left, false, i)))
     };
     let merge = if path.len() == 1 {
-        // A single lookup groups by the feedback value. Its key can no
-        // longer be recovered after merging the static value groups.
-        if origins.iter().all(Option::is_some)
-            || first
+        origins.iter().any(Option::is_none)
+            && first
                 .flow()
                 .value()
                 .iter()
-                .any(|arg| !matches!(column(arg), Some((_, false, _))))
-        {
-            return None;
-        }
-        true
+                .all(|arg| matches!(column(arg), Some((_, false, _))))
     } else {
-        // Packing the right keys together drops the identity of the root
-        // row. Only a projection of the two whole value runs permits that.
         path.len() == 2
             && forwarded(first.flow().key(), side, rows.arity().1)
             && forwarded(first.flow().value(), side.other(), leaf.arity().1)

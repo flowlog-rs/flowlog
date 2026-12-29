@@ -88,7 +88,7 @@ type Layout<K, V> = (
     Vec<Static>,
     Shared<OffsetList>,
 );
-type LeafTrace<K, V> = TraceAgent<Spine<Rc<OrdValBatch<Layout<K, V>>>>>;
+pub(super) type LeafTrace<K, V> = TraceAgent<Spine<Rc<OrdValBatch<Layout<K, V>>>>>;
 pub(super) type Batch<K, V> = BatchEnter<Rc<OrdValBatch<Layout<K, V>>>, OnceLoop>;
 pub(super) type Entered<K, V> = TraceEnter<LeafTrace<K, V>, OnceLoop>;
 type Chunk<K, V> = Vec<((K, V), (), Static)>;
