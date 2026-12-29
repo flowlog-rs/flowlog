@@ -16,20 +16,31 @@ mod eval;
 mod expr;
 mod rule;
 
+use std::collections::HashSet;
+
 use self::rule::Disposition;
 use self::rule::classify;
 use self::rule::fold_rule;
 use crate::Program;
+use crate::Relation;
 use crate::error::ParseError;
 
 /// Fold every constant expression in `program`, eliminate rules a constant
-/// makes dead, and convert emptied ground rules to inline facts. An emptied
-/// rule whose head is not constant (`1 / 0`, a string builtin) is rejected as
+/// makes dead, and convert emptied ground rules to inline facts. A relation
+/// with a lattice column or a choice domain keeps such a rule: with no rule
+/// left, it would pass its facts unmerged. An emptied rule whose head is not
+/// constant (`1 / 0`, a string builtin) is rejected as
 /// [`ParseError::GroundRuleNotConst`]. Runs after
 /// [`check_program`](crate::check_program); assumes all literals are already
 /// concrete (not the polymorphic `Int`/`Float` placeholders). Elimination can
 /// strand now-dead relations; [`prune`](crate::prune) cleans those up.
 pub fn fold_constants(program: &mut Program) -> Result<(), ParseError> {
+    let merges: HashSet<u64> = program
+        .relations()
+        .iter()
+        .filter(|relation| relation.lattice().is_some() || relation.choice_domain().is_some())
+        .map(Relation::fingerprint)
+        .collect();
     // Rebuild rather than `retain`: classifying is fallible, and a rule can
     // leave as a fact rather than a rule, so this is a fallible filter-map.
     // Taking the list also releases the borrow, letting each fact go straight
@@ -37,7 +48,8 @@ pub fn fold_constants(program: &mut Program) -> Result<(), ParseError> {
     let mut kept = Vec::with_capacity(program.rules().len());
     for mut rule in std::mem::take(program.rules_mut()) {
         fold_rule(&mut rule);
-        match classify(&rule)? {
+        let head_is_merged = merges.contains(&rule.head().head_fingerprint());
+        match classify(&rule, head_is_merged)? {
             Disposition::Keep => kept.push(rule),
             Disposition::Remove => {}
             Disposition::ToFact(name, fact) => {
@@ -252,6 +264,31 @@ mod tests {
             program.facts()["p"][0].columns[0].to_string(),
             "$Cons(3, $Nil())"
         );
+    }
+
+    /// A relation with a lattice column or a choice domain merges the rows
+    /// its rules derive, and passes its facts as they are once no rule is
+    /// left, so a rule of one stays a rule whatever its body folds to.
+    // Cases: relation declaration, rule, the rule kept.
+    #[rstest]
+    #[case::a_lattice_column_and_a_body_always_true(
+        ".decl R(k: int32, v: min<int32>)",
+        "R(1, 10) :- 1 < 2.",
+        "r(1, 10) :- 1 < 2."
+    )]
+    #[case::a_choice_domain_and_a_body_emptied(
+        ".decl R(k: int32, v: int32) choice-domain k",
+        "R(x, 10) :- x = 1.",
+        "r(1, 10) :- ."
+    )]
+    fn a_ground_rule_of_a_merged_relation_stays_a_rule(
+        #[case] decl: &str,
+        #[case] rule: &str,
+        #[case] kept: &str,
+    ) {
+        let program = folded(&format!("{decl}\n.output R\n{rule}\n")).expect("program type-checks");
+        assert!(program.facts().is_empty());
+        assert_eq!(program.rules()[0].to_string(), kept);
     }
 
     /// After substitution empties the body, a head that does not fold to a constant
