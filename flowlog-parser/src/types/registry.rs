@@ -95,11 +95,39 @@ impl<'decl> AdtDecl<'decl> {
     }
 }
 
+/// An alias as declared, `.type name = parent`, written at `span`.
+#[derive(Debug, Clone, Copy)]
+struct AliasDecl<'decl> {
+    name: &'decl str,
+    parent: &'decl str,
+    span: Span,
+}
+
+impl<'decl> AliasDecl<'decl> {
+    /// The alias `decl` declares, or `None` if it declares a type of
+    /// another kind.
+    #[must_use]
+    fn of(decl: &'decl TypeDecl) -> Option<Self> {
+        match decl.kind() {
+            TypeDeclKind::Alias(parent) => Some(Self {
+                name: decl.name(),
+                parent,
+                span: decl.span(),
+            }),
+            TypeDeclKind::Adt(_)
+            | TypeDeclKind::Subtype(_)
+            | TypeDeclKind::Tuple(_)
+            | TypeDeclKind::Union(_) => None,
+        }
+    }
+}
+
 /// What a group of declarations that register together waits for:
 /// another such group, and the declaration that makes it wait.
 #[derive(Debug, Clone, Copy)]
 struct Awaited {
-    /// The group waited for, as the index of its first declaration.
+    /// The group waited for, as the index of the first algebraic data
+    /// type in it, or of the declaration that is alone.
     group: usize,
     /// The index of the declaration, one of the waiting group, that
     /// refers to it.
@@ -205,6 +233,8 @@ impl TypeRegistry {
     /// after those it refers to, and otherwise in the order of `decls`.
     /// Algebraic data types that hold one another, each in a field of the
     /// next, are a cycle and register together, at the place of the first.
+    /// A field may name the next by an alias, which registers with them
+    /// wherever it is written.
     ///
     /// # Errors
     ///
@@ -244,19 +274,40 @@ impl TypeRegistry {
             refers_to.push(referred.collect());
         }
 
-        // The declarations that register together, listed at the first of
-        // them: algebraic data types that hold one another. Every other
-        // declaration is alone.
+        // The declarations that register together: algebraic data types
+        // that hold one another, and the aliases they do so through. An
+        // alias stands for the type it names, so a type that names one in
+        // a field holds that type. Every other declaration is alone.
         let as_adt: Vec<Option<AdtDecl>> = decls.iter().map(AdtDecl::of).collect();
-        let is_adt = |index: usize| as_adt[index].is_some();
+        let as_alias: Vec<Option<AliasDecl>> = decls.iter().map(AliasDecl::of).collect();
+        let is_adt_or_alias = |index: usize| as_adt[index].is_some() || as_alias[index].is_some();
         let mut holds: Vec<Vec<usize>> = vec![Vec::new(); decls.len()];
         for (index, referred) in refers_to.iter().enumerate() {
-            if is_adt(index) {
-                let held = referred.iter().copied().filter(|&other| is_adt(other));
+            if is_adt_or_alias(index) {
+                let held = referred
+                    .iter()
+                    .copied()
+                    .filter(|&other| is_adt_or_alias(other));
                 holds[index] = held.collect();
             }
         }
-        let first_of_group = first_of_cycles(&holds);
+        let first_of_cycle = first_of_cycles(&holds);
+        // A group is listed at the first algebraic data type of its cycle
+        // and registers at that place: an alias written before the type
+        // does not move it ahead of other declarations. Aliases that name
+        // one another, with no algebraic data type among them, stand for
+        // no type: each stays alone, waits for the next, and never
+        // registers.
+        let mut first_adt: Vec<Option<usize>> = vec![None; decls.len()];
+        let first_of_each = first_of_cycle.iter().enumerate();
+        for (index, &first) in first_of_each.clone() {
+            if as_adt[index].is_some() {
+                first_adt[first].get_or_insert(index);
+            }
+        }
+        let first_of_group: Vec<usize> = first_of_each
+            .map(|(index, &first)| first_adt[first].unwrap_or(index))
+            .collect();
         let mut groups: Vec<Vec<usize>> = vec![Vec::new(); decls.len()];
         for (index, &first) in first_of_group.iter().enumerate() {
             groups[first].push(index);
@@ -291,12 +342,16 @@ impl TypeRegistry {
         while let Some(Reverse(first)) = ready.pop() {
             match groups[first].as_slice() {
                 [alone] => self.register(&decls[*alone])?,
-                // Only algebraic data types are in a group of several, so
-                // no member is left out here.
+                // Only algebraic data types and aliases are in a group of
+                // several, so no member is left out here.
                 members => {
-                    let members: Vec<AdtDecl> =
+                    let adts: Vec<AdtDecl> =
                         members.iter().filter_map(|&index| as_adt[index]).collect();
-                    self.register_adts(&members)?;
+                    let aliases: Vec<AliasDecl> = members
+                        .iter()
+                        .filter_map(|&index| as_alias[index])
+                        .collect();
+                    self.register_adts(&adts, &aliases)?;
                 }
             }
             for &dependent in &awaited_by[first] {
@@ -478,7 +533,7 @@ impl TypeRegistry {
             variants,
             span,
         };
-        self.register_adts(&[decl])?;
+        self.register_adts(&[decl], &[])?;
         Ok(id)
     }
 
@@ -488,6 +543,9 @@ impl TypeRegistry {
     /// and each variant becomes a name [`Self::variant_adt`] resolves. A
     /// field lowers to the erased type of the type it names. Several
     /// types are a cycle, and one alone is if a field of it names it.
+    /// `aliases` are the aliases of the cycle, `.type Y = X` each: `Y`
+    /// names a type of `decls`, directly or through another of them, and
+    /// a field that names `Y` holds that type.
     ///
     /// # Errors
     ///
@@ -497,9 +555,13 @@ impl TypeRegistry {
     /// - [`ParseError::DuplicateVariant`] if a variant has the name of one
     ///   registered before it, of these types or another.
     /// - [`ParseError::AdtFieldUnknownType`] if a field names no
-    ///   registered type and none of `decls`.
+    ///   registered type and none of `decls` or `aliases`.
     /// - [`ParseError::AdtFieldTuple`] if a field is a tuple.
-    fn register_adts(&mut self, decls: &[AdtDecl]) -> Result<(), ParseError> {
+    fn register_adts(
+        &mut self,
+        decls: &[AdtDecl],
+        aliases: &[AliasDecl],
+    ) -> Result<(), ParseError> {
         // Phase 1: reserve each type's id and name before any field is
         // read, so that a field naming a type of the cycle resolves to it.
         let first = self.types.len();
@@ -544,7 +606,26 @@ impl TypeRegistry {
             names.push(name);
         }
 
-        // Phase 2: lower each variant's fields. A field that names a type
+        // Phase 2: register each alias, so that a field naming it resolves
+        // too. An alias names a type of the cycle or another alias of it,
+        // and registers after the one it names: from each name registered,
+        // the aliases that name it are next.
+        let mut named_by: HashMap<String, Vec<AliasDecl>> = HashMap::new();
+        for alias in aliases {
+            let parent = alias.parent.to_lowercase();
+            named_by.entry(parent).or_default().push(*alias);
+        }
+        let mut registered: Vec<String> =
+            decls.iter().map(|decl| decl.name.to_lowercase()).collect();
+        while let Some(name) = registered.pop() {
+            let naming = named_by.remove(&name).unwrap_or_default();
+            for alias in naming {
+                self.register_alias(alias.name, alias.parent, alias.span)?;
+                registered.push(alias.name.to_lowercase());
+            }
+        }
+
+        // Phase 3: lower each variant's fields. A field that names a type
         // from `first` on names one of the cycle.
         let mut lowered: Vec<Vec<Variant>> = Vec::with_capacity(decls.len());
         let mut recursive = false;
@@ -575,7 +656,7 @@ impl TypeRegistry {
             lowered.push(variants);
         }
 
-        // Phase 3: each declaration, with the cycle it is in. Several
+        // Phase 4: each declaration, with the cycle it is in. Several
         // types come here only as one, and a type alone is in one if a
         // field of it names it.
         let cycle: Arc<[Arc<str>]> = if recursive {
@@ -957,8 +1038,9 @@ fn first_of_cycles(holds: &[Vec<usize>]) -> Vec<usize> {
 
 /// Returns the error for a cycle among the groups of `decls` that never
 /// registered, found from `start`, one of them. A group is the
-/// declarations that register together, known by the index of the first:
-/// algebraic data types that hold one another, or one declaration alone.
+/// declarations that register together: algebraic data types that hold
+/// one another with the aliases they do so through, known by the index
+/// of the first of the types, or one declaration alone.
 /// `waits_for` holds what each group waits for, and `waiting_on` how many
 /// of those never registered. The error names, of each group in the
 /// cycle, the declaration that refers to the next group.
@@ -1971,22 +2053,52 @@ mod tests {
         assert!(recurs("MkC"));
     }
 
-    /// `Wrap` leads to the cycle at `Odd`, its last type, and the cycle
-    /// still registers at the place of `Even`, its first: before `Mid`.
-    /// `Wrap`, written first, is ready as soon as the cycle is.
-    #[test]
-    fn a_cycle_reached_through_its_holder_registers_at_its_first_type() {
-        let mut r = TypeRegistry::new();
-        r.register_all(&decls(&[
+    /// A cycle registers at the place of its first type, whatever leads
+    /// to it from before that place. `Wrap` leads to the cycle at `Odd`,
+    /// its last type, and the cycle is still at the place of `Even`,
+    /// before `Mid`; `Wrap`, written first, is ready as soon as the cycle
+    /// is. `Rest` is of the cycle of `List` and adds no type, so `Flag`
+    /// keeps the place before `List`. `Outer` names `List` and nothing
+    /// of the cycle names it, so it is no part of the cycle: `Wrap`,
+    /// which holds it, waits for the place of `Outer`, after `Mid`.
+    // Cases: sources, the types in the order they register.
+    #[rstest]
+    #[case::when_a_type_that_holds_it_is_written_first(
+        &[
             ".type Wrap = W { inner: Odd }",
             ".type Even = Zero {} | SuccOdd { pred: Odd }",
             ".type Mid = M {}",
             ".type Odd = SuccEven { pred: Even }",
-        ]))
-        .unwrap();
-        let ids = ["Even", "Odd", "Wrap", "Mid"].map(|name| r.lookup(name).unwrap());
+        ],
+        &["Even", "Odd", "Wrap", "Mid"]
+    )]
+    #[case::when_an_alias_of_it_is_written_first(
+        &[
+            ".type Rest = List",
+            ".type Flag <: number",
+            ".type List = Nil {} | Cons { tail: Rest }",
+        ],
+        &["Flag", "List"]
+    )]
+    #[case::when_an_alias_outside_it_is_held_first(
+        &[
+            ".type Wrap = W { x: Outer }",
+            ".type List = Nil {} | Cons { tail: Rest }",
+            ".type Mid = M {}",
+            ".type Outer = List",
+            ".type Rest = List",
+        ],
+        &["List", "Mid", "Wrap"]
+    )]
+    fn a_cycle_registers_at_its_first_type(#[case] sources: &[&str], #[case] in_order: &[&str]) {
+        let mut r = TypeRegistry::new();
+        r.register_all(&decls(sources)).unwrap();
+        let ids: Vec<TypeId> = in_order
+            .iter()
+            .map(|name| r.lookup(name).unwrap())
+            .collect();
         let first = PRIM_NAMES.len();
-        let expected = [first, first + 1, first + 2, first + 3].map(TypeId);
+        let expected: Vec<TypeId> = (first..first + in_order.len()).map(TypeId).collect();
         assert_eq!(ids, expected);
     }
 
@@ -2027,15 +2139,65 @@ mod tests {
         assert!(recurs("Stmts"));
     }
 
-    /// A cycle that an alias is part of is no cycle of algebraic data
-    /// types alone.
-    #[test]
-    fn a_cycle_of_adts_through_an_alias_is_rejected() {
+    /// A type holds what an alias it names stands for, itself or another
+    /// type, through one alias or a chain of them, wherever they are
+    /// written and in whatever case an alias spells the type. The alias
+    /// is a name for the type and no type of the cycle.
+    // Cases: sources, for each alias a field names (the alias, the type it
+    // stands for, the variant with the field), the types of the cycle.
+    #[rstest]
+    #[case::itself(&[".type A = X { b: B } | Y {}", ".type B = A"], &[("B", "A", "X")], &["A"])]
+    #[case::itself_by_a_name_in_another_case(
+        &[".type A = X { b: B } | Y {}", ".type B = a"],
+        &[("B", "A", "X")],
+        &["A"]
+    )]
+    #[case::itself_through_two_aliases(
+        &[".type C = B", ".type A = X { b: C } | Y {}", ".type B = A"],
+        &[("C", "A", "X")],
+        &["A"]
+    )]
+    #[case::itself_through_either_of_two_aliases(
+        &[".type A = X { b: B } | Z { c: C } | Y {}", ".type B = A", ".type C = A"],
+        &[("B", "A", "X"), ("C", "A", "Z")],
+        &["A"]
+    )]
+    #[case::another_type(
+        &[".type A = X { b: C } | Y {}", ".type B = Z { a: A }", ".type C = B"],
+        &[("C", "B", "X")],
+        &["A", "B"]
+    )]
+    #[case::another_type_that_holds_it_through_an_alias_too(
+        &[
+            ".type A = X { b: ToB } | Y {}",
+            ".type ToB = B",
+            ".type B = Z { a: ToA }",
+            ".type ToA = A",
+        ],
+        &[("ToB", "B", "X"), ("ToA", "A", "Z")],
+        &["A", "B"]
+    )]
+    fn adts_that_hold_one_another_through_an_alias_are_one_cycle(
+        #[case] sources: &[&str],
+        #[case] aliases: &[(&str, &str, &str)],
+        #[case] cycle: &[&str],
+    ) {
         let mut r = TypeRegistry::new();
-        assert_err!(
-            r.register_all(&decls(&[".type A = X { b: B } | Y {}", ".type B = A"])),
-            ParseError::CircularTypeDecl { name, .. } if name == "A"
-        );
+        r.register_all(&decls(sources)).unwrap();
+        for &(alias, stands_for, variant) in aliases {
+            let stood_for = r.lookup(stands_for).unwrap();
+            assert_eq!(r.lookup(alias), Some(stood_for));
+            let held = DataType::Adt(Arc::from(stands_for));
+            let holder = r.adts().values().find_map(|adt| adt.variant(variant));
+            assert_eq!(holder.unwrap().fields(), [held]);
+        }
+
+        let recursive = r.adts().values().filter(|adt| adt.is_recursive());
+        let names: Vec<&str> = recursive.map(|adt| adt.name()).collect();
+        assert_eq!(names, cycle);
+        for name in cycle {
+            assert!(r.adts()["A"].recurs_in(&DataType::Adt(Arc::from(*name))));
+        }
     }
 
     /// A variant is one name across the types of a cycle too.
@@ -2142,6 +2304,7 @@ mod tests {
     #[case::an_alias_of_itself(&[".type X = X"], 0, &[])]
     #[case::a_subtype_of_itself(&[".type X <: X"], 0, &[])]
     #[case::two_types(&[".type A <: B", ".type B = A"], 0, &[1])]
+    #[case::two_aliases(&[".type A = B", ".type B = A"], 0, &[1])]
     #[case::two_tuples(&[".type A = (b: B)", ".type B = (a: A)"], 0, &[1])]
     #[case::three_types(&[".type A <: C", ".type B <: A", ".type C <: B"], 0, &[2, 1])]
     #[case::a_type_that_names_one_of_a_cycle(
@@ -2149,8 +2312,8 @@ mod tests {
         1,
         &[2]
     )]
-    #[case::adts_that_hold_one_another_and_an_alias_of_one(
-        &[".type A = X { b: B } | Y {}", ".type B = Z { a: A, c: C }", ".type C = B"],
+    #[case::adts_that_hold_one_another_and_a_subtype_of_one(
+        &[".type A = X { b: B } | Y {}", ".type B = Z { a: A, c: C }", ".type C <: B"],
         1,
         &[2]
     )]
