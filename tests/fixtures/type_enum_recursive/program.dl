@@ -11,8 +11,9 @@
 //           a value apart, down to its leaves; two types that hold one
 //           another, built and taken apart; a type that holds a recursive
 //           type and is not one; facts that hold such values, one inside
-//           another, joined with the values a rule builds. Four workers
-//           exchange the values.
+//           another, joined with the values a rule builds; two rules
+//           that hold whatever the input, their rows merged by a lattice
+//           column. Four workers exchange the values.
 // =============================================================================
 
 .type List = Nil {} | Cons { head: number, tail: List }
@@ -125,3 +126,11 @@ GivenTrees($Node("top", $More($Leaf(), $More($Node("low", $Empty()), $Empty())))
 GivenLabels(s) :- GivenTrees($Node(s, _)).
 GivenLabels(s) :- GivenTrees($Node(_, $More(_, $More($Node(s, _), _)))).
 .output GivenLabels
+
+// R14: a lattice column merges the rows of two rules that hold whatever
+// the input, one with a body that is always true and one whose body is an
+// assignment
+.decl Least(l: List, v: min<int32>)
+Least($Cons(1, $Nil()), 10) :- 1 < 2.
+Least(l, 20) :- l = $Cons(1, $Nil()).
+.output Least
