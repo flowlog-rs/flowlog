@@ -1,0 +1,15 @@
+// ============================================================================
+// Suite   : line_white_space_delta
+// Feature : a data file's lines are skipped as the binary's reader skips
+//           them, in the preload and in a transaction's file load
+// Covers  : _t1 preloads Line.csv, and _t2 loads MoreLines.csv with
+//           `insert line @MoreLines.csv`; in each, an empty line is skipped
+//           and a line of white space is a row.
+// ============================================================================
+
+.decl Line(text: string) mutable
+.input Line(IO="file", filename="Line.csv")
+
+.decl Length(len: int32)
+Length(strlen(text)) :- Line(text).
+.output Length

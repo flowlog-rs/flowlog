@@ -65,9 +65,9 @@ fn fold_factor(f: &mut Factor) {
                 *f = written;
             }
         }
-        // Casts are stripped by the subtype pass before folding runs, and
-        // rule construction hoisted every aggregate into a binding and
-        // named every placeholder.
+        // Type checking leaves a cast only around a variable. Rule
+        // construction hoisted every aggregate into a binding, and left a
+        // placeholder only in an atom.
         Factor::Var(_)
         | Factor::Const(_)
         | Factor::Cast(_)
@@ -123,6 +123,7 @@ fn try_eval(a: &Arithmetic) -> Option<Constant> {
 mod tests {
     use rstest::rstest;
 
+    use crate::Arithmetic;
     use crate::Constant;
     use crate::DataType;
     use crate::Factor;
@@ -211,7 +212,8 @@ mod tests {
         assert!(program.rules().is_empty());
         let facts = program.facts().get("out").expect("Out has a fact");
         assert_eq!(facts.len(), 1);
-        assert_eq!(facts[0].columns, vec![Constant::new(DataType::Int32, "42")]);
+        let columns: Vec<_> = facts[0].columns.iter().map(Arithmetic::as_const).collect();
+        assert_eq!(columns, [Some(&Constant::new(DataType::Int32, "42"))]);
     }
 
     /// A value written as one variant is never another: the test is false

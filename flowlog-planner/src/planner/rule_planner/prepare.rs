@@ -17,8 +17,10 @@ use tracing::trace;
 use super::RulePlanner;
 use crate::catalog::ArithmeticPos;
 use crate::catalog::AtomArgumentSignature;
+use crate::catalog::AtomSignature;
 use crate::catalog::Catalog;
 use crate::catalog::KvPredicates;
+use crate::catalog::PatternMatch;
 use crate::planner::KeyValueLayout;
 use crate::planner::PlanError;
 use crate::planner::TransformationInfo;
@@ -29,13 +31,21 @@ use crate::planner::TransformationInfo;
 impl RulePlanner {
     /// Run the prepare phase for a single rule.
     ///
-    /// This repeatedly applies (in order):
+    /// Each atom with patterns first becomes one of plain columns
+    /// ([`Self::apply_patterns`]): what comes after tells atoms by the
+    /// variables they hold, and may reorder the comparisons that read them.
+    ///
+    /// Then this repeatedly applies (in order):
     /// 1) Local filters (var=var, var=const, placeholder)
     /// 2) (Anti-)semijoins and comparison pushdown
     /// 3) Projection that removes unused arguments
     ///
     /// The loop stops when a full iteration makes no changes.
     pub(crate) fn prepare(&mut self, catalog: &mut Catalog) -> Result<(), PlanError> {
+        while let Some(atom_index) = catalog.first_atom_with_pattern() {
+            self.apply_patterns(catalog, atom_index)?;
+        }
+
         let mut step = 0;
 
         loop {
@@ -69,6 +79,61 @@ impl RulePlanner {
             // Nothing else to do in this phase.
             break;
         }
+        Ok(())
+    }
+}
+
+// =========================================================================
+// Pattern pass (private)
+// =========================================================================
+impl RulePlanner {
+    /// Reads positive atom `atom_index` through its patterns: keeps the rows
+    /// they match, and makes each field a variable names a column. The atom
+    /// left in the body holds its variables as any other does.
+    fn apply_patterns(
+        &mut self,
+        catalog: &mut Catalog,
+        atom_index: usize,
+    ) -> Result<(), PlanError> {
+        let current_transformation_index = self.transformation_infos.len();
+        let atom_signature = AtomSignature::new(true, atom_index);
+        let PatternMatch {
+            filters,
+            arguments,
+            values,
+        } = catalog.resolve_patterns(atom_index)?;
+        let (args, atom_fp, _atom_id, input_name) = catalog.resolve_atom(&atom_signature)?;
+        let input_name = input_name.to_string();
+        let in_vals: Vec<_> = args
+            .iter()
+            .map(|&sig| ArithmeticPos::from_var_signature(sig))
+            .collect();
+
+        self.insert_consumer(
+            catalog.original_atom_fingerprints(),
+            atom_fp,
+            current_transformation_index,
+        )?;
+
+        let rhs_index = catalog.rhs_index_from_signature(atom_signature)?;
+        let new_name = format!("match[{}]", catalog.rule().rhs()[rhs_index]);
+        let tx = TransformationInfo::kv_to_kv(
+            atom_fp,
+            input_name,
+            new_name.clone(),
+            catalog.original_atom_fingerprints().contains(&atom_fp),
+            KeyValueLayout::new(Vec::new(), in_vals),
+            KeyValueLayout::new(Vec::new(), values),
+            KvPredicates {
+                compare_exprs: filters,
+                ..Default::default()
+            },
+        );
+        let new_fp = tx.output_info_fp();
+        self.insert_producer(new_fp, current_transformation_index);
+        self.push_transformation(tx, catalog, "Pattern")?;
+
+        catalog.replace_atom_modify(atom_signature, arguments, new_name, new_fp)?;
         Ok(())
     }
 }
@@ -240,6 +305,7 @@ mod tests {
     use super::*;
     use crate::test_harness::recursive_rule_planner;
     use crate::test_harness::rule_planner;
+    use crate::test_harness::shown;
 
     /// Joins the planner emitted, in plan order.
     fn joins(planner: &RulePlanner) -> Vec<&TransformationInfo> {
@@ -255,6 +321,38 @@ mod tests {
         (0..catalog.positive_atom_number())
             .map(|index| catalog.positive_atom_name(index).unwrap().to_string())
             .collect()
+    }
+
+    /// A field a pattern names is a column once the first step has read it,
+    /// so a comparison over it is pushed down as one over any column is,
+    /// and keeps its place among them: `10 / x` runs on no row `n != 0`
+    /// rejects.
+    #[test]
+    fn comparisons_over_a_field_run_after_its_pattern_in_source_order() {
+        let (mut planner, mut catalog) = rule_planner(
+            ".type Val = Cst { v: int32 }\n\
+             .decl In(x: int32)\n.input In\n\
+             .decl Vals(x: int32, v: Val)\n\
+             .decl Out(x: int32, n: int32)\n.output Out\n\
+             Out(x, n) :- Vals(x, $Cst(n)), n != 0, 10 / x > 0.\n\
+             Vals(x, $Cst(x)) :- In(x).\n",
+        );
+
+        planner.prepare(&mut catalog).unwrap();
+
+        let steps = planner.transformation_infos();
+        let comparisons: Vec<Vec<String>> = steps
+            .iter()
+            .map(|step| shown(&step.kv_predicates().compare_exprs))
+            .collect();
+        assert_eq!(
+            comparisons,
+            [
+                ["[(0.1) is $Cst = True]"],
+                ["[0.1 != 0]"],
+                ["[10 / 0.0 > 0]"]
+            ]
+        );
     }
 
     #[test]

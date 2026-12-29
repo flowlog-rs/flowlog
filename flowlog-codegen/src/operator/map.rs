@@ -65,7 +65,7 @@ impl Codegen {
         // `*row = <projection>` typechecks.
         let identity_projection = is_identity_row_projection(flow.value(), input_arity);
         let has_predicate = !flow.compares().is_empty() || !flow.constraints().is_empty();
-        let row_copy = row_is_copy(row_types, si);
+        let row_copy = row_is_copy(self.program.adts(), row_types, si);
         let is_alias = identity_projection && !has_predicate;
         let is_filter = identity_projection && has_predicate && row_copy;
         let type_preserving = !identity_projection
@@ -200,9 +200,9 @@ impl Codegen {
             if arrange.is_none() {
                 plan_graph.map_join_operator(name, inputs, out.to_string(), fp);
             } else if is_identity {
-                plan_graph.arrange_operator(name, inputs, arr, fp, output.is_k_only());
+                plan_graph.arrange_operator(name, inputs, arr, fp);
             } else {
-                plan_graph.map_join_arrange_operator(name, inputs, arr, fp, output.is_k_only());
+                plan_graph.map_join_arrange_operator(name, inputs, arr, fp);
             }
         });
 
@@ -265,7 +265,7 @@ impl Codegen {
             let fp = output.fingerprint();
             if arrange.is_some() {
                 let arr = arrangement_ident(&out).to_string();
-                plan_graph.map_join_arrange_operator(name, inputs, arr, fp, output.is_k_only());
+                plan_graph.map_join_arrange_operator(name, inputs, arr, fp);
             } else {
                 plan_graph.map_join_operator(name, inputs, out.to_string(), fp);
             }

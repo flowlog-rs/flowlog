@@ -16,8 +16,7 @@ use crate::error::grammar_bug;
 
 /// `as(factor, target_type)`. `inner` is a single [`Factor`] (not a
 /// full [`Arithmetic`](super::Arithmetic)) so the typechecker can lower
-/// `Cast(inner)` to `inner` after subtype validation; downstream never
-/// sees a cast.
+/// `Cast(inner)` to `inner` after subtype validation.
 #[derive(Debug, Clone, Educe)]
 #[educe(PartialEq, Eq, Hash)]
 pub struct Cast {

@@ -18,3 +18,32 @@ pub(super) fn as_str(operand: &TokenStream, string_intern: bool) -> TokenStream 
         quote! { #operand.as_str() }
     }
 }
+
+/// A variable as its closure binds it, which a term reads as an owned
+/// value or, when it only borrows it, in place.
+struct Binding {
+    /// The binding: a row pattern's field, or a field of `k`, `v`, `lv`,
+    /// or `rv`.
+    tokens: TokenStream,
+    /// Whether the variable's column is `Copy`.
+    is_copy: bool,
+}
+
+impl Binding {
+    /// Returns the variable as an owned value: the binding itself for a
+    /// `Copy` column, its clone otherwise.
+    fn value(self) -> TokenStream {
+        let Self { tokens, is_copy } = self;
+        if is_copy {
+            tokens
+        } else {
+            quote! { #tokens.clone() }
+        }
+    }
+
+    /// Returns the binding itself, for a term that only borrows the
+    /// variable, as `&str` and `format!` do: a clone would be wasted work.
+    fn in_place(self) -> TokenStream {
+        self.tokens
+    }
+}

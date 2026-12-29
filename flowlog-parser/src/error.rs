@@ -58,12 +58,15 @@ impl fmt::Display for DirectiveKind {
     }
 }
 
-/// Which body predicate carried an unsafe variable. Only affects the
-/// rendered wording; both kinds share the same range-restriction rule.
+/// Where in a rule's body an unsafe variable stands. Only affects the
+/// rendered wording; every kind shares the same range-restriction rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnsafePredicateKind {
     Negation,
     Comparison,
+    /// A computed argument of a pattern in a positive atom: `x + 1` in
+    /// `R($B(x + 1))`.
+    PatternArgument,
 }
 
 impl fmt::Display for UnsafePredicateKind {
@@ -71,6 +74,7 @@ impl fmt::Display for UnsafePredicateKind {
         f.write_str(match self {
             Self::Negation => "negated atom",
             Self::Comparison => "comparison",
+            Self::PatternArgument => "pattern argument",
         })
     }
 }
@@ -78,7 +82,7 @@ impl fmt::Display for UnsafePredicateKind {
 /// Returns the types a built-in parameter accepts, as diagnostics spell them:
 /// `scalars` joined by `|`, then `tuple` when the parameter takes any tuple.
 fn builtin_param_types(op: BuiltinOperator, index: usize, scalars: &[DataType]) -> String {
-    let mut types: Vec<String> = scalars.iter().map(|t| format!("{t:?}")).collect();
+    let mut types: Vec<String> = scalars.iter().map(DataType::to_string).collect();
     if op.param_accepts_tuple(index) {
         types.push("tuple".to_owned());
     }
@@ -128,6 +132,10 @@ pub enum ParseError {
         prior: Span,
         name: String,
     },
+
+    /// An `.extern fn` has the name of a built-in function.
+    #[error("`{name}` is a built-in function and cannot name an extern function")]
+    ReservedExternFnName { span: Span, name: String },
 
     /// Two attributes in one `.decl` share a name (or case-colliding raw names).
     #[error("duplicate attribute `{name}` in relation `{relation}`")]
@@ -210,9 +218,12 @@ pub enum ParseError {
     /// `.type` declarations that refer to one another in a cycle, as
     /// `.type A <: B` with `.type B = A`, or one that refers to itself.
     /// `others` holds where the rest of the cycle is declared and the name
-    /// each declares, in the order each refers to the next. The name tells
-    /// apart the types of two instances of one component, which share a
-    /// span.
+    /// each declares, in the order each refers to the next. Algebraic data
+    /// types that hold one another, directly or through an alias, are no
+    /// cycle by themselves: where a cycle passes through them, only the
+    /// one that refers to a declaration outside them is named. The name
+    /// tells apart the types of two instances of one component, which
+    /// share a span.
     #[error("circular `.type` declaration involving `{name}`")]
     CircularTypeDecl {
         span: Span,
@@ -298,13 +309,6 @@ pub enum ParseError {
         field: String,
     },
 
-    /// `.type T = Nil {} | Cons { head: number, tail: T }`: a variant
-    /// with a field of its own type.
-    #[error(
-        "algebraic data type `{name}` is recursive; recursive algebraic data types are not supported yet"
-    )]
-    RecursiveAdt { span: Span, name: String },
-
     /// An `.input` relation holds an algebraic data type one of whose
     /// variants has fields, alone or inside another type.
     #[error(
@@ -324,12 +328,6 @@ pub enum ParseError {
         expected: usize,
         found: usize,
     },
-
-    /// `count : { R($B(_)) }`: a pattern written as an atom's argument
-    /// inside an aggregate's braces holds a `_`. The value the pattern
-    /// faces has no name, so the `_` would tell two matches apart.
-    #[error("pattern `{pattern}` in an aggregate's braces holds a `_`")]
-    PlaceholderInBracePattern { span: Span, pattern: String },
 
     /// `v = $B(x)` or `R($B(x))` where the value matched against the
     /// variant `B` is not of the type that declares it.
@@ -562,11 +560,15 @@ pub enum ParseError {
     #[error("`.plan` lists positive-atom index {index} more than once")]
     PlanDuplicateIndex { span: Span, index: usize },
 
-    /// Assignment substitution emptied a rule's body, but the head could not be
-    /// reduced to constants (an unbound head variable, or a non-integer
-    /// expression). The planner requires at least one positive atom, so the rule
-    /// is rejected during constant folding rather than panicking downstream.
-    #[error("rule body reduces to nothing but its head is not a constant fact")]
+    /// A fact holds what is no value, a constant or a variant of values.
+    /// A written fact holds a variable, an aggregate, or an expression
+    /// with an operator or a call (`R(1 + 2).`), which is not folded
+    /// there. Or assignment substitution emptied a rule's body and its
+    /// head did not fold to values: an unbound head variable, a division
+    /// by zero, a call. The planner requires at least one positive atom,
+    /// so such a rule is rejected during constant folding rather than
+    /// panicking downstream.
+    #[error("a fact must hold only constants and variants of them")]
     GroundRuleNotConst { span: Span },
 
     /// A `_` placeholder alone in parentheses. `(_)` is neither grouping
@@ -582,7 +584,7 @@ pub enum ParseError {
 
     // --- Semantic (type-check) errors ---
     /// A variable is bound to one type and later reused with another.
-    #[error("variable `{var}` bound as `{first_ty:?}` but used as `{later_ty:?}`")]
+    #[error("variable `{var}` bound as `{first_ty}` but used as `{later_ty}`")]
     TypeMismatch {
         var: Variable,
         first_ty: DataType,
@@ -592,7 +594,7 @@ pub enum ParseError {
     },
 
     /// Two factors of a single arithmetic expression have different types.
-    #[error("mixed types in arithmetic expression: `{left:?}` and `{right:?}`")]
+    #[error("mixed types in arithmetic expression: `{left}` and `{right}`")]
     ArithmeticTypeMismatch {
         span: Span,
         left: DataType,
@@ -600,7 +602,7 @@ pub enum ParseError {
     },
 
     /// An arithmetic operator applied to an incompatible type.
-    #[error("arithmetic operator `{op}` is not allowed on `{ty:?}`")]
+    #[error("arithmetic operator `{op}` is not allowed on `{ty}`")]
     ArithmeticOpNotAllowed {
         span: Span,
         op: ArithmeticOperator,
@@ -608,7 +610,7 @@ pub enum ParseError {
     },
 
     /// The two sides of a comparison have different types.
-    #[error("comparison sides disagree: `{left:?}` {op} `{right:?}`")]
+    #[error("comparison sides disagree: `{left}` {op} `{right}`")]
     ComparisonTypeMismatch {
         span: Span,
         op: ComparisonOperator,
@@ -618,7 +620,7 @@ pub enum ParseError {
 
     /// An ordering comparison (`<`, `<=`, `>`, `>=`) applied to a type
     /// with no natural order (`Bool`).
-    #[error("comparison operator `{op}` is not allowed on `{ty:?}`")]
+    #[error("comparison operator `{op}` is not allowed on `{ty}`")]
     ComparisonOpNotAllowed {
         span: Span,
         op: ComparisonOperator,
@@ -626,8 +628,9 @@ pub enum ParseError {
     },
 
     /// A constant in an atom or head position doesn't fit the declared
-    /// column family (`5.0` into `Int32`, `"x"` into `Bool`, ...).
-    #[error("literal `{literal}` does not fit column type `{expected:?}`")]
+    /// column family (`5.0` into `Int32`, `"x"` into `Bool`, ...), or a
+    /// variant written in a fact is of another type than its column.
+    #[error("literal `{literal}` does not fit column type `{expected}`")]
     LiteralColumnMismatch {
         span: Span,
         literal: String,
@@ -657,7 +660,7 @@ pub enum ParseError {
     },
 
     /// A UDF argument's type doesn't match the declared parameter.
-    #[error("UDF `{name}` parameter `{param}` expects `{expected:?}` but got `{found:?}`")]
+    #[error("UDF `{name}` parameter `{param}` expects `{expected}` but got `{found}`")]
     UdfArgType {
         span: Span,
         name: String,
@@ -673,7 +676,7 @@ pub enum ParseError {
     /// `to_string`); a parameter that also takes any tuple says so through
     /// [`BuiltinOperator::param_accepts_tuple`].
     #[error(
-        "built-in `{op}` argument {arg_index} expects `{}` but got `{found:?}`",
+        "built-in `{op}` argument {arg_index} expects `{}` but got `{found}`",
         builtin_param_types(*.op, *.arg_index, .expected)
     )]
     BuiltinArgType {
@@ -708,7 +711,7 @@ pub enum ParseError {
     TupleConstruct { span: Span, detail: String },
 
     /// `sum` / `mean` / `min` / `max` applied to a non-numeric input.
-    #[error("aggregation `{op:?}` requires a numeric input but got `{ty:?}`")]
+    #[error("aggregation `{op}` requires a numeric input but got `{ty}`")]
     AggregationInputNotNumeric {
         span: Span,
         op: AggregationOperator,
@@ -716,7 +719,7 @@ pub enum ParseError {
     },
 
     /// A head column's type disagrees with the relation's `.decl`.
-    #[error("head column {col} of `{rel}` expects `{expected:?}` but produces `{found:?}`")]
+    #[error("head column {col} of `{rel}` expects `{expected}` but produces `{found}`")]
     HeadColumnType {
         span: Span,
         rel: String,
@@ -813,10 +816,10 @@ pub enum ParseError {
         var: Variable,
     },
 
-    /// A variable in a negated atom or a comparison (UDF filters included)
-    /// is bound by no positive body atom and no aggregate, nor assigned a
-    /// value over variables they bind, breaking the range-restriction rule
-    /// of Datalog with negation.
+    /// A variable in a negated atom, in a comparison (UDF filters included)
+    /// or in a computed argument of a pattern is bound by no positive body
+    /// atom and no aggregate, nor assigned a value over variables they
+    /// bind, breaking the range-restriction rule of Datalog with negation.
     #[error("unsafe variable `{var}` in {kind} `{predicate}`")]
     UnsafeVariable {
         kind: UnsafePredicateKind,
@@ -863,8 +866,8 @@ pub enum ParseError {
     /// Every variable of an aggregate's target is bound outside the
     /// aggregate, so the target has one value per group and the aggregate
     /// nothing to range over. Souffle instead reads such a target variable
-    /// as a fresh one, local to the aggregate; FlowLog keeps one meaning per
-    /// name in a rule.
+    /// as a fresh one, local to the aggregate; FlowLog reads the variable
+    /// the rule, or an aggregate around this one, binds.
     #[error("aggregate target `{target}` is fixed outside the aggregate")]
     FixedAggregateTarget {
         span: Span,
@@ -1002,6 +1005,12 @@ impl Diagnostic for ParseError {
             | ParseError::DuplicateExternFn { span, prior, .. } => {
                 base.with_labels(dup_labels(*span, *prior, "redeclared here", "first declared here"))
             }
+
+            ParseError::ReservedExternFnName { span, .. } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![
+                    "a call by this name reaches the built-in, so the extern function would never run".into(),
+                ]),
 
             ParseError::DuplicateDirective { span, prior, .. } => base.with_labels(dup_labels(
                 *span,
@@ -1225,26 +1234,10 @@ impl Diagnostic for ParseError {
                         .into(),
                 ]),
 
-            ParseError::RecursiveAdt { span, name } => base
-                .with_labels(primary_only(*span))
-                .with_notes(vec![format!("a field of this variant is a `{name}` itself")]),
-
             ParseError::AdtFieldsInput { span, .. } => base
                 .with_labels(primary_only(*span))
                 .with_notes(vec![
                     "fill the relation from rules of the program instead".into(),
-                ]),
-
-            ParseError::PlaceholderInBracePattern { span, .. } => base
-                .with_labels(primary_only(*span))
-                .with_notes(vec![
-                    "an aggregate takes each distinct binding of the variables its braces name \
-                     once, and two values that differ only where the `_` stands would be taken \
-                     twice"
-                        .into(),
-                    "name the field to take each of its values, or match in a rule of its own \
-                     and aggregate over that rule's relation"
-                        .into(),
                 ]),
 
             ParseError::VariantPatternType {
@@ -1414,11 +1407,11 @@ impl Diagnostic for ParseError {
             } => {
                 let mut label_vec = Vec::new();
                 if let Some(l) = primary_label(*later_span) {
-                    label_vec.push(l.with_message(format!("`{var}` used as `{later_ty:?}` here")));
+                    label_vec.push(l.with_message(format!("`{var}` used as `{later_ty}` here")));
                 }
                 if let Some(l) = secondary_label(*first_span) {
                     label_vec
-                        .push(l.with_message(format!("`{var}` first bound as `{first_ty:?}`")));
+                        .push(l.with_message(format!("`{var}` first bound as `{first_ty}`")));
                 }
                 base.with_labels(label_vec).with_notes(vec![
                     "a variable's type is fixed by its first positive-atom occurrence; \
@@ -1430,16 +1423,16 @@ impl Diagnostic for ParseError {
             ParseError::ArithmeticTypeMismatch { span, left, right } => {
                 base.with_labels(labels(
                     *span,
-                    format!("`{left:?}` and `{right:?}` cannot be combined"),
+                    format!("`{left}` and `{right}` cannot be combined"),
                 ))
             }
 
             ParseError::ArithmeticOpNotAllowed { span, op, ty } => base
-                .with_labels(labels(*span, format!("`{op}` cannot apply to `{ty:?}`")))
+                .with_labels(labels(*span, format!("`{op}` cannot apply to `{ty}`")))
                 .with_notes(vec![
                     "numeric operators (`+`, `-`, `*`, `/`, `%`, `^`) require numeric factors; \
                      bitwise operators (`band`, `bor`, `bxor`, `bshl`, `bshr`, `bshru`) require \
-                     integers; `cat` requires strings; `Bool` has no arithmetic"
+                     integers; `cat` requires strings; `bool` has no arithmetic"
                         .into(),
                 ]),
 
@@ -1447,11 +1440,11 @@ impl Diagnostic for ParseError {
                 span, left, right, ..
             } => base.with_labels(labels(
                 *span,
-                format!("`{left:?}` cannot be compared with `{right:?}`"),
+                format!("`{left}` cannot be compared with `{right}`"),
             )),
 
             ParseError::ComparisonOpNotAllowed { span, op, ty } => base
-                .with_labels(labels(*span, format!("`{op}` cannot apply to `{ty:?}`")))
+                .with_labels(labels(*span, format!("`{op}` cannot apply to `{ty}`")))
                 .with_notes(vec![
                     "ordering comparisons (`<`, `<=`, `>`, `>=`) require numeric or \
                      string operands; `=` and `!=` work on any matching types"
@@ -1483,7 +1476,7 @@ impl Diagnostic for ParseError {
                 found,
             } => base.with_labels(labels(
                 *span,
-                format!("`{name}` param `{param}`: expected `{expected:?}`, got `{found:?}`"),
+                format!("`{name}` param `{param}`: expected `{expected}`, got `{found}`"),
             )),
 
             ParseError::BuiltinArgType {
@@ -1497,7 +1490,7 @@ impl Diagnostic for ParseError {
                 base.with_labels(labels(
                     *span,
                     format!(
-                        "built-in `{op}` arg {arg_index}: expected `{expected}`, got `{found:?}`"
+                        "built-in `{op}` arg {arg_index}: expected `{expected}`, got `{found}`"
                     ),
                 ))
             }
@@ -1529,7 +1522,7 @@ impl Diagnostic for ParseError {
             ParseError::AggregationInputNotNumeric { span, op, ty } => {
                 base.with_labels(labels(
                     *span,
-                    format!("`{op:?}` requires a numeric column but found `{ty:?}`"),
+                    format!("`{op}` requires a numeric column but found `{ty}`"),
                 ))
             }
 
@@ -1541,7 +1534,7 @@ impl Diagnostic for ParseError {
                 found,
             } => base.with_labels(labels(
                 *span,
-                format!("`{rel}` column {col} expects `{expected:?}`, got `{found:?}`"),
+                format!("`{rel}` column {col} expects `{expected}`, got `{found}`"),
             )),
 
             ParseError::HeadArity {
@@ -1566,7 +1559,7 @@ impl Diagnostic for ParseError {
                 expected,
             } => base.with_labels(labels(
                 *span,
-                format!("`{literal}` does not fit `{expected:?}`"),
+                format!("`{literal}` does not fit `{expected}`"),
             )),
 
             ParseError::GroupedPlaceholder { span } => base
@@ -1755,8 +1748,8 @@ impl Diagnostic for ParseError {
                 ))
                 .with_notes(vec![format!(
                     "bind `{var}` with a positive atom outside the aggregate, so each value \
-                     selects one group; a name used in two aggregates is one variable, so \
-                     rename it in one of them if they are meant to be independent"
+                     selects one group; if the aggregate is to range over it instead, \
+                     rename it inside the aggregate"
                 )]),
 
             ParseError::FixedAggregateTarget {
@@ -1888,7 +1881,6 @@ pub fn grammar_bug(detail: impl Into<String>) -> ParseError {
 
 #[cfg(test)]
 mod tests {
-    use flowlog_common::BoxError;
     use flowlog_common::SourceMap;
     use flowlog_common::emit;
 
@@ -1901,7 +1893,6 @@ mod tests {
     }
 
     fn render(err: ParseError, sm: &SourceMap) -> String {
-        let err: BoxError = err.into();
         let mut buf: Vec<u8> = Vec::new();
         emit(&err, sm, &mut buf).unwrap();
         String::from_utf8(buf).unwrap()
@@ -1922,7 +1913,7 @@ mod tests {
             &sm,
         );
         assert!(
-            out.contains("built-in `ord` argument 0 expects `String | tuple`"),
+            out.contains("built-in `ord` argument 0 expects `string | tuple`"),
             "got: {out}"
         );
     }
@@ -2035,6 +2026,23 @@ mod tests {
         );
         assert!(out.contains("redeclared here"), "got: {out}");
         assert!(out.contains("first declared here"), "got: {out}");
+    }
+
+    #[test]
+    fn reserved_extern_fn_name_says_the_built_in_would_win() {
+        let (sm, f) = make_sm_with(".extern fn strlen(s: string) -> int32\n");
+        let out = render(
+            ParseError::ReservedExternFnName {
+                span: Span::new(f, 0, 37),
+                name: "strlen".into(),
+            },
+            &sm,
+        );
+        assert!(
+            out.contains("`strlen` is a built-in function"),
+            "got: {out}"
+        );
+        assert!(out.contains("would never run"), "got: {out}");
     }
 
     #[test]

@@ -21,9 +21,9 @@ use flowlog_parser::Variable;
 use itertools::Itertools;
 use tracing::debug;
 use tracing::info;
-use tracing::warn;
 
 use crate::planner::PlanError;
+use crate::planner::PlanWarning;
 use crate::stratifier::dependency_graph::DependencyGraph;
 use crate::stratifier::scc;
 
@@ -159,6 +159,7 @@ impl Stratum {
 pub(crate) struct Stratifier {
     program: Program,
     strata: Vec<Stratum>,
+    warnings: Vec<PlanWarning>,
 }
 
 impl Stratifier {
@@ -166,6 +167,13 @@ impl Stratifier {
     #[must_use]
     pub(crate) fn strata(&self) -> &[Stratum] {
         &self.strata
+    }
+
+    /// Consumes the strata, returning what stratifying warned about, in
+    /// rule order.
+    #[must_use]
+    pub(crate) fn into_warnings(self) -> Vec<PlanWarning> {
+        self.warnings
     }
 
     /// Returns a program's strata in evaluation order.
@@ -187,7 +195,7 @@ impl Stratifier {
         // the one referencing it. Stratifying the whole program as one SCC
         // problem makes instance order irrelevant, matching Souffle's global
         // stratification.
-        let mut strata = Self::stratify(program.rules());
+        let (mut strata, warnings) = Self::stratify(program.rules());
 
         // SCC traversal order is incidental; global rule IDs preserve source
         // order for downstream plans and diagnostics.
@@ -198,6 +206,7 @@ impl Stratifier {
         let mut instance = Self {
             program: program.clone(),
             strata,
+            warnings,
         };
 
         instance.reject_aggregates_in_recursion()?;
@@ -217,18 +226,19 @@ impl Stratifier {
     }
 
     /// Returns ordered strata for `rules`, whose indices are the global
-    /// source-order rule IDs.
-    fn stratify(rules: &[FlowLogRule]) -> Vec<Stratum> {
+    /// source-order rule IDs, and a warning for each negation inside a
+    /// recursion.
+    fn stratify(rules: &[FlowLogRule]) -> (Vec<Stratum>, Vec<PlanWarning>) {
         if rules.is_empty() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
 
         let dep_graph = DependencyGraph::from_rules(rules);
         let components = scc::compute_sccs(&dep_graph);
 
-        Self::warn_negation_edges(&dep_graph, rules, &components);
+        let warnings = Self::negations_in_recursion(&dep_graph, rules, &components);
 
-        scc::merge_strata(components, &dep_graph)
+        let strata = scc::merge_strata(components, &dep_graph)
             .into_iter()
             .enumerate()
             .map(|(index, component)| {
@@ -238,39 +248,30 @@ impl Stratifier {
                     component.is_recursive(),
                 )
             })
-            .collect()
+            .collect();
+        (strata, warnings)
     }
 
     // --- Negation warnings ---
 
-    /// Warns for negative dependency edges that close a recursive cycle.
-    fn warn_negation_edges(
+    /// Returns a warning for each negative dependency edge that closes a
+    /// recursive cycle. Rules made from one clause, by several heads or a
+    /// disjunction, share its span, so their edges are one warning.
+    fn negations_in_recursion(
         dep_graph: &DependencyGraph,
         rules: &[FlowLogRule],
         components: &[scc::Component],
-    ) {
-        for &(src, dst) in dep_graph.negative_edges() {
-            if !scc::is_recursive_edge(components, src, dst) {
-                continue;
-            }
-            let source_rule = &rules[src];
-            if src == dst {
-                warn!(
-                    "Negation in recursive stratum (rule {} negates itself): \
-                     negation is not monotone; the fixpoint may never converge.\n  \
-                     Rule {}: {}",
-                    src, src, source_rule
-                );
-            } else {
-                let target_rule = &rules[dst];
-                warn!(
-                    "Negation in recursive stratum (rule {} negates rule {}): \
-                     negation is not monotone; the fixpoint may never converge.\n  \
-                     Rule {}: {}\n  Rule {}: {}",
-                    src, dst, src, source_rule, dst, target_rule
-                );
-            }
-        }
+    ) -> Vec<PlanWarning> {
+        dep_graph
+            .negative_edges()
+            .iter()
+            .filter(|&&(src, dst)| scc::is_recursive_edge(components, src, dst))
+            .map(|&(src, dst)| PlanWarning::NegationInRecursion {
+                negating: rules[src].span(),
+                negated: rules[dst].span(),
+            })
+            .unique()
+            .collect()
     }
 
     // --- Aggregates in recursion ---
@@ -728,7 +729,8 @@ fn body_mutability(
 /// Returns where `rule` uses `value` outside the places it may go: column
 /// `read_column` of body predicate `read_at`, which reads it, column
 /// `head_lattice` of the head, and a comparison. The use is the head, or
-/// the first atom, aggregate, or assignment for a negated atom of the body.
+/// the first atom, value hoisted out of one, aggregate, or assignment for a
+/// negated atom of the body.
 #[must_use]
 fn lattice_value_use(
     rule: &FlowLogRule,
@@ -751,7 +753,11 @@ fn lattice_value_use(
                 let mut columns = atom.arguments().iter().enumerate();
                 let uses_value = columns.any(|(column, arg)| {
                     (at, column) != (read_at, read_column)
-                        && matches!(arg, AtomArg::Var(var) if var == value)
+                        && match arg {
+                            AtomArg::Var(var) => var == value,
+                            AtomArg::Pattern(pattern) => pattern.vars().contains(&value),
+                            AtomArg::Const(_) | AtomArg::Placeholder => false,
+                        }
                 });
                 if uses_value {
                     return Some(atom.span());
@@ -764,11 +770,14 @@ fn lattice_value_use(
                     return Some(aggregate.span());
                 }
             }
-            // Substitution keeps an assignment only for a negated atom to
-            // read its variable, so one that reads the value puts it there.
+            // A value hoisted out of an atom is still that atom's, and
+            // substitution keeps an assignment only for a negated atom to
+            // read its variable, so either puts the value it reads there.
             Predicate::Compare(comparison) => {
-                let assignment = comparison.as_assignment(|var| bound.contains(var));
-                if assignment.is_some_and(|(_, assigned)| assigned.vars().contains(&value)) {
+                let for_an_atom = comparison
+                    .as_hoisted_value()
+                    .or_else(|| comparison.as_assignment(|var| bound.contains(var)));
+                if for_an_atom.is_some_and(|(_, assigned)| assigned.vars().contains(&value)) {
                     return Some(comparison.span());
                 }
             }
@@ -789,7 +798,6 @@ fn body_atom_fps(rule: &FlowLogRule) -> impl Iterator<Item = u64> + '_ {
 mod tests {
     use flowlog_parser::test_harness::program;
     use rstest::rstest;
-    use tracing_test::traced_test;
 
     use super::*;
 
@@ -1076,9 +1084,9 @@ mod tests {
         stratify(src);
     }
 
-    /// Negation on a back-edge inside a recursive SCC must warn.
+    /// Negation on a back-edge inside a recursive SCC must warn, naming the
+    /// rule that negates and then the rule that derives what it negates.
     #[test]
-    #[traced_test]
     fn warns_negation_through_recursion() {
         let src = "\
             .decl Edge(a: int32, b: int32)\n\
@@ -1089,14 +1097,20 @@ mod tests {
             B(x, y) :- A(x, y).\n\
             .output A\n\
             .output B\n";
-        stratify(src);
-        assert!(logs_contain("Negation in recursive stratum"));
+        let program = program(src);
+        let s = Stratifier::from_program(&program).expect("stratifies");
+        assert_eq!(
+            s.into_warnings(),
+            [PlanWarning::NegationInRecursion {
+                negating: program.rules()[0].span(),
+                negated: program.rules()[1].span(),
+            }]
+        );
     }
 
     /// A rule negating its own head is negation through recursion and
     /// must warn.
     #[test]
-    #[traced_test]
     fn warns_self_negation() {
         let src = "\
             .decl Edge(a: int32, b: int32)\n\
@@ -1104,8 +1118,40 @@ mod tests {
             .input Edge(IO=\"file\", filename=\"Edge.csv\", delimiter=\",\")\n\
             A(x, y) :- Edge(x, y), !A(x, y).\n\
             .output A\n";
-        stratify(src);
-        assert!(logs_contain("Negation in recursive stratum"));
+        let program = program(src);
+        let s = Stratifier::from_program(&program).expect("stratifies");
+        let rule = program.rules()[0].span();
+        assert_eq!(
+            s.into_warnings(),
+            [PlanWarning::NegationInRecursion {
+                negating: rule,
+                negated: rule,
+            }]
+        );
+    }
+
+    /// A clause with two heads is two rules of one span, and each negating
+    /// both heads is four edges. They are the one negation the user wrote.
+    #[test]
+    fn warns_once_for_a_clause_with_two_heads() {
+        let src = "\
+            .decl Edge(a: int32, b: int32)\n\
+            .decl A(a: int32, b: int32)\n\
+            .decl B(a: int32, b: int32)\n\
+            .input Edge(IO=\"file\", filename=\"Edge.csv\", delimiter=\",\")\n\
+            A(x, y), B(x, y) :- Edge(x, y), !A(x, y), !B(x, y).\n\
+            .output A\n\
+            .output B\n";
+        let program = program(src);
+        let s = Stratifier::from_program(&program).expect("stratifies");
+        let clause = program.rules()[0].span();
+        assert_eq!(
+            s.into_warnings(),
+            [PlanWarning::NegationInRecursion {
+                negating: clause,
+                negated: clause,
+            }]
+        );
     }
 
     /// Shared declarations for the aggregate-in-recursion tests: a graph,
@@ -1152,9 +1198,9 @@ mod tests {
 
     /// Inside its own recursion a lattice value goes into no column of the
     /// head but a lattice column, no atom of the body but the one that
-    /// reads it, not even a lattice column of one, no aggregate, and no
-    /// negated atom by way of an assignment. The error names the lattice
-    /// relation and points at the use.
+    /// reads it, not even a lattice column or a computed pattern argument
+    /// of one, no aggregate, and no negated atom by way of an assignment.
+    /// The error names the lattice relation and points at the use.
     // Cases: the source the error points at as the use, rules.
     #[rstest]
     #[case::copied(
@@ -1183,6 +1229,26 @@ mod tests {
     #[case::assigned_then_negated(
         "t = d + 1",
         "Near(y, d) :- Near(x, d), Edge(x, y, _), t = d + 1, !Edge(t, _, _)."
+    )]
+    #[case::in_a_pattern(
+        "Held($Cst(d))",
+        ".type Val = Cst { v: int32 }\n.decl Held(v: Val)\nHeld($Cst(x)) :- Edge(x, _, _).\n\
+         Near(y, d) :- Near(x, d), Edge(x, y, _), Held($Cst(d))."
+    )]
+    #[case::in_an_expression_in_a_pattern(
+        "d + 0",
+        ".type Val = Cst { v: int32 }\n.decl Held(v: Val)\nHeld($Cst(x)) :- Edge(x, _, _).\n\
+         Near(y, d) :- Near(x, d), Edge(x, y, _), Held($Cst(d + 0))."
+    )]
+    #[case::in_a_cast_in_a_pattern(
+        "as(d, int32)",
+        ".type Val = Cst { v: int32 }\n.decl Held(v: Val)\nHeld($Cst(x)) :- Edge(x, _, _).\n\
+         Near(y, d) :- Near(x, d), Edge(x, y, _), Held($Cst(as(d, int32)))."
+    )]
+    #[case::in_a_variant_under_a_negation(
+        "$Cst(d)",
+        ".type Val = Cst { v: int32 }\n.decl Held(v: Val)\nHeld($Cst(x)) :- Edge(x, _, _).\n\
+         Near(y, d) :- Near(x, d), Edge(x, y, _), !Held($Cst(d))."
     )]
     #[case::aggregated(
         "count : Edge(d, _, _)",
@@ -1602,7 +1668,6 @@ mod tests {
     /// stratum negation warning. A regression that broadens the trigger would
     /// silently spam warnings on every cross-stratum `!B(...)` the user writes.
     #[test]
-    #[traced_test]
     fn no_warn_on_non_recursive_negation() {
         let src = "\
             .decl Edge(x: int32, y: int32)\n\
@@ -1612,11 +1677,7 @@ mod tests {
             .output A\n\
             B(x) :- Edge(x, y).\n\
             A(x) :- Edge(x, y), !B(x).\n";
-        stratify(src);
-        assert!(
-            !logs_contain("Negation in recursive stratum"),
-            "non-recursive negation should not fire the recursive-stratum warning"
-        );
+        assert_eq!(stratify(src).into_warnings(), []);
     }
 
     // --- Determinism (issue #231, byte-stable emission) ---

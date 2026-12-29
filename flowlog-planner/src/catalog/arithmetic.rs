@@ -460,6 +460,30 @@ impl ArithmeticPos {
             .collect();
         ArithmeticPos::new(init, rest)
     }
+
+    /// Returns this expression with each column it reads replaced by the
+    /// position `positions` holds for it, counted by argument id. The
+    /// position has to be a single factor, to stand as a term here.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error for a column past `positions`, or one
+    /// whose position is not a single factor.
+    pub(crate) fn remap(&self, positions: &[ArithmeticPos]) -> Result<Self, CatalogError> {
+        for sig in self.signatures() {
+            let id = sig.argument_id();
+            let pos = positions.get(id).ok_or_else(|| {
+                CatalogError::internal(format!("remap: missing argument id {id} in positions"))
+            })?;
+            if !pos.rest().is_empty() {
+                return Err(CatalogError::internal(format!(
+                    "remap: expected single-factor position for argument id {id}, got compound \
+                     expression"
+                )));
+            }
+        }
+        Ok(self.map_vars(&|sig| positions[sig.argument_id()].init().clone()))
+    }
 }
 
 impl fmt::Display for ArithmeticPos {
@@ -481,7 +505,8 @@ mod tests {
     use super::*;
     use crate::catalog::AtomSignature;
 
-    fn parsed_left_arithmetic(left: &str) -> Arithmetic {
+    /// The left side of `comparison`, over the columns `x`, `y` and `z`.
+    fn parsed_left_arithmetic(comparison: &str) -> Arithmetic {
         // Arithmetic constructors are private to flowlog-parser, so use its
         // public pipeline to obtain a checked expression.
         let source = format!(
@@ -491,7 +516,7 @@ mod tests {
 .decl Out()
 .input A(IO=\"file\", filename=\"A.csv\", delimiter=\",\")
 .output Out
-Out() :- A(x, y, z), {left} > 0.
+Out() :- A(x, y, z), {comparison}.
 "
         );
         rule(&source)
@@ -508,7 +533,7 @@ Out() :- A(x, y, z), {left} > 0.
 
     #[test]
     fn from_arithmetic_consumes_nested_variables_in_source_order() {
-        let arithmetic = parsed_left_arithmetic("combine(x, y + z)");
+        let arithmetic = parsed_left_arithmetic("combine(x, y + z) > 0");
         let atom = AtomSignature::new(true, 0);
         let x = AtomArgumentSignature::new(atom, 0);
         let y = AtomArgumentSignature::new(atom, 1);
@@ -535,9 +560,23 @@ Out() :- A(x, y, z), {left} > 0.
         );
     }
 
+    /// A cast converts nothing at run time, so one that type checking left
+    /// maps as its operand does.
+    #[test]
+    fn from_arithmetic_maps_a_cast_as_its_operand() {
+        let arithmetic = parsed_left_arithmetic("as(x, int32) = y");
+        assert_eq!(arithmetic.to_string(), "as(x, int32)");
+        let x = AtomArgumentSignature::new(AtomSignature::new(true, 0), 0);
+
+        let positional =
+            ArithmeticPos::from_arithmetic(&arithmetic, &[x]).expect("matching signatures");
+
+        assert_eq!(positional, ArithmeticPos::from_var_signature(x));
+    }
+
     #[test]
     fn from_arithmetic_rejects_signature_count_mismatch_in_both_directions() {
-        let arithmetic = parsed_left_arithmetic("combine(x, y + z)");
+        let arithmetic = parsed_left_arithmetic("combine(x, y + z) > 0");
         let atom = AtomSignature::new(true, 0);
         let signatures = [
             AtomArgumentSignature::new(atom, 0),
@@ -671,6 +710,54 @@ Out() :- A(x, y, z), {left} > 0.
                 },
                 vec![(ArithmeticOperator::Plus, FactorPos::Var(target_2))],
             )
+        );
+    }
+
+    /// Column `id` of the first atom.
+    fn column(id: usize) -> AtomArgumentSignature {
+        AtomArgumentSignature::new(AtomSignature::new(true, 0), id)
+    }
+
+    /// `left + right`, each a column of the first atom.
+    fn sum_of_columns(left: usize, right: usize) -> ArithmeticPos {
+        ArithmeticPos::new(
+            FactorPos::Var(column(left)),
+            vec![(ArithmeticOperator::Plus, FactorPos::Var(column(right)))],
+        )
+    }
+
+    #[test]
+    fn remap_takes_each_column_from_its_position() {
+        let positions = [
+            ArithmeticPos::from_var_signature(column(5)),
+            ArithmeticPos::from_var_signature(column(3)),
+        ];
+        let remapped = sum_of_columns(1, 0).remap(&positions).unwrap();
+        assert_eq!(remapped.to_string(), "0.3 + 0.5");
+    }
+
+    #[test]
+    fn remap_rejects_a_column_past_the_positions() {
+        let error = sum_of_columns(0, 0).remap(&[]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "internal compiler error at stage `catalog`: remap: missing argument id 0 in positions"
+        );
+    }
+
+    /// A position of several factors cannot stand as one term of the
+    /// expression that reads its column.
+    #[test]
+    fn remap_rejects_a_position_of_several_factors() {
+        let positions = [
+            ArithmeticPos::from_var_signature(column(5)),
+            sum_of_columns(3, 4),
+        ];
+        let error = sum_of_columns(0, 1).remap(&positions).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "internal compiler error at stage `catalog`: remap: expected single-factor position \
+             for argument id 1, got compound expression"
         );
     }
 }

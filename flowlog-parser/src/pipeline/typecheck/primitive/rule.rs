@@ -140,8 +140,8 @@ fn check_and_pin_predicates(
     for predicate in predicates {
         match predicate {
             Predicate::PositiveAtom(atom) | Predicate::NegativeAtom(atom) => {
-                check_atom(atom, &env.decls, bindings)?;
-                pin_atom(atom, &env.decls)?;
+                check_atom(atom, &env.decls, bindings, &env.udfs)?;
+                pin_atom(atom, &env.decls, bindings, &env.udfs)?;
             }
             Predicate::Compare(comparison) => {
                 check_and_pin_comparison(comparison, bindings, &env.udfs)?

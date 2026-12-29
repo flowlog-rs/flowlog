@@ -18,6 +18,7 @@ use flowlog_planner::planner::TransformationFlow;
 use flowlog_planner::planner::aggregate_mutability;
 use flowlog_profiler::Answers;
 use flowlog_profiler::Groups;
+use flowlog_profiler::OutputForm;
 use flowlog_profiler::PlanGraph;
 use flowlog_profiler::TimeOrder;
 use flowlog_profiler::with_plan_graph;
@@ -145,12 +146,9 @@ impl Codegen {
                 .chain(groups.as_ref())
                 .map(Ident::to_string)
                 .collect();
-            let (output_name, arrange) = match arrange.as_deref() {
-                Some(_) => (
-                    arrangement_ident(&out).to_string(),
-                    Some(output.is_k_only()),
-                ),
-                None => (out.to_string(), None),
+            let (output_name, form) = match arrange.as_deref() {
+                Some(_) => (arrangement_ident(&out).to_string(), OutputForm::Arrangement),
+                None => (out.to_string(), OutputForm::Collection),
             };
             plan_graph.aggregate_operator(
                 name,
@@ -160,8 +158,8 @@ impl Codegen {
                 *op,
                 answers,
                 groups_kind,
-                pred.is_some(),
-                arrange,
+                /* filtered */ pred.is_some(),
+                form,
             );
         });
 

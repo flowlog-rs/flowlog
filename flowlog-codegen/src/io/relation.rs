@@ -3,6 +3,11 @@
 //! Loading, the input collections, and the output emitters live in the
 //! sibling modules.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use flowlog_parser::AdtType;
+use flowlog_parser::Arithmetic;
 use flowlog_parser::DataType;
 use flowlog_parser::InputSource;
 use flowlog_parser::OrderKey;
@@ -14,6 +19,7 @@ use quote::quote;
 use syn::Index;
 
 use crate::CodegenError;
+use crate::adt::adt_value_tokens;
 use crate::const_to_token;
 use crate::internal_tuple_tokens;
 use crate::relation_marker_ident;
@@ -54,7 +60,7 @@ pub(super) fn gen_relation_declaration(
     let arity = relation.arity();
     let tuple = internal_tuple_tokens(&relation.data_type(), string_intern);
     let loading = gen_loading(relation, layouts.loaded, string_intern)?;
-    let storage = gen_storage(relation, layouts.stored, string_intern)?;
+    let storage = gen_storage(program.adts(), relation, layouts.stored, string_intern)?;
     let input_delimiter = relation
         .input()
         .and_then(|source| source.delim())
@@ -79,7 +85,7 @@ pub(super) fn gen_relation_declaration(
                     Ok(row_tokens(
                         row.columns
                             .iter()
-                            .map(|value| const_to_token(value, string_intern))
+                            .map(|value| fact_value_tokens(value, string_intern))
                             .collect::<Result<Vec<_>, _>>()?,
                     ))
                 })
@@ -123,6 +129,33 @@ pub(super) fn gen_relation_declaration(
             #ordering
         }
     })
+}
+
+/// Returns the value of one column of a fact: a constant, or a variant
+/// built from the values of its arguments.
+///
+/// # Errors
+///
+/// Returns an internal error if `value` is any other expression: the
+/// parser lets none into a fact.
+fn fact_value_tokens(value: &Arithmetic, string_intern: bool) -> Result<TokenStream, CodegenError> {
+    if let Some(constant) = value.as_const() {
+        return const_to_token(constant, string_intern);
+    }
+    let Some(variant) = value.as_variant() else {
+        let detail = format!("a fact holds `{value}`, neither a constant nor a variant");
+        return Err(CodegenError::internal(detail));
+    };
+    let adt = variant.adt().map_err(|unresolved| {
+        let detail = format!("variant `{variant}` reached codegen without its type: {unresolved}");
+        CodegenError::internal(detail)
+    })?;
+    let args = variant
+        .args()
+        .iter()
+        .map(|arg| fact_value_tokens(arg, string_intern));
+    let args: Vec<TokenStream> = args.collect::<Result<_, _>>()?;
+    adt_value_tokens(adt, variant.name(), &args)
 }
 
 /// Returns the column types of the row `relation` is loaded as: its
@@ -228,13 +261,15 @@ fn keeps_declared_row(layout: &[TransformationArgument]) -> bool {
 /// Returns the relation's `Stored` row type and the `restore` that turns a
 /// stored row back into its declared row. `layout` places each declared
 /// column in a key or value slot; with no layout, or one that keeps the
-/// declared row, the relation stores its `Tuple` itself.
+/// declared row, the relation stores its `Tuple` itself. `adt_decls` holds
+/// the declarations of the algebraic data types among its columns.
 ///
 /// # Errors
 ///
 /// Returns an internal error if `layout` names a join slot, has the wrong
 /// length, or does not give each declared column its own slot.
 fn gen_storage(
+    adt_decls: &BTreeMap<Arc<str>, Arc<AdtType>>,
     relation: &Relation,
     layout: Option<&[TransformationArgument]>,
     string_intern: bool,
@@ -245,7 +280,7 @@ fn gen_storage(
     let Some(layout) =
         layout.filter(|layout| layout.len() != types.len() || !keeps_declared_row(layout))
     else {
-        let copy = if row_is_copy(&types, string_intern) {
+        let copy = if row_is_copy(adt_decls, &types, string_intern) {
             quote! { *row }
         } else {
             quote! { row.clone() }
@@ -300,7 +335,7 @@ fn gen_storage(
                 quote! { row.#value_side.#position }
             }
         };
-        fields.push(if column_is_copy(data_type, string_intern) {
+        fields.push(if column_is_copy(adt_decls, data_type, string_intern) {
             access
         } else {
             quote! { #access.clone() }
@@ -394,7 +429,9 @@ fn value_ordered(access: &TokenStream, data_type: &DataType) -> TokenStream {
 
 #[cfg(test)]
 mod tests {
+    use flowlog_parser::HeadArg;
     use flowlog_parser::test_harness::program;
+    use flowlog_parser::test_harness::rule;
     use rstest::rstest;
 
     use super::*;
@@ -505,6 +542,70 @@ mod tests {
             }
         };
         assert!(generated.contains(&expected.to_string()), "{generated}");
+    }
+
+    /// A field that holds the type itself takes its value in an `Arc`, as
+    /// in a value a rule builds.
+    #[test]
+    fn a_fact_of_a_variant_builds_its_value() {
+        let generated = generate(
+            ".type List = Nil {} | Cons { head: int32, tail: List }\n\
+             .decl R(l: List)\nR($Cons(1, $Cons(2, $Nil()))).\n.output R\n",
+            false,
+        );
+        let expected = quote! {
+            fn facts() -> impl IntoIterator<Item = Self::Tuple> {
+                [(adt::List::Cons(
+                    1i32,
+                    ::std::sync::Arc::new(adt::List::Cons(
+                        2i32,
+                        ::std::sync::Arc::new(adt::List::Nil)
+                    ))
+                ),)]
+            }
+        };
+        assert!(generated.contains(&expected.to_string()), "{generated}");
+    }
+
+    /// A string in a variant is held as a string column holds one, at
+    /// whatever depth the variant stands.
+    // Cases: whether strings are interned, the string as it is held.
+    #[rstest]
+    #[case::owned(false, quote! { "x".to_string() })]
+    #[case::interned(true, quote! { ::flowlog_runtime::intern::intern("x") })]
+    fn a_fact_of_a_variant_holds_a_string_as_a_column_does(
+        #[case] string_intern: bool,
+        #[case] held: TokenStream,
+    ) {
+        let generated = generate(
+            ".type Name = Named { s: string }\n\
+             .type Boxed = Wrap { name: Name } | Empty {}\n\
+             .decl R(b: Boxed)\nR($Wrap($Named(\"x\"))).\n.output R\n",
+            string_intern,
+        );
+        let expected = quote! {
+            fn facts() -> impl IntoIterator<Item = Self::Tuple> {
+                [(adt::Boxed::Wrap(adt::Name::Named(#held)),)]
+            }
+        };
+        assert!(generated.contains(&expected.to_string()), "{generated}");
+    }
+
+    /// The parser lets nothing but a value into a fact, so the expression
+    /// is the head argument of a rule.
+    #[test]
+    fn a_fact_value_that_is_an_expression_is_an_internal_error() {
+        let with_sum =
+            rule(".decl Q(x: int32)\n.input Q\n.decl R(x: int32)\nR(x + 1) :- Q(x).\n.output R\n");
+        let HeadArg::Arith(sum) = &with_sum.head().head_arguments()[0] else {
+            panic!("`x + 1` is an expression");
+        };
+        let error = fact_value_tokens(sum, false).expect_err("no value");
+        assert!(matches!(&error, CodegenError::Internal(_)), "{error}");
+        assert!(
+            error.to_string().contains("a fact holds `x + 1`"),
+            "{error}"
+        );
     }
 
     /// Keys compare in order, a `DESC` key with its sides swapped, and an
@@ -636,7 +737,8 @@ mod tests {
     /// with strings held by value.
     fn storage(layout: Option<&[TransformationArgument]>) -> Result<String, CodegenError> {
         let program = program(".decl R(a: int32, b: string, c: int64)\n.input R\n.output R\n");
-        gen_storage(&program.relations()[0], layout, false).map(|tokens| tokens.to_string())
+        gen_storage(program.adts(), &program.relations()[0], layout, false)
+            .map(|tokens| tokens.to_string())
     }
 
     /// A relation that is not output, or is output as its declared row,
@@ -659,7 +761,7 @@ mod tests {
     #[test]
     fn a_copy_declared_row_is_copied_out() {
         let program = program(".decl R(a: int32, b: string)\n.input R\n.output R\n");
-        let interned = gen_storage(&program.relations()[0], None, true).unwrap();
+        let interned = gen_storage(program.adts(), &program.relations()[0], None, true).unwrap();
         let expected = quote! {
             type Stored = Self::Tuple;
             fn restore(row: &Self::Stored) -> Self::Tuple {
@@ -704,6 +806,30 @@ mod tests {
             }
         };
         assert_eq!(storage(Some(&layout)).unwrap(), expected.to_string());
+    }
+
+    /// A column of an algebraic data type that holds a string is cloned
+    /// out of its slot, as a string is.
+    #[test]
+    fn a_reordered_adt_that_holds_a_string_is_cloned_out() {
+        let program = program(
+            ".type Tag = Named { name: string } | Anon {}\n\
+             .decl R(a: int32, tag: Tag)\nR(1, $Anon()).\n.output R\n",
+        );
+        let layout = [kv(false, 1), kv(false, 0)];
+        let stored = gen_storage(
+            program.adts(),
+            &program.relations()[0],
+            Some(&layout),
+            false,
+        );
+        let expected = quote! {
+            type Stored = (adt::Tag, i32);
+            fn restore(row: &Self::Stored) -> Self::Tuple {
+                (row.1, row.0.clone())
+            }
+        };
+        assert_eq!(stored.unwrap().to_string(), expected.to_string());
     }
 
     // Cases: layout that does not give each column its own slot.

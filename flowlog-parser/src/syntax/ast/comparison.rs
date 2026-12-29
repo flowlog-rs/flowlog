@@ -11,7 +11,6 @@ use flowlog_common::Span;
 
 use super::Arithmetic;
 use super::Variable;
-use super::VariantExpr;
 use crate::Lexeme;
 use crate::Node;
 use crate::Rule;
@@ -241,17 +240,16 @@ impl ComparisonExpr {
             .or_else(|| split_assignment(&self.right, &self.left, &is_bound))
     }
 
-    /// Splits `@pat_n = pattern`, the comparison rule construction makes
-    /// of a pattern written as an atom's argument, into the variable that
-    /// took the argument's place and the pattern.
+    /// Splits `@pat_n = value`, the comparison rule construction makes of
+    /// an expression it takes out of an atom, into the variable that took
+    /// the expression's place and the expression.
     #[must_use]
-    pub fn as_hoisted_pattern(&self) -> Option<(&Variable, &VariantExpr)> {
-        if self.operator != ComparisonOperator::Equal || !self.left.is_var() {
+    pub fn as_hoisted_value(&self) -> Option<(&Variable, &Arithmetic)> {
+        if self.operator != ComparisonOperator::Equal {
             return None;
         }
-        let var = self.left.vars()[0];
-        let pattern = self.right.as_variant()?;
-        matches!(var, Variable::Pattern(_)).then_some((var, pattern))
+        let var = self.left.as_var()?;
+        matches!(var, Variable::Pattern(_)).then_some((var, &self.right))
     }
 }
 
@@ -262,10 +260,7 @@ fn split_assignment<'a>(
     value: &'a Arithmetic,
     is_bound: &impl Fn(&Variable) -> bool,
 ) -> Option<(&'a Variable, &'a Arithmetic)> {
-    if !var_side.is_var() {
-        return None;
-    }
-    let var = var_side.vars()[0];
+    let var = var_side.as_var()?;
     (!is_bound(var) && value.vars().into_iter().all(is_bound)).then_some((var, value))
 }
 
@@ -329,6 +324,27 @@ mod tests {
     use crate::assert_err;
     use crate::test_harness::parse_node;
     use crate::test_harness::parse_pair;
+
+    /// Only the equality rule construction makes, with its own variable on
+    /// the left, holds a hoisted value.
+    // Cases: left, operator, the value.
+    #[rstest]
+    #[case::hoisted(Variable::Pattern(0), ComparisonOperator::Equal, Some("x + 1"))]
+    #[case::another_operator(Variable::Pattern(0), ComparisonOperator::NotEqual, None)]
+    #[case::a_named_variable(Variable::from("y"), ComparisonOperator::Equal, None)]
+    fn a_hoisted_value_is_what_a_pattern_variable_equals(
+        #[case] left: Variable,
+        #[case] operator: ComparisonOperator,
+        #[case] expected: Option<&str>,
+    ) {
+        let right: Arithmetic = parse_node(Rule::arithmetic_expr, "x + 1");
+        let span = Span::new(FileId::new(0), 0, 1);
+        let comparison = ComparisonExpr::new(Arithmetic::var(left.clone()), operator, right, span);
+        let hoisted = comparison
+            .as_hoisted_value()
+            .map(|(var, value)| (var.clone(), value.to_string()));
+        assert_eq!(hoisted, expected.map(|value| (left, value.to_string())));
+    }
 
     #[rstest]
     #[case("match(")]

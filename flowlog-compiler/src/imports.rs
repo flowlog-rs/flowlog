@@ -1,4 +1,5 @@
-//! `use` statements emitted into the generated binary's `main.rs`.
+//! The crate attributes and `use` statements emitted into the generated
+//! binary's `main.rs`.
 //!
 //! All non-stdlib references must resolve against the dependencies declared
 //! in [`Compiler::render_cargo_toml`](crate::Compiler::render_cargo_toml);
@@ -15,7 +16,21 @@ pub(crate) fn gen_imports(config: &Config, program: &Program) -> TokenStream {
 
     let mut out = Vec::<TokenStream>::new();
 
+    // rustc follows a type through its fields when it checks that the
+    // type is `Send`, checks its drop, and instantiates what prints it,
+    // each to the depth of the crate's recursion limit, 128 by default.
+    // A type held in an `Arc` costs four levels of the first walk, the
+    // deepest: a cycle of 31 types needs a limit of 129. No walk passes
+    // through more types than the program declares, so four levels a
+    // type over the default hold every one.
+    let adt_count = program.adts().len();
+    let recursion_limit = (adt_count > 0).then(|| {
+        let limit = (128 + 4 * adt_count).to_string();
+        quote! { #![recursion_limit = #limit] }
+    });
+
     out.push(quote! {
+        #recursion_limit
         // Relation names may begin with `_` (DOOP's `_MethodLookup_*`), and
         // joined with their component prefix they synthesize binding idents
         // with consecutive underscores, which `non_snake_case` rejects.
@@ -75,4 +90,36 @@ pub(crate) fn gen_imports(config: &Config, program: &Program) -> TokenStream {
     }
 
     quote! { #(#out)* }
+}
+
+#[cfg(test)]
+mod tests {
+    use flowlog_parser::test_harness::program;
+    use rstest::rstest;
+
+    use super::*;
+
+    /// rustc's default limit holds a program without algebraic data types,
+    /// and each type a program declares raises it by four levels.
+    // Cases: the program's types, the limit its `main.rs` declares.
+    #[rstest]
+    #[case::no_type("", None)]
+    #[case::one_type(".type Color = Red {} | Green {}\n", Some("132"))]
+    #[case::two_types(
+        ".type List = Nil {} | Cons { head: int32, tail: List }\n\
+         .type Color = Red {} | Green {}\n",
+        Some("136")
+    )]
+    fn the_recursion_limit_grows_with_the_types_a_program_declares(
+        #[case] types: &str,
+        #[case] limit: Option<&str>,
+    ) {
+        let source = format!("{types}.decl R(x: int32)\n.input R\n.output R\n");
+        let imports = gen_imports(&Config::default(), &program(&source)).to_string();
+        let declared = limit.map(|limit| quote! { #![recursion_limit = #limit] }.to_string());
+        match declared {
+            Some(declared) => assert!(imports.starts_with(&declared), "{imports}"),
+            None => assert!(!imports.contains("recursion_limit"), "{imports}"),
+        }
+    }
 }

@@ -1,0 +1,15 @@
+// ============================================================================
+// Suite   : line_white_space
+// Feature : a data file's lines are skipped as the binary's reader skips
+//           them
+// Covers  : an empty line, skipped; a line of white space, a row of a
+//           one-column string relation. A row's length shows its white
+//           space without printing it.
+// ============================================================================
+
+.decl Line(text: string)
+.input Line(IO="file", filename="Line.csv")
+
+.decl Length(len: int32)
+Length(strlen(text)) :- Line(text).
+.output Length

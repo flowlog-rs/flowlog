@@ -1,7 +1,7 @@
 //! Constant folding: a post-typecheck optimization pass.
 //!
 //! Runs after [`check_program`](crate::check_program) (literals pinned,
-//! `as()` casts stripped) and before [`prune`](crate::prune). It collapses
+//! `as()` casts lowered) and before [`prune`](crate::prune). It collapses
 //! fully-constant expressions to a single literal so the generated dataflow
 //! doesn't recompute them per row, and eliminates rules a constant makes
 //! dead. Layered over a value core:
@@ -53,6 +53,7 @@ pub fn fold_constants(program: &mut Program) -> Result<(), ParseError> {
 mod tests {
     use rstest::rstest;
 
+    use crate::Arithmetic;
     use crate::Constant;
     use crate::DataType;
     use crate::Factor;
@@ -196,7 +197,8 @@ mod tests {
         );
         let facts = program.facts().get("out").expect("Out should have a fact");
         assert_eq!(facts.len(), 1);
-        assert_eq!(facts[0].columns, vec![Constant::new(DataType::Int32, "5")]);
+        let columns: Vec<_> = facts[0].columns.iter().map(Arithmetic::as_const).collect();
+        assert_eq!(columns, [Some(&Constant::new(DataType::Int32, "5"))]);
     }
 
     /// An expression with a variable is never folded.
@@ -230,7 +232,43 @@ mod tests {
         )
         .expect("program type-checks");
         let facts = program.facts().get("p").expect("P should have a fact");
-        assert_eq!(facts[0].columns, vec![Constant::new(DataType::Int32, "3")]);
+        let columns: Vec<_> = facts[0].columns.iter().map(Arithmetic::as_const).collect();
+        assert_eq!(columns, [Some(&Constant::new(DataType::Int32, "3"))]);
+    }
+
+    /// A rule that assigns its head a variant of constants is a fact too.
+    #[test]
+    fn a_rule_emptied_by_the_assignment_of_a_variant_folds_to_a_fact() {
+        let program = folded(
+            "\
+            .type List = Nil {} | Cons { head: int32, tail: List }\n\
+            .decl P(l: List)\n\
+            .output P\n\
+            P(l) :- l = $Cons(1 + 2, $Nil()).\n",
+        )
+        .expect("program type-checks");
+        assert!(program.rules().is_empty());
+        assert_eq!(
+            program.facts()["p"][0].columns[0].to_string(),
+            "$Cons(3, $Nil())"
+        );
+    }
+
+    /// A relation with a lattice column merges its rules' rows and not its
+    /// facts, so a rule that always holds and whose head holds a variant
+    /// stays a rule.
+    #[test]
+    fn an_always_true_rule_whose_head_holds_a_variant_stays_a_rule() {
+        let program = folded(
+            "\
+            .type T = V { n: int32 }\n\
+            .decl Least(k: T, v: min<int32>)\n\
+            .output Least\n\
+            Least($V(1), 10) :- 1 < 2.\n",
+        )
+        .expect("program type-checks");
+        assert!(program.facts().is_empty());
+        assert_eq!(program.rules()[0].to_string(), "least($V(1), 10) :- 1 < 2.");
     }
 
     /// After substitution empties the body, a head that does not fold to a constant

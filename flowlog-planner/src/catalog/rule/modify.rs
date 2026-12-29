@@ -51,6 +51,30 @@ impl Catalog {
         self.update_rule_in_place(rhs_index, new_atom)
     }
 
+    /// Replaces a positive atom by one of other arguments, name and
+    /// fingerprint.
+    ///
+    /// For example, reading the field of a pattern rewrites
+    /// `Out(x, n) :- A(x, $Cst(n)).` as `Out(x, n) :- A_matched(x, n).`.
+    pub(crate) fn replace_atom_modify(
+        &mut self,
+        atom_signature: AtomSignature,
+        new_arguments: Vec<AtomArg>,
+        new_atom_name: String,
+        new_atom_fingerprint: u64,
+    ) -> Result<(), CatalogError> {
+        let rhs_index = self.rhs_index_from_signature(atom_signature)?;
+        if !atom_signature.is_positive() {
+            return Err(CatalogError::internal(format!(
+                "replace_atom_modify: target predicate at rhs index {rhs_index} is not a \
+                 positive atom: {}",
+                self.rule.rhs()[rhs_index]
+            )));
+        }
+        let new_atom = Atom::new(&new_atom_name, new_arguments, new_atom_fingerprint);
+        self.update_rule_in_place(rhs_index, Predicate::PositiveAtom(new_atom))
+    }
+
     /// Appends named variable arguments to a positive atom and replaces
     /// its name and fingerprint.
     ///
@@ -513,6 +537,49 @@ Out() :- {body}.
                     .negative_atom_fingerprint(0)
                     .expect("negative fingerprint"),
                 negative_fp
+            );
+        }
+    }
+
+    mod replace_atom_modify {
+        use flowlog_parser::Variable;
+
+        use super::*;
+
+        #[test]
+        fn replaces_the_arguments_and_identity_of_one_atom() {
+            let mut catalog = catalog_for_body("A(x, y, _), B(x, y)");
+            let fingerprint = compute_fp("b_matched");
+
+            catalog
+                .replace_atom_modify(
+                    AtomSignature::new(true, 1),
+                    vec![AtomArg::Var(Variable::from("z"))],
+                    "B_matched".into(),
+                    fingerprint,
+                )
+                .expect("replace the second atom");
+
+            assert_eq!(
+                catalog.rule().to_string(),
+                "out() :- A(x, y, _), B_matched(z)."
+            );
+            assert_eq!(
+                catalog.positive_atom_fingerprint(1).expect("fingerprint"),
+                fingerprint
+            );
+        }
+
+        #[test]
+        fn rejects_a_negated_atom() {
+            let mut catalog = catalog_for_body("A(x, y, _), !B(x, y)");
+            let error = catalog
+                .replace_atom_modify(AtomSignature::new(false, 0), Vec::new(), "B".into(), 0)
+                .expect_err("a negated atom holds no pattern");
+            assert_eq!(
+                error.to_string(),
+                "internal compiler error at stage `catalog`: replace_atom_modify: target \
+                 predicate at rhs index 1 is not a positive atom: !B(x, y)"
             );
         }
     }

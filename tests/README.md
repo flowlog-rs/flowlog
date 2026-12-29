@@ -37,7 +37,23 @@ only these. Each warning a run prints, as a loop that returns at its
 recursion limit does, goes to `output/warnings`, which `expected/warnings`
 pins; a fixture without that file fails on any warning
 (`recursion_limit_return`, `append_recursion_limit`, and
-`recursion_limit_delta` pin theirs).
+`recursion_limit_delta` pin theirs). A run that fails, as a loop that errs
+at its recursion limit does, exits 1; its fixture passes only if
+`expected/errors` pins the lines it prints on stderr, warnings aside
+(`recursion_limit_error`, `mutual_recursion_limit_error`,
+`append_recursion_limit_error`, and
+`append_preload_recursion_limit_error` pin theirs). Library mode reads on
+past a commit that fails, the preload included: each later commit must
+fail with the same error, and the engine must then drop.
+
+A fixture's optional `rustc_recursion_limit` holds one number: the
+`recursion_limit` attribute of the crate library mode builds around the
+program, which a library user writes in their own crate for a program of
+many algebraic data types (`flowlog-build`, "Many algebraic data types").
+Without the file the crate keeps rustc's default, 128. It is not the
+recursion limit of a loop, above, and compiler mode does not read it: a
+compiled program declares its own (`type_enum_recursive_many` gives 288
+for its 40 types).
 
 SQLite I/O fixtures (`sqlite_*`) follow the same layout, with and without
 `ord`. Their `sqlite_setup.sql` creates the input database. Each `expected/<table>`

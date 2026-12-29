@@ -7,8 +7,10 @@
 //! lowers them to Rust row types in two shapes: the internal one the
 //! dataflow holds and the one users see.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use flowlog_parser::AdtType;
 use flowlog_parser::DataType;
 use flowlog_parser::VariantPart;
 use flowlog_planner::planner::ArithmeticArgument;
@@ -207,7 +209,7 @@ impl Codegen {
                 .map(|e| e.ret_type())
                 .ok_or_else(|| CodegenError::internal(format!("UDF `{name}` not declared"))),
             FactorArgument::Builtin { op, .. } => Ok(op.ret_type()),
-            FactorArgument::Variant { adt, .. } => Ok(DataType::Adt(Arc::clone(adt))),
+            FactorArgument::Variant { adt, .. } => Ok(adt.data_type()),
             FactorArgument::Group(a) => self.infer_expr_type(a, left_type, right_type),
             FactorArgument::Tuple { fields } => {
                 let dts = fields
@@ -357,20 +359,41 @@ pub(crate) fn user_column_tokens(dt: &DataType) -> TokenStream {
         DataType::IntLit | DataType::FloatLit | DataType::VariantLit => {
             unreachable!("unpinned literal type reached codegen; the typechecker pins all literals")
         }
-        DataType::Adt(adt) => adt_type_tokens(adt),
+        DataType::Adt(name) => adt_type_tokens(name),
     }
 }
 
 /// Returns `true` if a column of `data_type` lowers to a `Copy` Rust type
-/// (see [`internal_column_tokens`]): a raw `String` leaf is the only
-/// non-`Copy` lowering, and interning replaces those with `Symbol` keys.
-pub(crate) fn column_is_copy(data_type: &DataType, string_intern: bool) -> bool {
-    string_intern || !data_type.any_scalar(&|l| matches!(l, DataType::String))
+/// (see [`internal_column_tokens`]). Two lowerings are not: a raw `String`
+/// leaf, which interning replaces with a `Symbol` key, and a recursive
+/// algebraic data type, which holds an `Arc`. `adt_decls` holds the
+/// declarations of the algebraic data types the column holds, a field of
+/// which may be either.
+pub(crate) fn column_is_copy(
+    adt_decls: &BTreeMap<Arc<str>, Arc<AdtType>>,
+    data_type: &DataType,
+    string_intern: bool,
+) -> bool {
+    let is_raw_string = |scalar: &DataType| !string_intern && matches!(scalar, DataType::String);
+    let is_recursive = |scalar: &DataType| {
+        let DataType::Adt(name) = scalar else {
+            return false;
+        };
+        adt_decls.get(name).is_some_and(|adt| adt.is_recursive())
+    };
+    !data_type.any_scalar(adt_decls, &|scalar| {
+        is_raw_string(scalar) || is_recursive(scalar)
+    })
 }
 
 /// Returns `true` if every column of `types` is `Copy` ([`column_is_copy`]).
-pub(crate) fn row_is_copy(types: &[DataType], string_intern: bool) -> bool {
-    types.iter().all(|dt| column_is_copy(dt, string_intern))
+pub(crate) fn row_is_copy(
+    adt_decls: &BTreeMap<Arc<str>, Arc<AdtType>>,
+    types: &[DataType],
+    string_intern: bool,
+) -> bool {
+    let mut columns = types.iter();
+    columns.all(|column| column_is_copy(adt_decls, column, string_intern))
 }
 
 /// Returns a column's internal Rust type: a float wrapped in `OrderedFloat`
@@ -840,12 +863,34 @@ mod tests {
     #[case::raw_string(vec![DataType::Int32, DataType::String], false, false)]
     #[case::nested_raw_string(vec![DataType::FixedTuple(vec![DataType::String])], false, false)]
     #[case::interned_string(vec![DataType::String], true, true)]
-    fn only_a_raw_string_makes_a_row_not_copy(
+    fn a_raw_string_makes_a_row_not_copy(
         #[case] columns: Vec<DataType>,
         #[case] string_intern: bool,
         #[case] expected: bool,
     ) {
-        assert_eq!(row_is_copy(&columns, string_intern), expected);
+        assert_eq!(
+            row_is_copy(&BTreeMap::new(), &columns, string_intern),
+            expected
+        );
+    }
+
+    /// A recursive algebraic data type holds an `Arc`, which a row
+    /// clones: alone, in a tuple, and in a field of another type. A type
+    /// that holds none is copied.
+    #[test]
+    fn a_recursive_adt_makes_a_column_not_copy() {
+        let source = ".type List = Nil {} | Cons { head: int32, tail: List }\n\
+                      .type Wrap = W { l: List }\n\
+                      .type Sign = Neg {} | Pos {}\n\
+                      .decl R(x: int32)\nR(1).\n.output R\n";
+        let program = codegen(source).program;
+        let adt_decls = program.adts();
+        let column = |name: &str| adt_decls[name].data_type();
+        let pair = DataType::FixedTuple(vec![column("List"), DataType::Int32]);
+        assert!(!column_is_copy(adt_decls, &column("List"), true));
+        assert!(!column_is_copy(adt_decls, &pair, true));
+        assert!(!column_is_copy(adt_decls, &column("Wrap"), true));
+        assert!(column_is_copy(adt_decls, &column("Sign"), true));
     }
 
     // Cases: columns, tuple.

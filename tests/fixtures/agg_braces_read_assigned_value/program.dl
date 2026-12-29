@@ -3,8 +3,8 @@
 // Feature : an atom in an aggregate's braces reads a variable assigned a
 //           computed value outside them
 // Covers  : a count over that value, a test in the braces reading it too,
-//           a nested aggregate reading it, and a negated atom outside the
-//           braces reading it as well
+//           a nested aggregate reading it, a negated atom outside the
+//           braces reading it as well, and two aggregates reading it
 // ============================================================================
 
 .decl A(x: int32)
@@ -38,3 +38,8 @@ Nested(x, n) :- A(x), t = x + 1, n = count : { B(x, y), d = count : { C(t) }, d 
 .decl Unblocked(x: int32, n: number)
 Unblocked(x, n) :- A(x), t = x + 1, !N(t), n = count : { B(t, y) }.
 .output Unblocked
+
+// Two counts, each keyed on x + 1
+.decl Siblings(x: int32, b: number, c: number)
+Siblings(x, b, c) :- A(x), t = x + 1, b = count : { B(t, y) }, c = count : { C(t) }.
+.output Siblings

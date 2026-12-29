@@ -19,6 +19,7 @@ use crate::FlowLogParser;
 use crate::Item;
 use crate::Node;
 use crate::Rule;
+use crate::ast::BuiltinOperator;
 use crate::ast::FlowLogRule;
 use crate::declaration::CompDecl;
 use crate::declaration::ExternFn;
@@ -162,7 +163,7 @@ impl Assembler {
     ///
     /// Errors if the item is an `.init`, a `.comp`, or an `.override`,
     /// which component expansion must have removed, or an `.extern fn` of
-    /// a name already declared.
+    /// a built-in's name or of a name already declared.
     fn add(&mut self, item: Item) -> Result<(), ParseError> {
         match item {
             Item::Type(decl) => self.types.push(decl),
@@ -173,6 +174,12 @@ impl Assembler {
             Item::Output(directive) => self.output_directives.push(directive),
             Item::Printsize(directive) => self.printsize_directives.push(directive),
             Item::ExternFn(ext) => {
+                if BuiltinOperator::from_keyword(ext.name()).is_some() {
+                    return Err(ParseError::ReservedExternFnName {
+                        span: ext.span(),
+                        name: ext.name().to_string(),
+                    });
+                }
                 if let Some(prior) = self.udfs.iter().find(|udf| udf.name() == ext.name()) {
                     return Err(ParseError::DuplicateExternFn {
                         span: ext.span(),
@@ -251,6 +258,7 @@ impl Assembler {
             udfs: self.udfs,
             facts,
             type_registry,
+            warnings: Vec::new(),
         })
     }
 }
@@ -348,6 +356,30 @@ mod tests {
         );
     }
 
+    /// Every call by a built-in's name reaches the built-in, so an
+    /// `.extern fn` of that name could never run. Walks the built-ins, so
+    /// one added later is refused too.
+    #[test]
+    fn rejects_extern_fn_named_after_any_built_in() {
+        for op in BuiltinOperator::ALL {
+            let builtin = op.keyword();
+            let source = format!(".extern fn {builtin}(s: string) -> int32\n");
+            assert_err!(
+                assemble(&source, FileId::new(0)),
+                ParseError::ReservedExternFnName { name, .. } if name == builtin
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_extern_fn_named_like_no_built_in() {
+        assemble(
+            ".extern fn byte_len(s: string) -> int32\n.decl A(x: int32)\n.output A\n",
+            FileId::new(0),
+        )
+        .expect("`byte_len` is free");
+    }
+
     #[rstest]
     fn top_level_decl_resolves_component_subtype(#[values(true, false)] declaration_first: bool) {
         let declaration = ".decl Out(x: c.Context)\n.output Out";
@@ -381,11 +413,29 @@ mod tests {
             FileId::new(0),
         )
         .unwrap();
-        let values: Vec<&str> = program.facts()["r"]
+        let values: Vec<String> = program.facts()["r"]
             .iter()
-            .map(|fact| fact.columns[0].text())
+            .map(|fact| fact.columns[0].to_string())
             .collect();
         assert_eq!(values, ["2", "1"]);
+    }
+
+    /// Strings are interned as facts load, so a fact of a variant with
+    /// fields loads where it is written, not after the others.
+    #[test]
+    fn a_fact_of_a_variant_keeps_its_place_among_other_facts() {
+        let program = assemble(
+            ".type List = Nil {} | Cons { head: number, tail: List }\n\
+             .decl R(s: symbol, l: List)\n.output R\n\
+             R(\"a\", $Nil()).\nR(\"b\", $Cons(1, $Nil())).\nR(\"c\", $Nil()).",
+            FileId::new(0),
+        )
+        .unwrap();
+        let strings: Vec<String> = program.facts()["r"]
+            .iter()
+            .map(|fact| fact.columns[0].to_string())
+            .collect();
+        assert_eq!(strings, ["\"a\"", "\"b\"", "\"c\""]);
     }
 
     #[test]

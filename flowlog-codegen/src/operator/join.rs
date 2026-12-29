@@ -7,8 +7,11 @@
 //! [`Operator`] says; a keyed output is arranged for the joins that read
 //! it.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use flowlog_parser::AdtType;
 use flowlog_parser::DataType;
 use flowlog_planner::planner::ArithmeticArgument;
 use flowlog_planner::planner::Collection;
@@ -18,6 +21,7 @@ use flowlog_planner::planner::FactorArgument;
 use flowlog_planner::planner::Range;
 use flowlog_planner::planner::Side;
 use flowlog_planner::planner::TransformationFlow;
+use flowlog_profiler::OutputForm;
 use flowlog_profiler::PlanGraph;
 use flowlog_profiler::with_plan_graph;
 use proc_macro2::Ident;
@@ -132,19 +136,20 @@ impl Codegen {
         with_plan_graph(plan_graph, |plan_graph| {
             let inputs = vec![l.to_string(), r.to_string()];
             let fp = output.fingerprint();
-            let arranged = arrange.is_some().then(|| output.is_k_only());
-            let variable = match arranged {
-                Some(_) => arrangement_ident(&out).to_string(),
-                None => out.to_string(),
+            let (variable, form) = match arrange.as_deref() {
+                Some(_) => (arrangement_ident(&out).to_string(), OutputForm::Arrangement),
+                None => (out.to_string(), OutputForm::Collection),
             };
-            match (&range, arranged) {
-                (Some((_, streamed)), arranged) => plan_graph.range_lookup_operator(
-                    name, inputs, variable, fp, /* copied */ !streamed, arranged,
+            match (&range, form) {
+                (Some((_, streamed)), form) => plan_graph.range_lookup_operator(
+                    name, inputs, variable, fp, /* copied */ !streamed, form,
                 ),
-                (None, Some(key_only)) => {
-                    plan_graph.map_join_arrange_operator(name, inputs, variable, fp, key_only);
+                (None, OutputForm::Arrangement) => {
+                    plan_graph.map_join_arrange_operator(name, inputs, variable, fp)
                 }
-                (None, None) => plan_graph.map_join_operator(name, inputs, variable, fp),
+                (None, OutputForm::Collection) => {
+                    plan_graph.map_join_operator(name, inputs, variable, fp)
+                }
             }
         });
 
@@ -162,7 +167,7 @@ impl Codegen {
                 },
                 streamed,
             )) => {
-                let rows = range_rows(&l, streamed, &left_type.1, si);
+                let rows = range_rows(self.program.adts(), &l, streamed, &left_type.1, si);
                 quote! {
                     ::flowlog_runtime::operators::lookup_range(
                         #rows,
@@ -181,7 +186,7 @@ impl Codegen {
                 },
                 streamed,
             )) => {
-                let rows = range_rows(&r, streamed, &right_type.1, si);
+                let rows = range_rows(self.program.adts(), &r, streamed, &right_type.1, si);
                 quote! {
                     ::flowlog_runtime::operators::lookup_range(
                         #rows,
@@ -381,8 +386,7 @@ impl Codegen {
             let filter = left.mutability();
             if arrange.is_some() {
                 let arr = arrangement_ident(&out).to_string();
-                let k_only = output.is_k_only();
-                plan_graph.anti_join_arrange_operator(name, inputs, arr, fp, k_only, filter, order);
+                plan_graph.anti_join_arrange_operator(name, inputs, arr, fp, filter, order);
             } else {
                 plan_graph.anti_join_operator(name, inputs, out.to_string(), fp, filter, order);
             }
@@ -427,9 +431,11 @@ struct RangeLookup {
 
 /// Returns the pairs a range lookup reads as its rows from `input`: a
 /// collection when `streamed`, else an arrangement on no key, whose
-/// pairs are copied out, their values of the types `values`.
+/// pairs are copied out, their values of the types `values`. `adt_decls`
+/// holds the declarations of the algebraic data types among them.
 #[must_use]
 fn range_rows(
+    adt_decls: &BTreeMap<Arc<str>, Arc<AdtType>>,
     input: &Ident,
     streamed: bool,
     values: &[DataType],
@@ -438,7 +444,7 @@ fn range_rows(
     if streamed {
         return quote! { #input.clone() };
     }
-    let value = if row_is_copy(values, string_intern) {
+    let value = if row_is_copy(adt_decls, values, string_intern) {
         quote! { *value }
     } else {
         quote! { value.clone() }
@@ -499,19 +505,19 @@ mod tests {
                            Reach(y) :- Edge(x, y).\n";
 
     /// An antijoin whose filter grows dedups what it keeps at its time's
-    /// order: in a mutable loop the order is partial, which costs one more
-    /// operator than the total order outside a loop. An antijoin whose
-    /// output a later join reads also arranges it, here key-only, for two
+    /// order: in a mutable loop the order is partial, which costs two more
+    /// operators than the total order outside a loop. An antijoin whose
+    /// output a later join reads also arranges it, here key-only, for one
     /// more.
     // Cases: rule, operators of its only antijoin.
     #[rstest]
     #[case::in_a_mutable_loop("Reach(y) :- Reach(x), Edge(x, y), !Blocked(y).", 10)]
-    #[case::outside_a_loop("Reach(y) :- Edge(x, y), !Blocked(y).", 9)]
+    #[case::outside_a_loop("Reach(y) :- Edge(x, y), !Blocked(y).", 8)]
     #[case::arranged_in_a_mutable_loop(
         "Reach(z) :- Reach(y), Edge(x, y), !Blocked(x), Edge(y, z).",
-        12
+        11
     )]
-    #[case::arranged_outside_a_loop("Reach(z) :- Edge(x, y), !Blocked(x), Edge(y, z).", 11)]
+    #[case::arranged_outside_a_loop("Reach(z) :- Edge(x, y), !Blocked(x), Edge(y, z).", 9)]
     fn an_antijoin_dedups_at_its_times_order(#[case] rule: &str, #[case] expected: usize) {
         let mut codegen = codegen(&format!("{PROGRAM}{rule}\n"));
         let mut plan_graph = Some(PlanGraph::new(/* incremental */ true));
@@ -610,6 +616,14 @@ mod tests {
         ".decl Named(beg: int32, end: int32, name: string)\n.input Named\n\
          .decl Hit(name: string, a: int32)\n.output Hit\n\
          Hit(name, a) :- Named(beg, end, name), Addr(a), beg <= a, a < end.",
+        "value . clone ()"
+    )]
+    #[case::rows_of_an_adt_that_holds_a_string(
+        ".type Tag = Named { name: string } | Anon {}\n\
+         .decl Tagged(beg: int32, end: int32, tag: Tag)\n\
+         Tagged(beg, end, $Anon()) :- Block(beg, end).\n\
+         .decl Hit(tag: Tag, a: int32)\n.output Hit\n\
+         Hit(tag, a) :- Tagged(beg, end, tag), Addr(a), beg <= a, a < end.",
         "value . clone ()"
     )]
     fn a_range_lookup_copies_copy_rows_and_clones_the_others(

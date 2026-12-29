@@ -14,6 +14,7 @@ use flowlog_profiler::PlanGraph;
 use crate::optimizer::Optimizer;
 use crate::planner::Collection;
 use crate::planner::PlanError;
+use crate::planner::PlanWarning;
 use crate::planner::StratumPlanner;
 use crate::planner::Transformation;
 use crate::planner::TransformationArgument;
@@ -34,6 +35,8 @@ pub struct ProgramPlanner {
     /// For each `.output` relation, where its declared columns sit in the
     /// rows it is output from.
     output_layouts: BTreeMap<u64, Vec<TransformationArgument>>,
+    /// What planning warned about, in the order it found them.
+    warnings: Vec<PlanWarning>,
 }
 
 impl ProgramPlanner {
@@ -138,11 +141,19 @@ impl ProgramPlanner {
             input_fingerprints,
             input_layouts,
             output_layouts,
+            warnings: stratifier.into_warnings(),
         })
     }
 
     pub fn strata(&self) -> &[StratumPlanner] {
         &self.strata
+    }
+
+    /// What planning warned about, in the order it found them. None of
+    /// them stopped it.
+    #[must_use]
+    pub fn warnings(&self) -> &[PlanWarning] {
+        &self.warnings
     }
 
     /// Consumes the plan, retaining its strata in execution order.

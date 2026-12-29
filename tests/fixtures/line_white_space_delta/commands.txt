@@ -1,0 +1,4 @@
+begin
+insert line @MoreLines.csv
+commit
+quit

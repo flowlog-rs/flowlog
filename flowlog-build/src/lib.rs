@@ -19,15 +19,17 @@
 //! use policy::BatchEngine;
 //! let mut engine = BatchEngine::new(4);
 //! engine.insert_edge(vec![(1, 2), (2, 3)]);
-//! let results = engine.run();
+//! let results = engine.run()?;
 //! ```
 //!
 //! # Recursion limit
 //!
 //! A loop runs until its rows stop changing, and fails the run if it still
-//! changes after `RecursionLimit::MAX` iterations. Pass a lower limit to
-//! fail sooner, or to return what its iterations derive, with a warning for
-//! each relation still changing when its loop stopped:
+//! changes after `RecursionLimit::MAX` iterations: `run` or `commit`
+//! returns `RuntimeError::RunFailed`, whose `errors` hold a
+//! `RuntimeError::RecursionLimit` for each relation still changing. Pass a
+//! lower limit to fail sooner, or to return what its iterations derive,
+//! with a warning for each such relation instead:
 //!
 //! ```ignore
 //! use std::num::NonZero;
@@ -36,7 +38,7 @@
 //! let limit = RecursionLimit::return_at(NonZero::new(100).unwrap());
 //! let mut engine = BatchEngine::with_recursion_limit(4, limit);
 //! engine.insert_edge(vec![(1, 2), (2, 3)]);
-//! let results = engine.run();
+//! let results = engine.run()?;
 //! for warning in &results.warnings {
 //!     eprintln!("warning: {warning}");
 //! }
@@ -46,6 +48,38 @@
 //! rules, may be missing too, and a lattice value or a negation that reads
 //! it may be wrong. The results name their warnings `warnings`,
 //! so no output relation can.
+//!
+//! # Compile warnings
+//!
+//! A program can compile and still deserve a look: a relation no output
+//! needs is pruned, and a negation inside a recursion may never reach a
+//! fixpoint. The compile prints each such warning as `cargo:warning`
+//! lines, which `cargo build` shows under your crate's name on every build
+//! while the program warns: the message first, then the source it points
+//! at.
+//!
+//! ```text
+//! warning: my-crate@0.1.0: pruned dead components
+//! ```
+//!
+//! # Many algebraic data types
+//!
+//! rustc follows a type through its fields to the depth of your crate's
+//! `recursion_limit` attribute, 128 by default, and fails past it with
+//! `overflow evaluating the requirement` or `reached the recursion limit`.
+//! Algebraic data types that hold one another take up to four levels each,
+//! so 31 of them in a cycle pass the default. Give the crate that includes
+//! the module 128 and four more for each `.type` the program declares, here
+//! for 40 of them:
+//!
+//! ```ignore
+//! // src/lib.rs
+//! #![recursion_limit = "288"]
+//! ```
+//!
+//! rustc reads the attribute before it expands `include!`, so the module
+//! cannot declare it for you. It is not the limit on a loop's iterations
+//! above.
 //!
 //! # Structured errors
 //!
@@ -101,7 +135,7 @@ pub fn compile<P: AsRef<Path>>(program_path: P) -> io::Result<()> {
         .compile_one(program_path.as_ref(), &out_dir, &mut sm)
         .map_err(|err| {
             let mut buf = Vec::new();
-            let _ = emit(&err, &sm, &mut buf);
+            let _ = emit(err.as_ref(), &sm, &mut buf);
             io::Error::other(String::from_utf8_lossy(&buf).into_owned())
         })
 }

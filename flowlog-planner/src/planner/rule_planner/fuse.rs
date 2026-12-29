@@ -503,10 +503,9 @@ impl RulePlanner {
         predicates: &KvPredicates,
         fused_map_output_name: String,
     ) -> Result<u64, PlanError> {
-        // Build the new output layout by transferring the fused map's
-        // positions onto the current producer output
         let all_positions = self.collect_output_positions(producer_idx);
-        let new_out_kv_layout = Self::transfer_layout(&all_positions, fused_out_layout)?;
+        let producer_layout = self.transformation_infos[producer_idx].output_kv_layout();
+        let new_out_kv_layout = fused_out_layout.rebuilt_over(producer_layout)?;
 
         let remapped_const_eq =
             Self::remap_const_eq_constraints(&all_positions, &predicates.const_eq)?;
@@ -548,43 +547,6 @@ impl RulePlanner {
             .collect()
     }
 
-    // Rebuild a fused map's output layout over its producer's output positions.
-    #[inline]
-    fn transfer_layout(
-        positions: &[ArithmeticPos],
-        layout: &KeyValueLayout,
-    ) -> Result<KeyValueLayout, PlanError> {
-        // A plain column selects the producer position wholesale (it may
-        // itself be computed); a computed position instead substitutes the
-        // producer's factors for its variables.
-        let transfer = |pos: &ArithmeticPos| -> Result<ArithmeticPos, PlanError> {
-            match pos.plain_var() {
-                Some(sig) => {
-                    let id = sig.argument_id();
-                    positions.get(id).cloned().ok_or_else(|| {
-                        PlanError::internal(format!(
-                            "transfer_layout: missing argument id {id} in producer output ({} positions)",
-                            positions.len()
-                        ))
-                    })
-                }
-                None => Self::remap_arithmetic(positions, pos),
-            }
-        };
-        Ok(KeyValueLayout::new(
-            layout
-                .key()
-                .iter()
-                .map(transfer)
-                .collect::<Result<Vec<_>, _>>()?,
-            layout
-                .value()
-                .iter()
-                .map(transfer)
-                .collect::<Result<Vec<_>, _>>()?,
-        ))
-    }
-
     /// Remap comparison expressions by converting each variable signature to the
     /// corresponding ArithmeticPos from the provided positions and rebuilding.
     fn remap_comparisons(
@@ -593,8 +555,8 @@ impl RulePlanner {
     ) -> Result<Vec<ComparisonExprPos>, PlanError> {
         cmps.iter()
             .map(|c| {
-                let left = Self::remap_arithmetic(positions, c.left())?;
-                let right = Self::remap_arithmetic(positions, c.right())?;
+                let left = c.left().remap(positions)?;
+                let right = c.right().remap(positions)?;
                 Ok(ComparisonExprPos::from_parts(
                     left,
                     c.operator().clone(),
@@ -602,27 +564,6 @@ impl RulePlanner {
                 ))
             })
             .collect()
-    }
-
-    /// Remap an ArithmeticPos by resolving each variable signature through `positions`.
-    fn remap_arithmetic(
-        positions: &[ArithmeticPos],
-        expr: &ArithmeticPos,
-    ) -> Result<ArithmeticPos, PlanError> {
-        for sig in expr.signatures() {
-            let id = sig.argument_id();
-            let pos = positions.get(id).ok_or_else(|| {
-                PlanError::internal(format!(
-                    "remap_arithmetic: missing argument id {id} in positions"
-                ))
-            })?;
-            if !pos.rest().is_empty() {
-                return Err(PlanError::internal(format!(
-                    "remap_arithmetic: expected single-factor position for argument id {id}, got compound expression"
-                )));
-            }
-        }
-        Ok(expr.map_vars(&|sig| positions[sig.argument_id()].init().clone()))
     }
 
     fn remap_const_eq_constraints(

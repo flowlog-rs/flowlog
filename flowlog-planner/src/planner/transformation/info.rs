@@ -77,6 +77,41 @@ impl KeyValueLayout {
         };
         (extract(self.key()), extract(self.value()))
     }
+
+    /// Returns this layout, which reads the columns `producer` outputs,
+    /// rebuilt over what `producer` reads. An argument id counts the
+    /// producer's positions, key before value. A plain column becomes the
+    /// producer's position whole, computed or not; a computed position
+    /// takes the producer's for each column it reads
+    /// ([`ArithmeticPos::remap`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error if this layout reads a column `producer`
+    /// does not output, or if a computed position reads one the producer
+    /// computes from several factors, which cannot stand as a single term.
+    /// A plain column may read any position.
+    pub(crate) fn rebuilt_over(&self, producer: &Self) -> Result<Self, PlanError> {
+        let columns = producer.key.iter().chain(&producer.value);
+        let positions: Vec<ArithmeticPos> = columns.cloned().collect();
+        let rebuild = |pos: &ArithmeticPos| -> Result<ArithmeticPos, PlanError> {
+            match pos.plain_var() {
+                Some(sig) => {
+                    let id = sig.argument_id();
+                    positions.get(id).cloned().ok_or_else(|| {
+                        PlanError::internal(format!(
+                            "layout `{self}` reads column {id} of a producer that outputs \
+                             `{producer}`"
+                        ))
+                    })
+                }
+                None => Ok(pos.remap(&positions)?),
+            }
+        };
+        let key: Vec<ArithmeticPos> = self.key.iter().map(rebuild).collect::<Result<_, _>>()?;
+        let value: Vec<ArithmeticPos> = self.value.iter().map(rebuild).collect::<Result<_, _>>()?;
+        Ok(Self::new(key, value))
+    }
 }
 
 impl fmt::Display for KeyValueLayout {
@@ -1129,5 +1164,54 @@ impl fmt::Display for TransformationInfo {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use flowlog_parser::ArithmeticOperator;
+
+    use super::*;
+    use crate::catalog::AtomSignature;
+    use crate::catalog::FactorPos;
+
+    /// Column `id` of the first atom, alone.
+    fn column(id: usize) -> ArithmeticPos {
+        ArithmeticPos::from_var_signature(AtomArgumentSignature::new(
+            AtomSignature::new(true, 0),
+            id,
+        ))
+    }
+
+    /// `left + right`, each a column of the first atom.
+    fn sum_of_columns(left: usize, right: usize) -> ArithmeticPos {
+        let var = |id| FactorPos::Var(AtomArgumentSignature::new(AtomSignature::new(true, 0), id));
+        ArithmeticPos::new(var(left), vec![(ArithmeticOperator::Plus, var(right))])
+    }
+
+    /// A layout over a producer's output reads what the producer reads: a
+    /// plain column is the producer's position whole, computed or not,
+    /// and a computed position takes the producer's for each column.
+    #[test]
+    fn a_layout_is_rebuilt_over_what_its_producer_outputs() {
+        // Columns of the producer's output: 0 is `0.7`, 1 is `0.8`, and 2
+        // is `0.4 + 0.5`.
+        let producer = KeyValueLayout::new(vec![column(7)], vec![column(8), sum_of_columns(4, 5)]);
+        let layout = KeyValueLayout::new(vec![column(2)], vec![sum_of_columns(1, 0), column(0)]);
+        assert_eq!(
+            layout.rebuilt_over(&producer).unwrap().to_string(),
+            "key:(0.4 + 0.5), value:(0.8 + 0.7, 0.7)"
+        );
+    }
+
+    #[test]
+    fn a_layout_that_reads_a_column_its_producer_lacks_is_an_internal_error() {
+        let producer = KeyValueLayout::new(vec![column(7)], Vec::new());
+        let layout = KeyValueLayout::new(Vec::new(), vec![column(1)]);
+        assert_eq!(
+            layout.rebuilt_over(&producer).unwrap_err().to_string(),
+            "internal compiler error at stage `planner`: layout `key:(), value:(0.1)` reads \
+             column 1 of a producer that outputs `key:(0.7), value:()`"
+        );
     }
 }

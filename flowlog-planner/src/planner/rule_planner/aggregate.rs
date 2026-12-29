@@ -799,10 +799,12 @@ mod tests {
         else {
             unreachable!()
         };
-        assert_eq!(
-            variables[&target.expect("a sum has a target")],
-            Variable::from("y")
-        );
+        let target = target.expect("a sum has a target");
+        let y = Variable::Local {
+            name: "y".to_string(),
+            scope: 0,
+        };
+        assert_eq!(variables[&target], y);
     }
 
     /// A nested aggregate plans inside the braces, before the aggregate

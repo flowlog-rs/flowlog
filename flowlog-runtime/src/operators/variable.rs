@@ -186,35 +186,35 @@ mod tests {
         RecursionLimit::return_at(NonZero::new(iterations).expect("a positive limit"))
     }
 
-    /// The reports of a loop: its failures, then its warnings.
+    /// The reports of a loop: its failure, then its warnings.
     #[derive(Debug, PartialEq)]
     struct Reports {
-        failures: Vec<String>,
+        failure: Option<String>,
         warnings: Vec<String>,
     }
 
     impl Reports {
         fn of(failure: &Failure, loops: &Loops) -> Self {
             Self {
-                failures: failure.messages(),
+                failure: failure.check().err().map(|error| error.to_string()),
                 warnings: loops.warnings(),
             }
         }
 
         fn none() -> Self {
-            Self::failed(&[])
+            Self::warned(&[])
         }
 
-        fn failed(failures: &[&str]) -> Self {
+        fn failed(failure: &str) -> Self {
             Self {
-                failures: failures.iter().map(|&failure| failure.to_owned()).collect(),
+                failure: Some(failure.to_owned()),
                 warnings: Vec::new(),
             }
         }
 
         fn warned(warnings: &[&str]) -> Self {
             Self {
-                failures: Vec::new(),
+                failure: None,
                 warnings: warnings.iter().map(|&warning| warning.to_owned()).collect(),
             }
         }
@@ -275,17 +275,17 @@ mod tests {
         RecursionLimit::MAX,
         LAST_ITERATION - 2,
         vec![(0, LAST_ITERATION - 2), (1, LAST_ITERATION - 1), (2, LAST_ITERATION)],
-        Reports::failed(&[NAT_FAILS]),
+        Reports::failed(NAT_FAILS),
     )]
     #[case::settling_within_the_limit(return_at(4), 0, vec![(0, 0), (1, 1), (2, 2)], Reports::none())]
     #[case::failing_at_the_limit(
         error_at(3),
         0,
         vec![(0, 0), (1, 1), (2, 2)],
-        Reports::failed(&[
+        Reports::failed(
             "recursion through `Nat` did not reach a fixpoint within the recursion limit of \
              3 iterations",
-        ]),
+        ),
     )]
     #[case::returning_at_the_limit(
         return_at(3),
@@ -388,7 +388,8 @@ mod tests {
                 worker.step_while(|| probe.less_than(&epoch));
             }
         });
-        assert_eq!(failure.messages(), [failed]);
+        let error = failure.check().expect_err("the loop ran out of iterations");
+        assert_eq!(error.to_string(), failed);
     }
 
     /// A loop of several variables reserves an iteration for each, so one
@@ -460,12 +461,11 @@ mod tests {
             failed_by_epoch
         });
         assert_eq!(failed_by_epoch, [true, true]);
+        let error = failure.check().expect_err("`B` ran out of iterations");
         assert_eq!(
-            failure.messages(),
-            [
-                "recursion through `B` did not reach a fixpoint within 65533 iterations, \
-                 the most its loop can count"
-            ]
+            error.to_string(),
+            "recursion through `B` did not reach a fixpoint within 65533 iterations, the most \
+             its loop can count"
         );
     }
 

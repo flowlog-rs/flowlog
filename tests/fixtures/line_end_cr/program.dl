@@ -1,0 +1,15 @@
+// ============================================================================
+// Suite   : line_end_cr
+// Feature : a data file's lines end as the binary's reader ends them
+// Covers  : a \r\n line end; a second \r, kept as text; a bare \r at
+//           the end of a file with no final \n, dropped. The text is the
+//           last column, so a kept \r reaches the string, and its length
+//           shows it without printing a \r.
+// ============================================================================
+
+.decl Word(id: int32, text: string)
+.input Word(IO="file", filename="Word.csv", delimiter=",")
+
+.decl Length(id: int32, len: int32)
+Length(id, strlen(text)) :- Word(id, text).
+.output Length

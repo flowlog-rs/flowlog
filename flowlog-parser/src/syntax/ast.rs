@@ -7,7 +7,7 @@
 //! `-- body: Predicate list (predicate)
 //!     |-- PositiveAtom / NegativeAtom: Atom (atom)
 //!     |   `-- AtomArg: Var(Variable) | Const(Constant) (constant)
-//!     |               | Placeholder
+//!     |               | Placeholder | Pattern(VariantExpr)
 //!     |-- Compare: ComparisonExpr (comparison)
 //!     |   `-- Arithmetic (arithmetic)
 //!     |       `-- Factor: Var(Variable) | Const(Constant) | FnCall (fn_call)
@@ -21,9 +21,11 @@
 //!         `-- body: Predicate list
 //! ```
 //!
-//! `Factor::Aggregate` and `Factor::Placeholder` are surface syntax: rule
-//! construction hoists each aggregate into a `Predicate::Aggregate`
-//! binding and names each `_` as an anonymous variable.
+//! `Factor::Aggregate` is surface syntax: rule construction hoists each
+//! aggregate into a `Predicate::Aggregate` binding. It also names each
+//! `_` as an anonymous variable, so the one `Factor::Placeholder` a rule
+//! holds is an argument of a pattern in a positive atom, which reads
+//! nothing.
 //!
 //! `plan` holds the `.plan` directive machinery (no AST node of its own).
 
