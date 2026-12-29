@@ -204,6 +204,7 @@ fn gen_run_body(
     quote! {
         let workers = self.workers;
         let recursion_limit = self.recursion_limit;
+        let idle_park = ::flowlog_runtime::idle_park(workers);
         #(#staged_inputs)*
         let failure = ::flowlog_runtime::Failure::new();
         let loops = ::flowlog_runtime::Loops::new(recursion_limit, &failure);

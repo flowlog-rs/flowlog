@@ -126,7 +126,7 @@ pub(super) fn gen_incremental_main(
                             // for the others.
                             Phase::Close(time_stamp) => {
                                 inputs.close_dynamic();
-                                worker.step_while(|| probe.less_than(&time_stamp));
+                                worker.step_or_park_while(idle_park, || probe.less_than(&time_stamp));
                             }
                         }
                         Ok(())

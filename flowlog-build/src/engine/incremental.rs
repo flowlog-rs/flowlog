@@ -330,6 +330,7 @@ fn gen_new_body(
         let failure = ::flowlog_runtime::Failure::new();
         let broadcast = Broadcast::new(workers + 1, &failure);
         let loops = ::flowlog_runtime::Loops::new(recursion_limit, &failure);
+        let idle_park = ::flowlog_runtime::idle_park(workers);
 
         #(#slot_inits)*
         #(#nullary_slot_inits)*
@@ -464,7 +465,7 @@ fn gen_worker_closure(
                     }
                     Phase::Close(time_stamp) => {
                         inputs.close_dynamic();
-                        worker.step_while(|| probe.less_than(&time_stamp));
+                        worker.step_or_park_while(idle_park, || probe.less_than(&time_stamp));
                     }
                 }
                 Ok(())
