@@ -162,6 +162,7 @@ impl<A: Clone + Eq + Hash> AdtInterner<A> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Barrier;
     use std::thread;
 
     use super::*;
@@ -283,9 +284,15 @@ mod tests {
         const THREADS: usize = 8;
         const VALUES: usize = 256;
         let table = AdtInterner::default();
+        let barrier = Barrier::new(THREADS);
         let answers: Vec<Vec<AdtSymbol<usize>>> = thread::scope(|scope| {
             let workers: Vec<_> = (0..THREADS)
-                .map(|_| scope.spawn(|| (0..VALUES).map(|value| table.intern(value)).collect()))
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        (0..VALUES).map(|value| table.intern(value)).collect()
+                    })
+                })
                 .collect();
             workers
                 .into_iter()
