@@ -222,7 +222,11 @@ tuple_field_types() {
         # Bare alias RHS; follow it.
         local rhs
         rhs=$(echo "$line" | sed -E 's/^[^=]*=[[:space:]]*//; s/[[:space:]]+$//')
-        [[ "$rhs" == *'<:'* || -z "$rhs" ]] && return 1
+        # Only one name is an alias. Any other right side would be searched
+        # for as a pattern, and one with a `|` in it (an algebraic data
+        # type's variants, a union's members) can find this same line: the
+        # search then ends only when the shell runs out of stack.
+        [[ "$rhs" =~ ^[A-Za-z0-9_.]+$ ]] || return 1
         tuple_field_types "$dl_file" "$rhs"
         return $?
     done < <(all_dl_files "$dl_file")
@@ -249,7 +253,8 @@ adt_type_name() {
         # Bare alias RHS; follow it.
         local rhs
         rhs=$(echo "$line" | sed -E 's/^[^=]*=[[:space:]]*//; s/[[:space:]]+$//')
-        [[ -z "$rhs" ]] && return 1
+        # Only one name is an alias, as in `tuple_field_types`.
+        [[ "$rhs" =~ ^[A-Za-z0-9_.]+$ ]] || return 1
         adt_type_name "$dl_file" "$rhs"
         return $?
     done < <(all_dl_files "$dl_file")
