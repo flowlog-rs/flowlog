@@ -48,8 +48,7 @@ pub trait Adt: Clone + Ord + Display + 'static {
     /// The value `text` spells from end to end, or `None`. As Souffle's
     /// `readADT` allows, whitespace may come between a `$` and the name
     /// after it, before the `(`, `,` and `)` around the fields, and before
-    /// a field. None may come around the value. A refused value may leave
-    /// interned the strings of the fields read before the refusal.
+    /// a field. None may come around the value.
     ///
     /// The alternate form of [`Display`] reads back as the value it
     /// printed. The plain form writes a string as its text alone, so it
