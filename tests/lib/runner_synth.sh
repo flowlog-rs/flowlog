@@ -196,6 +196,28 @@ _parse_decl() {
     fi
 }
 
+# The `.type` declarations of a `.dl` file, each on one line however the
+# source breaks it. Nothing closes a declaration's right side, so it runs on
+# while a `(` or `{` is open, while it ends in `=`, `|` or `,`, and onto a
+# next line that begins with `|` or `{`. A `//` comment is dropped.
+type_decls() {
+    awk '
+        function open_brackets(s,    t, opened) {
+            t = s; opened = gsub(/[({]/, "", t)
+            t = s; return opened - gsub(/[)}]/, "", t)
+        }
+        { sub(/\/\/.*$/, "") }
+        decl != "" && /^[[:space:]]*$/ { next }
+        decl != "" && (open_brackets(decl) > 0 || decl ~ /[=|,][[:space:]]*$/ ||
+                       /^[[:space:]]*[|{]/) {
+            decl = decl " " $0; next
+        }
+        decl != "" { print decl; decl = "" }
+        /^[[:space:]]*\.type[[:space:]]/ { decl = $0 }
+        END { if (decl != "") print decl }
+    ' "$1"
+}
+
 # If `typename` names a tuple `.type` (`.type T = ( a: U, b: V )`), echo its
 # field type sources space-separated (`U V`) and return 0. Otherwise return 1.
 # A bare `=` alias (`.type T = Other`) is followed transitively; a `<:` subtype
@@ -209,7 +231,7 @@ tuple_field_types() {
         # Component-prefixed names (`a·Pair`) declare the bare type inside the
         # `.comp` body, so match on the post-`·` tail too.
         local search="${typename##*·}"
-        line=$(grep -iE "^[[:space:]]*\.type[[:space:]]+${search}[[:space:]]*=" "$f" 2>/dev/null | head -1 || true)
+        line=$(type_decls "$f" | grep -iE "^[[:space:]]*\.type[[:space:]]+${search}[[:space:]]*=" 2>/dev/null | head -1 || true)
         [[ -n "$line" ]] || continue
         if [[ "$line" == *'('* ]]; then
             inside=$(echo "$line" | sed -E 's/^[^(]*\(([^)]*)\).*$/\1/')
@@ -243,7 +265,7 @@ adt_type_name() {
     local f line
     while IFS= read -r f; do
         [[ -f "$f" ]] || continue
-        line=$(grep -iE "^[[:space:]]*\.type[[:space:]]+${typename}[[:space:]]*=" "$f" 2>/dev/null | head -1 || true)
+        line=$(type_decls "$f" | grep -iE "^[[:space:]]*\.type[[:space:]]+${typename}[[:space:]]*=" 2>/dev/null | head -1 || true)
         [[ -n "$line" ]] || continue
         if [[ "$line" == *'{'* ]]; then
             echo "$line" | sed -E 's/^[[:space:]]*\.type[[:space:]]+([^[:space:]=]+).*$/\1/'
