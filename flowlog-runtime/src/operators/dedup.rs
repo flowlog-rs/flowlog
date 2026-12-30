@@ -101,9 +101,10 @@ where
     R: Presence,
 {
     fn dedup(self) -> Self {
-        // In a total order, the first occurrence covers all later ones.
-        arrange_keys(self, "Arrange: ThresholdTotal", KeyBatcher::new)
-            .threshold_semigroup(|_, _, prior| prior.is_none().then_some(R::one()))
+        arrange_set::<D, (), T, R, KeyBuilder<D, T, R>, KeySpine<D, T, R>>(|batcher| {
+            arrange_keys(self, "Dedup", batcher)
+        })
+        .as_collection(|row, ()| row.clone())
     }
 }
 

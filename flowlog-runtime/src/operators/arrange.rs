@@ -451,15 +451,16 @@ where
 /// than one merged cursor over all of them: `CursorList::seek_val`
 /// forwards to every batch, including one whose keys are exhausted, which
 /// indexes past that batch's offsets.
-impl<K, V, T, Tr> SetRewrite<K, V, Tr> for diff::Append
+impl<K, V, T, Tr, R> SetRewrite<K, V, Tr> for R
 where
+    R: diff::Presence,
     K: ExchangeData,
     V: ExchangeData,
     T: Timestamp + Lattice + TotalOrder,
     Tr: Trace<Time = T, Batch: Navigable + Clone> + 'static,
     for<'a> BatchCursor<Tr>: Cursor<Key<'a> = &'a K, Val<'a> = &'a V, Time = T>,
 {
-    fn rewrite(below: Vec<Tr::Batch>, chain: &mut [Chunk<K, V, T, diff::Append>]) {
+    fn rewrite(below: Vec<Tr::Batch>, chain: &mut [Chunk<K, V, T, R>]) {
         let mut cursors: Vec<_> = below.iter().map(|batch| (batch.cursor(), batch)).collect();
         let mut last: Option<(K, V)> = None;
         for chunk in chain.iter_mut() {
