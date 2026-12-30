@@ -198,22 +198,23 @@ _parse_decl() {
 
 # The `.type` declarations of a `.dl` file, each on one line however the
 # source breaks it. Nothing closes a declaration's right side, so it runs on
-# while a `(` or `{` is open, while it ends in `=`, `|` or `,`, and onto a
-# next line that begins with `|` or `{`. A `//` comment is dropped.
+# up to its `=` or `<:`, while a `(` or `{` is open, while it ends in `=`,
+# `|` or `,`, and onto a next line that begins with `|` or `{`. A comment,
+# `//` or `#`, is dropped first: a bracket inside one is no bracket.
 type_decls() {
     awk '
         function open_brackets(s,    t, opened) {
             t = s; opened = gsub(/[({]/, "", t)
             t = s; return opened - gsub(/[)}]/, "", t)
         }
-        { sub(/\/\/.*$/, "") }
+        { sub(/(\/\/|#).*$/, "") }
         decl != "" && /^[[:space:]]*$/ { next }
-        decl != "" && (open_brackets(decl) > 0 || decl ~ /[=|,][[:space:]]*$/ ||
-                       /^[[:space:]]*[|{]/) {
+        decl != "" && (decl !~ /=|<:/ || open_brackets(decl) > 0 ||
+                       decl ~ /[=|,][[:space:]]*$/ || /^[[:space:]]*[|{]/) {
             decl = decl " " $0; next
         }
         decl != "" { print decl; decl = "" }
-        /^[[:space:]]*\.type[[:space:]]/ { decl = $0 }
+        /^[[:space:]]*\.type([[:space:]]|$)/ { decl = $0 }
         END { if (decl != "") print decl }
     ' "$1"
 }
