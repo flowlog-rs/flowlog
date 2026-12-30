@@ -257,7 +257,7 @@ type Chunk<K, V, T, R> = Vec<Update<K, V, T, R>>;
 
 /// Differential's merge batcher for vector updates, with each extracted
 /// chain handed back unbuilt.
-type ChainBatcher<K, V, T, R> =
+pub(super) type ChainBatcher<K, V, T, R> =
     MergeBatcher<ContainerChunker<Chunk<K, V, T, R>>, VecMerger<(K, V), T, R>, Unsealed>;
 
 /// Builds a [`SetBatcher`] from the logger and operator id that
@@ -372,7 +372,7 @@ where
 
 /// A [`Sealer`] whose output is the extracted chain itself, so the
 /// rewrite can run before the batch is built.
-struct Unsealed;
+pub(super) struct Unsealed;
 
 impl<C> Sealer<C> for Unsealed {
     type Output = Vec<C>;
