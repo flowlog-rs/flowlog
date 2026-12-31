@@ -1,0 +1,28 @@
+// =============================================================================
+// Suite   : comp_type_alias
+// Feature : a top-level alias of a component's type, and a component's
+//           alias of a top-level type
+// Covers  : an alias whose target is a dotted name (`cfg.Town`) on the
+//           next line; one name (`A`) for a type of a component and a
+//           top-level type, the first an alias of `B` and `B` an alias of
+//           the second; a `#` comment after a `.type`. Regression for the
+//           library runner, which finds a `.type` by its name alone: its
+//           search for the type of either column called itself until bash
+//           ran out of stack.
+// =============================================================================
+
+.comp C {
+    .type Town = number
+    .type A = B # an alias of the top-level `B`
+}
+.init cfg = C
+
+.type cfg_Town =
+    cfg.Town
+
+.type B = A
+.type A = number
+
+.decl Out(x: cfg_Town, y: A)
+Out(1, 2).
+.output Out
