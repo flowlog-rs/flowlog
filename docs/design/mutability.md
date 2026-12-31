@@ -387,7 +387,7 @@ Where each dedup is required:
 | rule head (union of rules)  | consolidate           | first occurrence (purposes 2 and 3)       | `threshold_total`         |
 | before `min` / `max`        | skip                  | skip **[E4]**                             | skip                      |
 | before `count`/`sum`/`mean` | required              | required **[E4]**                         | skip, `reduce` ignores multiplicity |
-| loop feedback               | `threshold_semigroup` in a `OnceLoop` | `threshold_semigroup` in a `LexLoop` **[E8]** | `threshold` |
+| loop feedback               | `arrange_set` in a `OnceLoop` | `arrange_set` in a `LexLoop` **[E8]** | `threshold` |
 | after `leave`               | none                  | none with a `LexLoop` **[E8]**; first occurrence at `u32` if a `Product` loop is used **[E2, E6, E7]** | none |
 | presence side of a signed join | none (one announcement) | none: the arrangement is a set (`operators::arrange`) **[E7]** | not applicable |
 
@@ -482,16 +482,17 @@ body, such as `E join E` computed before `M` joins in. In **[E7]**, each of
 these shapes fails on 73 to 528 epoch snapshots when the join reads an
 arrangement holding the repeats, and on none when it holds each datum once.
 
-Rather than dedup such collections or order joins around them, the
-arrangement itself keeps `|A(d)| <= 1`: `operators::arrange` and
-`operators::arrange_self` arrange an append collection as a set. Before each
-extracted chain of updates becomes a batch, a pair the trace already holds, or
-an earlier update of the chain announces, is dropped (`SetRewrite for
-diff::Append`, on the `arrange_set` core the signed input's
-membership latch also uses). The trace and the batch stream agree, so the
-arrangement is the operator's only state, and condition 1 holds for every
-arranged append collection wherever it sits. The dedups in the table above
-remain for purposes 1 to 3; none is needed for the multiply.
+`operators::arrange` and `operators::arrange_self` keep `|A(d)| <= 1` for
+append collections by using `arrange_set`. Before a batch is built, the
+`SetRewrite` implementation shared by both `diff::Presence` weights
+(`Static` and `Append`) drops pairs already in the trace or announced
+earlier in the same chain. The signed input's membership latch uses
+`arrange_set` with its own rewrite.
+
+The trace and the batch stream agree, so the arrangement is the operator's
+only state. Condition 1 holds for every arranged append collection wherever
+it sits. The dedups in the table above still serve purposes 1 to 3. The
+multiply needs no additional dedup.
 
 The same holds for the mixed antijoin in [Negation](#negation): its `+1` and
 `-1` arms read set arrangements, so a bare `S join F` emits exactly one `-1`
@@ -655,10 +656,10 @@ round, not only the value, decides is in
 
 Batch loops run at `Product<(), u16>`. Timely makes that type `TotalOrder`
 because `()` is `Empty`. At `Ts = u32`, `iterative` gives
-`Product<u32, u16>`, which is only a partial order. That rules out every
-total-order operator: `threshold_semigroup`, the presence reduce, and
-`operators::lattice_leave`. A new diff type cannot fix this, because the bound
-is on the timestamp. `diff::Static` (PR #354) is still needed for the
+`Product<u32, u16>`, which is only a partial order. That rules out
+`arrange_set` for presence dedup, `threshold_semigroup`, the presence reduce,
+and `operators::lattice_leave`. The bound is on the timestamp, so a new
+diff type cannot fix this. `diff::Static` (PR #354) is still needed for the
 signed multiply and dispatch, but it does not unlock these operators.
 
 **Append SCCs therefore loop in a scope with a lexicographic timestamp, the
@@ -699,8 +700,9 @@ What it buys **[E8]**:
   announced once. That removes the dedup after `leave`, and a `leave` output
   meets condition 1 of the multiply lemma directly. Repeat announcements over
   200 random seeds: 0.
-- **The batch operators apply unchanged.** `threshold_semigroup` for dedup,
-  and the presence reduce and `operators::lattice_leave` for in-loop lattices.
+- **The batch operators apply unchanged.** Presence dedup uses
+  `arrange_set` in both `OnceLoop` and `LexLoop`. In-loop lattices use
+  the presence reduce and `operators::lattice_leave`.
   A static SCC with `min` compiles and runs as in batch mode.
 - **Cost, on transitive closure at 8000 nodes:**
   - Static: 2.59 s and 307 MB, against 2.45 s and 489 MB with
@@ -1183,10 +1185,10 @@ step 5.
    - `diff::Append` dispatch: `Multiply` with each of the other weights,
      the presence operators written once over a sealed `Presence` marker
      that Static and Append share, and `LexLoop` scopes for append SCCs.
-   - The set arrangement: `operators::arrange` and `operators::arrange_self`,
-     with `SetRewrite for diff::Append` on the `arrange_set` core,
-     so `Multiply<Mutable> for Append` is exact and no lift or second
-     arrangement exists.
+   - For append collections, `operators::arrange` and `operators::arrange_self`
+     use `arrange_set` with the shared presence `SetRewrite`. This keeps
+     `Multiply<Mutable> for Append` exact without a lift or a second
+     arrangement.
    - The antijoin's output weight by its filter's: signed under a filter
      that grows.
    - Aggregates and lattices: each match or row becomes its key's weight
