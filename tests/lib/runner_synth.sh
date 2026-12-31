@@ -335,7 +335,10 @@ dl_to_rust_type_deep() {
 # `cols[0]`) as an input column declared `dltype`, by the binary's white
 # space rules: a string is the cell as written, and any other value ignores
 # surrounding white space. A value of an algebraic data type is read as
-# output writes it, `$` and its variant's name.
+# output writes it. Under `--str-intern` a string inside such a value is
+# interned here, as the row is staged, and a string column when the engine
+# loads the row: `ord` numbers a fixture that reads both in another order
+# than the binary does.
 parse_col_expr() {
     local dl_file="$1"
     local cell="$2"
@@ -345,8 +348,8 @@ parse_col_expr() {
     if [[ "$rust_ty" == "String" ]]; then
         printf '%s.to_string()' "$cell"
     elif [[ "$rust_ty" == prog::adt::* ]]; then
-        printf '<%s as ::flowlog_runtime::adt::Adt>::from_variant(%s.trim().strip_prefix(%s).expect("bad col")).expect("bad col")' \
-            "$rust_ty" "$cell" "'\$'"
+        printf '<%s as ::flowlog_runtime::adt::Adt>::from_text(%s.trim()).expect("bad col")' \
+            "$rust_ty" "$cell"
     else
         printf '%s.trim().parse::<%s>().expect("bad col")' "$cell" "$rust_ty"
     fi

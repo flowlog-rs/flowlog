@@ -8,7 +8,8 @@
 //           second name was interned first is not the one whose second
 //           name is least; a type with no value, whose only variant begins
 //           with the type itself, compiles; a string in a list that a fact
-//           holds is the string an input row holds
+//           holds, or that an input file holds, is the string an input row
+//           holds
 // =============================================================================
 
 .type Names = End {} | More { name: symbol, rest: Names }
@@ -39,3 +40,10 @@ Known($More("x", $More("plum", $End()))).
 .decl KnownKey(k: number, l: Names)
 KnownKey(k, l) :- Known(l), Lists(k, l).
 .output KnownKey
+
+// R5: and so does a list read from a file
+.decl Given(l: Names)
+.input Given(IO="file", filename="Given.csv", delimiter="\t")
+.decl GivenKey(k: number, l: Names)
+GivenKey(k, l) :- Given(l), Lists(k, l).
+.output GivenKey

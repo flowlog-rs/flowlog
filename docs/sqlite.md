@@ -41,11 +41,13 @@ own read snapshot.
 | `bool` | INTEGER, exactly 0 or 1 |
 | `f32`, `f64` | REAL; INTEGER input is also accepted with floating-point conversion |
 | `string` | TEXT, preserving whitespace, quotes, line breaks, and embedded NULs |
-| Algebraic data type | TEXT, `$` and the variant's name as declared, then its fields in parentheses if it has any, a string field quoted and escaped as a Rust string literal and a float field's zero without its sign, e.g. `$Pos`, `$Cst(3)`, `$Pair(1, "x")`; input reads a type whose variants have no fields, matches case and takes no surrounding whitespace |
+| Algebraic data type | TEXT, `$` and the variant's name as declared, then its fields in parentheses if it has any, a string field quoted and escaped as a Rust string literal and a float field's zero without its sign, e.g. `$Pos`, `$Cst(3)`, `$Pair(1, "x")`; input reads that text back, matches case and takes no whitespace around the value |
 | Output tuple column | Separate scalar columns, e.g. `pair.0`, `pair.1`, `pair.1.0` |
 | Nullary relation or tuple with no scalar leaves | `__flowlog_present` INTEGER, always 1 for each stored row |
 
-NULL, BLOB, non-finite floats, and out-of-range integers are rejected. Numeric
+NULL, BLOB, non-finite floats in a REAL column, and out-of-range integers are
+rejected. A float field of an algebraic data type is part of its text and
+holds what a text file's float column does, `NaN` and `inf` too. Numeric
 text is not parsed into numbers. SQLite's column affinity may convert values
 before FlowLog reads them. Input errors report the relation and database path
 and terminate execution; missing databases are never created. A nullary input

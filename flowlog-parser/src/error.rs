@@ -309,17 +309,6 @@ pub enum ParseError {
         field: String,
     },
 
-    /// An `.input` relation holds an algebraic data type one of whose
-    /// variants has fields, alone or inside another type.
-    #[error(
-        "column `{column}` of the input `{relation}` holds an algebraic data type with fields, which cannot be read yet"
-    )]
-    AdtFieldsInput {
-        span: Span,
-        relation: String,
-        column: String,
-    },
-
     /// `$B(1, 2)` where the variant `B` declares another number of fields.
     #[error("variant `{variant}` has {expected} field(s) but got {found}")]
     VariantArity {
@@ -1232,12 +1221,6 @@ impl Diagnostic for ParseError {
                 .with_notes(vec![
                     "a field is a primitive, a subtype or union of one, or another algebraic data type"
                         .into(),
-                ]),
-
-            ParseError::AdtFieldsInput { span, .. } => base
-                .with_labels(primary_only(*span))
-                .with_notes(vec![
-                    "fill the relation from rules of the program instead".into(),
                 ]),
 
             ParseError::VariantPatternType {

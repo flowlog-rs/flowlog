@@ -138,13 +138,15 @@ impl DecodeCell for Symbol {
 }
 
 /// A column of an algebraic data type: the cell is what output writes for
-/// a value without fields, `$` and its variant's name, with surrounding
-/// whitespace ignored.
+/// a value, with surrounding whitespace ignored. A row is cut at its
+/// delimiter before its columns are read, so under a `,` a value of two or
+/// more fields is cut too, as in Souffle, and so is a string field that
+/// holds the delimiter or a line break, as a string column is.
 impl<A: Adt> DecodeCell for A {
     #[inline]
     fn decode_cell(cell: &str, row: &TextRow<'_>, column: usize) -> Result<Self, RuntimeError> {
         let cell = cell.trim();
-        match cell.strip_prefix('$').and_then(A::from_variant) {
+        match A::from_text(cell) {
             Some(value) => Ok(value),
             None => Err(RuntimeError::Malformed {
                 at: row.position()?,
@@ -234,6 +236,7 @@ mod tests {
 
     use super::*;
     use crate::adt::Sign;
+    use crate::adt::Tag;
     use crate::row::Row13;
 
     /// A comma-delimited row, read as line 7 of its file.
@@ -319,6 +322,12 @@ mod tests {
     fn a_variant_cell_is_read_with_its_surrounding_whitespace_ignored() {
         let t: (i32, Sign, Sign) = Decode::decode(&row("1,$Pos, $Neg\t")).expect("row");
         assert_eq!(t, (1, Sign::Pos, Sign::Neg));
+    }
+
+    #[test]
+    fn a_variant_cell_is_read_with_its_field() {
+        let t: (i32, Tag) = Decode::decode(&row("1, $Named(x) ")).expect("row");
+        assert_eq!(t, (1, Tag::Named(intern("x"))));
     }
 
     /// A cell that is no value of its type names the type, as a number's

@@ -1,0 +1,3 @@
+$Nil	0
+$Cons(2, $Cons(1, $Nil))	2
+$Cons(3, $Nil)	1

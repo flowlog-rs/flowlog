@@ -12,7 +12,9 @@
 //           another, built and taken apart; a type that holds a recursive
 //           type and is not one; facts that hold such values, one inside
 //           another, joined with the values a rule builds; rules that
-//           always hold, their values merged by a lattice column. Four
+//           always hold, their values merged by a lattice column; an
+//           input file that holds such values, written as output writes
+//           them, with other spacing, and with a string quoted. Four
 //           workers exchange the values.
 // =============================================================================
 
@@ -133,3 +135,13 @@ GivenLabels(s) :- GivenTrees($Node(_, $More(_, $More($Node(s, _), _)))).
 Least($Cons(1, $Nil()), 10) :- 1 < 2.
 Least($Cons(1, $Nil()), 20) :- 1 < 2.
 .output Least
+
+// R15: an input file holds values of recursive types, one row as output
+// writes them, two with other spacing, and one with a quoted string that
+// holds a comma; a value read joins the same value built by a rule
+.decl Read(l: List, e: Expr)
+.input Read(IO="file", filename="Read.csv", delimiter="\t")
+.output Read
+.decl ReadAndBuilt(l: List, k: number)
+ReadAndBuilt(l, k) :- Read(l, _), Lists(l, k).
+.output ReadAndBuilt

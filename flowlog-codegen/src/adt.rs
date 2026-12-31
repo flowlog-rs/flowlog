@@ -65,10 +65,7 @@ fn gen_adt(
     let displays = variants
         .iter()
         .map(|variant| variant_display(variant, string_intern));
-    // A variant with fields has no value its name alone spells.
-    let fieldless = variants
-        .iter()
-        .filter(|variant| variant.fields().is_empty());
+    let read_variants = variants.iter().map(|variant| variant_read(adt, variant));
     let field_reads: Vec<TokenStream> = variants
         .iter()
         .flat_map(|variant| variant_field_reads(adt, variant, string_intern))
@@ -80,27 +77,6 @@ fn gen_adt(
             }
         }
     });
-    let (fieldless_names, fieldless_idents): (Vec<&str>, Vec<Ident>) = fieldless
-        .map(|variant| (variant.name(), format_ident!("{}", variant.name())))
-        .unzip();
-    // A `match` whose only arm is `_` is clippy's `match_single_binding`,
-    // and nothing would read the name.
-    let from_variant = if fieldless_names.is_empty() {
-        quote! {
-            fn from_variant(_: &str) -> ::core::option::Option<Self> {
-                ::core::option::Option::None
-            }
-        }
-    } else {
-        quote! {
-            fn from_variant(variant: &str) -> ::core::option::Option<Self> {
-                match variant {
-                    #(#fieldless_names => ::core::option::Option::Some(Self::#fieldless_idents),)*
-                    _ => ::core::option::Option::None,
-                }
-            }
-        }
-    };
     let value_cmp = string_intern
         .then(|| gen_value_cmp(adt_decls, adt))
         .flatten();
@@ -132,7 +108,15 @@ fn gen_adt(
         impl ::flowlog_runtime::adt::Adt for #type_ident {
             const NAME: &'static str = #type_name;
 
-            #from_variant
+            fn read_variant<'a>(
+                variant: &str,
+                text: &'a str,
+            ) -> ::core::option::Option<(Self, &'a str)> {
+                match variant {
+                    #(#read_variants)*
+                    _ => ::core::option::Option::None,
+                }
+            }
 
             #value_cmp
         }
@@ -348,6 +332,47 @@ fn adt_field_ident(variant: &str, index: usize) -> Ident {
     format_ident!("_{variant}_{index}")
 }
 
+/// Returns the `match` arm that reads a value of `variant`, a variant of
+/// `adt`, from the text after its name: each field in turn between `(`
+/// and `)`, with a `,` before each but the first, and whitespace allowed
+/// before each of the three. It reads the alternate form
+/// [`variant_display`] writes, and the plain form but where a string
+/// does not read back: `flowlog_runtime::adt::Adt::from_text` says which.
+fn variant_read(adt: &AdtType, variant: &Variant) -> TokenStream {
+    let name = variant.name();
+    let ident = format_ident!("{name}");
+    if variant.fields().is_empty() {
+        return quote! { #name => ::core::option::Option::Some((Self::#ident, text)), };
+    }
+    let bindings: Vec<Ident> = (0..variant.fields().len())
+        .map(|index| format_ident!("f{index}"))
+        .collect();
+    let reads = bindings.iter().enumerate().map(|(index, binding)| {
+        let before = if index == 0 { '(' } else { ',' };
+        quote! {
+            let text = text.trim_start().strip_prefix(#before)?;
+            let (#binding, text) = ::flowlog_runtime::adt::ReadField::read_field(text)?;
+        }
+    });
+    let held = bindings
+        .iter()
+        .zip(variant.fields())
+        .map(|(binding, field)| {
+            if adt.recurs_in(field) {
+                quote! { ::std::sync::Arc::new(#binding) }
+            } else {
+                quote! { #binding }
+            }
+        });
+    quote! {
+        #name => {
+            #(#reads)*
+            let text = text.trim_start().strip_prefix(')')?;
+            ::core::option::Option::Some((Self::#ident(#(#held),*), text))
+        }
+    }
+}
+
 /// Returns the `match` arm that prints a value of `variant` as Souffle
 /// writes one to a file: `$Top`, `$Cst(3)`, `$Pair(1, x)`, and in the
 /// alternate form with each string quoted, `$Pair(1, "x")`, and each
@@ -518,10 +543,13 @@ mod tests {
             impl ::flowlog_runtime::adt::Adt for Sign {
                 const NAME: &'static str = "Sign";
 
-                fn from_variant(variant: &str) -> ::core::option::Option<Self> {
+                fn read_variant<'a>(
+                    variant: &str,
+                    text: &'a str,
+                ) -> ::core::option::Option<(Self, &'a str)> {
                     match variant {
-                        "Neg" => ::core::option::Option::Some(Self::Neg),
-                        "Pos" => ::core::option::Option::Some(Self::Pos),
+                        "Neg" => ::core::option::Option::Some((Self::Neg, text)),
+                        "Pos" => ::core::option::Option::Some((Self::Pos, text)),
                         _ => ::core::option::Option::None,
                     }
                 }
@@ -553,8 +581,8 @@ mod tests {
 
     /// A field is stored as a column of its type is, a value prints its
     /// fields in parentheses, in the alternate form a string quoted and a
-    /// float's zero without its sign, and a method reads each field out of
-    /// it. Only a variant without fields is a value its name alone spells.
+    /// float's zero without its sign, a method reads each field out of it,
+    /// and it is read back from its name and then each field in turn.
     #[test]
     fn a_variant_with_fields_holds_them_by_position() {
         let types = ".type Sign = Neg {} | Pos {}\n\
@@ -568,9 +596,14 @@ mod tests {
             }
         };
         let read = quote! {
-            match variant {
-                "Top" => ::core::option::Option::Some(Self::Top),
-                _ => ::core::option::Option::None,
+            "Top" => ::core::option::Option::Some((Self::Top, text)),
+            "Num" => {
+                let text = text.trim_start().strip_prefix('(')?;
+                let (f0, text) = ::flowlog_runtime::adt::ReadField::read_field(text)?;
+                let text = text.trim_start().strip_prefix(',')?;
+                let (f1, text) = ::flowlog_runtime::adt::ReadField::read_field(text)?;
+                let text = text.trim_start().strip_prefix(')')?;
+                ::core::option::Option::Some((Self::Num(f0, f1), text))
             }
         };
         let printed = quote! {
@@ -757,16 +790,16 @@ mod tests {
         assert_eq!(generated.contains(&allow), allowed, "{generated}");
     }
 
-    /// With no variant its name alone spells, the type reads no value
-    /// from a name.
+    /// The variant declares such a field as an `Arc` of the type.
     #[test]
-    fn an_adt_whose_variants_all_have_fields_reads_no_name() {
+    fn a_field_of_the_type_itself_is_read_into_an_arc() {
         let expected = quote! {
-            fn from_variant(_: &str) -> ::core::option::Option<Self> {
-                ::core::option::Option::None
-            }
+            ::core::option::Option::Some((Self::Cons(f0, ::std::sync::Arc::new(f1)), text))
         };
-        let generated = last_enum(".type Val = Cst { n: int32 }", false);
+        let generated = last_enum(
+            ".type List = Nil {} | Cons { head: int32, tail: List }",
+            false,
+        );
         assert!(generated.contains(&expected.to_string()), "{generated}");
     }
 

@@ -399,15 +399,6 @@ impl AdtType {
     pub fn recurs_in(&self, field: &DataType) -> bool {
         matches!(field, DataType::Adt(name) if self.cycle.contains(name))
     }
-
-    /// Returns `true` if a value of the type is a variant's name alone:
-    /// no variant has a field.
-    #[must_use]
-    pub fn is_fieldless(&self) -> bool {
-        self.variants
-            .iter()
-            .all(|variant| variant.fields.is_empty())
-    }
 }
 
 impl Hash for AdtType {
