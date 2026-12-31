@@ -138,7 +138,10 @@ head's semilattice column, and may not feed a negated atom. A field taken out
 of a tuple value, as `d` is by `(d, _) = b`, is such a variable. A variable
 another atom binds is no such variable: `Edge(_, _, t), t = d + 1` compares
 the two, and so does `(d, _) = b, Edge(_, _, d)`, which is accepted where
-the value itself in `Edge`'s column is not.
+the value itself in `Edge`'s column is not. A variable of a pattern in the
+value's place, as `c` is in `Value(x, $Cst(c))`, is held to the rule of the
+value itself: `Edge(_, _, c)` is rejected, and `Edge(_, _, t), t = c`
+compares the two.
 
 ```text
 Dist(y, d + w) :- Seen(x, d), Edge(x, y, w).
