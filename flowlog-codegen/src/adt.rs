@@ -8,8 +8,9 @@
 //! the type a column of the field's type is stored as: a float is an
 //! `OrderedFloat`, and a string a `Symbol` when strings are interned. A
 //! field of a recursive type that holds a value of the type's own cycle
-//! is an `Arc` of it, as an enum cannot hold itself in place. A hidden
-//! method per field reads it out of a value, for a rule's patterns.
+//! is an `Arc` of it, as an enum cannot hold itself in place, and its
+//! `AdtSymbol` when strings are interned. A hidden method per field
+//! reads it out of a value, for a rule's patterns.
 //! [`gen_adt_types`] emits the module's items; [`adt_type_tokens`] and
 //! [`adt_variant_tokens`] name a type and one of its variants from any
 //! module that has `adt` in scope, and [`adt_value_tokens`] builds a
@@ -36,7 +37,7 @@ use crate::ty::data::internal_column_tokens;
 /// `::flowlog_runtime::adt::Adt` impl and the `Display` that trait asks
 /// for. `None` when the program declares none, so that no empty module is
 /// emitted. `string_intern` says whether a string field is stored as a
-/// `Symbol`.
+/// `Symbol`, and a field of its type's own cycle as an `AdtSymbol`.
 #[must_use]
 pub fn gen_adt_types(program: &Program, string_intern: bool) -> Option<TokenStream> {
     let adt_decls = program.adts();
@@ -65,7 +66,9 @@ fn gen_adt(
     let displays = variants
         .iter()
         .map(|variant| variant_display(variant, string_intern));
-    let read_variants = variants.iter().map(|variant| variant_read(adt, variant));
+    let read_variants = variants
+        .iter()
+        .map(|variant| variant_read(adt, variant, string_intern));
     let field_reads: Vec<TokenStream> = variants
         .iter()
         .flat_map(|variant| variant_field_reads(adt, variant, string_intern))
@@ -80,8 +83,23 @@ fn gen_adt(
     let value_cmp = string_intern
         .then(|| gen_value_cmp(adt_decls, adt))
         .flatten();
+    // A static cannot be generic, so each type whose values are interned
+    // declares the interner of its own.
+    let interner = (string_intern && adt.is_recursive()).then(|| {
+        quote! {
+            impl ::flowlog_runtime::intern::InternedAdt for #type_ident {
+                fn interner() -> &'static ::flowlog_runtime::intern::AdtInterner<Self> {
+                    static INTERNER: ::std::sync::LazyLock<
+                        ::flowlog_runtime::intern::AdtInterner<#type_ident>,
+                    > = ::std::sync::LazyLock::new(::core::default::Default::default);
+                    &INTERNER
+                }
+            }
+        }
+    });
     // A type that holds a `String` or an `Arc` is cloned where every
-    // other is copied.
+    // other is copied, one that holds a symbol in place of either among
+    // them.
     let mut fields = variants.iter().flat_map(Variant::fields);
     let copy = fields
         .all(|field| column_is_copy(adt_decls, field, string_intern))
@@ -121,6 +139,8 @@ fn gen_adt(
             #value_cmp
         }
 
+        #interner
+
         #field_reads
 
         impl ::core::fmt::Display for #type_ident {
@@ -148,7 +168,8 @@ fn variant_declaration(adt: &AdtType, variant: &Variant, string_intern: bool) ->
 }
 
 /// Returns the stored type of a field of `adt`, as the `adt` module
-/// itself names it: a type of `adt`'s own cycle in an `Arc`.
+/// itself names it: a type of `adt`'s own cycle in an `Arc`, or as its
+/// `AdtSymbol` when strings are interned.
 // A row derived from a recursive value holds it: a rule that puts one
 // more element on a list makes a row that holds the list. An `Arc`
 // shares the list among those rows, where a `Box` copies it into each,
@@ -158,12 +179,24 @@ fn variant_declaration(adt: &AdtType, variant: &Variant, string_intern: bool) ->
 // billion instructions and 7 MB shared against 16.7 billion and 284 MB
 // copied, and 200,000 trees of six nodes took 11.6 billion and 319 MB
 // against 19.1 billion and 649 MB.
+//
+// Two equal values in an `Arc` each are compared field by field, so two
+// lists that share a long tail are walked to its end. An `AdtSymbol` is
+// the number of a value interned once and is compared as a number:
+// 20,000 lists of zeros, each one longer than the last, took 2.0 billion
+// instructions interned against 34.5 billion. The cost is that the
+// interner frees nothing and that every worker stores into it: 8 million
+// values built once and dropped took 1.3 s and 530 MB on four workers
+// interned against 0.11 s and 63 MB. So a program asks for it, as for
+// its strings.
 fn field_type_tokens(adt: &AdtType, field: &DataType, string_intern: bool) -> TokenStream {
     let held = held_type_tokens(field, string_intern);
-    if adt.recurs_in(field) {
-        quote! { ::std::sync::Arc<#held> }
-    } else {
+    if !adt.recurs_in(field) {
         held
+    } else if string_intern {
+        quote! { ::flowlog_runtime::intern::AdtSymbol<#held> }
+    } else {
+        quote! { ::std::sync::Arc<#held> }
     }
 }
 
@@ -196,10 +229,11 @@ fn held_type_tokens(field: &DataType, string_intern: bool) -> TokenStream {
 }
 
 /// Returns the override of `Adt::value_cmp` for `adt` when strings are
-/// interned, which compares an interned string by its text where the
-/// derived order would compare the strings' keys. `None` if no variant
-/// holds a string: the derived order is then the one. `adt_decls` holds
-/// the declaration of `adt` and of the types its fields hold.
+/// interned, which compares an interned string by its text, and an
+/// interned value by its fields, where the derived order would compare
+/// their symbols. `None` if no variant holds either: the derived order is
+/// then the one. `adt_decls` holds the declaration of `adt` and of the
+/// types its fields hold.
 fn gen_value_cmp(
     adt_decls: &BTreeMap<Arc<str>, Arc<AdtType>>,
     adt: &AdtType,
@@ -210,21 +244,12 @@ fn gen_value_cmp(
     if arms.is_empty() {
         return None;
     }
-    // Two values of different variants, or of a variant without a string,
-    // are in the derived order. A type's only variant leaves no such pair.
+    // Two values of different variants, or of a variant that holds
+    // nothing interned, are in the derived order. A type's only variant
+    // leaves no such pair.
     let derived =
         (adt.variants().len() > 1).then(|| quote! { _ => ::core::cmp::Ord::cmp(self, other), });
-    // A type whose only variant begins with the type itself has no value,
-    // and its comparison begins with a call of itself whatever it is
-    // given, which rustc warns of. The declaration causes that, so the
-    // lint is allowed on the comparison of such a type alone.
-    let always_recurs = match adt.variants() {
-        [only] => only.fields().first() == Some(&adt.data_type()),
-        _ => false,
-    };
-    let allow = always_recurs.then(|| quote! { #[allow(unconditional_recursion)] });
     Some(quote! {
-        #allow
         fn value_cmp(&self, other: &Self) -> ::core::cmp::Ordering {
             match (self, other) {
                 #(#arms)*
@@ -236,18 +261,26 @@ fn gen_value_cmp(
 
 /// Returns the `match` arm of `Adt::value_cmp` that compares two values of
 /// `variant`, a variant of `adt`, when strings are interned: their fields
-/// in turn, an interned string by its text. `None` if `variant` holds no
-/// string, in a field of its own or of a type it holds, which
-/// `adt_decls` holds the declaration of.
+/// in turn, an interned string by its text and an interned value by its
+/// fields. `None` if `variant` holds neither, in a field of its own or of
+/// a type it holds, which `adt_decls` holds the declaration of.
 fn variant_value_cmp(
     adt_decls: &BTreeMap<Arc<str>, Arc<AdtType>>,
     adt: &AdtType,
     variant: &Variant,
 ) -> Option<TokenStream> {
-    let holds_string = |field: &DataType| {
-        field.any_scalar(adt_decls, &|scalar| matches!(scalar, DataType::String))
+    let is_recursive = |scalar: &DataType| {
+        let DataType::Adt(name) = scalar else {
+            return false;
+        };
+        adt_decls.get(name).is_some_and(|adt| adt.is_recursive())
     };
-    if !variant.fields().iter().any(holds_string) {
+    let holds_interned = |field: &DataType| {
+        field.any_scalar(adt_decls, &|scalar| {
+            matches!(scalar, DataType::String) || is_recursive(scalar)
+        })
+    };
+    if !variant.fields().iter().any(holds_interned) {
         return None;
     }
     let ident = format_ident!("{}", variant.name());
@@ -263,10 +296,9 @@ fn variant_value_cmp(
                     ::flowlog_runtime::intern::resolve(*#b),
                 )
             }
-        } else if holds_string(field) {
+        } else if holds_interned(field) {
             if adt.recurs_in(field) {
-                // The values are in the `Arc` each side borrows.
-                quote! { ::flowlog_runtime::adt::Adt::value_cmp(&**#a, &**#b) }
+                quote! { ::flowlog_runtime::intern::AdtSymbol::value_cmp(#a, #b) }
             } else {
                 quote! { ::flowlog_runtime::adt::Adt::value_cmp(#a, #b) }
             }
@@ -305,11 +337,14 @@ fn variant_field_reads(adt: &AdtType, variant: &Variant, string_intern: bool) ->
             }
         });
         // Other rows may hold the same `Arc`: the read takes the value
-        // out of it as its last holder, and clones the value if not.
-        let held = if adt.recurs_in(field) {
-            quote! { ::std::sync::Arc::unwrap_or_clone(field) }
-        } else {
+        // out of it as its last holder, and clones the value if not. An
+        // interned value stays in its interner, and the read copies it.
+        let held = if !adt.recurs_in(field) {
             quote! { field }
+        } else if string_intern {
+            quote! { *::flowlog_runtime::intern::resolve_adt(field) }
+        } else {
+            quote! { ::std::sync::Arc::unwrap_or_clone(field) }
         };
         quote! {
             #[doc(hidden)]
@@ -338,7 +373,7 @@ fn adt_field_ident(variant: &str, index: usize) -> Ident {
 /// before each of the three. It reads the alternate form
 /// [`variant_display`] writes, and the plain form but where a string
 /// does not read back: `flowlog_runtime::adt::Adt::from_text` says which.
-fn variant_read(adt: &AdtType, variant: &Variant) -> TokenStream {
+fn variant_read(adt: &AdtType, variant: &Variant, string_intern: bool) -> TokenStream {
     let name = variant.name();
     let ident = format_ident!("{name}");
     if variant.fields().is_empty() {
@@ -358,11 +393,7 @@ fn variant_read(adt: &AdtType, variant: &Variant) -> TokenStream {
         .iter()
         .zip(variant.fields())
         .map(|(binding, field)| {
-            if adt.recurs_in(field) {
-                quote! { ::std::sync::Arc::new(#binding) }
-            } else {
-                quote! { #binding }
-            }
+            field_value_tokens(adt, field, &quote! { #binding }, string_intern)
         });
     quote! {
         #name => {
@@ -449,8 +480,8 @@ pub(crate) fn adt_variant_tokens(adt: &str, variant: &str) -> TokenStream {
 }
 
 /// Returns the value of `adt`'s variant spelled `variant` whose fields
-/// hold `args`, one per field in declaration order. A field that is an
-/// `Arc` gets its argument in one.
+/// hold `args`, one per field in declaration order, each as
+/// [`field_value_tokens`] stores it.
 ///
 /// # Errors
 ///
@@ -460,6 +491,7 @@ pub(crate) fn adt_value_tokens(
     adt: &AdtType,
     variant: &str,
     args: &[TokenStream],
+    string_intern: bool,
 ) -> Result<TokenStream, CodegenError> {
     let name = adt.name();
     let Some(declared) = adt.variant(variant) else {
@@ -476,14 +508,35 @@ pub(crate) fn adt_value_tokens(
         return Err(CodegenError::internal(detail));
     }
     let build = adt_variant_tokens(name, variant);
-    let held = args.iter().zip(fields).map(|(arg, field)| {
-        if adt.recurs_in(field) {
-            quote! { ::std::sync::Arc::new(#arg) }
-        } else {
-            arg.clone()
-        }
-    });
+    let held = args
+        .iter()
+        .zip(fields)
+        .map(|(arg, field)| field_value_tokens(adt, field, arg, string_intern));
     Ok(quote! { #build(#(#held),*) })
+}
+
+/// Returns `value` as `field`, a field of `adt`, stores it, in the type
+/// [`field_type_tokens`] gives the field: a value of `adt`'s own cycle in
+/// an `Arc`, or interned when strings are; a float without the sign of a
+/// zero when strings are interned; any other as it is.
+// An interner stores equal values once, and `0.0` equals `-0.0`. A type
+// that holds none of its own cycle may still be held in place by one
+// that does, and so be interned with it: the sign is dropped in every
+// type's float fields, not in a recursive type's alone.
+fn field_value_tokens(
+    adt: &AdtType,
+    field: &DataType,
+    value: &TokenStream,
+    string_intern: bool,
+) -> TokenStream {
+    match (adt.recurs_in(field), string_intern) {
+        (true, true) => quote! { ::flowlog_runtime::intern::intern_adt(#value) },
+        (true, false) => quote! { ::std::sync::Arc::new(#value) },
+        (false, true) if field.is_float() => {
+            quote! { ::flowlog_runtime::intern::normalize_zero(#value) }
+        }
+        (false, _) => value.clone(),
+    }
 }
 
 /// Returns the test that `value`, a value of the algebraic data type
@@ -603,7 +656,10 @@ mod tests {
                 let text = text.trim_start().strip_prefix(',')?;
                 let (f1, text) = ::flowlog_runtime::adt::ReadField::read_field(text)?;
                 let text = text.trim_start().strip_prefix(')')?;
-                ::core::option::Option::Some((Self::Num(f0, f1), text))
+                ::core::option::Option::Some((
+                    Self::Num(::flowlog_runtime::intern::normalize_zero(f0), f1),
+                    text
+                ))
             }
         };
         let printed = quote! {
@@ -651,7 +707,8 @@ mod tests {
 
     /// A `String` is cloned, and so is the `Arc` a recursive type holds
     /// its own in, so a type that holds either, in a field of its own or
-    /// of a type it holds, is not `Copy`.
+    /// of a type it holds, is not `Copy`. Interning stores each as a
+    /// symbol, which is copied.
     // Cases: the types, whether strings are interned, whether the last
     // type is `Copy`.
     #[rstest]
@@ -663,13 +720,18 @@ mod tests {
         false,
         false
     )]
-    #[case::its_own_type(".type List = Nil {} | Cons { head: int32, tail: List }", true, false)]
+    #[case::its_own_type(".type List = Nil {} | Cons { head: int32, tail: List }", false, false)]
+    #[case::its_own_type_interned(
+        ".type List = Nil {} | Cons { head: int32, tail: List }",
+        true,
+        true
+    )]
     #[case::a_recursive_type_in_a_field(
         ".type List = Nil {} | Cons { head: int32, tail: List }\n.type Wrap = W { inner: List }",
-        true,
+        false,
         false
     )]
-    fn an_adt_is_copy_unless_it_holds_a_string_or_a_recursive_type(
+    fn an_adt_is_copy_unless_it_holds_a_string_or_an_arc(
         #[case] types: &str,
         #[case] string_intern: bool,
         #[case] copy: bool,
@@ -678,11 +740,11 @@ mod tests {
         assert_eq!(derives_copy, copy);
     }
 
-    /// The derived order is a program's unless an interned string is
-    /// compared, so only then is `value_cmp` overridden, through a field
-    /// of another type too, and of a type of its own cycle through the
-    /// `Arc` that holds it. Values the override has no arm for stay in
-    /// the derived order, and a type's only variant leaves none.
+    /// The derived order is a program's unless a symbol is compared: of an
+    /// interned string, or of the interned value a field of its type's
+    /// own cycle holds. Only then is `value_cmp` overridden, through a
+    /// field of another type too. Values the override has no arm for stay
+    /// in the derived order, and a type's only variant leaves none.
     // Cases: the types, whether strings are interned, the override.
     #[rstest]
     #[case::a_string_not_interned(".type Val = Cst { s: string }", false, None)]
@@ -723,10 +785,30 @@ mod tests {
             }
         })
     )]
+    #[case::its_own_type_not_interned(
+        ".type List = Nil {} | Cons { head: int32, tail: List }",
+        false,
+        None
+    )]
     #[case::its_own_type_without_a_string(
         ".type List = Nil {} | Cons { head: int32, tail: List }",
         true,
-        None
+        Some(quote! {
+            match (self, other) {
+                (Self::Cons(a0, a1), Self::Cons(b0, b1)) => ::core::cmp::Ord::cmp(a0, b0)
+                    .then_with(|| ::flowlog_runtime::intern::AdtSymbol::value_cmp(a1, b1)),
+                _ => ::core::cmp::Ord::cmp(self, other),
+            }
+        })
+    )]
+    #[case::a_recursive_type_in_a_field(
+        ".type List = Nil {} | Cons { head: int32, tail: List }\n.type Wrap = W { inner: List }",
+        true,
+        Some(quote! {
+            match (self, other) {
+                (Self::W(a0), Self::W(b0)) => ::flowlog_runtime::adt::Adt::value_cmp(a0, b0),
+            }
+        })
     )]
     #[case::a_string_before_its_own_type(
         ".type List = Nil {} | Cons { head: string, tail: List }",
@@ -737,7 +819,7 @@ mod tests {
                     ::flowlog_runtime::intern::resolve(*a0),
                     ::flowlog_runtime::intern::resolve(*b0),
                 )
-                .then_with(|| ::flowlog_runtime::adt::Adt::value_cmp(&**a1, &**b1)),
+                .then_with(|| ::flowlog_runtime::intern::AdtSymbol::value_cmp(a1, b1)),
                 _ => ::core::cmp::Ord::cmp(self, other),
             }
         })
@@ -749,13 +831,13 @@ mod tests {
         Some(quote! {
             match (self, other) {
                 (Self::More(a0, a1), Self::More(b0, b1)) =>
-                    ::flowlog_runtime::adt::Adt::value_cmp(&**a0, &**b0)
-                        .then_with(|| ::flowlog_runtime::adt::Adt::value_cmp(&**a1, &**b1)),
+                    ::flowlog_runtime::intern::AdtSymbol::value_cmp(a0, b0)
+                        .then_with(|| ::flowlog_runtime::intern::AdtSymbol::value_cmp(a1, b1)),
                 _ => ::core::cmp::Ord::cmp(self, other),
             }
         })
     )]
-    fn an_adt_orders_an_interned_string_by_its_text(
+    fn an_adt_orders_what_is_interned_by_its_value(
         #[case] types: &str,
         #[case] string_intern: bool,
         #[case] expected: Option<TokenStream>,
@@ -767,39 +849,21 @@ mod tests {
         }
     }
 
-    /// A type whose only variant begins with the type itself has a
-    /// comparison that never returns without a call of itself, and one
-    /// with another variant, or with another field first, does not.
-    // Cases: types, whether the lint is allowed on the comparison.
+    /// The variant declares such a field as an `Arc` of the type, or as
+    /// its `AdtSymbol`.
+    // Cases: whether strings are interned, what the value read goes in.
     #[rstest]
-    #[case::the_only_variant_begins_with_the_type(
-        ".type Loop = More { next: Loop, label: string }",
-        true
-    )]
-    #[case::the_only_variant_holds_the_type_later(
-        ".type Loop = More { label: string, next: Loop }",
-        false
-    )]
-    #[case::another_variant(".type Names = More { rest: Names, name: string } | End {}", false)]
-    fn an_adt_whose_comparison_always_recurs_allows_the_lint(
-        #[case] types: &str,
-        #[case] allowed: bool,
+    #[case::in_an_arc(false, quote! { ::std::sync::Arc::new(f1) })]
+    #[case::interned(true, quote! { ::flowlog_runtime::intern::intern_adt(f1) })]
+    fn a_field_of_the_type_itself_is_read_as_the_variant_declares_it(
+        #[case] string_intern: bool,
+        #[case] held: TokenStream,
     ) {
-        let generated = last_enum(types, true);
-        let allow = quote! { #[allow(unconditional_recursion)] }.to_string();
-        assert_eq!(generated.contains(&allow), allowed, "{generated}");
-    }
-
-    /// The variant declares such a field as an `Arc` of the type.
-    #[test]
-    fn a_field_of_the_type_itself_is_read_into_an_arc() {
         let expected = quote! {
-            ::core::option::Option::Some((Self::Cons(f0, ::std::sync::Arc::new(f1)), text))
+            ::core::option::Option::Some((Self::Cons(f0, #held), text))
         };
-        let generated = last_enum(
-            ".type List = Nil {} | Cons { head: int32, tail: List }",
-            false,
-        );
+        let types = ".type List = Nil {} | Cons { head: int32, tail: List }";
+        let generated = last_enum(types, string_intern);
         assert!(generated.contains(&expected.to_string()), "{generated}");
     }
 
@@ -846,16 +910,62 @@ mod tests {
         assert!(generated.contains(&declared), "{generated}");
     }
 
-    /// A rule's pattern binds the value, not the `Arc` it is stored in.
     #[test]
-    fn a_read_of_a_field_held_in_an_arc_gives_the_value_out_of_it() {
-        let generated = last_enum(TREE_AND_FOREST, false);
+    fn a_field_of_the_types_own_cycle_is_an_adt_symbol_when_strings_are_interned() {
+        let generated = last_enum(TREE_AND_FOREST, true);
+        let declared = quote! {
+            pub enum Forest {
+                Empty,
+                More(::flowlog_runtime::intern::AdtSymbol<Tree>, ::flowlog_runtime::intern::AdtSymbol<Forest>),
+            }
+        };
+        let declared = declared.to_string();
+        assert!(generated.contains(&declared), "{generated}");
+    }
+
+    /// A symbol is of the interner of its type, which a type that no field
+    /// holds by symbol has no use for.
+    // Cases: the types, whether strings are interned, whether the last
+    // type declares its interner.
+    #[rstest]
+    #[case::a_recursive_type_interned(TREE_AND_FOREST, true, true)]
+    #[case::a_recursive_type_not_interned(TREE_AND_FOREST, false, false)]
+    #[case::a_type_that_holds_a_recursive_one(
+        ".type List = Nil {} | Cons { head: int32, tail: List }\n.type Wrap = W { inner: List }",
+        true,
+        false
+    )]
+    fn an_interned_adt_declares_its_interner(
+        #[case] types: &str,
+        #[case] string_intern: bool,
+        #[case] declared: bool,
+    ) {
+        let generated = last_enum(types, string_intern);
+        let interner = quote! { impl ::flowlog_runtime::intern::InternedAdt for };
+        assert_eq!(
+            generated.contains(&interner.to_string()),
+            declared,
+            "{generated}"
+        );
+    }
+
+    /// A rule's pattern binds the value, not the `Arc` or the `AdtSymbol`
+    /// it is stored as.
+    // Cases: whether strings are interned, the value read out of the field.
+    #[rstest]
+    #[case::out_of_an_arc(false, quote! { ::std::sync::Arc::unwrap_or_clone(field) })]
+    #[case::of_an_adt_symbol(true, quote! { *::flowlog_runtime::intern::resolve_adt(field) })]
+    fn a_read_of_a_field_of_the_types_own_cycle_takes_the_value_out(
+        #[case] string_intern: bool,
+        #[case] value: TokenStream,
+    ) {
+        let generated = last_enum(TREE_AND_FOREST, string_intern);
         let field_read = quote! {
             #[doc(hidden)]
             #[allow(non_snake_case)]
             pub fn _More_0(self) -> Tree {
                 match self {
-                    Self::More(field, _) => ::std::sync::Arc::unwrap_or_clone(field),
+                    Self::More(field, _) => #value,
                     _ => ::core::unreachable!("a `Forest` that is no `More`"),
                 }
             }
@@ -865,15 +975,56 @@ mod tests {
     }
 
     /// An argument goes into its field as the field is stored: one of the
-    /// type's own cycle in an `Arc`.
-    #[test]
-    fn a_value_holds_each_argument_as_its_field_is_stored() {
+    /// type's own cycle in an `Arc`, or interned.
+    // Cases: whether strings are interned, the value built.
+    #[rstest]
+    #[case::in_an_arc(false, quote! { adt::List::Cons(h, ::std::sync::Arc::new(t)) })]
+    #[case::interned(true, quote! { adt::List::Cons(h, ::flowlog_runtime::intern::intern_adt(t)) })]
+    fn a_value_holds_each_argument_as_its_field_is_stored(
+        #[case] string_intern: bool,
+        #[case] expected: TokenStream,
+    ) {
         let program = program(".type List = Nil {} | Cons { head: int32, tail: List }");
         let adt = &program.adts()["List"];
         let args = [quote! { h }, quote! { t }];
-        let value = adt_value_tokens(adt, "Cons", &args).expect("`Cons` has two fields");
-        let expected = quote! { adt::List::Cons(h, ::std::sync::Arc::new(t)) };
+        let value =
+            adt_value_tokens(adt, "Cons", &args, string_intern).expect("`Cons` has two fields");
         assert_eq!(value.to_string(), expected.to_string());
+    }
+
+    /// An interner stores equal values once and a float's two zeros are
+    /// equal, so with interning a float field stores neither's sign,
+    /// whether the value is built or read.
+    // Cases: whether strings are interned, the value built, the value read.
+    #[rstest]
+    #[case::not_interned(
+        false,
+        quote! { adt::Val::Num(x) },
+        quote! { ::core::option::Option::Some((Self::Num(f0), text)) }
+    )]
+    #[case::interned(
+        true,
+        quote! { adt::Val::Num(::flowlog_runtime::intern::normalize_zero(x)) },
+        quote! {
+            ::core::option::Option::Some((
+                Self::Num(::flowlog_runtime::intern::normalize_zero(f0)),
+                text
+            ))
+        }
+    )]
+    fn a_float_field_stores_a_zero_unsigned_when_strings_are_interned(
+        #[case] string_intern: bool,
+        #[case] built: TokenStream,
+        #[case] read: TokenStream,
+    ) {
+        let types = ".type Val = Num { f: f32 }";
+        let program = program(types);
+        let args = [quote! { x }];
+        let value = adt_value_tokens(&program.adts()["Val"], "Num", &args, string_intern)
+            .expect("`Num` has one field");
+        assert_eq!(value.to_string(), built.to_string());
+        let generated = last_enum(types, string_intern);
+        assert!(generated.contains(&read.to_string()), "{generated}");
     }
 
     /// The type check lets no such value through, so one that reaches
@@ -890,7 +1041,7 @@ mod tests {
         let program = program(".type List = Nil {} | Cons { head: int32, tail: List }");
         let adt = &program.adts()["List"];
         let args = vec![quote! { x }; given];
-        let error = adt_value_tokens(adt, variant, &args).expect_err("no such value");
+        let error = adt_value_tokens(adt, variant, &args, false).expect_err("no such value");
         assert!(matches!(&error, CodegenError::Internal(_)), "{error}");
     }
 

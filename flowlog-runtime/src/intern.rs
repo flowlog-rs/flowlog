@@ -1,19 +1,31 @@
-//! Thread-safe string interning, and the numbers `ord` reports.
+//! Thread-safe interning of strings and of the values of a recursive
+//! algebraic data type, and the numbers `ord` reports.
 //!
 //! [`intern`] and [`resolve`] answer a repeated lookup from caches owned by
 //! the calling thread and fall back to a shared table that assigns a
-//! [`Symbol`] to each distinct string. [`ord`] numbers a symbol by its key
-//! and a tuple in a table of its own type.
+//! [`Symbol`] to each distinct string. [`intern_adt`] and [`resolve_adt`]
+//! go straight to the [`AdtInterner`] of a recursive algebraic data type,
+//! which assigns an [`AdtSymbol`] to each distinct value of the type.
+//! [`ord`] numbers a symbol by its key and a tuple in a table of its own
+//! type.
 
 use std::cell::Cell;
+use std::cmp::Ordering;
+use std::fmt;
+use std::fmt::Display;
 use std::hash::BuildHasher;
+use std::hash::Hash;
+use std::marker::PhantomData;
 use std::num::NonZeroU32;
 use std::sync::LazyLock;
 
+use ordered_float::FloatCore;
+use ordered_float::OrderedFloat;
 use rustc_hash::FxBuildHasher;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::adt::Adt;
 use crate::intern::table::Interner;
 
 #[cfg(feature = "sqlite")]
@@ -23,6 +35,7 @@ mod table;
 
 pub use ordinal::Ordinal;
 pub use ordinal::ord;
+pub use table::AdtInterner;
 
 // =============================================================================
 // Symbol
@@ -219,11 +232,175 @@ fn resolve_shared(key: Symbol) -> &'static str {
         .unwrap_or_else(|| panic!("no string was interned under symbol {}", key.ordinal()))
 }
 
+// =============================================================================
+// AdtSymbol
+// =============================================================================
+
+/// An algebraic data type whose values are interned, each type's in an
+/// [`AdtInterner`] of its own, which generated code declares.
+pub trait InternedAdt: Adt + Hash {
+    /// The interner of the type's values.
+    #[must_use]
+    fn interner() -> &'static AdtInterner<Self>;
+}
+
+/// The key of an interned value of `A`: its position in `A`'s interner,
+/// plus one, as a [`Symbol`] is the key of an interned string.
+///
+/// Two symbols are equal exactly when their values are, so they compare
+/// and hash without a look at the values, however deep those are. Symbols
+/// order by position, the order in which the process first interned their
+/// values, not by value: [`AdtSymbol::value_cmp`] gives that order. A
+/// symbol is of one process: another's interner gives the same value
+/// another symbol.
+///
+/// The representation is a `NonZeroU32`, as a `Symbol`'s is, so a variant
+/// without fields takes the zero and adds no room: a list of numbers,
+/// `Nil | Cons(i32, AdtSymbol<Self>)`, is eight bytes.
+// The derives bound `A` by what `InternedAdt` asks of it already. `Clone`
+// and `Copy` are written out: a derived `Copy` would ask `A` to be
+// `Copy`, and no `A` is held here.
+#[derive(PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AdtSymbol<A> {
+    key: NonZeroU32,
+    marker: PhantomData<fn() -> A>,
+}
+
+impl<A> AdtSymbol<A> {
+    /// Returns the position of the symbol's value in its interner.
+    #[must_use]
+    fn index(self) -> usize {
+        self.key.get() as usize - 1
+    }
+
+    /// Returns the symbol of the value at `index`, or `None` if `index`
+    /// lies beyond the last position a symbol can name.
+    #[must_use]
+    fn from_index(index: usize) -> Option<Self> {
+        let key = u32::try_from(index).ok()?.checked_add(1)?;
+        let key = NonZeroU32::new(key)?;
+        Some(Self {
+            key,
+            marker: PhantomData,
+        })
+    }
+}
+
+impl<A: InternedAdt> AdtSymbol<A> {
+    /// Compares the values of the two symbols by [`Adt::value_cmp`].
+    ///
+    /// # Panics
+    ///
+    /// As [`resolve_adt`].
+    // Equal symbols are one value, which needs no walk: two trees that
+    // share a left branch are told apart by their right ones alone.
+    #[must_use]
+    pub fn value_cmp(&self, other: &Self) -> Ordering {
+        if self == other {
+            return Ordering::Equal;
+        }
+        resolve_adt(*self).value_cmp(resolve_adt(*other))
+    }
+}
+
+impl<A> Clone for AdtSymbol<A> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<A> Copy for AdtSymbol<A> {}
+
+/// Prints the value, as an `Arc` does, or `AdtSymbol(position)` for a
+/// symbol no value was interned under, as when another process wrote it.
+// A symbol is printed in the message of an assertion or of a panic, where
+// a panic of its own would hide the failure being reported.
+impl<A: InternedAdt + fmt::Debug> fmt::Debug for AdtSymbol<A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match A::interner().resolve(*self) {
+            Some(value) => fmt::Debug::fmt(value, f),
+            None => write!(f, "AdtSymbol({})", self.index()),
+        }
+    }
+}
+
+/// Prints the value in the form `f` asks for.
+///
+/// # Panics
+///
+/// As [`resolve_adt`].
+impl<A: InternedAdt> Display for AdtSymbol<A> {
+    // Inlined into the `fmt` of the value that holds the symbol, with the
+    // lookup kept out of that frame: a nested value is then printed in
+    // one frame a level, as through an `Arc`. Measured on the default
+    // stack, a list 65,200 long is written this way, and one of 26,400
+    // overflowed it with the lookup in the frame.
+    #[inline(always)]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[inline(never)]
+        fn resolved<A: InternedAdt>(key: AdtSymbol<A>) -> &'static A {
+            resolve_adt(key)
+        }
+        Display::fmt(resolved(*self), f)
+    }
+}
+
+/// Returns the symbol of `value`, interning `value` first if no thread
+/// has yet.
+///
+/// Every thread receives the same symbol for equal values. Equal values
+/// may differ in the sign of a float's zero or in the bits of a NaN, and
+/// both then resolve to the one interned first. Generated code interns a
+/// zero without its sign ([`normalize_zero`]), so it interns no two values
+/// that differ in one, and a caller that builds a value itself does the
+/// same. A NaN keeps its bits: every NaN prints and compares alike, so
+/// only a caller that reads the bits can tell which was interned first.
+///
+/// # Panics
+///
+/// If `value` is new and `A`'s interner already holds `u32::MAX` values.
+#[must_use]
+pub fn intern_adt<A: InternedAdt>(value: A) -> AdtSymbol<A> {
+    A::interner().intern(value)
+}
+
+/// Returns the value interned under `key`.
+///
+/// # Panics
+///
+/// If no value was interned under `key`, as when another process wrote
+/// it.
+#[must_use]
+pub fn resolve_adt<A: InternedAdt>(key: AdtSymbol<A>) -> &'static A {
+    let value = A::interner().resolve(key);
+    value.unwrap_or_else(|| panic!("no {} was interned under symbol {}", A::NAME, key.index()))
+}
+
+/// Returns `value` with the sign of a zero dropped, as a variant's float
+/// field holds one when strings are interned. An interner stores equal
+/// values once and `0.0` equals `-0.0`, so of two values that differ in
+/// that sign alone the first interned would stand for both, and which is
+/// first differs from run to run on several workers.
+#[must_use]
+pub fn normalize_zero<F: FloatCore>(value: OrderedFloat<F>) -> OrderedFloat<F> {
+    // Compared, not added to: `value + 0.0` is `0.0` for either zero as
+    // well, but it also quiets a signaling NaN, which changes its bits.
+    if value.0 == F::zero() {
+        OrderedFloat(F::zero())
+    } else {
+        value
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::thread;
 
+    use rstest::rstest;
+
     use super::*;
+    use crate::adt::ReadField;
 
     #[test]
     fn resolve_returns_the_interned_text() {
@@ -314,5 +491,179 @@ mod tests {
     fn resolving_a_key_never_interned_panics() {
         let key = Symbol::from_index(u32::MAX as usize - 1).expect("fits a symbol");
         resolve(key);
+    }
+
+    /// The enum generated code would declare for
+    /// `.type Names = End {} | More { name: symbol, rest: Names }` when
+    /// strings are interned, and its own values with them.
+    #[derive(
+        Clone,
+        Copy,
+        PartialEq,
+        Eq,
+        PartialOrd,
+        Ord,
+        Hash,
+        Debug,
+        serde::Serialize,
+        serde::Deserialize,
+    )]
+    enum Names {
+        End,
+        More(Symbol, AdtSymbol<Self>),
+    }
+
+    impl Display for Names {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::End => f.write_str("$End"),
+                Self::More(name, rest) => {
+                    f.write_str("$More(")?;
+                    if f.alternate() {
+                        fmt::Debug::fmt(resolve(*name), f)?;
+                    } else {
+                        f.write_str(resolve(*name))?;
+                    }
+                    f.write_str(", ")?;
+                    Display::fmt(rest, f)?;
+                    f.write_str(")")
+                }
+            }
+        }
+    }
+
+    impl Adt for Names {
+        const NAME: &'static str = "Names";
+
+        fn read_variant<'a>(variant: &str, text: &'a str) -> Option<(Self, &'a str)> {
+            match variant {
+                "End" => Some((Self::End, text)),
+                "More" => {
+                    let text = text.trim_start().strip_prefix('(')?;
+                    let (f0, text) = ReadField::read_field(text)?;
+                    let text = text.trim_start().strip_prefix(',')?;
+                    let (f1, text) = ReadField::read_field(text)?;
+                    let text = text.trim_start().strip_prefix(')')?;
+                    Some((Self::More(f0, intern_adt(f1)), text))
+                }
+                _ => None,
+            }
+        }
+
+        fn value_cmp(&self, other: &Self) -> Ordering {
+            match (self, other) {
+                (Self::More(a0, a1), Self::More(b0, b1)) => {
+                    Ord::cmp(resolve(*a0), resolve(*b0)).then_with(|| AdtSymbol::value_cmp(a1, b1))
+                }
+                _ => Ord::cmp(self, other),
+            }
+        }
+    }
+
+    impl InternedAdt for Names {
+        fn interner() -> &'static AdtInterner<Self> {
+            static INTERNER: LazyLock<AdtInterner<Names>> = LazyLock::new(AdtInterner::default);
+            &INTERNER
+        }
+    }
+
+    /// The list of `names`, each tail interned.
+    fn names(names: &[&str]) -> Names {
+        let more = |rest, name: &&str| Names::More(intern(name), intern_adt(rest));
+        names.iter().rev().fold(Names::End, more)
+    }
+
+    #[test]
+    fn resolve_adt_returns_the_interned_value() {
+        let symbol = intern_adt(names(&["a", "b"]));
+        assert_eq!(resolve_adt(symbol), &names(&["a", "b"]));
+    }
+
+    #[test]
+    fn the_index_past_the_last_adt_symbol_makes_no_symbol() {
+        assert!(AdtSymbol::<Names>::from_index(u32::MAX as usize).is_none());
+    }
+
+    /// A variant without fields takes the value no symbol has, so a list
+    /// of numbers is no wider than its one variant with fields.
+    #[test]
+    fn an_adt_symbol_leaves_a_value_for_a_variant_without_fields() {
+        assert_eq!(size_of::<Option<AdtSymbol<Names>>>(), size_of::<u32>());
+    }
+
+    #[test]
+    #[should_panic(expected = "no Names was interned under symbol")]
+    fn resolving_an_adt_symbol_never_interned_panics() {
+        let key = AdtSymbol::<Names>::from_index(u32::MAX as usize - 1).expect("fits a symbol");
+        let _ = resolve_adt(key);
+    }
+
+    #[test]
+    fn equal_values_receive_one_adt_symbol() {
+        let first = intern_adt(names(&["c", "d"]));
+        assert_eq!(first, intern_adt(names(&["c", "d"])));
+    }
+
+    #[test]
+    fn distinct_values_receive_distinct_adt_symbols() {
+        assert_ne!(intern_adt(names(&["e"])), intern_adt(names(&["f"])));
+    }
+
+    /// The derived order is by when each value was interned, so it puts
+    /// the value interned first before the other.
+    #[test]
+    fn adt_symbols_order_by_when_interned_and_value_cmp_by_value() {
+        let interned_first = intern_adt(names(&["by_symbol: b"]));
+        let interned_second = intern_adt(names(&["by_symbol: a"]));
+        assert!(interned_first < interned_second);
+        assert_eq!(
+            interned_first.value_cmp(&interned_second),
+            Ordering::Greater
+        );
+        assert_eq!(interned_first.value_cmp(&interned_first), Ordering::Equal);
+    }
+
+    /// The alternate form quotes the string in the tail too.
+    #[test]
+    fn an_adt_symbol_prints_its_value_in_the_form_asked_for() {
+        let list = names(&["a", "b, c)"]);
+        assert_eq!(list.to_string(), "$More(a, $More(b, c), $End))");
+        assert_eq!(format!("{list:#}"), r#"$More("a", $More("b, c)", $End))"#);
+    }
+
+    #[test]
+    fn a_value_that_holds_an_adt_symbol_is_read_back_from_its_text() {
+        let list = names(&["read", "back"]);
+        assert_eq!(Names::from_text(&list.to_string()), Some(list));
+    }
+
+    #[test]
+    fn an_adt_symbol_prints_for_debugging_as_its_value_does() {
+        let symbol = intern_adt(Names::End);
+        assert_eq!(format!("{symbol:?}"), "End");
+    }
+
+    #[test]
+    fn an_adt_symbol_never_interned_prints_its_position_for_debugging() {
+        let key = AdtSymbol::<Names>::from_index(u32::MAX as usize - 1).expect("fits a symbol");
+        assert_eq!(format!("{key:?}"), "AdtSymbol(4294967294)");
+    }
+
+    /// The sign of a zero is all that goes: every other value is itself.
+    // Cases: value, value held.
+    #[rstest]
+    #[case::a_negative_zero(-0.0, 0.0)]
+    #[case::a_zero(0.0, 0.0)]
+    #[case::a_negative_number(-1.5, -1.5)]
+    #[case::the_least_positive_number(f64::from_bits(1), f64::from_bits(1))]
+    #[case::negative_infinity(f64::NEG_INFINITY, f64::NEG_INFINITY)]
+    #[case::a_negative_nan(-f64::NAN, -f64::NAN)]
+    #[case::a_signaling_nan(
+        f64::from_bits(0x7ff0_0000_0000_0001),
+        f64::from_bits(0x7ff0_0000_0000_0001)
+    )]
+    fn normalize_zero_drops_the_sign_of_a_zero_alone(#[case] value: f64, #[case] held: f64) {
+        let normalized = normalize_zero(OrderedFloat(value));
+        assert_eq!(normalized.0.to_bits(), held.to_bits());
     }
 }

@@ -137,7 +137,7 @@ $ flowlog-compiler <PROGRAM> [OPTIONS]
 - `-D, --output-dir <DIR>` — default directory for `.output` files; `-` prints tuples to stdout. The executable can override it at runtime.
 - `-B, --build-dir <DIR>` — keep the generated Rust project in this directory for subsequent builds.
 - `-T, --target-dir <DIR>` — share Cargo artifacts across build directories; overrides `CARGO_TARGET_DIR`. Relative paths start at the compiler's working directory.
-- `--str-intern` — intern string columns at load for faster joins and lower memory (off by default).
+- `--str-intern` — intern string columns at load, for faster joins and lower memory, and the values a recursive algebraic data type holds of itself, which then compare as one number each and stay in memory until the program ends. A float field of a variant then holds a zero without its sign (off by default).
 - `-P, --profile` — collect execution statistics.
 - `-h, --help` — full help text.
 

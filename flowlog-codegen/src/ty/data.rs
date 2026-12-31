@@ -365,25 +365,25 @@ pub(crate) fn user_column_tokens(dt: &DataType) -> TokenStream {
 
 /// Returns `true` if a column of `data_type` lowers to a `Copy` Rust type
 /// (see [`internal_column_tokens`]). Two lowerings are not: a raw `String`
-/// leaf, which interning replaces with a `Symbol` key, and a recursive
-/// algebraic data type, which holds an `Arc`. `adt_decls` holds the
-/// declarations of the algebraic data types the column holds, a field of
-/// which may be either.
+/// leaf, and a recursive algebraic data type, which holds an `Arc`.
+/// Interning replaces both with a symbol. `adt_decls` holds the declarations
+/// of the algebraic data types the column holds, a field of which may be
+/// either.
 pub(crate) fn column_is_copy(
     adt_decls: &BTreeMap<Arc<str>, Arc<AdtType>>,
     data_type: &DataType,
     string_intern: bool,
 ) -> bool {
-    let is_raw_string = |scalar: &DataType| !string_intern && matches!(scalar, DataType::String);
     let is_recursive = |scalar: &DataType| {
         let DataType::Adt(name) = scalar else {
             return false;
         };
         adt_decls.get(name).is_some_and(|adt| adt.is_recursive())
     };
-    !data_type.any_scalar(adt_decls, &|scalar| {
-        is_raw_string(scalar) || is_recursive(scalar)
-    })
+    string_intern
+        || !data_type.any_scalar(adt_decls, &|scalar| {
+            matches!(scalar, DataType::String) || is_recursive(scalar)
+        })
 }
 
 /// Returns `true` if every column of `types` is `Copy` ([`column_is_copy`]).
@@ -876,9 +876,10 @@ mod tests {
 
     /// A recursive algebraic data type holds an `Arc`, which a row
     /// clones: alone, in a tuple, and in a field of another type. A type
-    /// that holds none is copied.
+    /// that holds none is copied, and so is each when interning makes the
+    /// `Arc` an `AdtSymbol`.
     #[test]
-    fn a_recursive_adt_makes_a_column_not_copy() {
+    fn a_recursive_adt_makes_a_column_not_copy_unless_interned() {
         let source = ".type List = Nil {} | Cons { head: int32, tail: List }\n\
                       .type Wrap = W { l: List }\n\
                       .type Sign = Neg {} | Pos {}\n\
@@ -887,10 +888,13 @@ mod tests {
         let adt_decls = program.adts();
         let column = |name: &str| adt_decls[name].data_type();
         let pair = DataType::FixedTuple(vec![column("List"), DataType::Int32]);
-        assert!(!column_is_copy(adt_decls, &column("List"), true));
-        assert!(!column_is_copy(adt_decls, &pair, true));
-        assert!(!column_is_copy(adt_decls, &column("Wrap"), true));
-        assert!(column_is_copy(adt_decls, &column("Sign"), true));
+        assert!(!column_is_copy(adt_decls, &column("List"), false));
+        assert!(!column_is_copy(adt_decls, &pair, false));
+        assert!(!column_is_copy(adt_decls, &column("Wrap"), false));
+        assert!(column_is_copy(adt_decls, &column("Sign"), false));
+        assert!(column_is_copy(adt_decls, &column("List"), true));
+        assert!(column_is_copy(adt_decls, &pair, true));
+        assert!(column_is_copy(adt_decls, &column("Wrap"), true));
     }
 
     // Cases: columns, tuple.

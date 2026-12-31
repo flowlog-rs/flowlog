@@ -9,7 +9,8 @@ pub struct Config {
     pub program: String,
     /// Collect per-rule execution statistics (timing, tuple counts).
     pub profile: bool,
-    /// Intern string columns as compact integer keys at load time.
+    /// Intern string columns as compact integer keys at load time, and
+    /// the values a recursive algebraic data type holds of itself.
     pub str_intern: bool,
     /// Path to a Rust source file containing UDF implementations.
     pub udf_file: Option<String>,

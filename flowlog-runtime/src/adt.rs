@@ -5,6 +5,10 @@
 //! displays it, which is how Souffle prints one: `$` and the variant's
 //! name, then its fields in parentheses if it has any. Input reads a
 //! value back from that text, each field through [`ReadField`].
+//!
+//! A field of a recursive type that holds a value of the type's own cycle
+//! is an `Arc` of it, or its [`AdtSymbol`](crate::intern::AdtSymbol) when
+//! strings are interned.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -44,13 +48,15 @@ pub trait Adt: Clone + Ord + Display + 'static {
     /// The value `text` spells from end to end, or `None`. As Souffle's
     /// `readADT` allows, whitespace may come between a `$` and the name
     /// after it, before the `(`, `,` and `)` around the fields, and before
-    /// a field. None may come around the value. A refused value may leave
-    /// interned the strings of the fields read before the refusal.
+    /// a field. None may come around the value.
     ///
     /// The alternate form of [`Display`] reads back as the value it
     /// printed. The plain form writes a string as its text alone, so it
     /// does not where a string begins with whitespace or `"` or holds `,`
     /// or `)`: that reads back as another value, or as none.
+    ///
+    /// A type that interns its strings or its own values interns each as
+    /// it is read, so those of a text refused further on stay interned.
     #[must_use]
     fn from_text(text: &str) -> Option<Self> {
         // A value without fields is its name alone, and is read as one
@@ -70,8 +76,10 @@ pub trait Adt: Clone + Ord + Display + 'static {
     /// Compares `self` with `other` in the order a choice and an ordered
     /// output rank values by: variants in declaration order, then fields
     /// in turn, a string by its text. The derived order is that one
-    /// unless a field is an interned string, whose key orders by when the
-    /// string was first interned; a type that holds one overrides this.
+    /// unless a field is a [`Symbol`] or an
+    /// [`AdtSymbol`](crate::intern::AdtSymbol), which orders by when its
+    /// string or value was first interned; a type that holds one
+    /// overrides this.
     #[must_use]
     fn value_cmp(&self, other: &Self) -> Ordering {
         self.cmp(other)

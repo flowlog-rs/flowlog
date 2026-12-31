@@ -9,7 +9,11 @@
 //           name is least; a type with no value, whose only variant begins
 //           with the type itself, compiles; a string in a list that a fact
 //           holds, or that an input file holds, is the string an input row
-//           holds
+//           holds; a list of numbers, which holds no string, is ranked by
+//           its numbers and not by the symbol its tail is interned as; two
+//           types that hold one another, a value in a fact joined with the
+//           same value built by a rule; lists that differ in the sign of
+//           a float's zero alone read it back the same in every run
 // =============================================================================
 
 .type Names = End {} | More { name: symbol, rest: Names }
@@ -47,3 +51,40 @@ KnownKey(k, l) :- Known(l), Lists(k, l).
 .decl GivenKey(k: number, l: Names)
 GivenKey(k, l) :- Given(l), Lists(k, l).
 .output GivenKey
+
+// R6: a choice keeps the least list of numbers too. A tail receives its
+// symbol when it is first built, and of the lists under 1 and under 2,
+// one pair is built least first and the other greatest first
+.type Nums = Stop {} | Then { n: number, rest: Nums }
+.decl Count(n: number)
+.input Count(IO="file", filename="Count.csv", delimiter=",")
+.decl Counts(k: number, l: Nums)
+Counts(1, $Then(0, $Then(n, $Stop()))) :- Count(n).
+Counts(2, $Then(0, $Then(100 - n, $Stop()))) :- Count(n).
+.decl Least(k: number, l: Nums) choice-domain k
+Least(k, l) :- Counts(k, l).
+.output Least
+
+// R7: two types that hold one another keep an interner each, and a tree
+// in a fact joins the same tree built from an input row
+.type Tree = Leaf { n: number } | Node { kids: Forest }
+.type Forest = Bare {} | Trees { first: Tree, rest: Forest }
+.decl Grown(n: number, t: Tree)
+Grown(n, $Node($Trees($Leaf(n), $Trees($Node($Bare()), $Bare())))) :- Count(n).
+.decl KnownTree(t: Tree)
+KnownTree($Node($Trees($Leaf(9), $Trees($Node($Bare()), $Bare())))).
+.decl KnownSize(n: number)
+KnownSize(n) :- KnownTree(t), Grown(n, t).
+.output KnownSize
+
+// R8: a float's two zeros are equal, so lists that differ in the sign of
+// one are interned as one value, and a zero is held without its sign
+.type Floats = Done {} | Next { f: float, rest: Floats }
+.decl Zero(k: number, f: float)
+.input Zero(IO="file", filename="Zero.csv", delimiter=",")
+.decl Zeros(k: number, l: Floats)
+Zeros(k, $Next(1.5, $Next(f, $Done()))) :- Zero(k, f).
+.output Zeros
+.decl Positive(k: number)
+Positive(k) :- Zeros(k, $Next(_, $Next(f, _))), 1.0 / f > 0.0.
+.output Positive
