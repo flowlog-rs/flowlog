@@ -426,9 +426,11 @@ made 782 epoch snapshots of `count` wrong; with it both numbers were 0
 
 In the [historical TC measurements](#historical-tc-measurements), the
 extra trace for dedup after `leave` in the `Product` loop added 9% to
-execution time and 47% to peak RSS. A presence-only join followed by a
-head dedup already absorbs the repeats. A join against an `i32` side needs
-each announcement to count exactly once, as the next section explains.
+execution time and 47% to peak RSS. So insert it only when the leaving
+collection reaches a purpose-2 consumer. A presence-only join followed by
+a head dedup already absorbs the repeats. A join against an `i32` side
+needs each announcement to count exactly once, as the next section
+explains.
 
 ### Presence as `+1` inside the multiply
 
@@ -698,6 +700,8 @@ This is semi-naive evaluation continued across epochs. It is wrong under
 deletions, where the classic failure is facts that support each other in a
 cycle. That is why the order is reserved for presence SCCs, which inference
 guarantees are monotone.
+
+What it buys:
 
 - **One announcement per datum.** The first occurrence covers all later
   times. Mapping `(e, i)` to `e` with `leave` preserves that guarantee, so

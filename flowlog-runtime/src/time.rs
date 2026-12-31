@@ -106,9 +106,10 @@ impl Counter for Iteration {
     }
 }
 
-/// A [`Counter`], [`OnceLoop`], or [`LexLoop`] advances in a total order.
-/// With presence weights, a row's first occurrence covers every later
-/// one because all times are comparable and rows cannot be retracted.
+/// A clock that advances in a total order: a [`Counter`], a [`OnceLoop`]
+/// or a [`LexLoop`]. With presence weights, a row's first occurrence
+/// covers every later one because all times are comparable and rows
+/// cannot be retracted.
 ///
 /// The list is closed rather than every timely `TotalOrder`. That bound
 /// would admit [`Once`], which never advances and keeps cheaper paths.
