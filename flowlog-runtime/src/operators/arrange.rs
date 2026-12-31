@@ -7,10 +7,11 @@
 //! dropped before it becomes a batch, so the trace holds each pair once,
 //! at its first time.
 //!
-//! [`arrange_set`] is the operator behind that and behind the
-//! signed input dedup: differential's `arrange_core` driving a
-//! [`SetBatcher`], which passes each extracted chain of updates through
-//! the weight's [`SetRewrite`] before building its batch. The rewrite
+//! [`arrange_set`] maintains a set for append arrangements, presence
+//! dedup on a [`TotalClock`](crate::time::TotalClock), and signed input
+//! dedup. Differential's `arrange_core` drives a [`SetBatcher`], which
+//! passes each extracted chain of updates through the weight's
+//! [`SetRewrite`] before building its batch. The rewrite
 //! reads the trace as it stands below the chain and changes or drops the
 //! chain's updates so that the trace stays a set. The trace then holds
 //! what the rewrite decided, and so does the batch stream, which makes the
@@ -122,9 +123,9 @@ macro_rules! arrange {
     };
 }
 
-// A static collection is a set already: every update is at its scope's
-// minimum time, where the batcher consolidates repeats. A signed one
-// carries counts by design.
+// Ordinary static arrangements consolidate repeats at the same time.
+// Loop feedback handles repeats across iterations in `dedup`.
+// Signed arrangements retain counts.
 arrange!(diff::Static);
 arrange!(diff::Mutable);
 
@@ -442,24 +443,24 @@ where
     }
 }
 
-/// An append arrangement is a set when it holds each pair once, at its
-/// first time: an update whose pair the trace holds below the chain, or
-/// that an earlier update of the chain announces, is dropped. The clock is
-/// total so that "below the chain" is every earlier time.
+/// A presence arrangement keeps each pair once, at its earliest time.
+/// On a total clock, a pair already in the trace or seen earlier in the
+/// same chain stays present at every later time.
 ///
 /// Each batch below the chain is probed through its own cursor rather
 /// than one merged cursor over all of them: `CursorList::seek_val`
 /// forwards to every batch, including one whose keys are exhausted, which
 /// indexes past that batch's offsets.
-impl<K, V, T, Tr> SetRewrite<K, V, Tr> for diff::Append
+impl<K, V, T, Tr, R> SetRewrite<K, V, Tr> for R
 where
+    R: diff::Presence,
     K: ExchangeData,
     V: ExchangeData,
     T: Timestamp + Lattice + TotalOrder,
     Tr: Trace<Time = T, Batch: Navigable + Clone> + 'static,
     for<'a> BatchCursor<Tr>: Cursor<Key<'a> = &'a K, Val<'a> = &'a V, Time = T>,
 {
-    fn rewrite(below: Vec<Tr::Batch>, chain: &mut [Chunk<K, V, T, diff::Append>]) {
+    fn rewrite(below: Vec<Tr::Batch>, chain: &mut [Chunk<K, V, T, R>]) {
         let mut cursors: Vec<_> = below.iter().map(|batch| (batch.cursor(), batch)).collect();
         let mut last: Option<(K, V)> = None;
         for chunk in chain.iter_mut() {

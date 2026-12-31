@@ -14,12 +14,12 @@
 //! | [`Once`] | [`OnceLoop`] | none | none |
 //! | [`Epoch`] | none | [`LexLoop`] | [`EpochLoop`] |
 //!
-//! [`EpochLoop`] orders `(epoch, iteration)` pairs only when both
-//! coordinates agree, and every total-order operator (the presence dedup,
-//! the presence reduce, `lattice_leave`) needs every pair of times
-//! comparable. [`LexLoop`] orders the same pairs lexicographically, so
-//! those operators apply inside a presence loop. [`OnceLoop`] is total
-//! already: its outer time has one value.
+//! [`EpochLoop`] compares `(epoch, iteration)` pairs coordinate by
+//! coordinate, so two times can be incomparable. The set arrangement
+//! for presence dedup, the presence reduce, and `lattice_leave` require
+//! a total order. [`LexLoop`] provides one by ordering pairs
+//! lexicographically. [`OnceLoop`] has only one outer time, so the
+//! iteration alone determines the order.
 //!
 //! Every loop time is a [`LoopClock`], which counts iterations up to its
 //! loop's [`last_iteration`].
@@ -107,8 +107,9 @@ impl Counter for Iteration {
 }
 
 /// A clock that advances in a total order: a [`Counter`], a [`OnceLoop`]
-/// or a [`LexLoop`]. On it a row's first occurrence covers every later
-/// one, so a single threshold finds first occurrences.
+/// or a [`LexLoop`]. With presence weights, a row's first occurrence
+/// covers every later one because all times are comparable and rows
+/// cannot be retracted.
 ///
 /// The list is closed rather than every timely `TotalOrder`. That bound
 /// would admit [`Once`], which never advances and keeps cheaper paths.

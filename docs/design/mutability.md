@@ -40,9 +40,9 @@ static part.
 
 The hard part is deduplication and the other set-semantics obligations. This
 note states what each mutability guarantees, where a dedup is required and
-why, and what happens at every point where two mutabilities meet. Claims marked
-**[E*n*]** were checked with the `flowlog-runtime` operators on this commit;
-see [Evidence](#evidence).
+why, and what happens at every point where two mutabilities meet. Markers
+such as **[E8]** refer to the experiments recorded in [Evidence](#evidence).
+Each measurement describes the runtime used for that experiment.
 
 ## The three mutabilities
 
@@ -379,6 +379,12 @@ a planner can check each one on its own.
 3. **Work.** Duplicate announcements do redundant work downstream. This is
    optional, and it trades trace memory for less join work.
 
+For presence weights, consolidation at `()` handles all repeats at one
+time. On an advancing total clock, `operators::dedup` uses `arrange_set`
+to keep only the first occurrence of each row. It filters merged updates
+against the trace before building the next batch. This applies to append
+inputs and rule heads at `u32` as well as to loop feedback.
+
 Where each dedup is required:
 
 | site                        | static                | append                                    | mutable                   |
@@ -387,7 +393,7 @@ Where each dedup is required:
 | rule head (union of rules)  | consolidate           | first occurrence (purposes 2 and 3)       | `threshold_total`         |
 | before `min` / `max`        | skip                  | skip **[E4]**                             | skip                      |
 | before `count`/`sum`/`mean` | required              | required **[E4]**                         | skip, `reduce` ignores multiplicity |
-| loop feedback               | `threshold_semigroup` in a `OnceLoop` | `threshold_semigroup` in a `LexLoop` **[E8]** | `threshold` |
+| loop feedback               | `arrange_set` in a `OnceLoop` | `arrange_set` in a `LexLoop` | `threshold` |
 | after `leave`               | none                  | none with a `LexLoop` **[E8]**; first occurrence at `u32` if a `Product` loop is used **[E2, E6, E7]** | none |
 | presence side of a signed join | none (one announcement) | none: the arrangement is a set (`operators::arrange`) **[E7]** | not applicable |
 
@@ -418,11 +424,13 @@ randomized test, running without it announced 2984 facts a second time and
 made 782 epoch snapshots of `count` wrong; with it both numbers were 0
 **[E6]**.
 
-This dedup costs a trace, measured at +9% time and +47% peak memory on
-transitive closure. So insert it only when the leaving collection reaches a
-purpose-2 consumer. A presence-only join followed by a head dedup already
-absorbs the repeats. A join against an `i32` side does not; see the next
-section.
+In the [historical TC measurements](#historical-tc-measurements), the
+extra trace for dedup after `leave` in the `Product` loop added 9% to
+execution time and 47% to peak RSS. So insert it only when the leaving
+collection reaches a purpose-2 consumer. A presence-only join followed by
+a head dedup already absorbs the repeats. A join against an `i32` side
+needs each announcement to count exactly once, as the next section
+explains.
 
 ### Presence as `+1` inside the multiply
 
@@ -482,16 +490,17 @@ body, such as `E join E` computed before `M` joins in. In **[E7]**, each of
 these shapes fails on 73 to 528 epoch snapshots when the join reads an
 arrangement holding the repeats, and on none when it holds each datum once.
 
-Rather than dedup such collections or order joins around them, the
-arrangement itself keeps `|A(d)| <= 1`: `operators::arrange` and
-`operators::arrange_self` arrange an append collection as a set. Before each
-extracted chain of updates becomes a batch, a pair the trace already holds, or
-an earlier update of the chain announces, is dropped (`SetRewrite for
-diff::Append`, on the `arrange_set` core the signed input's
-membership latch also uses). The trace and the batch stream agree, so the
-arrangement is the operator's only state, and condition 1 holds for every
-arranged append collection wherever it sits. The dedups in the table above
-remain for purposes 1 to 3; none is needed for the multiply.
+`operators::arrange` and `operators::arrange_self` keep `|A(d)| <= 1` for
+append collections by using `arrange_set`. Before a batch is built, the
+`SetRewrite` implementation shared by both `diff::Presence` weights
+(`Static` and `Append`) drops pairs already in the trace or announced
+earlier in the same chain. The signed input's membership latch uses
+`arrange_set` with its own rewrite.
+
+The trace and the batch stream agree, so the arrangement is the operator's
+only state. Condition 1 holds for every arranged append collection wherever
+it sits. The dedups in the table above still serve purposes 1 to 3. The
+multiply needs no additional dedup.
 
 The same holds for the mixed antijoin in [Negation](#negation): its `+1` and
 `-1` arms read set arrangements, so a bare `S join F` emits exactly one `-1`
@@ -624,9 +633,9 @@ first time the arrangement holds it.
 Recursive aggregates over append input, such as SSSP with an in-loop `min`,
 make the SCC mutable. A presence reduce over a partial clock is future work.
 Timely implements `TotalOrder` for `Product` only when the outer time is
-`Empty` (`timely/src/order.rs:158`). This is why batch loops at
-`Product<(), u16>` can use `threshold_semigroup`, and incremental loops
-cannot.
+`Empty` (`timely/src/order.rs:158`). Static loops at `Product<(), u16>`
+can therefore use `threshold_semigroup` to settle aggregate weights.
+Mutable loops at `Product<u32, u16>` lack that total order.
 
 ### Choice
 
@@ -655,10 +664,10 @@ round, not only the value, decides is in
 
 Batch loops run at `Product<(), u16>`. Timely makes that type `TotalOrder`
 because `()` is `Empty`. At `Ts = u32`, `iterative` gives
-`Product<u32, u16>`, which is only a partial order. That rules out every
-total-order operator: `threshold_semigroup`, the presence reduce, and
-`operators::lattice_leave`. A new diff type cannot fix this, because the bound
-is on the timestamp. `diff::Static` (PR #354) is still needed for the
+`Product<u32, u16>`, which is only a partial order. That rules out
+`arrange_set` for presence dedup, `threshold_semigroup`, the presence reduce,
+and `operators::lattice_leave`. The bound is on the timestamp, so a new
+diff type cannot fix this. `diff::Static` (PR #354) is still needed for the
 signed multiply and dispatch, but it does not unlock these operators.
 
 **Append SCCs therefore loop in a scope with a lexicographic timestamp, the
@@ -692,26 +701,22 @@ deletions, where the classic failure is facts that support each other in a
 cycle. That is why the order is reserved for presence SCCs, which inference
 guarantees are monotone.
 
-What it buys **[E8]**:
+What it buys:
 
-- **No antichains.** First-occurrence dedup in a total order announces each
-  datum once. `leave` maps `(e, i)` to `e`, so a recursive output is also
-  announced once. That removes the dedup after `leave`, and a `leave` output
-  meets condition 1 of the multiply lemma directly. Repeat announcements over
-  200 random seeds: 0.
-- **The batch operators apply unchanged.** `threshold_semigroup` for dedup,
-  and the presence reduce and `operators::lattice_leave` for in-loop lattices.
+- **One announcement per datum.** The first occurrence covers all later
+  times. Mapping `(e, i)` to `e` with `leave` preserves that guarantee, so
+  the output meets condition 1 of the multiply lemma without another dedup.
+  The **[E8]** experiment observed zero repeat announcements over 200 seeds.
+- **The batch operators apply unchanged.** Presence dedup uses
+  `arrange_set` in both `OnceLoop` and `LexLoop`. In-loop lattices use
+  the presence reduce and `operators::lattice_leave`.
   A static SCC with `min` compiles and runs as in batch mode.
-- **Cost, on transitive closure at 8000 nodes:**
-  - Static: 2.59 s and 307 MB, against 2.45 s and 489 MB with
-    `first_occurrences`. Memory falls 37%; time stays within 6%.
-  - Append updates: 3.65 s and 354 MB, against 6.39 s and 780 MB for
-    `Product` plus the leave dedup, and 12.15 s and 1042 MB for mutable.
 
-In these operator-level runs, static data still costs about 1.7 times the
-time of `Ts = ()`, even with `LexLoop`: every update carries an 8-byte
-timestamp instead of 2 bytes. The [static prelude](#static-prelude) takes
-the static part out of the epochs altogether.
+The [historical TC measurements](#historical-tc-measurements) for **[E8]**
+used `threshold_semigroup` for dedup in `LexLoop`. On static data that
+configuration took about 1.7 times as long as the batch run at `Ts = ()`.
+Each update carried an 8-byte timestamp instead of 2 bytes. The
+[static prelude](#static-prelude) now runs static loops at `OnceLoop`.
 
 ## A loop's last iteration
 
@@ -964,9 +969,8 @@ The remaining work is listed under [Plan](#plan), step 5.
 
 ## Evidence
 
-Experiments live outside the repository. They link this checkout's
-`flowlog-runtime` and drive the real `operators::dedup`, `operators::antijoin`,
-`operators::join` and the reduce strategies.
+The operator experiments ran outside the repository against the version of
+`flowlog-runtime` available at the time.
 
 - **E1** Append input `{1, 2, 2} | {1} | {2, 3}`: announcements `1@0, 2@0,
   3@2`, one each.
@@ -996,10 +1000,11 @@ Experiments live outside the repository. They link this checkout's
     and the `i32` one.
   - Without the leave dedup: 2984 repeat announcements and 782 wrong `count`
     snapshots.
-- **E8** Lexicographic loop timestamp:
-  - Append TC over 200 seeds: 200/200 snapshots match the oracle, with 0
-    repeat announcements after `leave` and no leave dedup.
-  - The presence `min` reduce compiles and runs inside the loop.
+- **E8** tested lexicographic loop timestamps with `threshold_semigroup`
+  for presence dedup. The current implementation uses `arrange_set`.
+  - Append TC matched the oracle for all 200 seeds, with no repeat
+    announcements after `leave` and no leave dedup.
+  - The presence `min` reduce compiled and ran inside the loop.
 - **E7** Presence read as `+1` inside the join multiply, with no lift.
   - Setup: 200 seeds each at 10 nodes / 8 epochs and 40 nodes / 20 epochs.
     Append edges; mutable `M` and `F` with random insert and delete toggles.
@@ -1113,9 +1118,17 @@ Experiments live outside the repository. They link this checkout's
     its last iteration, comes out empty with no warning of its own.
     Erroring at 5 exits 1 with the 9 errors.
 
-Performance. Transitive closure on a random graph, 8 workers on a 40-core
-host, median of 3 runs. For the append rows, 90% of edges load at epoch 0 and
-the rest arrive over 10 epochs.
+### Historical TC measurements
+
+Both `LexLoop` rows below come from the [original E8 experiment][e8-report].
+It used `threshold_semigroup` for loop dedup on both static and append data.
+The current `arrange_set` implementation was introduced later.
+
+[e8-report]: https://github.com/flowlog-rs/flowlog/blob/de6f46b645eae547ec3b3987cadfe30e58e1d170/docs/design/update-classes.md?plain=1#L378-L385
+
+The experiment measured transitive closure on a random graph with 8 workers
+on a 40-core host. The table reports the median of 3 runs. For the append
+rows, 90% of edges loaded at epoch 0 and the rest arrived over 10 epochs.
 
 | config (8000 nodes, 9600 edges) | time           | peak RSS |
 |---------------------------------|----------------|----------|
@@ -1128,15 +1141,15 @@ the rest arrive over 10 epochs.
 | append, `LexLoop`, 10 epochs (update time) | 3.65 s | 354 MB |
 | mutable, 10 epochs (update time) | 12.15 s       | 1042 MB  |
 
-At 4000 nodes and 6000 edges the ratios hold:
+The same experiment also measured 4000 nodes and 6000 edges.
 
 - **Batch against static-at-`u32` against mutable-at-`u32`:** 1.11 s / 1.37 s
   / 2.27 s.
 - **Append updates against mutable updates:** 6.05 s against 13.13 s, and
   1.08 GB against 1.22 GB.
 
-The case for append is its roughly 2× faster updates at lower
-memory.
+In that run, append updates took roughly half the time of mutable updates
+and used less memory.
 
 ## Plan
 
@@ -1158,11 +1171,10 @@ step 5.
      `Program::is_incremental` decides the engine's shape.
    - Runtime: `Multiply` between `diff::Mutable` and `diff::Static` in both
      directions, the static-over-mutable antijoin below, and `LexLoop`.
-   - Codegen: per-collection weights from each collection's mutability,
-     replacing the shared `Diff` and `SEMIRING_ONE`; `LexLoop` scopes for static
-     SCCs, with the loop times named in `flowlog_runtime::time`; lifts where
-     a relation's parts differ; reports and profiler predictions per
-     mutability.
+   - Codegen derives each collection's weight from its mutability and lifts
+     a relation's parts when their weights differ. The
+     [static prelude](#static-prelude) runs static SCCs in `OnceLoop` scopes.
+     Reports and profiler predictions account for each collection's mutability.
    - The antijoin implementation per matrix cell. The cell depends on the
      source's and the filter's mutabilities, not only the output's:
 
@@ -1175,18 +1187,19 @@ step 5.
      filter's weight times the source's, and each arm encodes by its own.
    - Driver: static inputs load once and close before the first advance;
      commands on them are refused.
-   - No new dedup is needed. Every static collection lives at its scope's
-     minimum time, so each datum has at most one arranged entry.
+   - A static input to a mutable loop enters at the minimum time, where
+     consolidation handles repeats. Static recursion itself uses
+     first-occurrence dedup across iterations.
    - Tests: runtime cells for the mixed join and antijoins and the
      `LexLoop`, and mixed fixtures (`tests/fixtures/mixed_*`).
 4. **Append.**
    - `diff::Append` dispatch: `Multiply` with each of the other weights,
      the presence operators written once over a sealed `Presence` marker
      that Static and Append share, and `LexLoop` scopes for append SCCs.
-   - The set arrangement: `operators::arrange` and `operators::arrange_self`,
-     with `SetRewrite for diff::Append` on the `arrange_set` core,
-     so `Multiply<Mutable> for Append` is exact and no lift or second
-     arrangement exists.
+   - For append collections, `operators::arrange` and `operators::arrange_self`
+     use `arrange_set` with the shared presence `SetRewrite`. This keeps
+     `Multiply<Mutable> for Append` exact without a lift or a second
+     arrangement.
    - The antijoin's output weight by its filter's: signed under a filter
      that grows.
    - Aggregates and lattices: each match or row becomes its key's weight
@@ -1215,9 +1228,10 @@ step 5.
 - Append refuses every `delete`, of a fact it never saw included: the shell
   cannot tell that case from a real retraction without the relation's
   contents, and a silent no-op would hide a caller's bug.
-- Should the leave dedup be chosen per consumer, or always inserted and then
-  optimized away? This trades planner complexity against 47% more memory on
-  recursive append programs.
+- If append loops ever use a partial clock, should the planner choose
+  dedup after `leave` per consumer or insert it and then optimize it away?
+  The [historical TC measurements](#historical-tc-measurements) quantify
+  the cost for that design. Current `LexLoop` feedback needs no such dedup.
 - Aggregates over append input, outside loops, could stay presence when every
   consumer is itself only an output, avoiding the signed conversion. Is that
   worth a special case?
