@@ -196,20 +196,55 @@ _parse_decl() {
     fi
 }
 
+# The `.type` declarations of a `.dl` file, each on one line however the
+# source breaks it. Nothing closes a declaration's right side, so it runs on
+# up to its `=` or `<:`, while a `(` or `{` is open, while it ends in `=`,
+# `|` or `,`, and onto a next line that begins with `|` or `{`. A comment,
+# `//` or `#`, is dropped first: a bracket inside one is no bracket.
+type_decls() {
+    awk '
+        function open_brackets(s,    t, opened) {
+            t = s; opened = gsub(/[({]/, "", t)
+            t = s; return opened - gsub(/[)}]/, "", t)
+        }
+        { sub(/(\/\/|#).*$/, "") }
+        decl != "" && /^[[:space:]]*$/ { next }
+        decl != "" && (decl !~ /=|<:/ || open_brackets(decl) > 0 ||
+                       decl ~ /[=|,][[:space:]]*$/ || /^[[:space:]]*[|{]/) {
+            decl = decl " " $0; next
+        }
+        decl != "" { print decl; decl = "" }
+        /^[[:space:]]*\.type([[:space:]]|$)/ { decl = $0 }
+        END { if (decl != "") print decl }
+    ' "$1"
+}
+
 # If `typename` names a tuple `.type` (`.type T = ( a: U, b: V )`), echo its
 # field type sources space-separated (`U V`) and return 0. Otherwise return 1.
 # A bare `=` alias (`.type T = Other`) is followed transitively; a `<:` subtype
 # erases to a primitive, so it is not a tuple here.
+#
+# `seen` holds, in lower case and space-separated, the names already on the
+# way to `typename`: each alias followed and each tuple entered. A name among
+# them is not a tuple here, which ends a search that would go round. No
+# alias or tuple of a valid program leads back to itself, but one can here:
+# the search takes the first `.type` of a name, in whichever component, so
+# a name may lead it to a declaration of another scope. The answer for such
+# a program can be wrong; the search still ends.
 tuple_field_types() {
     local dl_file="$1"
     local typename="$2"
+    local seen="${3:-}"
+    [[ " $seen " == *" ${typename,,} "* ]] && return 1
     local f line inside
     while IFS= read -r f; do
         [[ -f "$f" ]] || continue
         # Component-prefixed names (`a·Pair`) declare the bare type inside the
         # `.comp` body, so match on the post-`·` tail too.
         local search="${typename##*·}"
-        line=$(grep -iE "^[[:space:]]*\.type[[:space:]]+${search}[[:space:]]*=" "$f" 2>/dev/null | head -1 || true)
+        # A `.`, the one pattern character a name can hold, stands for
+        # itself: unescaped, `cfg.Town` would name a `.type cfg_Town`.
+        line=$(type_decls "$f" | grep -iE "^[[:space:]]*\.type[[:space:]]+${search//./\\.}[[:space:]]*=" 2>/dev/null | head -1 || true)
         [[ -n "$line" ]] || continue
         if [[ "$line" == *'('* ]]; then
             inside=$(echo "$line" | sed -E 's/^[^(]*\(([^)]*)\).*$/\1/')
@@ -222,8 +257,11 @@ tuple_field_types() {
         # Bare alias RHS; follow it.
         local rhs
         rhs=$(echo "$line" | sed -E 's/^[^=]*=[[:space:]]*//; s/[[:space:]]+$//')
-        [[ "$rhs" == *'<:'* || -z "$rhs" ]] && return 1
-        tuple_field_types "$dl_file" "$rhs"
+        # Only one name is an alias. Any other right side would be searched
+        # for as a pattern, and one with a `|` in it (an algebraic data
+        # type's variants, a union's members) can find this same line.
+        [[ "$rhs" =~ ^[A-Za-z0-9_.]+$ ]] || return 1
+        tuple_field_types "$dl_file" "$rhs" "$seen ${typename,,}"
         return $?
     done < <(all_dl_files "$dl_file")
     return 1
@@ -231,15 +269,18 @@ tuple_field_types() {
 
 # If `typename` names an algebraic data type (`.type T = A {} | B {}`), echo
 # its name as declared, which the engine's enum `adt::T` takes, and return 0.
-# Otherwise return 1. As in `tuple_field_types`, the name matches in any case
-# and a bare `=` alias (`.type U = T`) is followed transitively.
+# Otherwise return 1. As in `tuple_field_types`, the name matches in any case,
+# a bare `=` alias (`.type U = T`) is followed transitively, and a name among
+# `seen` ends the search.
 adt_type_name() {
     local dl_file="$1"
     local typename="$2"
+    local seen="${3:-}"
+    [[ " $seen " == *" ${typename,,} "* ]] && return 1
     local f line
     while IFS= read -r f; do
         [[ -f "$f" ]] || continue
-        line=$(grep -iE "^[[:space:]]*\.type[[:space:]]+${typename}[[:space:]]*=" "$f" 2>/dev/null | head -1 || true)
+        line=$(type_decls "$f" | grep -iE "^[[:space:]]*\.type[[:space:]]+${typename//./\\.}[[:space:]]*=" 2>/dev/null | head -1 || true)
         [[ -n "$line" ]] || continue
         if [[ "$line" == *'{'* ]]; then
             echo "$line" | sed -E 's/^[[:space:]]*\.type[[:space:]]+([^[:space:]=]+).*$/\1/'
@@ -249,8 +290,9 @@ adt_type_name() {
         # Bare alias RHS; follow it.
         local rhs
         rhs=$(echo "$line" | sed -E 's/^[^=]*=[[:space:]]*//; s/[[:space:]]+$//')
-        [[ -z "$rhs" ]] && return 1
-        adt_type_name "$dl_file" "$rhs"
+        # Only one name is an alias, as in `tuple_field_types`.
+        [[ "$rhs" =~ ^[A-Za-z0-9_.]+$ ]] || return 1
+        adt_type_name "$dl_file" "$rhs" "$seen ${typename,,}"
         return $?
     done < <(all_dl_files "$dl_file")
     return 1
@@ -260,15 +302,17 @@ adt_type_name() {
 # for output. A primitive column is its bare `Display`; a tuple column resolves
 # to the FlowLog tuple form `(a, b)` (comma-space separated, recursing into
 # nested tuples) so lib-mode output matches the binary-mode serializer.
+# `seen`, as `tuple_field_types` takes it, names the tuples this value lies in.
 fmt_col_expr() {
     local dl_file="$1"
     local access="$2"
     local dltype="$3"
+    local seen="${4:-}"
     local field_types
-    if field_types=$(tuple_field_types "$dl_file" "$dltype") && [[ -n "$field_types" ]]; then
+    if field_types=$(tuple_field_types "$dl_file" "$dltype" "$seen") && [[ -n "$field_types" ]]; then
         local inner_fmt="" inner_args="" j=0 first=1 ft sub
         for ft in $field_types; do
-            sub=$(fmt_col_expr "$dl_file" "${access}.${j}" "$ft")
+            sub=$(fmt_col_expr "$dl_file" "${access}.${j}" "$ft" "$seen ${dltype,,}")
             if (( first )); then
                 inner_fmt="{}"; inner_args="$sub"; first=0
             else
@@ -312,14 +356,15 @@ _row_ctor() {
 # the nested Rust tuple they lower to (e.g. `P = (a:int32, b:int32)` -> `(i32,
 # i32)`), recursing for nesting and emitting the 1-tuple trailing comma.
 # An algebraic data type is its enum in the engine's `adt` module. Primitives
-# fall back to `dl_to_rust_type`.
+# fall back to `dl_to_rust_type`. `seen`, as `tuple_field_types` takes it,
+# names the tuples this type lies in.
 dl_to_rust_type_deep() {
-    local dl_file="$1" dltype="$2"
+    local dl_file="$1" dltype="$2" seen="${3:-}"
     local field_types adt_name
-    if field_types=$(tuple_field_types "$dl_file" "$dltype") && [[ -n "$field_types" ]]; then
+    if field_types=$(tuple_field_types "$dl_file" "$dltype" "$seen") && [[ -n "$field_types" ]]; then
         local tys="" first=1 ft sub n=0
         for ft in $field_types; do
-            sub=$(dl_to_rust_type_deep "$dl_file" "$ft")
+            sub=$(dl_to_rust_type_deep "$dl_file" "$ft" "$seen ${dltype,,}")
             if (( first )); then tys="$sub"; first=0; else tys+=", $sub"; fi
             n=$((n + 1))
         done

@@ -5,11 +5,17 @@
 // Covers  : a variant constant in a rule head, a fact, a body atom and a
 //           comparison; a join and a count grouped on a column of the type;
 //           the type as a tuple's field; output as `$A`, and an input
-//           column that reads it back
+//           column that reads it back; a `.type` written over several
+//           lines
 // =============================================================================
 
-.type Sign = Neg {} | Zer {} | Pos {}
-.type Tagged = (s: Sign, n: int32)
+.type Sign = Neg
+    {} | Zer {}
+    | Pos {}
+.type Tagged = (
+    s: Sign,
+    n: int32
+)
 
 .decl Lit(x: symbol, n: int32)
 .input Lit(IO="file", filename="Lit.csv", delimiter=",")
