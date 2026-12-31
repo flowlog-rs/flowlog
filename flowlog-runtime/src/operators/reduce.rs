@@ -22,11 +22,7 @@ use accumulator::MeanAccumulator;
 use accumulator::MinAccumulator;
 use accumulator::Scalar;
 use accumulator::SumAccumulator;
-use accumulator::TextMaxAccumulator;
-use accumulator::TextMinAccumulator;
 use accumulator::ValueOrd;
-
-use crate::intern::Symbol;
 
 // =============================================================================
 // Reduction
@@ -56,15 +52,16 @@ pub trait Reduction<V, C>: 'static {
     fn contribute(value: &V) -> Self::Accumulator;
 }
 
-/// Declares one reduction over the column's own type, whose group without
-/// rows answers `$empty` when one is given.
+/// Declares one reduction over the column's own type, for every column
+/// type that is a `$bound`, whose group without rows answers `$empty`
+/// when one is given.
 macro_rules! reduction {
-    ($name:ident, $accumulator:ident, $doc:literal $(, empty = $empty:expr)?) => {
+    ($name:ident, $accumulator:ident<$bound:ident>, $doc:literal $(, empty = $empty:expr)?) => {
         #[doc = $doc]
         #[derive(Copy, Clone, Debug, PartialEq, Eq)]
         pub struct $name;
 
-        impl<V: Scalar> Reduction<V, V> for $name {
+        impl<V: $bound> Reduction<V, V> for $name {
             type Accumulator = $accumulator<V>;
 
             $(
@@ -76,38 +73,28 @@ macro_rules! reduction {
 
             #[inline]
             fn contribute(value: &V) -> Self::Accumulator {
-                $accumulator::lift(*value)
-            }
-        }
-    };
-}
-
-reduction!(Min, MinAccumulator, "Smallest value in the column.");
-reduction!(Max, MaxAccumulator, "Largest value in the column.");
-reduction!(Sum, SumAccumulator, "Total of the column.", empty = V::ZERO);
-
-/// Declares the extreme `$name` over the string column type `$ty`, which
-/// runs in a text accumulator because a string is no [`Scalar`]. Each
-/// type gets its own impl, as a blanket one over [`accumulator::ValueOrd`],
-/// which the numbers implement too, would overlap the [`Scalar`] one
-/// above.
-macro_rules! text_reduction {
-    ($name:ident, $accumulator:ident, $ty:ty) => {
-        impl Reduction<$ty, $ty> for $name {
-            type Accumulator = $accumulator<$ty>;
-
-            #[inline]
-            fn contribute(value: &$ty) -> Self::Accumulator {
                 $accumulator::lift(value.clone())
             }
         }
     };
 }
 
-text_reduction!(Min, TextMinAccumulator, String);
-text_reduction!(Min, TextMinAccumulator, Symbol);
-text_reduction!(Max, TextMaxAccumulator, String);
-text_reduction!(Max, TextMaxAccumulator, Symbol);
+reduction!(
+    Min,
+    MinAccumulator<ValueOrd>,
+    "Smallest value in the column."
+);
+reduction!(
+    Max,
+    MaxAccumulator<ValueOrd>,
+    "Largest value in the column."
+);
+reduction!(
+    Sum,
+    SumAccumulator<Scalar>,
+    "Total of the column.",
+    empty = V::ZERO
+);
 
 /// Mean of the column, summed at the column's wide type and answered in
 /// the float the mean's column is declared as.

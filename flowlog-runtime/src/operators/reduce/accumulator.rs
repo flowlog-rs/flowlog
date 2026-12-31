@@ -13,7 +13,7 @@
 //! FlowLog admits. [`Integer`] is the part of it whose total takes a value
 //! back out exactly, and [`Float`] the part a mean answers in.
 //! [`ValueOrd`] is the order every column type compares in, which the
-//! text extremes and a [`ChoiceAccumulator`] run over.
+//! extremes and a [`ChoiceAccumulator`] run over.
 //!
 //! A law that `plus_equals` obeys beyond merging in any order is a trait
 //! of its own, which an operator relying on the law names as a bound:
@@ -252,71 +252,6 @@ fn select<S: Selective>(held: &mut S, term: &S) {
     }
 }
 
-/// Declares an accumulator holding the extreme of a [`Scalar`] column: a
-/// contribution takes over when it compares `$wins` to the held one.
-///
-/// Every accumulation is some row's value, so `is_zero` stays `false`:
-/// Differential Dataflow would otherwise mistake it for an absent record.
-macro_rules! scalar_extreme {
-    ($name:ident, $doc:literal, $wins:expr) => {
-        #[doc = $doc]
-        #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-        #[serde(bound = "")]
-        pub struct $name<V: Scalar> {
-            value: V,
-        }
-
-        impl<V: Scalar> IsZero for $name<V> {
-            #[inline]
-            fn is_zero(&self) -> bool {
-                false
-            }
-        }
-
-        impl<V: Scalar> Semigroup for $name<V> {
-            #[inline]
-            fn plus_equals(&mut self, rhs: &Self) {
-                select(self, rhs);
-            }
-        }
-
-        impl<V: Scalar> Idempotent for $name<V> {}
-
-        impl<V: Scalar> Selective for $name<V> {
-            #[inline]
-            fn beats(&self, held: &Self) -> bool {
-                self.value.cmp(&held.value) == $wins
-            }
-        }
-
-        impl<V: Scalar> $name<V> {
-            /// One row's contribution.
-            #[inline]
-            pub(super) fn lift(value: V) -> Self {
-                Self { value }
-            }
-        }
-
-        impl<V: Scalar> Accumulator for $name<V> {
-            type Value = V;
-
-            #[inline]
-            fn finish(self) -> V {
-                self.value
-            }
-
-            #[inline]
-            fn supersedes(&self, current: &Self) -> bool {
-                self.beats(current)
-            }
-        }
-    };
-}
-
-scalar_extreme!(MinAccumulator, "Running minimum.", Ordering::Less);
-
-scalar_extreme!(MaxAccumulator, "Running maximum.", Ordering::Greater);
-
 // =============================================================================
 // SumAccumulator
 // =============================================================================
@@ -552,19 +487,19 @@ macro_rules! tuple_value {
 for_each_row!(tuple_value);
 
 // =============================================================================
-// Text extremes
+// Extremes
 // =============================================================================
 
-/// Declares an accumulator holding the extreme of a string column: a
+/// Declares an accumulator holding the extreme of a column: a
 /// contribution takes over when it compares `$wins` to the held one
 /// under [`ValueOrd`].
 ///
-/// Every accumulation is some row's value, so `is_zero` stays `false`, as
-/// for the numeric extremes.
-macro_rules! text_extreme {
+/// Every accumulation is some row's value, so `is_zero` stays `false`:
+/// Differential Dataflow would otherwise mistake it for an absent record.
+macro_rules! extreme {
     ($name:ident, $doc:literal, $wins:expr) => {
         #[doc = $doc]
-        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+        #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
         #[serde(bound = "")]
         pub struct $name<V: ValueOrd> {
             value: V,
@@ -617,17 +552,9 @@ macro_rules! text_extreme {
     };
 }
 
-text_extreme!(
-    TextMinAccumulator,
-    "Running minimum of a string column.",
-    Ordering::Less
-);
+extreme!(MinAccumulator, "Running minimum.", Ordering::Less);
 
-text_extreme!(
-    TextMaxAccumulator,
-    "Running maximum of a string column.",
-    Ordering::Greater
-);
+extreme!(MaxAccumulator, "Running maximum.", Ordering::Greater);
 
 // =============================================================================
 // Counted
@@ -831,13 +758,13 @@ mod tests {
         assert_eq!(row(zebra).value_cmp(&row(zebra)), Ordering::Equal);
     }
 
-    /// The text extremes keep the least and the greatest text, whatever
-    /// order the rows arrive in.
+    /// The extremes of a string column keep its least and its greatest
+    /// text, whatever order the rows arrive in.
     #[test]
     fn text_extremes_follow_text_order() {
         let texts = || ["pear", "apple", "fig"].map(String::from);
-        let least = accumulate(texts().map(TextMinAccumulator::lift)).finish();
-        let greatest = accumulate(texts().map(TextMaxAccumulator::lift)).finish();
+        let least = accumulate(texts().map(MinAccumulator::lift)).finish();
+        let greatest = accumulate(texts().map(MaxAccumulator::lift)).finish();
         assert_eq!((least.as_str(), greatest.as_str()), ("apple", "pear"));
     }
 
@@ -851,8 +778,8 @@ mod tests {
             zebra < apple,
             "zebra was interned first, so its key is smaller"
         );
-        let least = accumulate([zebra, apple].map(TextMinAccumulator::lift)).finish();
-        let greatest = accumulate([zebra, apple].map(TextMaxAccumulator::lift)).finish();
+        let least = accumulate([zebra, apple].map(MinAccumulator::lift)).finish();
+        let greatest = accumulate([zebra, apple].map(MaxAccumulator::lift)).finish();
         assert_eq!(
             (resolve(least), resolve(greatest)),
             ("accumulator-test-apple", "accumulator-test-zebra")
@@ -864,21 +791,21 @@ mod tests {
     #[case::min([3i64, 1].map(MinAccumulator::lift), 1)]
     #[case::max([3i64, 1].map(MaxAccumulator::lift), 3)]
     #[case::text_min(
-        ["pear", "fig"].map(|text| TextMinAccumulator::lift(text.to_owned())),
+        ["pear", "fig"].map(|text| MinAccumulator::lift(text.to_owned())),
         "fig".to_owned()
     )]
     #[case::text_max(
-        ["pear", "fig"].map(|text| TextMaxAccumulator::lift(text.to_owned())),
+        ["pear", "fig"].map(|text| MaxAccumulator::lift(text.to_owned())),
         "pear".to_owned()
     )]
     #[case::interned_min(
         ["accumulator-test-pear", "accumulator-test-fig"]
-            .map(|text| TextMinAccumulator::lift(intern(text))),
+            .map(|text| MinAccumulator::lift(intern(text))),
         intern("accumulator-test-fig")
     )]
     #[case::interned_max(
         ["accumulator-test-pear", "accumulator-test-fig"]
-            .map(|text| TextMaxAccumulator::lift(intern(text))),
+            .map(|text| MaxAccumulator::lift(intern(text))),
         intern("accumulator-test-pear")
     )]
     fn an_idempotent_accumulator_absorbs_a_repeat<S>(
@@ -900,8 +827,8 @@ mod tests {
     #[case::min([3i64, 1].map(MinAccumulator::lift))]
     #[case::max([3i64, 1].map(MaxAccumulator::lift))]
     #[case::tie([2i64, 2].map(MaxAccumulator::lift))]
-    #[case::text_min(["pear", "fig"].map(|text| TextMinAccumulator::lift(text.to_owned())))]
-    #[case::text_max(["pear", "fig"].map(|text| TextMaxAccumulator::lift(text.to_owned())))]
+    #[case::text_min(["pear", "fig"].map(|text| MinAccumulator::lift(text.to_owned())))]
+    #[case::text_max(["pear", "fig"].map(|text| MaxAccumulator::lift(text.to_owned())))]
     fn a_selective_sum_is_one_of_its_terms<S>(#[case] rows: [S; 2])
     where
         S: Accumulator + Selective + PartialEq + Debug,
@@ -1010,7 +937,7 @@ mod tests {
     #[case::a_mean_of_zero(Mean64::lift(0i64), false)]
     #[case::a_sum_of_zero(SumAccumulator::lift(0i64), false)]
     #[case::a_min_of_zero(MinAccumulator::lift(0i64), false)]
-    #[case::an_empty_text_min(TextMinAccumulator::lift(String::new()), false)]
+    #[case::an_empty_text_min(MinAccumulator::lift(String::new()), false)]
     #[case::a_choice_of_zero(ChoiceAccumulator::lift(0i64), false)]
     fn only_an_empty_mean_is_zero<S: IsZero>(#[case] weight: S, #[case] zero: bool) {
         assert_eq!(weight.is_zero(), zero);
@@ -1093,14 +1020,14 @@ mod tests {
         assert!(hi.supersedes(&lo));
         assert!(!lo.supersedes(&hi));
 
-        let lo = TextMinAccumulator::lift("a".to_string());
-        let hi = TextMinAccumulator::lift("b".to_string());
+        let lo = MinAccumulator::lift("a".to_string());
+        let hi = MinAccumulator::lift("b".to_string());
         assert!(lo.supersedes(&hi));
         assert!(!hi.supersedes(&lo));
         assert!(!lo.supersedes(&lo));
 
-        let lo = TextMaxAccumulator::lift("a".to_string());
-        let hi = TextMaxAccumulator::lift("b".to_string());
+        let lo = MaxAccumulator::lift("a".to_string());
+        let hi = MaxAccumulator::lift("b".to_string());
         assert!(hi.supersedes(&lo));
         assert!(!lo.supersedes(&hi));
 
