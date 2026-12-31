@@ -29,9 +29,9 @@ impl Semigroup for Static {
     fn plus_equals(&mut self, _rhs: &Self) {}
 }
 
-/// A static row counts one. Exact because an arranged static collection
-/// holds each datum once: it reads only static inputs, so every update is
-/// at its scope's minimum time, where presence consolidates.
+/// A static row counts one. This count is exact when each datum appears
+/// once. At `()`, consolidation combines all copies. Static loop feedback
+/// also needs dedup across iterations to give the same guarantee.
 impl Weight for Static {
     #[inline]
     fn one() -> Self {

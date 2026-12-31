@@ -123,9 +123,9 @@ macro_rules! arrange {
     };
 }
 
-// A static collection is a set already: every update is at its scope's
-// minimum time, where the batcher consolidates repeats. A signed one
-// carries counts by design.
+// Ordinary static arrangements consolidate repeats at the same time.
+// Loop feedback handles repeats across iterations in `dedup`.
+// Signed arrangements retain counts.
 arrange!(diff::Static);
 arrange!(diff::Mutable);
 
