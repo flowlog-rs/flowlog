@@ -42,10 +42,10 @@ Add it alongside [`flowlog-build`](https://crates.io/crates/flowlog-build):
 
 ```toml
 [dependencies]
-flowlog-runtime = "0.7"
+flowlog-runtime = "0.8"
 
 [build-dependencies]
-flowlog-build = "0.8"
+flowlog-build = "0.9"
 ```
 
 ## License

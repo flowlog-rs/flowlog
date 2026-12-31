@@ -37,10 +37,10 @@ integration, see the `flowlog-compiler` binary in the
 ```toml
 # Cargo.toml
 [dependencies]
-flowlog-runtime = "0.7"
+flowlog-runtime = "0.8"
 
 [build-dependencies]
-flowlog-build = "0.8"
+flowlog-build = "0.9"
 ```
 
 ```rust,no_run

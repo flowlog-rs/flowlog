@@ -8,10 +8,10 @@
 //!
 //! ```toml
 //! [dependencies]
-//! flowlog-runtime = "0.7"
+//! flowlog-runtime = "0.8"
 //!
 //! [build-dependencies]
-//! flowlog-build = "0.8"
+//! flowlog-build = "0.9"
 //! ```
 //!
 //! Call [`initialize`] during startup, before runtime I/O or worker threads.
