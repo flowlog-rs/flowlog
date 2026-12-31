@@ -97,16 +97,17 @@ fn check_semilattice(
                     name: name.clone(),
                 });
             };
-            // The function runs on the storage type, so a column of any
-            // type stored as the declared one merges by it.
-            if declaration.data_type() != ty {
+            // Compared as a rule compares the types of two columns, by
+            // which declared type each is: the function would run on any
+            // type stored the same way, a sibling subtype's included.
+            if declaration.type_id() != first.type_id() {
                 return Err(ParseError::SemilatticeTypeMismatch {
                     span: relation.span(),
                     declared: declaration.span(),
                     relation: relation.raw_name().to_string(),
                     column: first.name().to_string(),
-                    ty: ty.clone(),
-                    merged: declaration.data_type().clone(),
+                    ty: first.type_name().to_string(),
+                    merged: declaration.type_name().to_string(),
                 });
             }
             Ok(())
@@ -546,16 +547,36 @@ mod tests {
         );
     }
 
-    /// The error names both types and points at the declaration.
-    #[test]
-    fn a_column_of_another_type_than_its_semilattices_is_rejected() {
-        let src = format!("{IO}.extern semilattice gcd<int64>\n.decl R(k: int32, v: gcd<int32>)");
+    /// A type stored as the declared one is another type still, as it is
+    /// in a rule. The error names both types as written and points at the
+    /// declaration.
+    // Cases: types, the declared type, the column's type.
+    #[rstest]
+    #[case::another_primitive("", "int64", "int32")]
+    #[case::a_sibling_subtype(
+        ".type UserId <: int32\n.type ProductId <: int32\n",
+        "UserId",
+        "ProductId"
+    )]
+    #[case::a_subtype_of_it(".type UserId <: int32\n", "int32", "UserId")]
+    #[case::another_tuple_of_the_same_fields(
+        ".type A = (x: int32, y: int32)\n.type B = (lo: int32, hi: int32)\n",
+        "A",
+        "B"
+    )]
+    fn a_column_of_another_type_than_its_semilattices_is_rejected(
+        #[case] types: &str,
+        #[case] declared_type: &str,
+        #[case] column_type: &str,
+    ) {
+        let declaration = format!(".extern semilattice gcd<{declared_type}>");
+        let src = format!("{IO}{types}{declaration}\n.decl R(k: int32, v: gcd<{column_type}>)");
         assert_err!(
             assembled(&src),
             ParseError::SemilatticeTypeMismatch { column, ty, merged, declared, .. }
                 if column == "v"
-                    && (ty, merged) == (&DataType::Int32, &DataType::Int64)
-                    && &src[declared.range()] == ".extern semilattice gcd<int64>"
+                    && (ty.as_str(), merged.as_str()) == (column_type, declared_type)
+                    && src[declared.range()] == declaration
         );
     }
 

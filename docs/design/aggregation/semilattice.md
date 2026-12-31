@@ -83,9 +83,10 @@ Value(x, v) :- Copy(x, y), Value(y, v).
 `min` and `max` are built in. Any other merge is a function of the program's
 own: `.extern semilattice` declares its name and the one type it merges, and a
 semilattice column names it where `min` would stand. The column's type must be
-the declared one, under any of its names. The function is written in the Rust
-file that holds the program's `.extern fn` functions, so no two of either kind
-share a name:
+the declared one, under any of its names: a subtype of it, or another tuple of
+the same fields, is another type, as it is in a rule. The function is written
+in the Rust file that holds the program's `.extern fn` functions, so no two of
+either kind share a name:
 
 ```rust
 use super::adt::Val;

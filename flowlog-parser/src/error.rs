@@ -946,8 +946,10 @@ pub enum ParseError {
         declared: Span,
         relation: String,
         column: String,
-        ty: DataType,
-        merged: DataType,
+        /// The column's type, as its declaration names it.
+        ty: String,
+        /// The type the semilattice merges, as its declaration names it.
+        merged: String,
     },
 
     /// A relation declares both a semilattice column and a choice domain, two
@@ -2148,8 +2150,8 @@ mod tests {
                 declared: Span::new(f, 0, 31),
                 relation: "R".into(),
                 column: "v".into(),
-                ty: DataType::Int32,
-                merged: DataType::Int64,
+                ty: "int32".into(),
+                merged: "int64".into(),
             },
             &sm,
         );

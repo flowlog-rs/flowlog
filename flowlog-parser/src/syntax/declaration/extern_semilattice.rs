@@ -12,6 +12,7 @@ use crate::Node;
 use crate::Rule;
 use crate::error::ParseError;
 use crate::types::DataType;
+use crate::types::TypeId;
 use crate::types::TypeRegistry;
 
 /// A semilattice declared with `.extern semilattice`: the merge of a
@@ -32,6 +33,8 @@ pub struct ExternSemilattice {
     type_span: Span,
     /// `None` until the declaration is resolved.
     data_type: Option<DataType>,
+    /// `None` until the declaration is resolved.
+    type_id: Option<TypeId>,
     #[educe(PartialEq(ignore))]
     span: Span,
 }
@@ -44,6 +47,13 @@ impl ExternSemilattice {
         &self.name
     }
 
+    /// The name the declaration gives its type.
+    #[must_use]
+    #[inline]
+    pub(crate) fn type_name(&self) -> &str {
+        &self.type_name
+    }
+
     /// The storage type of the values the function merges.
     ///
     /// # Panics
@@ -54,6 +64,19 @@ impl ExternSemilattice {
     pub fn data_type(&self) -> &DataType {
         self.data_type
             .as_ref()
+            .expect("a program's semilattices have their types resolved")
+    }
+
+    /// Which declared type the function merges. A subtype of it, or another
+    /// tuple of the same fields, is stored the same way and is another type.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the declaration is not resolved.
+    #[must_use]
+    #[inline]
+    pub(crate) fn type_id(&self) -> TypeId {
+        self.type_id
             .expect("a program's semilattices have their types resolved")
     }
 
@@ -79,6 +102,7 @@ impl ExternSemilattice {
             });
         };
         self.data_type = Some(registry.root_primitive(type_id));
+        self.type_id = Some(type_id);
         Ok(())
     }
 }
@@ -98,6 +122,7 @@ impl Lexeme for ExternSemilattice {
             type_name: type_ref.text().trim().to_string(),
             type_span: type_ref.span(),
             data_type: None,
+            type_id: None,
             span,
         })
     }
