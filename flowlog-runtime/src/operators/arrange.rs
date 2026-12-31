@@ -7,10 +7,11 @@
 //! dropped before it becomes a batch, so the trace holds each pair once,
 //! at its first time.
 //!
-//! [`arrange_set`] is the operator behind that and behind the
-//! signed input dedup: differential's `arrange_core` driving a
-//! [`SetBatcher`], which passes each extracted chain of updates through
-//! the weight's [`SetRewrite`] before building its batch. The rewrite
+//! [`arrange_set`] maintains a set for append arrangements, presence
+//! dedup on a [`TotalClock`](crate::time::TotalClock), and signed input
+//! dedup. Differential's `arrange_core` drives a [`SetBatcher`], which
+//! passes each extracted chain of updates through the weight's
+//! [`SetRewrite`] before building its batch. The rewrite
 //! reads the trace as it stands below the chain and changes or drops the
 //! chain's updates so that the trace stays a set. The trace then holds
 //! what the rewrite decided, and so does the batch stream, which makes the
@@ -442,10 +443,9 @@ where
     }
 }
 
-/// An append arrangement is a set when it holds each pair once, at its
-/// first time: an update whose pair the trace holds below the chain, or
-/// that an earlier update of the chain announces, is dropped. The clock is
-/// total so that "below the chain" is every earlier time.
+/// A presence arrangement keeps each pair once, at its earliest time.
+/// On a total clock, a pair already in the trace or seen earlier in the
+/// same chain stays present at every later time.
 ///
 /// Each batch below the chain is probed through its own cursor rather
 /// than one merged cursor over all of them: `CursorList::seek_val`

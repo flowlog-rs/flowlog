@@ -33,12 +33,11 @@ const CONSOLIDATE: u32 = 3;
 /// `.threshold(...)`: FlatMap + Arrange: Threshold + Threshold + AsCollection.
 const THRESHOLD: u32 = 4;
 
-/// `.threshold_semigroup(...)` or `.threshold_total(...)` on keys arranged
-/// by `arrange_keys`: Arrange: ThresholdTotal + ThresholdTotal. A dedup's
-/// other paths count the same, each an arrangement by self and the
-/// operator that reads it: `first_occurrences` (Arrange: Dedup + Dedup),
-/// and at the time `()` a presence (Consolidate + AsCollection) and a
-/// signed collection (ArrangeBySelf + Dedup).
+/// One key arrangement and one operator that reads it. On an advancing
+/// total clock, presence dedup uses a set arrangement and AsCollection.
+/// Signed dedup uses `threshold_total`, which builds the same ThresholdTotal
+/// reader as `threshold_semigroup`. The same count covers `first_occurrences`
+/// and both dedup paths at `()`.
 const THRESHOLD_TOTAL: u32 = 2;
 
 // =============================================================================

@@ -3,12 +3,13 @@
 //! Two entry points, by where the collection comes from:
 //!
 //! - [`dedup`], inside a rule. [`Dedup`] selects an
-//!   implementation by timestamp and diff. Total clocks use consolidation
-//!   at `()` and streaming thresholds on a [`TotalClock`], a [`LexLoop`]
-//!   included. Recursive products over an advancing counter use
-//!   [`first_occurrences`] or signed reduction. A signed collection keeps
-//!   its counts underneath: a row stays present while its count is
-//!   positive.
+//!   implementation by timestamp and diff. At `()`, consolidation gives
+//!   final weights. On a [`TotalClock`], including a [`LexLoop`], presence
+//!   weights use [`arrange_set`] to keep each row at its first occurrence.
+//!   Signed weights use `threshold_total` to keep a row present while
+//!   its count is positive.
+//!   Recursive products over an advancing counter use [`first_occurrences`]
+//!   or signed reduction.
 //! - [`input_dedup`], at an input relation. [`InputDedup`]
 //!   selects by weight. A presence input dedups as a rule does. A signed
 //!   input is read as a set under insertions and deletions, not as a bag
