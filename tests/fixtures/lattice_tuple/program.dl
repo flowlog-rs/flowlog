@@ -1,0 +1,36 @@
+// ============================================================================
+// Suite   : lattice_tuple
+// Feature : min<T> and max<T> lattice columns over a tuple type
+// Covers  : a tuple merges field by field: its first field decides, whatever
+//           the second holds, and the second breaks a tie of the first; a
+//           recursive merge keeps the field that rides along with the row
+//           that wins, also when a later round's shorter path replaces it
+// ============================================================================
+
+.type Stamped = (ts: int32, val: string)
+
+// Key 1 has two entries at time 5 and two at time 9; key 2 has one.
+.decl Entry(k: int32, ts: int32, val: string)
+.input Entry(IO="file", filename="Entry.csv", delimiter=",")
+
+.decl Latest(k: int32, v: max<Stamped>)
+Latest(k, (ts, val)) :- Entry(k, ts, val).
+.output Latest
+
+.decl Earliest(k: int32, v: min<Stamped>)
+Earliest(k, (ts, val)) :- Entry(k, ts, val).
+.output Earliest
+
+// Shortest distances from node 1, each with the node its path came from.
+//   5 is reached at 7 through 2 and at 4 through both 3 and 9: 3 wins
+//   7 is reached at 10 from 1, then at 6 through 5 and 6, three rounds on
+.decl Source(node: int32)
+.input Source(IO="file", filename="Source.csv", delimiter=",")
+.decl Edge(src: int32, dst: int32, weight: int32)
+.input Edge(IO="file", filename="Edge.csv", delimiter=",")
+
+.type Best = (d: int32, pred: int32)
+.decl Dist(node: int32, best: min<Best>)
+Dist(s, (0, s)) :- Source(s).
+Dist(y, (d + w, x)) :- Dist(x, b), (d, _) = b, Edge(x, y, w).
+.output Dist

@@ -1,0 +1,21 @@
+// ============================================================================
+// Suite   : lattice_tuple_intern
+// Feature : lattice columns over a tuple with a string field, under
+//           --str-intern
+// Covers  : a tie of the first field is broken by the string's text, not
+//           its interned key: each tie's greater text is read first, so
+//           interned first, and comparing keys would answer `zebra` for
+//           `min` and `apple` for `max`
+// ============================================================================
+
+.type Stamped = (ts: int32, val: string)
+.decl Entry(k: int32, ts: int32, val: string)
+.input Entry(IO="file", filename="Entry.csv", delimiter=",")
+
+.decl Latest(k: int32, v: max<Stamped>)
+Latest(k, (ts, val)) :- Entry(k, ts, val).
+.output Latest
+
+.decl Earliest(k: int32, v: min<Stamped>)
+Earliest(k, (ts, val)) :- Entry(k, ts, val).
+.output Earliest

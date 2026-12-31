@@ -1,0 +1,11 @@
+begin
+insert edge @Edge.csv
+insert source 1
+commit
+begin
+delete edge 3,5,3
+commit
+begin
+delete edge 9,5,2
+commit
+quit
