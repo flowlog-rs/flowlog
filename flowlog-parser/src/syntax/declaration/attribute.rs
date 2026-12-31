@@ -31,47 +31,47 @@ use crate::types::TypeRegistry;
 
 /// How a semilattice column merges the values a relation's rules derive for one
 /// value of its other columns: the relation keeps only the least or the
-/// greatest. Tuples compare field by field, the first deciding and each
-/// later one breaking a tie of those before it.
+/// greatest, or what a declared semilattice merges them to. Tuples compare
+/// field by field, the first deciding and each later one breaking a tie of
+/// those before it.
 ///
-/// Whatever differs by kind is a method here, each one exhaustive match, so
-/// a new kind fails to compile until every method names it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Whatever differs by kind matches it exhaustively, so a new kind fails to
+/// compile until each such place names it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Semilattice {
     Min,
     Max,
+    /// The semilattice an `.extern semilattice` declares by this name.
+    Extern(String),
 }
 
 impl Semilattice {
-    /// Returns the aggregation that merges a column of this kind.
-    #[must_use]
-    pub fn aggregation(self) -> AggregationOperator {
-        match self {
-            Self::Min => AggregationOperator::Min,
-            Self::Max => AggregationOperator::Max,
-        }
-    }
-
     /// Returns `true` if a column of type `ty` can merge by this kind:
     /// `min` and `max` take the types `<` orders, and a tuple whose every
-    /// field they take.
+    /// field they take. A declared semilattice sets no rule here: its
+    /// declaration names the one type it merges.
     #[must_use]
-    pub(crate) fn admits(self, ty: &DataType) -> bool {
+    pub(crate) fn admits(&self, ty: &DataType) -> bool {
         match self {
             Self::Min | Self::Max => {
                 ty.is_ordered()
                     || matches!(ty, DataType::FixedTuple(fields)
                         if fields.iter().all(|field| self.admits(field)))
             }
+            Self::Extern(_) => true,
         }
     }
 }
 
 impl fmt::Display for Semilattice {
-    /// Writes the keyword of the kind's aggregation, which the grammar
-    /// spells a semilattice with.
+    /// Writes the name the grammar spells the kind with: the keyword of
+    /// the aggregation `min` or `max` merges as, or the semilattice's own.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.aggregation(), f)
+        match self {
+            Self::Min => fmt::Display::fmt(&AggregationOperator::Min, f),
+            Self::Max => fmt::Display::fmt(&AggregationOperator::Max, f),
+            Self::Extern(name) => f.write_str(name),
+        }
     }
 }
 
@@ -80,6 +80,7 @@ impl Lexeme for Semilattice {
         Ok(match node.rule() {
             Rule::min => Self::Min,
             Rule::max => Self::Max,
+            Rule::identifier => Self::Extern(node.text().to_string()),
             other => {
                 return Err(grammar_bug(format!(
                     "unexpected semilattice rule: {other:?}"
@@ -226,8 +227,8 @@ impl Attribute {
     /// The merge of a semilattice column; `None` for a plain one.
     #[must_use]
     #[inline]
-    pub fn semilattice(&self) -> Option<Semilattice> {
-        self.semilattice
+    pub fn semilattice(&self) -> Option<&Semilattice> {
+        self.semilattice.as_ref()
     }
 }
 
@@ -262,7 +263,7 @@ impl fmt::Display for Attribute {
             Some(primitive_type) => primitive_type,
             None => &self.type_name,
         };
-        match self.semilattice {
+        match &self.semilattice {
             Some(semilattice) => write!(f, "{}: {semilattice}<{ty}>", self.name),
             None => write!(f, "{}: {ty}", self.name),
         }
@@ -279,13 +280,14 @@ mod tests {
 
     /// A column read from a `.decl` keeps its type as written and where it
     /// is written; a semilattice column keeps the type its merge wraps, not the
-    /// wrapper.
+    /// wrapper, and any name but `min` and `max` as a semilattice's.
     // Cases: source, (name, type name, type span, semilattice).
     #[rstest]
     #[case("x: number", ("x", "number", (3, 9), None))]
     #[case("?X: cfg.Context", ("?x", "cfg.Context", (4, 15), None))]
     #[case("d: min<int32>", ("d", "int32", (7, 12), Some(Semilattice::Min)))]
     #[case("s: max<float>", ("s", "float", (7, 12), Some(Semilattice::Max)))]
+    #[case("c: join<Val>", ("c", "Val", (8, 11), Some(Semilattice::Extern("join".into()))))]
     fn a_declared_column_keeps_its_type_as_written(
         #[case] source: &str,
         #[case] expected: (&str, &str, (u32, u32), Option<Semilattice>),
@@ -296,7 +298,7 @@ mod tests {
                 attr.name(),
                 attr.type_name(),
                 (attr.type_span().start(), attr.type_span().end()),
-                attr.semilattice()
+                attr.semilattice().cloned()
             ),
             expected
         );
@@ -363,26 +365,26 @@ mod tests {
             .expect("int32 is a seeded primitive")
     }
 
-    /// A kind merges by the aggregation of its name, an idempotent one,
-    /// since a semilattice must not move when a row is derived twice.
-    // Cases: semilattice, aggregation, spelling.
+    /// A kind is written as the grammar spells it: `min` and `max` as the
+    /// aggregations of those names, a declared semilattice by its name.
+    // Cases: semilattice, spelling.
     #[rstest]
-    #[case(Semilattice::Min, AggregationOperator::Min, "min")]
-    #[case(Semilattice::Max, AggregationOperator::Max, "max")]
-    fn a_semilattice_merges_by_the_idempotent_aggregation_of_its_name(
+    #[case(Semilattice::Min, "min")]
+    #[case(Semilattice::Max, "max")]
+    #[case(Semilattice::Extern("join".into()), "join")]
+    fn a_semilattice_is_written_as_the_grammar_spells_it(
         #[case] semilattice: Semilattice,
-        #[case] aggregation: AggregationOperator,
         #[case] spelling: &str,
     ) {
-        assert_eq!(semilattice.aggregation(), aggregation);
-        assert!(semilattice.aggregation().is_idempotent(), "{semilattice}");
         assert_eq!(semilattice.to_string(), spelling);
     }
 
     /// `min` and `max` take the column types `<` orders and the tuples
-    /// whose every field, at any depth, is such a type, and no other.
+    /// whose every field, at any depth, is such a type, and no other; a
+    /// declared semilattice refuses none.
     // Cases: semilattice, column type, admitted.
     #[rstest]
+    #[case(Semilattice::Extern("join".into()), DataType::Bool, true)]
     #[case(Semilattice::Min, DataType::UInt8, true)]
     #[case(Semilattice::Min, DataType::String, true)]
     #[case(Semilattice::Min, DataType::Bool, false)]
@@ -427,7 +429,7 @@ mod tests {
         assert_eq!(attr.name(), "age");
         assert_eq!(attr.data_type(), &DataType::Int32);
         assert_eq!(attr.type_id(), id);
-        assert_eq!(attr.semilattice(), Some(Semilattice::Min));
+        assert_eq!(attr.semilattice(), Some(&Semilattice::Min));
     }
 
     /// `Display` renders `name: type` with the canonical (lowercased) name;

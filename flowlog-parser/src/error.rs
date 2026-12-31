@@ -125,7 +125,9 @@ pub enum ParseError {
         name: String,
     },
 
-    /// Two `.extern fn` declarations share a name.
+    /// Two `.extern` declarations share a name, an `.extern fn` or an
+    /// `.extern semilattice` each: both name a function of the one Rust
+    /// module.
     #[error("duplicate declaration of extern function `{name}`")]
     DuplicateExternFn {
         span: Span,
@@ -912,6 +914,40 @@ pub enum ParseError {
         prior: Span,
         relation: String,
         column: String,
+    },
+
+    /// `.extern semilattice f<T>` where `T` is undeclared.
+    #[error("semilattice `{semilattice}` references unknown type `{name}`")]
+    UnknownSemilatticeType {
+        span: Span,
+        semilattice: String,
+        name: String,
+    },
+
+    /// A semilattice column names a merge that is neither `min` nor `max`, and
+    /// no `.extern semilattice` declares it.
+    #[error("column `{column}` of `{relation}` names the undeclared semilattice `{name}`")]
+    UndeclaredSemilattice {
+        span: Span,
+        relation: String,
+        column: String,
+        name: String,
+    },
+
+    /// A semilattice column's type is not the one its semilattice is declared
+    /// to merge.
+    #[error(
+        "column `{column}` of `{relation}` has the type `{ty}`, \
+         but its semilattice merges `{merged}`"
+    )]
+    SemilatticeTypeMismatch {
+        span: Span,
+        /// Where the semilattice is declared.
+        declared: Span,
+        relation: String,
+        column: String,
+        ty: DataType,
+        merged: DataType,
     },
 
     /// A relation declares both a semilattice column and a choice domain, two
@@ -1809,6 +1845,22 @@ impl Diagnostic for ParseError {
                 "first named here",
             )),
 
+            ParseError::UnknownSemilatticeType { span, name, .. } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![format!(
+                    "either use a built-in primitive or add `.type {name} = ...`"
+                )]),
+
+            ParseError::UndeclaredSemilattice { span, name, .. } => base
+                .with_labels(primary_only(*span))
+                .with_notes(vec![format!(
+                    "use `min` or `max`, or add `.extern semilattice {name}<T>`"
+                )]),
+
+            ParseError::SemilatticeTypeMismatch { span, declared, .. } => {
+                base.with_labels(dup_labels(*span, *declared, "merged here", "declared here"))
+            }
+
             ParseError::SemilatticeWithChoiceDomain { span, .. } => base
                 .with_labels(primary_only(*span))
                 .with_notes(vec![
@@ -2066,6 +2118,47 @@ mod tests {
             "got: {out}"
         );
         assert!(!out.contains("min<T>"), "got: {out}");
+    }
+
+    #[test]
+    fn undeclared_semilattice_note_shows_the_declaration_to_add() {
+        let (sm, f) = make_sm_with(".decl R(k: int32, v: join<int32>)\n");
+        let out = render(
+            ParseError::UndeclaredSemilattice {
+                span: Span::new(f, 6, 7),
+                relation: "R".into(),
+                column: "v".into(),
+                name: "join".into(),
+            },
+            &sm,
+        );
+        assert!(
+            out.contains("use `min` or `max`, or add `.extern semilattice join<T>`"),
+            "got: {out}"
+        );
+    }
+
+    #[test]
+    fn semilattice_type_mismatch_labels_the_relation_and_the_declaration() {
+        let (sm, f) =
+            make_sm_with(".extern semilattice join<int64>\n.decl R(k: int32, v: join<int32>)\n");
+        let out = render(
+            ParseError::SemilatticeTypeMismatch {
+                span: Span::new(f, 38, 39),
+                declared: Span::new(f, 0, 31),
+                relation: "R".into(),
+                column: "v".into(),
+                ty: DataType::Int32,
+                merged: DataType::Int64,
+            },
+            &sm,
+        );
+        assert!(
+            out.contains("has the type `int32`, but its semilattice merges `int64`"),
+            "got: {out}"
+        );
+        assert!(out.contains("merged here"), "got: {out}");
+        assert!(out.contains("declared here"), "got: {out}");
     }
 
     /// The notes give the reason that reserves the name, not the other.

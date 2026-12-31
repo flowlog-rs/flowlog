@@ -195,6 +195,7 @@ fn resolve_type_names(item: Item, scope: &Scope<'_>) -> Result<Item, ParseError>
         | Item::Output(_)
         | Item::Printsize(_)
         | Item::ExternFn(_)
+        | Item::ExternSemilattice(_)
         | Item::Comp(_)
         | Item::Override(_)) => Ok(other),
     }
@@ -253,6 +254,7 @@ fn apply_overrides(comp: &CompDecl, inherited: &mut Vec<Item>) -> Result<(), Par
         | Item::Output(_)
         | Item::Printsize(_)
         | Item::ExternFn(_)
+        | Item::ExternSemilattice(_)
         | Item::Init(_)
         | Item::Comp(_)
         | Item::Override(_) => true,
@@ -273,6 +275,7 @@ fn decl_map(items: &[Item]) -> HashMap<&str, &Relation> {
             | Item::Output(_)
             | Item::Printsize(_)
             | Item::ExternFn(_)
+            | Item::ExternSemilattice(_)
             | Item::Init(_)
             | Item::Comp(_)
             | Item::Override(_) => None,
@@ -373,6 +376,7 @@ mod tests {
                 | Item::Output(_)
                 | Item::Printsize(_)
                 | Item::ExternFn(_)
+                | Item::ExternSemilattice(_)
                 | Item::Comp(_)
                 | Item::Override(_) => "other".to_string(),
             })

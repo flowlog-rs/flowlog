@@ -13,6 +13,7 @@ mod substitute;
 use std::collections::HashMap;
 
 use flowlog_common::FileId;
+use flowlog_common::Span;
 use pest::Parser;
 
 use crate::FlowLogParser;
@@ -23,6 +24,7 @@ use crate::ast::BuiltinOperator;
 use crate::ast::FlowLogRule;
 use crate::declaration::CompDecl;
 use crate::declaration::ExternFn;
+use crate::declaration::ExternSemilattice;
 use crate::declaration::InputDirective;
 use crate::declaration::OutputDirective;
 use crate::declaration::PrintSizeDirective;
@@ -79,7 +81,8 @@ pub(super) fn assemble(source: &str, file: FileId) -> Result<Program, ParseError
             | Item::Input(_)
             | Item::Output(_)
             | Item::Printsize(_)
-            | Item::ExternFn(_) => assembler.add(item)?,
+            | Item::ExternFn(_)
+            | Item::ExternSemilattice(_) => assembler.add(item)?,
             Item::Comp(comp) => {
                 components.insert(comp.name.clone(), comp);
             }
@@ -147,6 +150,7 @@ struct Assembler {
     relations: Vec<Relation>,
     rules: Vec<FlowLogRule>,
     udfs: Vec<ExternFn>,
+    semilattices: Vec<ExternSemilattice>,
     // Raw heads retain source spellings for undeclared-relation diagnostics.
     raw_facts: Vec<FlowLogRule>,
     input_directives: Vec<InputDirective>,
@@ -162,8 +166,9 @@ impl Assembler {
     /// type or a relation added after it.
     ///
     /// Errors if the item is an `.init`, a `.comp`, or an `.override`,
-    /// which component expansion must have removed, or an `.extern fn` of
-    /// a built-in's name or of a name already declared.
+    /// which component expansion must have removed, an `.extern fn` of a
+    /// built-in's name, or an `.extern` of a name another already
+    /// declares: both name a function of the one Rust module.
     fn add(&mut self, item: Item) -> Result<(), ParseError> {
         match item {
             Item::Type(decl) => self.types.push(decl),
@@ -180,20 +185,37 @@ impl Assembler {
                         name: ext.name().to_string(),
                     });
                 }
-                if let Some(prior) = self.udfs.iter().find(|udf| udf.name() == ext.name()) {
-                    return Err(ParseError::DuplicateExternFn {
-                        span: ext.span(),
-                        prior: prior.span(),
-                        name: ext.name().to_string(),
-                    });
-                }
+                self.check_extern_name(ext.name(), ext.span())?;
                 self.udfs.push(ext);
+            }
+            Item::ExternSemilattice(ext) => {
+                self.check_extern_name(ext.name(), ext.span())?;
+                self.semilattices.push(ext);
             }
             Item::Init(_) | Item::Comp(_) | Item::Override(_) => {
                 return Err(grammar_bug("a component-only item reached the program"));
             }
         }
         Ok(())
+    }
+
+    /// Errors if an `.extern` added so far declares `name`, which the one
+    /// at `span` declares again.
+    fn check_extern_name(&self, name: &str, span: Span) -> Result<(), ParseError> {
+        let functions = self.udfs.iter().map(|udf| (udf.name(), udf.span()));
+        let semilattices = self
+            .semilattices
+            .iter()
+            .map(|semilattice| (semilattice.name(), semilattice.span()));
+        let mut declared = functions.chain(semilattices);
+        match declared.find(|(prior, _)| *prior == name) {
+            Some((_, prior)) => Err(ParseError::DuplicateExternFn {
+                span,
+                prior,
+                name: name.to_string(),
+            }),
+            None => Ok(()),
+        }
     }
 
     /// Adds the top-level relations, ahead of every relation added so far.
@@ -228,8 +250,11 @@ impl Assembler {
         for udf in &mut self.udfs {
             udf.resolve(&type_registry)?;
         }
+        for semilattice in &mut self.semilattices {
+            semilattice.resolve(&type_registry)?;
+        }
 
-        resolve::check_declarations(&self.relations)?;
+        resolve::check_declarations(&self.relations, &self.semilattices)?;
         resolve::apply_directives(
             &mut self.relations,
             self.input_directives,
@@ -256,6 +281,7 @@ impl Assembler {
             relations: self.relations,
             rules: self.rules,
             udfs: self.udfs,
+            semilattices: self.semilattices,
             facts,
             type_registry,
             warnings: Vec::new(),
@@ -353,6 +379,31 @@ mod tests {
                 FileId::new(0),
             ),
             ParseError::DuplicateExternFn { .. }
+        );
+    }
+
+    /// An `.extern fn` and an `.extern semilattice` name functions of the
+    /// one Rust module, so no two of either kind share a name.
+    #[rstest]
+    #[case(".extern fn gcd(x: int64) -> int64\n.extern semilattice gcd<int64>\n")]
+    #[case(".extern semilattice gcd<int64>\n.extern fn gcd(x: int64) -> int64\n")]
+    #[case(".extern semilattice gcd<int64>\n.extern semilattice gcd<int32>\n")]
+    fn rejects_duplicate_extern_semilattice(#[case] source: &str) {
+        assert_err!(
+            assemble(source, FileId::new(0)),
+            ParseError::DuplicateExternFn { name, .. } if name == "gcd"
+        );
+    }
+
+    #[test]
+    fn rejects_a_semilattice_over_an_unknown_type() {
+        assert_err!(
+            assemble(
+                ".extern semilattice join<Val>\n.decl R(x: int32)\n.output R\n",
+                FileId::new(0),
+            ),
+            ParseError::UnknownSemilatticeType { semilattice, name, .. }
+                if semilattice == "join" && name == "Val"
         );
     }
 

@@ -6,6 +6,7 @@ use crate::ast::FlowLogRule;
 use crate::ast::Head;
 use crate::declaration::CompDecl;
 use crate::declaration::ExternFn;
+use crate::declaration::ExternSemilattice;
 use crate::declaration::InitDecl;
 use crate::declaration::InputDirective;
 use crate::declaration::OutputDirective;
@@ -45,6 +46,10 @@ pub(crate) enum Item {
     /// `.extern fn f(x: T) -> U`: declares a function defined outside the
     /// program. The grammar admits it at top level only.
     ExternFn(ExternFn),
+    /// `.extern semilattice f<T>`: declares the merge of a semilattice column,
+    /// defined outside the program. The grammar admits it at top level
+    /// only.
+    ExternSemilattice(ExternSemilattice),
     /// `.init c = C<args>`: an instance of a component. It stands for the
     /// component's items, each named under `c`.
     Init(InitDecl),
@@ -80,6 +85,7 @@ impl Item {
             Rule::output_directive => Item::Output(node.lower()?),
             Rule::printsize_directive => Item::Printsize(node.lower()?),
             Rule::extern_fn => Item::ExternFn(node.lower()?),
+            Rule::extern_semilattice => Item::ExternSemilattice(node.lower()?),
             Rule::init_decl => Item::Init(InitDecl::from_parsed_rule(node)?),
             Rule::comp_decl => Item::Comp(CompDecl::from_parsed_rule(node)?),
             Rule::override_directive => Item::Override(OverrideDecl::from_parsed_rule(node)?),
@@ -112,6 +118,7 @@ mod tests {
             Item::Output(_) => "output",
             Item::Printsize(_) => "printsize",
             Item::ExternFn(_) => "extern fn",
+            Item::ExternSemilattice(_) => "extern semilattice",
             Item::Init(_) => "init",
             Item::Comp(_) => "comp",
             Item::Override(_) => "override",
@@ -129,6 +136,7 @@ mod tests {
     #[case(Rule::output_directive, ".output R", &["output"])]
     #[case(Rule::printsize_directive, ".printsize R", &["printsize"])]
     #[case(Rule::extern_fn, ".extern fn f(x: int64) -> int64", &["extern fn"])]
+    #[case(Rule::extern_semilattice, ".extern semilattice f<int64>", &["extern semilattice"])]
     #[case(Rule::init_decl, ".init c = C", &["init"])]
     #[case(Rule::comp_decl, ".comp C { }", &["comp"])]
     #[case(Rule::override_directive, ".override R", &["override"])]

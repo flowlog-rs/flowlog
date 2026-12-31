@@ -13,7 +13,9 @@
 //! FlowLog admits. [`Integer`] is the part of it whose total takes a value
 //! back out exactly, and [`Float`] the part a mean answers in.
 //! [`ValueOrd`] is the order every column type compares in, which the
-//! extremes and a [`ChoiceAccumulator`] run over.
+//! extremes and a [`ChoiceAccumulator`] run over. A [`Semilattice`] is a
+//! merge a program declares by its own function, which a
+//! [`SemilatticeAccumulator`] runs.
 //!
 //! A law that `plus_equals` obeys beyond merging in any order is a trait
 //! of its own, which an operator relying on the law names as a bound:
@@ -33,6 +35,7 @@
 //! negation.
 
 use std::cmp::Ordering;
+use std::fmt::Debug;
 use std::marker::PhantomData;
 
 use differential_dataflow::ExchangeData;
@@ -699,6 +702,79 @@ impl<V: ValueOrd> Accumulator for ChoiceAccumulator<V> {
     }
 }
 
+// =============================================================================
+// Semilattice
+// =============================================================================
+
+/// A merge a program declares, by the function that merges one value into
+/// another: `join` takes `new` into `held`, as Differential Dataflow's
+/// `plus_equals` takes a weight into another.
+///
+/// `join` must merge in any order and grouping, and merging a value into
+/// itself must leave it as it is, so that a row derived twice merges as
+/// one. The laws are not checked; implementing this trait promises them.
+/// No value stands for "no rows": a group without rows has no answer.
+///
+/// The implementing type carries no data and only names the merge. The
+/// supertraits are those the runtime's accumulation over it derives, so
+/// deriving each on the type is all they ask.
+pub trait Semilattice: Clone + Ord + Debug + 'static {
+    /// The column type the merge runs over.
+    type Value: ExchangeData;
+
+    /// Merges `new` into `held`.
+    fn join(held: &mut Self::Value, new: &Self::Value);
+}
+
+/// What the rows of a group merge to under the [`Semilattice`] `L`.
+///
+/// Every accumulation is merged from some rows' values, so `is_zero`
+/// stays `false`: Differential Dataflow would otherwise mistake it for an
+/// absent record.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(bound = "")]
+pub struct SemilatticeAccumulator<L: Semilattice> {
+    value: L::Value,
+}
+
+impl<L: Semilattice> IsZero for SemilatticeAccumulator<L> {
+    #[inline]
+    fn is_zero(&self) -> bool {
+        false
+    }
+}
+
+impl<L: Semilattice> Semigroup for SemilatticeAccumulator<L> {
+    #[inline]
+    fn plus_equals(&mut self, rhs: &Self) {
+        L::join(&mut self.value, &rhs.value);
+    }
+}
+
+impl<L: Semilattice> Idempotent for SemilatticeAccumulator<L> {}
+
+impl<L: Semilattice> SemilatticeAccumulator<L> {
+    /// One row's contribution.
+    #[inline]
+    pub(super) fn lift(value: L::Value) -> Self {
+        Self { value }
+    }
+}
+
+impl<L: Semilattice> Accumulator for SemilatticeAccumulator<L> {
+    type Value = L::Value;
+
+    #[inline]
+    fn finish(self) -> L::Value {
+        self.value
+    }
+
+    #[inline]
+    fn supersedes(&self, current: &Self) -> bool {
+        self != current
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fmt::Debug;
@@ -725,6 +801,18 @@ mod tests {
     fn negated<S: Abelian>(mut weight: S) -> S {
         weight.negate();
         weight
+    }
+
+    /// Sets of flags, merged to their union.
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct Union;
+
+    impl Semilattice for Union {
+        type Value = u8;
+
+        fn join(held: &mut u8, new: &u8) {
+            *held |= new;
+        }
     }
 
     type Mean64<V> = MeanAccumulator<V, OrderedFloat<f64>>;
@@ -784,6 +872,23 @@ mod tests {
             (resolve(least), resolve(greatest)),
             ("accumulator-test-apple", "accumulator-test-zebra")
         );
+    }
+
+    /// A semilattice accumulates by its own function, and a row that
+    /// repeats merges as one.
+    #[test]
+    fn a_semilattice_accumulates_by_its_join() {
+        let parts = [0b001, 0b100, 0b001].map(SemilatticeAccumulator::<Union>::lift);
+        assert_eq!(accumulate(parts).finish(), 0b101);
+    }
+
+    /// Only a merge that changes the answer supersedes it: one that adds
+    /// nothing new restates no answer.
+    #[test]
+    fn a_semilattice_supersedes_only_an_answer_it_changes() {
+        let held = SemilatticeAccumulator::<Union>::lift(0b011);
+        assert!(SemilatticeAccumulator::<Union>::lift(0b111).supersedes(&held));
+        assert!(!SemilatticeAccumulator::<Union>::lift(0b011).supersedes(&held));
     }
 
     // Cases: rows, the extreme they merge to.

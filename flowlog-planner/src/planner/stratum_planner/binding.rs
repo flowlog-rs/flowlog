@@ -123,7 +123,7 @@ impl RelationBinding {
                 input_seed,
                 input_contributors,
                 merge_index,
-                semilattice,
+                semilattice: semilattice.clone(),
                 collapse: Arc::clone(&output),
                 flow,
                 output,

@@ -16,9 +16,9 @@ main_grammar = { SOI ~ (item | include_directive)* ~ EOI }
 // One item of a program. A `.comp` body admits a subset of these; see
 // `comp_body_item`.
 item = _{
-    declaration | type_alias_decl | extern_fn | input_directive
-    | output_directive | printsize_directive | comp_decl | init_decl | fact
-    | rule
+    declaration | type_alias_decl | extern_fn | extern_semilattice
+    | input_directive | output_directive | printsize_directive | comp_decl
+    | init_decl | fact | rule
 }
 
 // =============================================================================
@@ -258,9 +258,11 @@ attributes_decl = { attribute_decl ~ ("," ~ attribute_decl)* }
 // Example: "src: number" or "src: NodeId" where `NodeId` is a `.type` alias.
 // A semilattice column wraps its type in the merge, e.g. "dist: min<int32>":
 // the relation keeps only the least (or greatest) value per other columns.
-// Tried first, so an alias named `min` without `<` stays an alias.
+// Any other name is a semilattice an `.extern semilattice` declares, e.g.
+// "c: join<Val>". Tried first, so a type named `min` or `join` without `<`
+// stays a type.
 attribute_decl = { attribute_name ~ ":" ~ (semilattice_type | type_ref) }
-semilattice_type = { (min | max) ~ "<" ~ type_ref ~ ">" }
+semilattice_type = { (min | max | identifier) ~ "<" ~ type_ref ~ ">" }
 
 // =============================================================================
 // USER-DEFINED EXTERNAL FUNCTION DECLARATIONS
@@ -278,6 +280,21 @@ fn_kw = @{ "fn" ~ word_boundary }
 extern_fn_params = { extern_fn_param ~ ("," ~ extern_fn_param)* }
 
 extern_fn_param = { identifier ~ ":" ~ data_type }
+
+// =============================================================================
+// USER-DEFINED SEMILATTICE DECLARATIONS
+// =============================================================================
+//   .extern semilattice name<type>
+// The merge of a semilattice column `c: name<type>`, defined outside the
+// program as the function `name`.
+
+extern_semilattice = {
+    ".extern" ~ semilattice_kw ~ identifier ~ "<" ~ type_ref ~ ">"
+}
+
+// Not a `keyword`: the word means this only after `.extern`, and stays a
+// name everywhere else.
+semilattice_kw = @{ "semilattice" ~ word_boundary }
 
 // =============================================================================
 // ARITHMETIC EXPRESSIONS
@@ -653,7 +670,7 @@ comp_type_args = { "<" ~ type_ref ~ ("," ~ type_ref)* ~ ">" }
 // `.init c = Container<symbol>`
 init_decl = { ".init" ~ identifier ~ "=" ~ identifier ~ comp_type_args? }
 
-// One item of a component body: every `item` but an `.extern fn`, plus
+// One item of a component body: every `item` but an `.extern`, plus
 // `override_directive`, which only a component body admits.
 // `.plan` is applied at parse time by permuting the preceding rule's
 // positive atoms; component inlining (relation-name rewriting) then

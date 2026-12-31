@@ -275,7 +275,7 @@ impl Relation {
     /// The first semilattice column and its merge, or `None` for a plain
     /// relation. Validation rejects a relation with more than one.
     #[must_use]
-    pub fn semilattice(&self) -> Option<(usize, Semilattice)> {
+    pub fn semilattice(&self) -> Option<(usize, &Semilattice)> {
         self.attributes
             .iter()
             .enumerate()
@@ -947,7 +947,11 @@ mod tests {
         #[case] source: &str,
         #[case] expected: Option<(usize, Semilattice)>,
     ) {
-        assert_eq!(parse_decl(source).unwrap().semilattice(), expected);
+        let relation = parse_decl(source).unwrap();
+        let expected = expected
+            .as_ref()
+            .map(|(at, semilattice)| (*at, semilattice));
+        assert_eq!(relation.semilattice(), expected);
     }
 
     /// A semilattice column keeps its storage type and renders its merge, and

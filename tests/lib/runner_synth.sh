@@ -179,8 +179,9 @@ _parse_decl() {
                 name = $1; ty = $2
                 gsub(/^[[:space:]]+|[[:space:]]+$/, "", name)
                 gsub(/^[[:space:]]+|[[:space:]]+$/, "", ty)
-                # A semilattice column, `d: min<int32>`, holds its wrapped type.
-                if (ty ~ /^(min|max)<.*>$/) { sub(/^(min|max)</, "", ty); sub(/>$/, "", ty) }
+                # A semilattice column, `d: min<int32>` or `c: join<Val>`, holds
+                # its wrapped type.
+                if (ty ~ /^[A-Za-z_][A-Za-z0-9_]*<.*>$/) { sub(/^[^<]*</, "", ty); sub(/>$/, "", ty) }
                 print tolower(name) ":" ty
               }' \
             | tr '\n' ' '

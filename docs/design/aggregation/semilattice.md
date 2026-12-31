@@ -47,11 +47,12 @@ order, at the cost of more text for `min` and `max`.
 FlowLog follows the same idea: the merge wraps the column's type,
 `d: min<int32>`, so the declaration says which column merges and how, and
 rules stay plain. The key is every other column, so no separator is
-needed in rules, unlike Flix's `Dist(x; d)`. A later user-defined semilattice
-takes the same place, `d: MySemilattice<int32>`. A relation has at most one
-semilattice column, of a numeric or string type, or of a tuple of such types.
-Strings merge in the order `<` compares them: by their text, even under
-`--str-intern`.
+needed in rules, unlike Flix's `Dist(x; d)`. A merge the program declares
+takes the same place, `c: join<Val>`
+([below](#a-semilattice-the-program-declares)). A relation has at most one
+semilattice column; a `min` or `max` one is of a numeric or string type, or of
+a tuple of such types. Strings merge in the order `<` compares them: by
+their text, even under `--str-intern`.
 
 A tuple merges field by field: the first field decides, and each later one
 breaks a tie of those before it. So the fields after the first stay with
@@ -68,6 +69,56 @@ Dist(y, (d + w, x)) :- Dist(x, b), (d, _) = b, Edge(x, y, w).
 A `max` over `(time, value)` keeps each key's latest value the same way.
 A field of another type, a `bool` or an algebraic data type, is rejected,
 as `<` orders neither.
+
+## A semilattice the program declares
+
+```text
+.type Val = Top {} | Cst { v: int32 }
+.extern semilattice join<Val>
+.decl Value(var: int32, c: join<Val>)
+Value(x, $Cst(c)) :- Assign(x, c).
+Value(x, v) :- Copy(x, y), Value(y, v).
+```
+
+`min` and `max` are built in. Any other merge is a function of the program's
+own: `.extern semilattice` declares its name and the one type it merges, and a
+semilattice column names it where `min` would stand. The column's type must be
+the declared one, under any of its names. The function is written in the Rust
+file that holds the program's `.extern fn` functions, so no two of either kind
+share a name:
+
+```rust
+use super::adt::Val;
+
+pub fn join(held: &mut Val, new: &Val) {
+    if held != new {
+        *held = Val::Top;
+    }
+}
+```
+
+It merges `new` into `held`, as Differential Dataflow's
+`Semigroup::plus_equals` adds one weight into another, and the runtime
+calls it as one. The function must be a semilattice's operation: rows
+merge to the same value in any order and grouping, and merging a value
+into itself leaves it as it is, so that a row derived twice, or again in a
+later round, merges as one. FlowLog does not check these laws. No value
+stands for "no rows": a key no rule derives has no row, so the function
+needs no least value, and a greatest one such as `Top` is the type's own
+to define.
+
+The function sees a value as the generated code stores it:
+
+| Column type | The function's `T` |
+|---|---|
+| a number | its Rust type; `f32` or `f64` for a float |
+| `string` | `String`, with and without `--str-intern` |
+| a tuple | a Rust tuple of its fields |
+| an algebraic data type | the generated `enum`, `super::adt::Val` |
+
+Inside a tuple or an algebraic data type a float is an `OrderedFloat`,
+and under `--str-intern` a string there is a `Symbol`, the runtime's
+types for them.
 
 ## Reading a value inside its loop
 
@@ -107,13 +158,13 @@ semilattice's order; that is not checked.
 
 Nothing of a rule: a rule deriving a semilattice relation plans as any other,
 and its head is a plain head, shared like any other. The merge is the
-relation's. Codegen reads the semilattice column and its `min` or `max` from
-the declaration and reduces the union of the relation's heads by it,
-grouped by every other column; inside a loop that reduce is the loop's
-merge, and at its exit it folds the rounds' answers once more. The
+relation's. Codegen reads the semilattice column and its `min`, `max` or
+declared semilattice from the declaration and reduces the union of the
+relation's heads by it, grouped by every other column; inside a loop that reduce
+is the loop's merge, and at its exit it folds the rounds' answers once more. The
 stratifier values a semilattice relation as an aggregate over its rows, those
-its rules derive and those its input loads (`aggregate_mutability`):
-static over static rows, mutable otherwise.
+its rules derive and those its input loads (`aggregate_mutability`): static over
+static rows, mutable otherwise.
 
 The runtime's `operators::semilattice` takes the paths of an aggregate's
 evaluation ([Aggregate expressions](aggregate.md#planner-aggregate)) over
@@ -127,7 +178,9 @@ its head, and no transformation reduces.
 
 ## Open questions
 
-- More than one semilattice column, and user-defined semilattice types.
+- More than one semilattice column.
+- Checking a declared semilattice's laws, which a wrong function breaks
+  without an error.
 - Recursive `count` and `sum` with a monotone meaning (BigDatalog's
   `mcount`, `msum`), as further semilattice kinds if needed.
 - Merging an input-only semilattice relation, whose loaded rows now pass as

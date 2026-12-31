@@ -1,0 +1,35 @@
+// ============================================================================
+// Suite   : semilattice_extern
+// Feature : semilattice columns merged by a semilattice the program declares
+// Covers  : an algebraic data type merged inside a recursion, where node 9
+//           holds a constant in one round and `Top` two rounds later; a
+//           number and a tuple merged outside one
+// ============================================================================
+
+.decl Assign(var: int32, c: int32)
+.input Assign(IO="file", filename="Assign.csv", delimiter=",")
+
+.decl Copy(dst: int32, src: int32)
+.input Copy(IO="file", filename="Copy.csv", delimiter=",")
+
+// Constant propagation: a variable holds the one constant that reaches
+// it, or `Top` once two different ones do.
+.type Val = Top {} | Cst { v: int32 }
+.extern semilattice join<Val>
+.decl Value(var: int32, c: join<Val>)
+Value(x, $Cst(c)) :- Assign(x, c).
+Value(x, v) :- Copy(x, y), Value(y, v).
+.output Value
+
+// The greatest common divisor of the constants each copy target reads.
+.extern semilattice gcd<int32>
+.decl Divisor(var: int32, g: gcd<int32>)
+Divisor(x, c) :- Copy(x, y), Assign(y, c).
+.output Divisor
+
+// The range of those constants.
+.type Range = (lo: int32, hi: int32)
+.extern semilattice hull<Range>
+.decl Span(var: int32, r: hull<Range>)
+Span(x, (c, c)) :- Copy(x, y), Assign(y, c).
+.output Span

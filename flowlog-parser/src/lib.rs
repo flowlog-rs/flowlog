@@ -52,6 +52,7 @@ pub use ast::VariantPart;
 pub use ast::VariantRead;
 pub use declaration::Attribute;
 pub use declaration::ExternFn;
+pub use declaration::ExternSemilattice;
 pub use declaration::InputSource;
 pub use declaration::Mutability;
 pub use declaration::OrderKey;

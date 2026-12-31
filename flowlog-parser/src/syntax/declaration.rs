@@ -5,6 +5,7 @@
 //! - [`Relation`]: a relation `.decl` with its attributes and I/O config.
 //! - [`Mutability`]: the `static` / `mutable` keyword on a `.decl`.
 //! - [`ExternFn`]: an `.extern fn` signature.
+//! - [`ExternSemilattice`]: an `.extern semilattice` declaration.
 //! - [`InputDirective`] / [`OutputDirective`] / [`PrintSizeDirective`]:
 //!   `.input` / `.output` / `.printsize`, each folded into its `Relation`
 //!   as an [`InputSource`] / [`OutputSink`].
@@ -16,6 +17,7 @@ mod attribute;
 mod comp;
 mod directive;
 mod extern_fn;
+mod extern_semilattice;
 mod relation;
 mod type_decl;
 
@@ -31,6 +33,7 @@ pub(crate) use directive::OutputDirective;
 pub use directive::OutputSink;
 pub(crate) use directive::PrintSizeDirective;
 pub use extern_fn::ExternFn;
+pub use extern_semilattice::ExternSemilattice;
 pub use relation::Mutability;
 pub use relation::Relation;
 pub(crate) use type_decl::AdtVariant;

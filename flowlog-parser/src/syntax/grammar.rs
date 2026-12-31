@@ -303,6 +303,7 @@ mod tests {
     #[case(Rule::declaration, ".decl ?R(x: number)")]
     #[case(Rule::type_alias_decl, ".type ?T = number")]
     #[case(Rule::extern_fn, ".extern fn ?f(x: number) -> number")]
+    #[case(Rule::extern_semilattice, ".extern semilattice ?f<number>")]
     #[case(Rule::call_expr, "?R(x)")]
     #[case(Rule::call_expr, "?f(x)")]
     fn variable_prefix_is_rejected_in_other_names(#[case] start_rule: Rule, #[case] src: &str) {

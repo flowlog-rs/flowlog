@@ -41,6 +41,7 @@ pub use reduce::Count;
 pub use reduce::Max;
 pub use reduce::Mean;
 pub use reduce::Min;
+pub use reduce::Semilattice;
 pub use reduce::Sum;
 pub use semilattice::semilattice;
 pub use semilattice::semilattice_leave;

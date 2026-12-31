@@ -484,7 +484,7 @@ mod tests {
             input_seed: None,
             input_contributors: input_contributors.clone(),
             merge_index: 1,
-            semilattice: *semilattice,
+            semilattice: semilattice.clone(),
             collapse: Arc::clone(collapse),
             flow: flow.clone(),
             output: Arc::clone(output),
