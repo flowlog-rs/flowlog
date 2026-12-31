@@ -182,13 +182,13 @@ impl Stratifier {
     ///
     /// Returns [`PlanError::AggregateInRecursion`] when an aggregate reads a
     /// relation of its own recursion,
-    /// [`PlanError::LatticeValueUseInRecursion`] when a rule uses a lattice
-    /// value of its own recursion outside a lattice column of its head and
-    /// a comparison,
-    /// [`PlanError::ChoiceBesideLatticeInChangingRecursion`] when a choice
-    /// and a lattice feed back into one recursion over append or mutable
-    /// input, and an internal [`PlanError`] when a rule reads a relation
-    /// that has no mutability, which parsing and stratum order rule out.
+    /// [`PlanError::SemilatticeValueUseInRecursion`] when a rule uses a
+    /// semilattice value of its own recursion outside a semilattice column of
+    /// its head and a comparison,
+    /// [`PlanError::ChoiceBesideSemilatticeInChangingRecursion`] when a choice
+    /// and a semilattice feed back into one recursion over append or mutable
+    /// input, and an internal [`PlanError`] when a rule reads a relation that
+    /// has no mutability, which parsing and stratum order rule out.
     pub(crate) fn from_program(program: &Program) -> Result<Self, PlanError> {
         // A `.init` splices its instance's rules in at the position the
         // `.init` held, so a relation may be defined by a later instance than
@@ -211,9 +211,9 @@ impl Stratifier {
 
         instance.reject_aggregates_in_recursion()?;
         instance.build_stratum_metadata();
-        instance.reject_lattice_value_uses_in_recursion()?;
+        instance.reject_semilattice_value_uses_in_recursion()?;
         instance.assign_mutabilities()?;
-        instance.reject_choices_beside_lattices_in_changing_recursion()?;
+        instance.reject_choices_beside_semilattices_in_changing_recursion()?;
 
         debug!("\n{}", instance);
         info!(
@@ -278,7 +278,7 @@ impl Stratifier {
 
     /// Rejects an aggregate that reads a relation its own recursive stratum
     /// derives. Its input would change every round, retracting its earlier
-    /// answers, so the loop has no fixpoint to settle on; only a lattice
+    /// answers, so the loop has no fixpoint to settle on; only a semilattice
     /// column may merge values across recursion. An aggregate over relations
     /// from earlier strata is fixed for the whole loop, so a recursive rule
     /// may hold one.
@@ -313,23 +313,23 @@ impl Stratifier {
         Ok(())
     }
 
-    // --- Lattice values in recursion ---
+    // --- Semilattice values in recursion ---
 
-    /// Rejects a rule that uses the lattice value of a relation its own
-    /// recursive stratum derives anywhere but a lattice column of its head
+    /// Rejects a rule that uses the semilattice value of a relation its own
+    /// recursive stratum derives anywhere but a semilattice column of its head
     /// or a comparison. The value may still improve, and a static loop
     /// keeps what the rule derived from one a later round beats (issue #600).
-    fn reject_lattice_value_uses_in_recursion(&self) -> Result<(), PlanError> {
+    fn reject_semilattice_value_uses_in_recursion(&self) -> Result<(), PlanError> {
         let program_rules = self.program.rules();
-        let lattice_column = |fp: u64| {
-            let (column, _) = self.program.relation_by_fingerprint(fp)?.lattice()?;
+        let semilattice_column = |fp: u64| {
+            let (column, _) = self.program.relation_by_fingerprint(fp)?.semilattice()?;
             Some(column)
         };
         let recursive_strata = self.strata.iter().filter(|stratum| stratum.is_recursive);
         for stratum in recursive_strata {
             for &rule_id in &stratum.rule_ids {
                 let rule = &program_rules[rule_id];
-                let head_lattice = lattice_column(rule.head().head_fingerprint());
+                let head_semilattice = semilattice_column(rule.head().head_fingerprint());
                 let predicates = rule.rhs().iter().enumerate();
                 for (read_at, predicate) in predicates {
                     let Predicate::PositiveAtom(read) = predicate else {
@@ -339,16 +339,16 @@ impl Stratifier {
                     if !stratum.recursive_relations.contains(&fp) {
                         continue;
                     }
-                    let Some(read_column) = lattice_column(fp) else {
+                    let Some(read_column) = semilattice_column(fp) else {
                         continue;
                     };
                     let Some(AtomArg::Var(value)) = read.arguments().get(read_column) else {
                         continue;
                     };
                     let use_span =
-                        lattice_value_use(rule, value, read_at, read_column, head_lattice);
+                        semilattice_value_use(rule, value, read_at, read_column, head_semilattice);
                     if let Some(use_span) = use_span {
-                        return Err(PlanError::LatticeValueUseInRecursion {
+                        return Err(PlanError::SemilatticeValueUseInRecursion {
                             relation: read.raw_name().to_string(),
                             read_span: read.span(),
                             use_span,
@@ -361,16 +361,16 @@ impl Stratifier {
         Ok(())
     }
 
-    // --- Choices beside lattices in recursion ---
+    // --- Choices beside semilattices in recursion ---
 
-    /// Rejects a choice and a lattice that feed back into one recursion
+    /// Rejects a choice and a semilattice that feed back into one recursion
     /// over append or mutable input. A choice there takes the least
     /// `(round, candidate)`, which is the batch choice only while its
-    /// candidates grow from round to round; a mutable lattice retracts each
+    /// candidates grow from round to round; a mutable semilattice retracts each
     /// value it improves on, and a rule reading the retracted value loses
     /// what it derived. A static loop runs as a batch run does, so it may
     /// hold both.
-    fn reject_choices_beside_lattices_in_changing_recursion(&self) -> Result<(), PlanError> {
+    fn reject_choices_beside_semilattices_in_changing_recursion(&self) -> Result<(), PlanError> {
         let relations: HashMap<u64, &Relation> = self
             .program
             .relations()
@@ -391,12 +391,13 @@ impl Stratifier {
             }) else {
                 continue;
             };
-            if let Some(lattice) = fed_back().find(|relation| relation.lattice().is_some()) {
-                return Err(PlanError::ChoiceBesideLatticeInChangingRecursion {
+            if let Some(semilattice) = fed_back().find(|relation| relation.semilattice().is_some())
+            {
+                return Err(PlanError::ChoiceBesideSemilatticeInChangingRecursion {
                     choice: choice.raw_name().to_string(),
                     choice_span: choice.span(),
-                    lattice: lattice.raw_name().to_string(),
-                    lattice_span: lattice.span(),
+                    semilattice: semilattice.raw_name().to_string(),
+                    semilattice_span: semilattice.span(),
                 });
             }
         }
@@ -480,7 +481,7 @@ impl Stratifier {
     /// An EDB has its declared mutability, static by default. A head takes
     /// the most mutable of its rules in the stratum, as [`body_mutability`]
     /// computes them, and of the value it already has from an `.input` or an
-    /// earlier stratum. A lattice or choice relation merges the rows its
+    /// earlier stratum. A semilattice or choice relation merges the rows its
     /// rules derive with the rows it already has, so both its starting value
     /// and each rule's value pass through [`aggregate_mutability`] first.
     ///
@@ -494,7 +495,9 @@ impl Stratifier {
             .program
             .relations()
             .iter()
-            .filter(|relation| relation.lattice().is_some() || relation.choice_domain().is_some())
+            .filter(|relation| {
+                relation.semilattice().is_some() || relation.choice_domain().is_some()
+            })
             .map(Relation::fingerprint)
             .collect();
         let merged = |fp: u64, value: Mutability| {
@@ -514,7 +517,7 @@ impl Stratifier {
         for stratum in &mut self.strata {
             // A head starts from the value it already has, from an `.input`
             // or an earlier stratum, and otherwise from static, the least; a
-            // lattice relation starts from that value's aggregate.
+            // semilattice relation starts from that value's aggregate.
             let mut heads: BTreeMap<u64, Mutability> = stratum
                 .rule_ids
                 .iter()
@@ -728,20 +731,21 @@ fn body_mutability(
 
 /// Returns where `rule` uses `value` outside the places it may go: column
 /// `read_column` of body predicate `read_at`, which reads it, column
-/// `head_lattice` of the head, and a comparison. The use is the head, or
+/// `head_semilattice` of the head, and a comparison. The use is the head, or
 /// the first atom, value hoisted out of one, aggregate, or assignment for a
 /// negated atom of the body.
 #[must_use]
-fn lattice_value_use(
+fn semilattice_value_use(
     rule: &FlowLogRule,
     value: &Variable,
     read_at: usize,
     read_column: usize,
-    head_lattice: Option<usize>,
+    head_semilattice: Option<usize>,
 ) -> Option<Span> {
     let head = rule.head();
     let mut head_columns = head.head_arguments().iter().enumerate();
-    if head_columns.any(|(column, arg)| Some(column) != head_lattice && arg.vars().contains(&value))
+    if head_columns
+        .any(|(column, arg)| Some(column) != head_semilattice && arg.vars().contains(&value))
     {
         return Some(head.span());
     }
@@ -824,7 +828,7 @@ mod tests {
     }
 
     /// Relations of every mutability, for the rules the mutability tests
-    /// derive `Out` and the lattice `L` from.
+    /// derive `Out` and the semilattice `L` from.
     const MUTABILITY_DECLS: &str = "\
         .decl S(x: int32) static\n.input S\n\
         .decl T(x: int32)\n.input T\n\
@@ -866,7 +870,7 @@ mod tests {
         assert_eq!(mutability_at(&s, 0, "out"), Some(expected));
     }
 
-    /// A lattice relation merges the rows its rules derive, so it answers
+    /// A semilattice relation merges the rows its rules derive, so it answers
     /// at the value of an aggregate over them: static over static rows,
     /// mutable over any other.
     // Cases: rule, mutability.
@@ -874,7 +878,7 @@ mod tests {
     #[case::over_static("L(x, x) :- S(x).", Mutability::Static)]
     #[case::over_append("L(x, x) :- A(x).", Mutability::Mutable)]
     #[case::over_mutable("L(x, x) :- M(x).", Mutability::Mutable)]
-    fn a_lattice_relation_answers_at_the_aggregates_value(
+    fn a_semilattice_relation_answers_at_the_aggregates_value(
         #[case] rule: &str,
         #[case] expected: Mutability,
     ) {
@@ -882,7 +886,7 @@ mod tests {
         assert_eq!(mutability_at(&s, 0, "l"), Some(expected));
     }
 
-    /// A choice relation merges the rows its rules derive as a lattice
+    /// A choice relation merges the rows its rules derive as a semilattice
     /// relation does, so it answers at the same value.
     // Cases: rule, mutability.
     #[rstest]
@@ -898,16 +902,16 @@ mod tests {
         assert_eq!(mutability_at(&s, 0, "c"), Some(expected));
     }
 
-    /// A lattice or choice relation with an `.input` merges the rows it
+    /// A semilattice or choice relation with an `.input` merges the rows it
     /// loads with those its rules derive, so its input's mutability passes
     /// through the aggregate too: append input under static rules answers
-    /// as mutable. A relation with neither a lattice column nor a choice
+    /// as mutable. A relation with neither a semilattice column nor a choice
     /// domain only unions the two, so its append input stays append.
     // Cases: relation declaration, mutability.
     #[rstest]
-    #[case::static_lattice("K(x: int32, y: min<int32>)", Mutability::Static)]
-    #[case::append_lattice("K(x: int32, y: min<int32>) append", Mutability::Mutable)]
-    #[case::mutable_lattice("K(x: int32, y: min<int32>) mutable", Mutability::Mutable)]
+    #[case::static_semilattice("K(x: int32, y: min<int32>)", Mutability::Static)]
+    #[case::append_semilattice("K(x: int32, y: min<int32>) append", Mutability::Mutable)]
+    #[case::mutable_semilattice("K(x: int32, y: min<int32>) mutable", Mutability::Mutable)]
     #[case::append_choice("K(x: int32, y: int32) append choice-domain x", Mutability::Mutable)]
     #[case::append_union("K(x: int32, y: int32) append", Mutability::Append)]
     fn an_input_passes_through_the_aggregate_only_when_merged(
@@ -1185,10 +1189,10 @@ mod tests {
         );
     }
 
-    /// Shared declarations for the lattice-value tests: a graph, the
-    /// lattices `Near`, seeded at node 1, and `Cand`, and two relations
-    /// without a lattice column.
-    const LATTICE_VALUE_DECLS: &str = "\
+    /// Shared declarations for the semilattice-value tests: a graph, the
+    /// semilattices `Near`, seeded at node 1, and `Cand`, and two relations
+    /// without a semilattice column.
+    const SEMILATTICE_VALUE_DECLS: &str = "\
         .decl Edge(x: int32, y: int32, w: int32)\n.input Edge\n\
         .decl Near(n: int32, d: min<int32>)\n.output Near\n\
         .decl Cand(n: int32, d: min<int32>)\n.output Cand\n\
@@ -1196,11 +1200,11 @@ mod tests {
         .decl Reached(n: int32)\n.output Reached\n\
         Near(1, 0).\n";
 
-    /// Inside its own recursion a lattice value goes into no column of the
-    /// head but a lattice column, no atom of the body but the one that
-    /// reads it, not even a lattice column or a computed pattern argument
+    /// Inside its own recursion a semilattice value goes into no column of the
+    /// head but a semilattice column, no atom of the body but the one that
+    /// reads it, not even a semilattice column or a computed pattern argument
     /// of one, no aggregate, and no negated atom by way of an assignment.
-    /// The error names the lattice relation and points at the use.
+    /// The error names the semilattice relation and points at the use.
     // Cases: the source the error points at as the use, rules.
     #[rstest]
     #[case::copied(
@@ -1211,14 +1215,14 @@ mod tests {
         "Seen(n, d + 1)",
         "Seen(n, d + 1) :- Near(n, d).\nNear(y, d) :- Seen(y, d)."
     )]
-    #[case::copied_into_a_key_of_a_lattice("Near(d, 0)", "Near(d, 0) :- Near(_, d).")]
+    #[case::copied_into_a_key_of_a_semilattice("Near(d, 0)", "Near(d, 0) :- Near(_, d).")]
     #[case::joined("Edge(x, y, d)", "Near(y, d) :- Near(x, d), Edge(x, y, d).")]
-    #[case::joined_with_another_lattice(
+    #[case::joined_with_another_semilattice(
         "Cand(n, d)",
         "Reached(n) :- Near(n, d), Cand(n, d).\n\
          Near(y, d + w) :- Near(x, d), Edge(x, y, w), Reached(x)."
     )]
-    #[case::joined_with_its_own_lattice(
+    #[case::joined_with_its_own_semilattice(
         "Near(y, d)",
         "Near(y, d + 1) :- Near(x, d), Edge(x, y, _), Near(y, d)."
     )]
@@ -1267,13 +1271,13 @@ mod tests {
         "Near(y, d + c) :- Near(x, d), Edge(x, y, _), \
          c = sum m : { Edge(y, z, _), m = min (d + w) : Edge(z, _, w) }."
     )]
-    fn a_lattice_value_outside_the_heads_lattice_or_a_comparison_is_rejected(
+    fn a_semilattice_value_outside_the_heads_semilattice_or_a_comparison_is_rejected(
         #[case] expected_use: &str,
         #[case] rules: &str,
     ) {
-        let source = format!("{LATTICE_VALUE_DECLS}{rules}\n");
+        let source = format!("{SEMILATTICE_VALUE_DECLS}{rules}\n");
         let err = Stratifier::from_program(&program(&source)).expect_err("must be rejected");
-        let PlanError::LatticeValueUseInRecursion {
+        let PlanError::SemilatticeValueUseInRecursion {
             relation, use_span, ..
         } = &err
         else {
@@ -1283,10 +1287,10 @@ mod tests {
         assert_eq!(&source[use_span.range()], expected_use);
     }
 
-    /// A field taken out of a tuple lattice value is the value still:
+    /// A field taken out of a tuple semilattice value is the value still:
     /// inside its recursion another column of the head may not hold it.
     #[test]
-    fn a_tuple_lattice_values_field_in_another_head_column_is_rejected() {
+    fn a_tuple_semilattice_values_field_in_another_head_column_is_rejected() {
         let source = "\
             .decl Edge(x: int32, y: int32, w: int32)\n.input Edge\n\
             .type Best = (d: int32, p: int32)\n\
@@ -1296,7 +1300,7 @@ mod tests {
             Seen(n, d) :- Via(n, b), (d, _) = b.\n\
             Via(y, (d + w, x)) :- Seen(x, d), Edge(x, y, w).\n";
         let err = Stratifier::from_program(&program(source)).expect_err("must be rejected");
-        let PlanError::LatticeValueUseInRecursion {
+        let PlanError::SemilatticeValueUseInRecursion {
             relation, use_span, ..
         } = &err
         else {
@@ -1306,21 +1310,23 @@ mod tests {
         assert_eq!(&source[use_span.range()], "Seen(n, d)");
     }
 
-    /// Inside its recursion a lattice value may go into a lattice column
-    /// of the head or a comparison, an equality with a variable an atom
-    /// binds included, or be ignored. A variable assigned from it, or a
-    /// field taken out of a tuple value, stands for its expression and
-    /// goes where the value may; a field an atom binds too is compared
-    /// with that atom's column. An aggregate or an assignment that does
-    /// not mention it is no use of it.
+    /// Inside its recursion a semilattice value may go into a semilattice
+    /// column of the head or a comparison, an equality with a variable an atom
+    /// binds included, or be ignored. A variable assigned from it, or a field
+    /// taken out of a tuple value, stands for its expression and goes where the
+    /// value may; a field an atom binds too is compared with that atom's
+    /// column. An aggregate or an assignment that does not mention it is no use
+    /// of it.
     // Cases: rules.
     #[rstest]
-    #[case::into_its_own_lattice("Near(y, d + w) :- Near(x, d), Edge(x, y, w).")]
-    #[case::into_another_lattice(
+    #[case::into_its_own_semilattice("Near(y, d + w) :- Near(x, d), Edge(x, y, w).")]
+    #[case::into_another_semilattice(
         "Cand(y, d + w) :- Near(x, d), Edge(x, y, w).\nNear(n, d) :- Cand(n, d)."
     )]
-    #[case::assigned_into_its_own_lattice("Near(y, t) :- Near(x, d), Edge(x, y, _), t = d + 1.")]
-    #[case::a_tuple_field_into_its_own_lattice(
+    #[case::assigned_into_its_own_semilattice(
+        "Near(y, t) :- Near(x, d), Edge(x, y, _), t = d + 1."
+    )]
+    #[case::a_tuple_field_into_its_own_semilattice(
         ".type Best = (d: int32, p: int32)\n.decl Via(n: int32, b: min<Best>)\n.output Via\n\
          Via(x, (0, x)) :- Edge(x, _, _).\n\
          Via(y, (d + w, x)) :- Via(x, b), (d, _) = b, Edge(x, y, w)."
@@ -1341,8 +1347,10 @@ mod tests {
     #[case::ignored(
         "Reached(y) :- Near(y, _).\nNear(y, d + w) :- Near(x, d), Edge(x, y, w), Reached(x)."
     )]
-    fn a_lattice_value_in_the_heads_lattice_or_a_comparison_is_accepted(#[case] rules: &str) {
-        let program = program(&format!("{LATTICE_VALUE_DECLS}{rules}\n"));
+    fn a_semilattice_value_in_the_heads_semilattice_or_a_comparison_is_accepted(
+        #[case] rules: &str,
+    ) {
+        let program = program(&format!("{SEMILATTICE_VALUE_DECLS}{rules}\n"));
         Stratifier::from_program(&program).expect("stratifies");
     }
 
@@ -1355,8 +1363,8 @@ mod tests {
         "Near(y, d + w) :- Near(x, d), Edge(x, y, w).\n\
          Seen(n, d) :- Near(n, d).\nSeen(y, d) :- Seen(x, _), Edge(x, y, _), Near(y, d)."
     )]
-    fn a_lattice_value_read_after_its_recursion_may_go_anywhere(#[case] rules: &str) {
-        let program = program(&format!("{LATTICE_VALUE_DECLS}{rules}\n"));
+    fn a_semilattice_value_read_after_its_recursion_may_go_anywhere(#[case] rules: &str) {
+        let program = program(&format!("{SEMILATTICE_VALUE_DECLS}{rules}\n"));
         Stratifier::from_program(&program).expect("stratifies");
     }
 
@@ -1389,9 +1397,9 @@ mod tests {
         assert_eq!(mutability_at(&s, 1, "t"), Some(expected));
     }
 
-    /// A recursion where the choice `C` feeds the lattice `A` and reads
+    /// A recursion where the choice `C` feeds the semilattice `A` and reads
     /// back which keys it holds, over edges of the given mutability.
-    fn choice_beside_lattice(mutability: &str) -> String {
+    fn choice_beside_semilattice(mutability: &str) -> String {
         format!(
             ".decl E(k: int32, v: int32) {mutability}\n.input E\n\
              .decl A(k: int32, v: min<int32>)\n.output A\n\
@@ -1402,31 +1410,31 @@ mod tests {
         )
     }
 
-    /// Over append or mutable input a lattice in the choice's recursion
+    /// Over append or mutable input a semilattice in the choice's recursion
     /// retracts values the choice's candidates were derived from, so the
     /// recursion is rejected.
     // Cases: edge mutability.
     #[rstest]
     #[case("append")]
     #[case("mutable")]
-    fn a_choice_beside_a_lattice_over_changing_input_is_rejected(#[case] mutability: &str) {
-        let program = program(&choice_beside_lattice(mutability));
+    fn a_choice_beside_a_semilattice_over_changing_input_is_rejected(#[case] mutability: &str) {
+        let program = program(&choice_beside_semilattice(mutability));
         let err = Stratifier::from_program(&program).expect_err("must be rejected");
         assert!(
             matches!(
                 &err,
-                PlanError::ChoiceBesideLatticeInChangingRecursion { choice, lattice, .. }
-                    if choice == "C" && lattice == "A"
+                PlanError::ChoiceBesideSemilatticeInChangingRecursion { choice, semilattice, .. }
+                    if choice == "C" && semilattice == "A"
             ),
             "{err:?}"
         );
     }
 
     /// A static loop runs as a batch run does, so a choice may share it
-    /// with a lattice.
+    /// with a semilattice.
     #[test]
-    fn a_choice_beside_a_lattice_over_static_input_is_accepted() {
-        let s = stratify(&choice_beside_lattice("static"));
+    fn a_choice_beside_a_semilattice_over_static_input_is_accepted() {
+        let s = stratify(&choice_beside_semilattice("static"));
         assert_eq!(mutability_at(&s, 1, "c"), Some(Mutability::Static));
     }
 

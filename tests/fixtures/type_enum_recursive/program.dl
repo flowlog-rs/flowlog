@@ -12,7 +12,7 @@
 //           another, built and taken apart; a type that holds a recursive
 //           type and is not one; facts that hold such values, one inside
 //           another, joined with the values a rule builds; rules that
-//           always hold, their values merged by a lattice column; an
+//           always hold, their values merged by a semilattice column; an
 //           input file that holds such values, written as output writes
 //           them, with other spacing, and with a string quoted. Four
 //           workers exchange the values.
@@ -130,7 +130,7 @@ GivenLabels(s) :- GivenTrees($Node(_, $More(_, $More($Node(s, _), _)))).
 .output GivenLabels
 
 // R14: two rules that always hold derive one value with fields, and the
-// relation's lattice column merges their rows
+// relation's semilattice column merges their rows
 .decl Least(l: List, v: min<int32>)
 Least($Cons(1, $Nil()), 10) :- 1 < 2.
 Least($Cons(1, $Nil()), 20) :- 1 < 2.

@@ -1,6 +1,6 @@
 // ════════════════════════════════════════════════════════════════════════════
 // Suite   : agg_negative
-// Feature : min and max lattices, a sum, and a min over a filter, over
+// Feature : min and max semilattices, a sum, and a min over a filter, over
 //           negative values; a group whose matches the filter empties
 //           has no min
 // ════════════════════════════════════════════════════════════════════════════

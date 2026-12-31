@@ -1,7 +1,7 @@
 //! Presence building blocks, for `diff::Static` and `diff::Append`:
 //! contributions carried as [`Accumulator`] weights, which only add up.
 //!
-//! - [`lift`] maps a lattice's or a choice's rows to weighted keys;
+//! - [`lift`] maps a semilattice's or a choice's rows to weighted keys;
 //!   `fold::fold` does the same for an aggregate's arranged matches.
 //! - [`settle`] turns the weights into `diff::Static` answers as they
 //!   first appear or supersede the one before; `diff::Append` replaces

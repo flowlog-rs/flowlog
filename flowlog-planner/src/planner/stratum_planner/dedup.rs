@@ -1158,12 +1158,12 @@ mod tests {
         assert_eq!(recorded_arrangement.parents, [format!("0x{p_head:016x}")]);
     }
 
-    /// A lattice relation's rule plans as a plain rule: the merge belongs
+    /// A semilattice relation's rule plans as a plain rule: the merge belongs
     /// to the relation, applied once over its heads by codegen, so the
     /// rows the rule derives are shared like any other. Deg's head is the
     /// very join Pair's head is.
     #[test]
-    fn a_lattice_relations_rule_plans_as_a_plain_rule() {
+    fn a_semilattice_relations_rule_plans_as_a_plain_rule() {
         let pp = program_planner(
             "\
             .decl Edge(x: int32, y: int32)\n\
@@ -1192,11 +1192,11 @@ mod tests {
         assert!(producers_precede_readers(stratum));
     }
 
-    /// A recursive lattice relation plans as plain recursion: the base
+    /// A recursive semilattice relation plans as plain recursion: the base
     /// rule's stratum comes first, and the recursive rule's stratum holds
     /// one head and one join in its loop. The merge is codegen's.
     #[test]
-    fn a_recursive_lattice_relation_plans_as_plain_recursion() {
+    fn a_recursive_semilattice_relation_plans_as_plain_recursion() {
         let pp = program_planner(
             "\
             .decl Source(n: int32)\n\

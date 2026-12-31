@@ -1,6 +1,6 @@
 // ============================================================================
-// Suite   : lattice_tuple_intern
-// Feature : lattice columns over a tuple with a string field, under
+// Suite   : semilattice_tuple_intern
+// Feature : semilattice columns over a tuple with a string field, under
 //           --str-intern
 // Covers  : a tie of the first field is broken by the string's text, not
 //           its interned key: each tie's greater text is read first, so

@@ -6,29 +6,29 @@ to the runtime; the old head aggregation (`R(x, min(d)) :- ...`) is gone.
 FlowLog has two kinds of aggregation, and each gets its own syntax and its
 own operator:
 
-| | Aggregate expression | Lattice relation |
+| | Aggregate expression | Semilattice relation |
 |---|---|---|
 | Belongs to | one rule, as a value inside its body | a relation |
 | Syntax | `c = count : { Edge(x, _) }` | `.decl Dist(n: int32, d: min<int32>)` |
 | Meaning | for each binding of the outer variables, aggregate the inner matches | union every rule, keep the best value per key |
 | Operators | `count`, `sum`, `min`, `max`, `mean` | `min`, `max` |
 | Recursion | no, stratified | yes |
-| Planner | `Aggregate`, a binary step inside the rule plan | `Lattice`, at the stratum, after the relation's rules meet |
+| Planner | `Aggregate`, a binary step inside the rule plan | `Semilattice`, at the stratum, after the relation's rules meet |
 
 No aggregate appears in a rule head.
 
-A *choice domain* merges a relation as a lattice column does, at the
+A *choice domain* merges a relation as a semilattice column does, at the
 stratum, after its rules meet, but keeps one row per key instead of a best
-value. It is not an aggregation, but it runs as a lattice does.
+value. It is not an aggregation, but it runs as a semilattice does.
 
 The design is split by mechanism, from the general to the specific:
 
 - [Aggregate expressions](aggregate.md): an aggregate inside one rule's
   body, stratified.
-- [Lattice relations](lattice.md): a relation that merges its rules' rows
-  to the best value per key, inside recursion too.
+- [Semilattice relations](semilattice.md): a relation that merges its rules'
+  rows to the best value per key, inside recursion too.
 - [Choice domains](choice.md): a relation that keeps one row per key; its
-  merge is a lattice's, over an order of its own.
+  merge is a semilattice's, over an order of its own.
 
 ## Why two
 
@@ -60,9 +60,9 @@ one rule. The two mechanisms split along that line.
    (grammar, hoisting, every pipeline pass), `min<T>`/`max<T>` columns,
    and head aggregation removed from the grammar: `R(x, sum(y))` now reads
    `sum` as a function call.
-2. **Planner and codegen.** The `Aggregate` and `Lattice` steps; remove the
+2. **Planner and codegen.** The `Aggregate` and `Semilattice` steps; remove the
    per-rule head reduce (#427). Migrate
    fixtures and examples: recursive ones (`recursive_*`,
-   `mixed_agg_heads`, `example/graph_analysis/{sssp,cc}.dl`) to lattices,
+   `mixed_agg_heads`, `example/graph_analysis/{sssp,cc}.dl`) to semilattices,
    the rest to aggregate expressions; drop `Acc` from
    `recursive_agg_mixed`.

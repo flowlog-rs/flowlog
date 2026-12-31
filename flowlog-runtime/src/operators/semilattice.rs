@@ -1,5 +1,5 @@
-//! Lattice merges: a lattice relation's rows, keyed by every column but
-//! the lattice column, merged to one row per key by the relation's `min`
+//! Semilattice merges: a semilattice relation's rows, keyed by every column but
+//! the semilattice column, merged to one row per key by the relation's `min`
 //! or `max`. Presence rows contribute weights; mutable rows are arranged
 //! for reduction. No group is answered without a row.
 
@@ -33,7 +33,7 @@ use crate::diff;
 /// through insertions and retractions. `diff::Static` cannot retract an
 /// answer, so it emits a new one whenever a later accumulation supersedes
 /// it: a recursive merge whose answers can be superseded, as a min's or a
-/// max's can, needs [`lattice_leave`] for its final output.
+/// max's can, needs [`semilattice_leave`] for its final output.
 ///
 /// A row a later round derives again reaches the merge with nothing
 /// deduplicating it first, so a reduction that counts each repeat, such
@@ -43,16 +43,16 @@ use crate::diff;
 /// use differential_dataflow::VecCollection;
 /// use flowlog_runtime::diff;
 /// use flowlog_runtime::operators::Sum;
-/// use flowlog_runtime::operators::lattice;
+/// use flowlog_runtime::operators::semilattice;
 ///
 /// fn merge<'scope>(rows: VecCollection<'scope, (), (u8, i64), diff::Static>) {
-///     lattice(rows, "Merge", Sum, |row| row, |key: u8, total: i64| {
+///     semilattice(rows, "Merge", Sum, |row| row, |key: u8, total: i64| {
 ///         (key, total)
 ///     });
 /// }
 /// ```
 #[must_use]
-pub fn lattice<'scope, A, T, D, K, V, C, O, R>(
+pub fn semilattice<'scope, A, T, D, K, V, C, O, R>(
     rows: VecCollection<'scope, T, D, R>,
     name: &str,
     _reduction: A,
@@ -64,20 +64,20 @@ where
     A::Accumulator: ExchangeData + Idempotent,
     C: ExchangeData,
     T: Timestamp + Lattice,
-    R: LatticeStrategy<T>,
+    R: SemilatticeStrategy<T>,
     D: Data,
     K: ExchangeData + Hashable,
     V: ExchangeData,
     O: Data,
 {
-    R::lattice(rows, name, A::contribute, split, merge)
+    R::semilattice(rows, name, A::contribute, split, merge)
 }
 
 /// Produces each group's final `diff::Static` merge after recursion
 /// finishes. The input, `split` and `merge` follow the contracts of
-/// [`lattice`].
+/// [`semilattice`].
 #[must_use]
-pub fn lattice_leave<'inner, 'outer, A, TInner, TOuter, D, K, V, C, O>(
+pub fn semilattice_leave<'inner, 'outer, A, TInner, TOuter, D, K, V, C, O>(
     rows: VecCollection<'inner, TInner, D, diff::Static>,
     outer: Scope<'outer, TOuter>,
     name: &str,
@@ -115,13 +115,13 @@ where
 /// timestamps. `diff::Append` and `diff::Mutable` replace their answers
 /// through insertions and retractions, and also support partially ordered
 /// timestamps.
-pub trait LatticeStrategy<T: Timestamp + Lattice>: Semigroup + Ord + Sized + 'static {
+pub trait SemilatticeStrategy<T: Timestamp + Lattice>: Semigroup + Ord + Sized + 'static {
     /// The answers' weight.
     type Output: Semigroup + 'static;
 
-    /// Applies the contracts of [`lattice`].
+    /// Applies the contracts of [`semilattice`].
     #[must_use]
-    fn lattice<'scope, D, K, V, S, O>(
+    fn semilattice<'scope, D, K, V, S, O>(
         rows: VecCollection<'scope, T, D, Self>,
         name: &str,
         contribute: impl Fn(&V) -> S + 'static,
@@ -136,10 +136,10 @@ pub trait LatticeStrategy<T: Timestamp + Lattice>: Semigroup + Ord + Sized + 'st
         O: Data;
 }
 
-impl<T: Timestamp + TotalOrder + Lattice> LatticeStrategy<T> for diff::Static {
+impl<T: Timestamp + TotalOrder + Lattice> SemilatticeStrategy<T> for diff::Static {
     type Output = diff::Static;
 
-    fn lattice<'scope, D, K, V, S, O>(
+    fn semilattice<'scope, D, K, V, S, O>(
         rows: VecCollection<'scope, T, D, Self>,
         name: &str,
         contribute: impl Fn(&V) -> S + 'static,
@@ -157,10 +157,10 @@ impl<T: Timestamp + TotalOrder + Lattice> LatticeStrategy<T> for diff::Static {
     }
 }
 
-impl<T: Timestamp + Lattice> LatticeStrategy<T> for diff::Append {
+impl<T: Timestamp + Lattice> SemilatticeStrategy<T> for diff::Append {
     type Output = diff::Mutable;
 
-    fn lattice<'scope, D, K, V, S, O>(
+    fn semilattice<'scope, D, K, V, S, O>(
         rows: VecCollection<'scope, T, D, Self>,
         name: &str,
         contribute: impl Fn(&V) -> S + 'static,
@@ -180,10 +180,10 @@ impl<T: Timestamp + Lattice> LatticeStrategy<T> for diff::Append {
     }
 }
 
-impl<T: Timestamp + Lattice> LatticeStrategy<T> for diff::Mutable {
+impl<T: Timestamp + Lattice> SemilatticeStrategy<T> for diff::Mutable {
     type Output = diff::Mutable;
 
-    fn lattice<'scope, D, K, V, S, O>(
+    fn semilattice<'scope, D, K, V, S, O>(
         rows: VecCollection<'scope, T, D, Self>,
         name: &str,
         contribute: impl Fn(&V) -> S + 'static,
@@ -235,14 +235,14 @@ mod tests {
         #[case] weight: R,
         #[case] expected: Vec<((u8, i64), (), R)>,
     ) where
-        R: LatticeStrategy<(), Output = R> + ExchangeData + Sync,
+        R: SemilatticeStrategy<(), Output = R> + ExchangeData + Sync,
     {
         let mut actual = timely::execute_directly(move |worker| {
             let seen = Rc::new(RefCell::new(Vec::new()));
             let mut input = worker.dataflow::<(), _, _>(|scope| {
                 let (input, rows) = scope.new_collection::<(u8, i64), R>();
                 let seen = Rc::clone(&seen);
-                lattice(
+                semilattice(
                     rows,
                     "Merge",
                     Min,
@@ -276,14 +276,14 @@ mod tests {
         #[case] weight: R,
         #[case] expected: Vec<((u8, String), (), R)>,
     ) where
-        R: LatticeStrategy<(), Output = R> + ExchangeData + Sync,
+        R: SemilatticeStrategy<(), Output = R> + ExchangeData + Sync,
     {
         let mut actual = timely::execute_directly(move |worker| {
             let seen = Rc::new(RefCell::new(Vec::new()));
             let mut input = worker.dataflow::<(), _, _>(|scope| {
                 let (input, rows) = scope.new_collection::<(u8, String), R>();
                 let seen = Rc::clone(&seen);
-                lattice(
+                semilattice(
                     rows,
                     "Merge",
                     Min,
@@ -317,7 +317,7 @@ mod tests {
                     let rows = rows
                         .enter_at(inner, |(_, round)| *round)
                         .map(|(row, _)| row);
-                    lattice_leave(
+                    semilattice_leave(
                         rows,
                         scope,
                         "MergeLeave",
@@ -374,7 +374,7 @@ mod tests {
             let mut input = worker.dataflow::<u32, _, _>(|scope| {
                 let (input, rows) = scope.new_collection::<(u8, i64), diff::Append>();
                 let seen = Rc::clone(&seen);
-                lattice(
+                semilattice(
                     rows,
                     "Merge",
                     reduction,
@@ -413,7 +413,7 @@ mod tests {
     /// totally ordered, as the `diff::Static` strategy requires.
     #[test]
     fn every_strategy_admits_a_lex_loop() {
-        fn admits<R: LatticeStrategy<LexLoop>>() {}
+        fn admits<R: SemilatticeStrategy<LexLoop>>() {}
         admits::<diff::Static>();
         admits::<diff::Append>();
         admits::<diff::Mutable>();

@@ -388,7 +388,7 @@ impl Codegen {
 
     /// Returns the pattern binding the collections that leave the loop,
     /// the collapses of the `leaving` bindings, and the expression leaving
-    /// them: each one's `next` binding in `recursion`, or, for a lattice
+    /// them: each one's `next` binding in `recursion`, or, for a semilattice
     /// relation leaving a static loop, the fold of that binding outside the
     /// loop, since a static merge keeps every iteration's answer. Records
     /// the scope exit in the plan graph, between the folds' inner side and
@@ -411,7 +411,7 @@ impl Codegen {
         let mut folds = Vec::with_capacity(leaving.len());
         for binding in leaving {
             let folds_at_exit = match binding {
-                RelationBinding::Lattice { .. } => recursion.mutability == Mutability::Static,
+                RelationBinding::Semilattice { .. } => recursion.mutability == Mutability::Static,
                 // A static choice stands from the first round with a
                 // candidate, so each key leaves the loop with one row, and
                 // a fold would take the least over every round instead.
@@ -424,7 +424,7 @@ impl Codegen {
             let collapse_fp = binding.collapse().fingerprint();
             let folded = format_ident!("folded_{collapse_fp}");
             let next = recursion.binding(collapse_fp)?;
-            let fold = self.gen_lattice_fold(binding, next, &folded, plan_graph)?;
+            let fold = self.gen_semilattice_fold(binding, next, &folded, plan_graph)?;
             folds.push(Some((folded, fold)));
         }
 
@@ -440,7 +440,7 @@ impl Codegen {
             leave_exprs.push(match fold {
                 Some((folded, fold)) => {
                     with_plan_graph(plan_graph, |plan_graph| {
-                        plan_graph.recursive_post_leave_lattice_operator(
+                        plan_graph.recursive_post_leave_semilattice_operator(
                             name,
                             folded.to_string(),
                             target.to_string(),

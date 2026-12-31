@@ -8,7 +8,7 @@
 //! - `type_id` ([`TypeId`]): which declared type it is. Read only by the
 //!   typechecker to enforce subtype identity; dead weight downstream.
 //!
-//! A lattice column (`dist: min<int32>`) also carries its [`Lattice`].
+//! A semilattice column (`dist: min<int32>`) also carries its [`Semilattice`].
 
 use std::fmt;
 
@@ -26,10 +26,10 @@ use crate::types::TypeId;
 use crate::types::TypeRegistry;
 
 // =============================================================================
-// Lattice
+// Semilattice
 // =============================================================================
 
-/// How a lattice column merges the values a relation's rules derive for one
+/// How a semilattice column merges the values a relation's rules derive for one
 /// value of its other columns: the relation keeps only the least or the
 /// greatest. Tuples compare field by field, the first deciding and each
 /// later one breaking a tie of those before it.
@@ -37,12 +37,12 @@ use crate::types::TypeRegistry;
 /// Whatever differs by kind is a method here, each one exhaustive match, so
 /// a new kind fails to compile until every method names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Lattice {
+pub enum Semilattice {
     Min,
     Max,
 }
 
-impl Lattice {
+impl Semilattice {
     /// Returns the aggregation that merges a column of this kind.
     #[must_use]
     pub fn aggregation(self) -> AggregationOperator {
@@ -67,20 +67,24 @@ impl Lattice {
     }
 }
 
-impl fmt::Display for Lattice {
+impl fmt::Display for Semilattice {
     /// Writes the keyword of the kind's aggregation, which the grammar
-    /// spells a lattice with.
+    /// spells a semilattice with.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.aggregation(), f)
     }
 }
 
-impl Lexeme for Lattice {
+impl Lexeme for Semilattice {
     fn from_parsed_rule(node: Node) -> Result<Self, ParseError> {
         Ok(match node.rule() {
             Rule::min => Self::Min,
             Rule::max => Self::Max,
-            other => return Err(grammar_bug(format!("unexpected lattice rule: {other:?}"))),
+            other => {
+                return Err(grammar_bug(format!(
+                    "unexpected semilattice rule: {other:?}"
+                )));
+            }
         })
     }
 }
@@ -108,19 +112,19 @@ pub struct Attribute {
     primitive_type: Option<DataType>,
     /// `None` until the column is resolved.
     type_id: Option<TypeId>,
-    lattice: Option<Lattice>,
+    semilattice: Option<Semilattice>,
 }
 
 impl Attribute {
     /// An unresolved column named `name`, lowercased, whose type is named
-    /// `type_name` at `type_span`; a lattice column when `lattice` is
+    /// `type_name` at `type_span`; a semilattice column when `semilattice` is
     /// `Some`.
     #[must_use]
     pub(crate) fn new(
         name: &str,
         type_name: String,
         type_span: Span,
-        lattice: Option<Lattice>,
+        semilattice: Option<Semilattice>,
     ) -> Self {
         Self {
             name: name.to_lowercase(),
@@ -128,7 +132,7 @@ impl Attribute {
             type_span,
             primitive_type: None,
             type_id: None,
-            lattice,
+            semilattice,
         }
     }
 
@@ -140,7 +144,7 @@ impl Attribute {
         name: &str,
         primitive_type: DataType,
         type_id: TypeId,
-        lattice: Option<Lattice>,
+        semilattice: Option<Semilattice>,
     ) -> Self {
         Self {
             name: name.to_lowercase(),
@@ -148,7 +152,7 @@ impl Attribute {
             type_span: Span::DUMMY,
             primitive_type: Some(primitive_type),
             type_id: Some(type_id),
-            lattice,
+            semilattice,
         }
     }
 
@@ -158,7 +162,7 @@ impl Attribute {
         &self.name
     }
 
-    /// The name the column's type is declared by; inside a lattice column,
+    /// The name the column's type is declared by; inside a semilattice column,
     /// the type its merge wraps.
     #[must_use]
     #[inline]
@@ -219,11 +223,11 @@ impl Attribute {
             .expect("a program's relations have their columns resolved")
     }
 
-    /// The merge of a lattice column; `None` for a plain one.
+    /// The merge of a semilattice column; `None` for a plain one.
     #[must_use]
     #[inline]
-    pub fn lattice(&self) -> Option<Lattice> {
-        self.lattice
+    pub fn semilattice(&self) -> Option<Semilattice> {
+        self.semilattice
     }
 }
 
@@ -234,9 +238,9 @@ impl Lexeme for Attribute {
         let mut parts = node.children();
         let name = parts.next_any("attribute name")?;
         let ty = parts.next_any("attribute type")?;
-        let (type_ref, lattice) = if ty.rule() == Rule::lattice_type {
+        let (type_ref, semilattice) = if ty.rule() == Rule::semilattice_type {
             let mut wrapped = ty.children();
-            let merge: Lattice = wrapped.lower_next("lattice operator")?;
+            let merge: Semilattice = wrapped.lower_next("semilattice operator")?;
             (wrapped.require(Rule::type_ref)?, Some(merge))
         } else {
             (ty, None)
@@ -245,7 +249,7 @@ impl Lexeme for Attribute {
             name.text(),
             type_ref.text().trim().to_string(),
             type_ref.span(),
-            lattice,
+            semilattice,
         ))
     }
 }
@@ -258,8 +262,8 @@ impl fmt::Display for Attribute {
             Some(primitive_type) => primitive_type,
             None => &self.type_name,
         };
-        match self.lattice {
-            Some(lattice) => write!(f, "{}: {lattice}<{ty}>", self.name),
+        match self.semilattice {
+            Some(semilattice) => write!(f, "{}: {semilattice}<{ty}>", self.name),
             None => write!(f, "{}: {ty}", self.name),
         }
     }
@@ -274,17 +278,17 @@ mod tests {
     use crate::types::TypeRegistry;
 
     /// A column read from a `.decl` keeps its type as written and where it
-    /// is written; a lattice column keeps the type its merge wraps, not the
+    /// is written; a semilattice column keeps the type its merge wraps, not the
     /// wrapper.
-    // Cases: source, (name, type name, type span, lattice).
+    // Cases: source, (name, type name, type span, semilattice).
     #[rstest]
     #[case("x: number", ("x", "number", (3, 9), None))]
     #[case("?X: cfg.Context", ("?x", "cfg.Context", (4, 15), None))]
-    #[case("d: min<int32>", ("d", "int32", (7, 12), Some(Lattice::Min)))]
-    #[case("s: max<float>", ("s", "float", (7, 12), Some(Lattice::Max)))]
+    #[case("d: min<int32>", ("d", "int32", (7, 12), Some(Semilattice::Min)))]
+    #[case("s: max<float>", ("s", "float", (7, 12), Some(Semilattice::Max)))]
     fn a_declared_column_keeps_its_type_as_written(
         #[case] source: &str,
-        #[case] expected: (&str, &str, (u32, u32), Option<Lattice>),
+        #[case] expected: (&str, &str, (u32, u32), Option<Semilattice>),
     ) {
         let attr: Attribute = parse_node(Rule::attribute_decl, source);
         assert_eq!(
@@ -292,7 +296,7 @@ mod tests {
                 attr.name(),
                 attr.type_name(),
                 (attr.type_span().start(), attr.type_span().end()),
-                attr.lattice()
+                attr.semilattice()
             ),
             expected
         );
@@ -360,33 +364,33 @@ mod tests {
     }
 
     /// A kind merges by the aggregation of its name, an idempotent one,
-    /// since a lattice must not move when a row is derived twice.
-    // Cases: lattice, aggregation, spelling.
+    /// since a semilattice must not move when a row is derived twice.
+    // Cases: semilattice, aggregation, spelling.
     #[rstest]
-    #[case(Lattice::Min, AggregationOperator::Min, "min")]
-    #[case(Lattice::Max, AggregationOperator::Max, "max")]
-    fn a_lattice_merges_by_the_idempotent_aggregation_of_its_name(
-        #[case] lattice: Lattice,
+    #[case(Semilattice::Min, AggregationOperator::Min, "min")]
+    #[case(Semilattice::Max, AggregationOperator::Max, "max")]
+    fn a_semilattice_merges_by_the_idempotent_aggregation_of_its_name(
+        #[case] semilattice: Semilattice,
         #[case] aggregation: AggregationOperator,
         #[case] spelling: &str,
     ) {
-        assert_eq!(lattice.aggregation(), aggregation);
-        assert!(lattice.aggregation().is_idempotent(), "{lattice}");
-        assert_eq!(lattice.to_string(), spelling);
+        assert_eq!(semilattice.aggregation(), aggregation);
+        assert!(semilattice.aggregation().is_idempotent(), "{semilattice}");
+        assert_eq!(semilattice.to_string(), spelling);
     }
 
     /// `min` and `max` take the column types `<` orders and the tuples
     /// whose every field, at any depth, is such a type, and no other.
-    // Cases: lattice, column type, admitted.
+    // Cases: semilattice, column type, admitted.
     #[rstest]
-    #[case(Lattice::Min, DataType::UInt8, true)]
-    #[case(Lattice::Min, DataType::String, true)]
-    #[case(Lattice::Min, DataType::Bool, false)]
-    #[case(Lattice::Max, DataType::Float64, true)]
-    #[case(Lattice::Max, DataType::String, true)]
-    #[case(Lattice::Max, DataType::FixedTuple(vec![DataType::Int32]), true)]
+    #[case(Semilattice::Min, DataType::UInt8, true)]
+    #[case(Semilattice::Min, DataType::String, true)]
+    #[case(Semilattice::Min, DataType::Bool, false)]
+    #[case(Semilattice::Max, DataType::Float64, true)]
+    #[case(Semilattice::Max, DataType::String, true)]
+    #[case(Semilattice::Max, DataType::FixedTuple(vec![DataType::Int32]), true)]
     #[case(
-        Lattice::Min,
+        Semilattice::Min,
         DataType::FixedTuple(vec![
             DataType::Int32,
             DataType::FixedTuple(vec![DataType::String, DataType::Float64]),
@@ -394,36 +398,36 @@ mod tests {
         true
     )]
     #[case(
-        Lattice::Min,
+        Semilattice::Min,
         DataType::FixedTuple(vec![DataType::Int32, DataType::Bool]),
         false
     )]
     #[case(
-        Lattice::Max,
+        Semilattice::Max,
         DataType::FixedTuple(vec![
             DataType::Int32,
             DataType::FixedTuple(vec![DataType::Bool]),
         ]),
         false
     )]
-    fn a_lattice_admits_only_ordered_columns(
-        #[case] lattice: Lattice,
+    fn a_semilattice_admits_only_ordered_columns(
+        #[case] semilattice: Semilattice,
         #[case] ty: DataType,
         #[case] admitted: bool,
     ) {
-        assert_eq!(lattice.admits(&ty), admitted, "{lattice}<{ty}>");
+        assert_eq!(semilattice.admits(&ty), admitted, "{semilattice}<{ty}>");
     }
 
     /// A column's name is lowercased (names are case-insensitive) and its
-    /// types and lattice are stored verbatim; the accessors read them back.
+    /// types and semilattice are stored verbatim; the accessors read them back.
     #[test]
     fn a_resolved_column_lowercases_its_name_and_keeps_its_types() {
         let id = int32_id();
-        let attr = Attribute::resolved("Age", DataType::Int32, id, Some(Lattice::Min));
+        let attr = Attribute::resolved("Age", DataType::Int32, id, Some(Semilattice::Min));
         assert_eq!(attr.name(), "age");
         assert_eq!(attr.data_type(), &DataType::Int32);
         assert_eq!(attr.type_id(), id);
-        assert_eq!(attr.lattice(), Some(Lattice::Min));
+        assert_eq!(attr.semilattice(), Some(Semilattice::Min));
     }
 
     /// `Display` renders `name: type` with the canonical (lowercased) name;

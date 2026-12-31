@@ -1,6 +1,6 @@
 // ════════════════════════════════════════════════════════════════════════════
-// Suite   : lattice_min
-// Feature : min lattice over a joined IDB
+// Suite   : semilattice_min
+// Feature : min semilattice over a joined IDB
 // ════════════════════════════════════════════════════════════════════════════
 
 .decl Edge(src: int32, dst: int32, w: int32)

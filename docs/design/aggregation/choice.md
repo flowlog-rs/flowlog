@@ -46,21 +46,21 @@ at most 37 points-to facts per context.
   retract a candidate or add one of an earlier round. The candidates are
   deduped first, so a candidate derived again in a later round adds no
   second stamp for the reduce to read.
-- **Beside a lattice.** A choice and a lattice relation may not feed back
-  into one recursion over append or mutable input
-  (`ChoiceBesideLatticeInChangingRecursion`); a static loop may hold both,
-  though the choice takes no value of the lattice there. See
+- **Beside a semilattice.** A choice and a semilattice relation may not feed
+  back into one recursion over append or mutable input
+  (`ChoiceBesideSemilatticeInChangingRecursion`); a static loop may hold both,
+  though the choice takes no value of the semilattice there. See
   [Semantics](#semantics) for why.
 - **Inputs.** A relation with rules chooses among the rows its input
   loads too, beside those its rules derive. An input-only relation is not
-  merged: its loaded rows pass as they are, as a lattice relation's do.
-- **With a lattice column.** Rejected (`LatticeWithChoiceDomain`): both
+  merged: its loaded rows pass as they are, as a semilattice relation's do.
+- **With a semilattice column.** Rejected (`SemilatticeWithChoiceDomain`): both
   merge the same rows, and neither order is the evident one.
 - **Runtime.** `choice(rows, name, split, merge)`: `split` cuts a
   row into its key and its other columns, `merge` rebuilds it. It is
-  `operators::lattice` under a reduction that keeps the least candidate, so
-  it answers as a lattice does, static over static rows and mutable
-  otherwise, and takes the lattice's path for its weight;
+  `operators::semilattice` under a reduction that keeps the least candidate, so
+  it answers as a semilattice does, static over static rows and mutable
+  otherwise, and takes the semilattice's path for its weight;
   [Mutability](../mutability.md#choice) lists the paths.
 
 ## Semantics
@@ -135,7 +135,7 @@ induction on rounds:
   then `Cand(c, a)`, and stops. It never derives `Tree(b, a)` or
   `Tree(a, b)`, which only support each other. Not stable.
 
-A lattice column has no such failure: its value only grows worse along a
+A semilattice column has no such failure: its value only grows worse along a
 derivation, so a row derived through a key's own value never beats it.
 Taking the round first restores that order for a choice: a candidate
 derived through a key's choice appears in a later round than the choice.
@@ -179,8 +179,8 @@ earlier epoch is retracted with the diff that carried it:
 
 At `(2, 3)` and later, `(3, r)` sums to zero and `(2, r)` to one.
 
-**Beside a lattice.** The argument needs every relation of the recursion
-to grow from round to round, and a lattice does not: over append or
+**Beside a semilattice.** The argument needs every relation of the recursion
+to grow from round to round, and a semilattice does not: over append or
 mutable input it retracts each value it improves on, and the candidates
 derived from that value go with it. This holds even when every rule is
 monotone. Take a shortest-path tree, where each node picks a distance and
@@ -205,17 +205,17 @@ With `Src(s)` and edges `s->a` of weight 10, `s->b` of weight 1 and
 | 3 | `Pick(a, 10)`, `Pick(b, 1)` |
 | 4 | `Dist(a, 2)`, through `b` |
 
-A static loop's lattice cannot retract, so `Pick(a, 10)`, made at round 3,
-would stand beside `Dist(a, 2)`. A mutable loop's lattice retracts
+A static loop's semilattice cannot retract, so `Pick(a, 10)`, made at round 3,
+would stand beside `Dist(a, 2)`. A mutable loop's semilattice retracts
 `Dist(a, 10)` at round 4, the candidate `(a, 10)` goes with it, and `a`
 picks again: `Pick(a, 2)`. Both converge, to different answers. The choice
-fixes a key at its first round while the lattice still improves the value
-it chose from, so the planner rejects a choice and a lattice that feed
+fixes a key at its first round while the semilattice still improves the value
+it chose from, so the planner rejects a choice and a semilattice that feed
 back into one recursion over changing input
-(`ChoiceBesideLatticeInChangingRecursion`). This program is rejected over
+(`ChoiceBesideSemilatticeInChangingRecursion`). This program is rejected over
 static input too, as `Pick` takes `Dist`'s value into a column that is not
-a lattice column
-([Lattice relations](lattice.md#reading-a-value-inside-its-loop)).
+a semilattice column
+([Semilattice relations](semilattice.md#reading-a-value-inside-its-loop)).
 
 A negation of a relation of the recursion breaks the argument too, as it
 retracts what it derived once the negated row arrives. It does so without
@@ -314,17 +314,17 @@ Both fail without the round.
 
 ## Planner: `Choice`
 
-As with `Lattice`, a rule deriving a choice relation plans as any other.
+As with `Semilattice`, a rule deriving a choice relation plans as any other.
 Codegen reads the domain from the declaration and chooses from the union
 of the relation's heads, with no dedup first, as duplicate rows do not
 change a choice; inside a loop the choice is the loop's merge. A static
 loop's exit needs no fold: a key is chosen once. The stratifier values a
-choice relation as a lattice one.
+choice relation as a semilattice one.
 
 ## Open questions
 
 - Several choice domains in one relation.
 - Merging an input-only choice relation, whose loaded rows now pass as
   they are (**Inputs** above).
-- A choice beside a lattice in a recursion over append or mutable input,
-  now rejected (**Beside a lattice** under [Semantics](#semantics)).
+- A choice beside a semilattice in a recursion over append or mutable input,
+  now rejected (**Beside a semilattice** under [Semantics](#semantics)).

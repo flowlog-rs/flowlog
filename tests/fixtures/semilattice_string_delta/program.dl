@@ -1,6 +1,6 @@
 // ============================================================================
-// Suite   : lattice_string_delta
-// Feature : min<string> lattice columns in inc mode
+// Suite   : semilattice_string_delta
+// Feature : min<string> semilattice columns in inc mode
 // Covers  : deleting a key's least text hands its answer to the next text
 // ============================================================================
 

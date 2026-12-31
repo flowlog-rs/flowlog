@@ -1,6 +1,6 @@
 // ============================================================================
-// Suite   : lattice_tuple
-// Feature : min<T> and max<T> lattice columns over a tuple type
+// Suite   : semilattice_tuple
+// Feature : min<T> and max<T> semilattice columns over a tuple type
 // Covers  : a tuple merges field by field: its first field decides, whatever
 //           the second holds, and the second breaks a tie of the first; a
 //           recursive merge keeps the field that rides along with the row

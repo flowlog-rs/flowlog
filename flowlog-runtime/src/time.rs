@@ -16,7 +16,7 @@
 //!
 //! [`EpochLoop`] compares `(epoch, iteration)` pairs coordinate by
 //! coordinate, so two times can be incomparable. The set arrangement
-//! for presence dedup, the presence reduce, and `lattice_leave` require
+//! for presence dedup, the presence reduce, and `semilattice_leave` require
 //! a total order. [`LexLoop`] provides one by ordering pairs
 //! lexicographically. [`OnceLoop`] has only one outer time, so the
 //! iteration alone determines the order.

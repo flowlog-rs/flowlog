@@ -1,8 +1,8 @@
 // ============================================================================
 // Suite   : append_count
-// Feature : aggregate expressions and a lattice over an append input
+// Feature : aggregate expressions and a semilattice over an append input
 //           answer in signed changes. Each new answer retracts the one
-//           before; a repeated row counts once; a minimum lattice changes
+//           before; a repeated row counts once; a minimum semilattice changes
 //           only when a smaller value arrives; a global count keeps one
 //           row.
 // ============================================================================

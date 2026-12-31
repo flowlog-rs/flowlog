@@ -844,7 +844,7 @@ mod tests {
     // Cases: relation that is not input.
     #[rstest]
     #[case::derived("r")]
-    #[case::lattice("l")]
+    #[case::semilattice("l")]
     #[case::never_held("unused")]
     fn a_relation_not_input_has_no_input_layout(#[case] relation: &str) {
         let pp = program_planner(OUTPUT_LAYOUTS);
@@ -877,7 +877,7 @@ mod tests {
     // Cases: relation that is not input.
     #[rstest]
     #[case::derived("r")]
-    #[case::lattice("l")]
+    #[case::semilattice("l")]
     #[case::never_held("unused")]
     fn a_relation_not_input_has_no_input_fingerprint(#[case] relation: &str) {
         let pp = program_planner(OUTPUT_LAYOUTS);
@@ -935,13 +935,13 @@ mod tests {
     }
 
     /// Today every output relation is output as a row in declared order: an
-    /// input as loaded, a derived or lattice relation as its last binding
+    /// input as loaded, a derived or semilattice relation as its last binding
     /// leaves it, and an input with rules as its binding leaves it.
     // Cases: relation.
     #[rstest]
     #[case::input("e")]
     #[case::derived("r")]
-    #[case::lattice("l")]
+    #[case::semilattice("l")]
     #[case::input_with_rules("both")]
     fn every_output_relation_is_output_in_declared_order(#[case] relation: &str) {
         let pp = program_planner(OUTPUT_LAYOUTS);

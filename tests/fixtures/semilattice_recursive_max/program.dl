@@ -1,6 +1,6 @@
 // ════════════════════════════════════════════════════════════════════════════
-// Suite   : lattice_recursive_max
-// Feature : recursive max lattice in batch mode
+// Suite   : semilattice_recursive_max
+// Feature : recursive max semilattice in batch mode
 // Covers  : compilation + execution of a max<int32> column under recursive propagation
 //
 // Data layout

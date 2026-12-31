@@ -34,7 +34,7 @@ impl Codegen {
     ///
     /// # Errors
     ///
-    /// Returns an internal error for no parts, for a lattice binding
+    /// Returns an internal error for no parts, for a semilattice binding
     /// whose collapse has no recorded type or whose merge index is outside
     /// the row, or for a choice binding whose collapse has no recorded type
     /// or whose domain names a column outside the row.
@@ -55,7 +55,7 @@ impl Codegen {
         };
         let dedup = match binding {
             RelationBinding::Dedup { .. } => true,
-            RelationBinding::Lattice { .. } | RelationBinding::Choice { .. } => false,
+            RelationBinding::Semilattice { .. } | RelationBinding::Choice { .. } => false,
         };
         let mutability = rest
             .iter()
@@ -104,12 +104,12 @@ impl Codegen {
             RelationBinding::Dedup { .. } => {
                 Ok(quote! { ::flowlog_runtime::operators::dedup(#union) })
             }
-            RelationBinding::Lattice { .. } => {
+            RelationBinding::Semilattice { .. } => {
                 // The union feeding the merge is recorded under the output's
                 // name too, so the merge reads from it.
                 with_plan_graph(plan_graph, |plan_graph| {
                     plan_graph.merge_operator(
-                        Merge::Lattice,
+                        Merge::Semilattice,
                         name.to_string(),
                         output.to_string(),
                         output.to_string(),
@@ -118,7 +118,7 @@ impl Codegen {
                         order,
                     );
                 });
-                self.gen_lattice_merge(binding, union)
+                self.gen_semilattice_merge(binding, union)
             }
             RelationBinding::Choice { .. } => {
                 // The union feeding the choice is recorded under the
@@ -233,8 +233,8 @@ mod tests {
     const PROGRAM: &str =
         ".decl R(a: int32)\n.input R\n.decl S(a: int32)\nS(a) :- R(a).\n.output S\n";
 
-    /// As [`PROGRAM`], with `S` a lattice relation.
-    const LATTICE_PROGRAM: &str = ".decl R(a: int32, b: int32)\n.input R\n\
+    /// As [`PROGRAM`], with `S` a semilattice relation.
+    const SEMILATTICE_PROGRAM: &str = ".decl R(a: int32, b: int32)\n.input R\n\
         .decl S(a: int32, b: min<int32>)\nS(a, b) :- R(a, b).\n.output S\n";
 
     fn ident(name: &str) -> Ident {
@@ -394,7 +394,7 @@ mod tests {
     /// Only a mutable loop runs at an `EpochLoop`, whose times are not all
     /// ordered. There the runtime's choice dedups its rows and maps each to
     /// carry its round, so only there does its step take more operators
-    /// than a lattice merge's.
+    /// than a semilattice merge's.
     // Cases: rows weight, loop time, the choice's operators.
     #[rstest]
     #[case::mutable_loop(Mutability::Mutable, Some(LoopTime::Epoch), 9)]
@@ -432,8 +432,8 @@ mod tests {
     }
 
     #[test]
-    fn a_lattice_binding_merges_without_a_whole_row_dedup() {
-        let codegen = codegen(LATTICE_PROGRAM);
+    fn a_semilattice_binding_merges_without_a_whole_row_dedup() {
+        let codegen = codegen(SEMILATTICE_PROGRAM);
         let plan = ProgramPlanner::from_program(&codegen.program, &mut None).expect("plans");
         let binding = binding_of(&plan, "s");
         let parts = [
@@ -444,7 +444,7 @@ mod tests {
             .gen_relation_binding(&parts, binding, &ident("r"), None, &mut None)
             .expect("parts to union");
         let expected = quote! {
-            ::flowlog_runtime::operators::lattice(
+            ::flowlog_runtime::operators::semilattice(
                 t_1.clone().concatenate([t_2.clone()]),
                 "Merge: S",
                 ::flowlog_runtime::operators::Min,
@@ -456,7 +456,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lattice_binding_merges_its_merge_index_in_place() {
+    fn a_semilattice_binding_merges_its_merge_index_in_place() {
         let codegen = codegen(
             r#"
             .decl E(a: int32, b: int32, c: int32)
@@ -467,24 +467,24 @@ mod tests {
         "#,
         );
         let plan = ProgramPlanner::from_program(&codegen.program, &mut None).expect("plans");
-        let RelationBinding::Lattice {
+        let RelationBinding::Semilattice {
             input_contributors,
-            lattice,
+            semilattice,
             collapse,
             flow,
             output,
             ..
         } = binding_of(&plan, "r")
         else {
-            panic!("R merges its lattice column");
+            panic!("R merges its semilattice column");
         };
         // The layout search puts the merge column last, where a merge that
         // appended it would look the same; merge the middle column instead.
-        let binding = RelationBinding::Lattice {
+        let binding = RelationBinding::Semilattice {
             input_seed: None,
             input_contributors: input_contributors.clone(),
             merge_index: 1,
-            lattice: *lattice,
+            semilattice: *semilattice,
             collapse: Arc::clone(collapse),
             flow: flow.clone(),
             output: Arc::clone(output),
@@ -499,7 +499,7 @@ mod tests {
             )
             .unwrap();
         let expected = quote! {
-            ::flowlog_runtime::operators::lattice(
+            ::flowlog_runtime::operators::semilattice(
                 rows.clone(), "Merge: R", ::flowlog_runtime::operators::Min,
                 |(x0, x1, x2)| ((x0, x2), x1),
                 |(k0, k1), v: i32| (k0, v, k1),
@@ -554,7 +554,7 @@ mod tests {
             ..
         } = binding_of(plan, "s")
         else {
-            panic!("S has no lattice column, so it dedups");
+            panic!("S has no semilattice column, so it dedups");
         };
         let collapse = Arc::clone(&input_contributors[0]);
         codegen.global_fp_to_type.insert(

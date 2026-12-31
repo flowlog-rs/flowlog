@@ -8,8 +8,8 @@
 //! with a candidate gets one, and each epoch chooses as a batch run over
 //! its rows would.
 //!
-//! A choice is a lattice merge under the [`Choice`] reduction, so each
-//! weight's lattice strategy makes it, and [`ChoiceClock`] keeps a loop's
+//! A choice is a semilattice merge under the [`Choice`] reduction, so each
+//! weight's semilattice strategy makes it, and [`ChoiceClock`] keeps a loop's
 //! first round at each time.
 
 use differential_dataflow::Data;
@@ -21,11 +21,11 @@ use timely::progress::Timestamp;
 
 use super::dedup::Dedup;
 use super::dedup::dedup;
-use super::lattice::LatticeStrategy;
-use super::lattice::lattice;
 use super::map::map;
 use super::reduce::Choice;
 use super::reduce::accumulator::ValueOrd;
+use super::semilattice::SemilatticeStrategy;
+use super::semilattice::semilattice;
 use crate::time::Epoch;
 use crate::time::EpochLoop;
 use crate::time::LexLoop;
@@ -52,7 +52,7 @@ pub fn choice<'scope, T, D, K, V, O, R>(
 ) -> VecCollection<'scope, T, O, R::Output>
 where
     T: ChoiceClock<D, R>,
-    R: LatticeStrategy<T>,
+    R: SemilatticeStrategy<T>,
     D: Data,
     K: ExchangeData + Hashable,
     V: ValueOrd,
@@ -64,7 +64,7 @@ where
 /// A time a choice runs at, which decides how a loop's choice keeps the
 /// first round with a candidate.
 ///
-/// A totally ordered time keeps it through the lattice strategy alone: a
+/// A totally ordered time keeps it through the semilattice strategy alone: a
 /// static choice settles at its key's first time, and no other weight
 /// reaches a loop at such a time with a choice, as a choice makes its loop
 /// mutable. An [`EpochLoop`] orders `(epoch, iteration)` pairs only when
@@ -80,13 +80,13 @@ pub trait ChoiceClock<D, R>: Timestamp + Lattice {
         merge: impl FnMut(K, V) -> O + 'static,
     ) -> VecCollection<'scope, Self, O, R::Output>
     where
-        R: LatticeStrategy<Self>,
+        R: SemilatticeStrategy<Self>,
         D: Data,
         K: ExchangeData + Hashable,
         V: ValueOrd,
         O: Data,
     {
-        lattice(rows, name, Choice, split, merge)
+        semilattice(rows, name, Choice, split, merge)
     }
 }
 
@@ -116,7 +116,7 @@ where
         mut merge: impl FnMut(K, V) -> O + 'static,
     ) -> VecCollection<'scope, Self, O, R::Output>
     where
-        R: LatticeStrategy<Self>,
+        R: SemilatticeStrategy<Self>,
         D: Data,
         K: ExchangeData + Hashable,
         V: ValueOrd,
@@ -130,7 +130,7 @@ where
             let (key, value) = split(row);
             std::iter::once(((key, (time.inner, value)), time, weight))
         });
-        lattice(
+        semilattice(
             stamped,
             name,
             Choice,
@@ -172,7 +172,7 @@ mod tests {
     /// processed before the next arrives.
     fn choices<R>(epochs: Vec<Vec<((u8, i64), R)>>) -> Vec<((u8, i64), u32, R::Output)>
     where
-        R: LatticeStrategy<u32, Output: ExchangeData> + ExchangeData + Sync,
+        R: SemilatticeStrategy<u32, Output: ExchangeData> + ExchangeData + Sync,
     {
         let mut actual = timely::execute_directly(move |worker| {
             let seen = Rc::new(RefCell::new(Vec::new()));
@@ -220,7 +220,7 @@ mod tests {
         #[case] weight: R,
         #[case] expected: Vec<((u8, i64), u32, R::Output)>,
     ) where
-        R: LatticeStrategy<u32, Output: ExchangeData> + ExchangeData + Sync,
+        R: SemilatticeStrategy<u32, Output: ExchangeData> + ExchangeData + Sync,
     {
         let rows = vec![(1, 9), (1, 5), (2, 7)];
         assert_eq!(choices(inserts(&[rows], weight)), expected);

@@ -1,8 +1,8 @@
-//! Lattice merges: a lattice relation keeps, per value of its other
-//! columns, the least or greatest value of its lattice column, as its
-//! binding says. [`Codegen::gen_lattice_merge`] wraps the union of the
+//! Semilattice merges: a semilattice relation keeps, per value of its other
+//! columns, the least or greatest value of its semilattice column, as its
+//! binding says. [`Codegen::gen_semilattice_merge`] wraps the union of the
 //! rows its rules derive where a stratum binds that union, outside or
-//! inside a loop; [`Codegen::gen_lattice_fold`] merges a static loop's
+//! inside a loop; [`Codegen::gen_semilattice_fold`] merges a static loop's
 //! answers once more at its exit, since a static merge keeps every
 //! iteration's answer. Both merge rows as the binding's collapse holds
 //! them, the layout its merge index indexes.
@@ -24,7 +24,7 @@ use crate::expr::aggregation::aggregation_split;
 // MergeArgs
 // =============================================================================
 
-/// Runtime aggregation kind and closures for a lattice merge.
+/// Runtime aggregation kind and closures for a semilattice merge.
 #[derive(Debug)]
 struct MergeArgs {
     kind: TokenStream,
@@ -38,17 +38,17 @@ struct MergeArgs {
 
 impl Codegen {
     /// Returns `rows`, `binding`'s union in its collapse layout, merged by
-    /// its lattice on its merge column, grouped by every other column.
+    /// its semilattice on its merge column, grouped by every other column.
     ///
     /// Duplicate rows do not change the result, so the input need not be
     /// deduped first.
     ///
     /// # Errors
     ///
-    /// Returns an internal error if `binding` is not a lattice binding, its
+    /// Returns an internal error if `binding` is not a semilattice binding, its
     /// collapse has no recorded type, or its merge index is outside the
     /// row.
-    pub(crate) fn gen_lattice_merge(
+    pub(crate) fn gen_semilattice_merge(
         &self,
         binding: &RelationBinding,
         rows: TokenStream,
@@ -59,25 +59,25 @@ impl Codegen {
             self.display_name(binding.output().fingerprint())
         );
         Ok(quote! {
-            ::flowlog_runtime::operators::lattice(
+            ::flowlog_runtime::operators::semilattice(
                 #rows, #op_name, #kind, #split, #merge,
             )
         })
     }
 
     /// Returns
-    /// `let <output> = operators::lattice_leave(<answers>, scope, ..);`,
+    /// `let <output> = operators::semilattice_leave(<answers>, scope, ..);`,
     /// the merge of `answers`, a static loop's collapsed rows of `binding`,
-    /// as [`Self::gen_lattice_merge`] merges them, bound outside the loop
+    /// as [`Self::gen_semilattice_merge`] merges them, bound outside the loop
     /// as `output`, static. Records the step's inner side in the plan
     /// graph; the stratum records the outer side once the scope is left.
     ///
     /// # Errors
     ///
-    /// Returns an internal error if `binding` is not a lattice binding, its
+    /// Returns an internal error if `binding` is not a semilattice binding, its
     /// collapse has no recorded type, or its merge index is outside the
     /// row.
-    pub(crate) fn gen_lattice_fold(
+    pub(crate) fn gen_semilattice_fold(
         &self,
         binding: &RelationBinding,
         answers: &Ident,
@@ -87,7 +87,7 @@ impl Codegen {
         let name = self.display_name(binding.output().fingerprint());
         let MergeArgs { kind, split, merge } = self.merge_args(binding)?;
         with_plan_graph(plan_graph, |plan_graph| {
-            plan_graph.recursive_pre_leave_lattice_operator(
+            plan_graph.recursive_pre_leave_semilattice_operator(
                 name.clone(),
                 answers.to_string(),
                 output.to_string(),
@@ -95,41 +95,41 @@ impl Codegen {
         });
         let op_name = format!("MergeLeave: {name}");
         Ok(quote! {
-            let #output = ::flowlog_runtime::operators::lattice_leave(
+            let #output = ::flowlog_runtime::operators::semilattice_leave(
                 #answers, scope, #op_name, #kind, #split, #merge,
             );
         })
     }
 
     /// Returns the aggregation kind and row split/merge closures that merge
-    /// `binding`'s collapsed rows by its lattice on its merge column.
+    /// `binding`'s collapsed rows by its semilattice on its merge column.
     ///
     /// # Errors
     ///
-    /// Returns an internal error if `binding` is not a lattice binding, its
+    /// Returns an internal error if `binding` is not a semilattice binding, its
     /// collapse has no recorded type, or its merge index is outside the
     /// row.
     fn merge_args(&self, binding: &RelationBinding) -> Result<MergeArgs, CodegenError> {
         let name = self.display_name(binding.output().fingerprint());
-        let RelationBinding::Lattice {
+        let RelationBinding::Semilattice {
             merge_index,
-            lattice,
+            semilattice,
             ..
         } = binding
         else {
             return Err(CodegenError::internal(format!(
-                "relation `{name}` dedups, so it has no lattice merge"
+                "relation `{name}` dedups, so it has no semilattice merge"
             )));
         };
         let (_, row) = self.find_global_type(binding.collapse().fingerprint())?;
         let Some(merged) = row.get(*merge_index) else {
             return Err(CodegenError::internal(format!(
-                "lattice merge of `{name}` reads column {merge_index} of a {}-column row",
+                "semilattice merge of `{name}` reads column {merge_index} of a {}-column row",
                 row.len(),
             )));
         };
         Ok(MergeArgs {
-            kind: aggregation_kind(lattice.aggregation()),
+            kind: aggregation_kind(semilattice.aggregation()),
             split: aggregation_split(row.len(), *merge_index),
             merge: aggregation_merge(
                 row.len(),
@@ -158,7 +158,7 @@ mod tests {
         Ident::new(name, Span::call_site())
     }
 
-    /// A code generator over `Dist`, a lattice over the static `Cand`, and
+    /// A code generator over `Dist`, a semilattice over the static `Cand`, and
     /// `Dist`'s binding rebuilt to collapse into its rule result, typed
     /// `row`, and merge its column `merge_index`.
     fn dist(merge_index: usize, row: Vec<DataType>) -> (Codegen, RelationBinding) {
@@ -167,10 +167,10 @@ mod tests {
              .decl Dist(n: int32, d: min<int64>)\nDist(n, d) :- Cand(n, d).\n.output Dist\n",
         );
         let plan = ProgramPlanner::from_program(&codegen.program, &mut None).expect("plans");
-        let Some(RelationBinding::Lattice {
+        let Some(RelationBinding::Semilattice {
             input_seed,
             input_contributors,
-            lattice,
+            semilattice,
             flow,
             output,
             ..
@@ -179,17 +179,17 @@ mod tests {
             .iter()
             .find_map(|stratum| stratum.relation_bindings().get(&compute_fp("dist")))
         else {
-            panic!("Dist merges its lattice column");
+            panic!("Dist merges its semilattice column");
         };
         let collapse = Arc::clone(&input_contributors[0]);
         codegen
             .global_fp_to_type
             .insert(collapse.fingerprint(), (Vec::new(), row));
-        let binding = RelationBinding::Lattice {
+        let binding = RelationBinding::Semilattice {
             input_seed: input_seed.clone(),
             input_contributors: input_contributors.clone(),
             merge_index,
-            lattice: *lattice,
+            semilattice: *semilattice,
             collapse,
             flow: flow.clone(),
             output: Arc::clone(output),
@@ -197,16 +197,16 @@ mod tests {
         (codegen, binding)
     }
 
-    /// The merge splits the lattice column out of each row and puts the
+    /// The merge splits the semilattice column out of each row and puts the
     /// group's answer back at the same position.
     #[test]
     fn a_merge_groups_by_every_column_but_the_merge_index() {
         let (codegen, binding) = dist(1, vec![DataType::Int32, DataType::Int64]);
         let tokens = codegen
-            .gen_lattice_merge(&binding, quote! { rows })
+            .gen_semilattice_merge(&binding, quote! { rows })
             .expect("column 1 is in Dist's row");
         let expected = quote! {
-            ::flowlog_runtime::operators::lattice(
+            ::flowlog_runtime::operators::semilattice(
                 rows, "Merge: Dist", ::flowlog_runtime::operators::Min,
                 |(x0, x1)| ((x0,), x1),
                 |(k0,), v: i64| (k0, v),
@@ -216,9 +216,9 @@ mod tests {
     }
 
     #[test]
-    fn a_dedup_binding_has_no_lattice_merge() {
+    fn a_dedup_binding_has_no_semilattice_merge() {
         let (codegen, binding) = dist(1, vec![DataType::Int32, DataType::Int64]);
-        let RelationBinding::Lattice {
+        let RelationBinding::Semilattice {
             input_seed,
             input_contributors,
             collapse,
@@ -227,7 +227,7 @@ mod tests {
             ..
         } = binding
         else {
-            panic!("dist builds a lattice binding");
+            panic!("dist builds a semilattice binding");
         };
         let dedup = RelationBinding::Dedup {
             input_seed,
@@ -237,13 +237,13 @@ mod tests {
             output,
         };
         let error = codegen
-            .gen_lattice_merge(&dedup, quote! { rows })
+            .gen_semilattice_merge(&dedup, quote! { rows })
             .expect_err("a dedup binding merges no column");
         assert!(matches!(&error, CodegenError::Internal(_)));
         assert!(
             error
                 .to_string()
-                .contains("relation `Dist` dedups, so it has no lattice merge"),
+                .contains("relation `Dist` dedups, so it has no semilattice merge"),
             "{error}"
         );
     }
@@ -255,10 +255,10 @@ mod tests {
     fn a_merge_types_its_column_by_the_collapsed_rows() {
         let (codegen, binding) = dist(0, vec![DataType::Int64, DataType::Int32]);
         let tokens = codegen
-            .gen_lattice_merge(&binding, quote! { rows })
+            .gen_semilattice_merge(&binding, quote! { rows })
             .expect("column 0 is in the collapsed row");
         let expected = quote! {
-            ::flowlog_runtime::operators::lattice(
+            ::flowlog_runtime::operators::semilattice(
                 rows, "Merge: Dist", ::flowlog_runtime::operators::Min,
                 |(x0, x1)| ((x1,), x0),
                 |(k0,), v: i64| (v, k0),
@@ -271,13 +271,13 @@ mod tests {
     fn a_merge_index_outside_the_row_is_an_internal_error() {
         let (codegen, binding) = dist(2, vec![DataType::Int32, DataType::Int64]);
         let error = codegen
-            .gen_lattice_merge(&binding, quote! { rows })
+            .gen_semilattice_merge(&binding, quote! { rows })
             .expect_err("Dist has two columns");
         assert!(matches!(&error, CodegenError::Internal(_)));
         assert!(
             error
                 .to_string()
-                .contains("lattice merge of `Dist` reads column 2 of a 2-column row"),
+                .contains("semilattice merge of `Dist` reads column 2 of a 2-column row"),
             "{error}"
         );
     }
@@ -288,12 +288,12 @@ mod tests {
     fn a_fold_merges_the_answers_outside_the_loop() {
         let (codegen, binding) = dist(1, vec![DataType::Int32, DataType::Int64]);
         let tokens = codegen
-            .gen_lattice_fold(&binding, &ident("next"), &ident("out"), &mut None)
-            .expect("Dist is a lattice relation");
+            .gen_semilattice_fold(&binding, &ident("next"), &ident("out"), &mut None)
+            .expect("Dist is a semilattice relation");
         let exit = rendered(quote! { fn fold() { #tokens } });
         assert!(
             exit.contains(
-                "let out = :: flowlog_runtime :: operators :: lattice_leave (next , scope , \
+                "let out = :: flowlog_runtime :: operators :: semilattice_leave (next , scope , \
                  \"MergeLeave: Dist\" , :: flowlog_runtime :: operators :: Min , \
                  | (x0 , x1) | ((x0 ,) , x1) ,"
             ),

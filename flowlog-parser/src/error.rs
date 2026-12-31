@@ -35,9 +35,9 @@ use crate::ArithmeticOperator;
 use crate::BuiltinOperator;
 use crate::ComparisonOperator;
 use crate::DataType;
-use crate::Lattice;
 use crate::Mutability;
 use crate::Rule;
+use crate::Semilattice;
 use crate::Variable;
 
 /// Which `.decl`-style directive is being reported.
@@ -876,19 +876,19 @@ pub enum ParseError {
     #[error("aggregate depends on its own value")]
     AggregateCycle { span: Span, through: Vec<Span> },
 
-    /// A relation declares more than one lattice column. A lattice merges
-    /// one value per combination of the other columns.
-    #[error("relation `{relation}` declares more than one lattice column")]
-    MultipleLatticeColumns { span: Span, relation: String },
+    /// A relation declares more than one semilattice column. A semilattice
+    /// merges one value per combination of the other columns.
+    #[error("relation `{relation}` declares more than one semilattice column")]
+    MultipleSemilatticeColumns { span: Span, relation: String },
 
-    /// A lattice column's type has no order to take the least or greatest
+    /// A semilattice column's type has no order to take the least or greatest
     /// value in: it must be numeric, a string, or a tuple of such types.
-    #[error("lattice column `{column}` of `{relation}` has the unordered type `{ty}`")]
-    LatticeColumnType {
+    #[error("semilattice column `{column}` of `{relation}` has the unordered type `{ty}`")]
+    SemilatticeColumnType {
         span: Span,
         relation: String,
         column: String,
-        lattice: Lattice,
+        semilattice: Semilattice,
         ty: DataType,
     },
 
@@ -914,10 +914,10 @@ pub enum ParseError {
         column: String,
     },
 
-    /// A relation declares both a lattice column and a choice domain, two
+    /// A relation declares both a semilattice column and a choice domain, two
     /// merges of its rows with no order between them.
-    #[error("relation `{relation}` declares both a lattice column and a choice domain")]
-    LatticeWithChoiceDomain { span: Span, relation: String },
+    #[error("relation `{relation}` declares both a semilattice column and a choice domain")]
+    SemilatticeWithChoiceDomain { span: Span, relation: String },
 
     /// A `.decl` names a mutability, but no `.input` or inline fact feeds
     /// the relation: only rules derive it, so its mutability is inferred.
@@ -1774,18 +1774,18 @@ impl Diagnostic for ParseError {
                 ])
             }
 
-            ParseError::MultipleLatticeColumns { span, .. } => base
+            ParseError::MultipleSemilatticeColumns { span, .. } => base
                 .with_labels(primary_only(*span))
                 .with_notes(vec![
-                    "keep one lattice column, and give each other merged value a \
+                    "keep one semilattice column, and give each other merged value a \
                      relation of its own"
                         .into(),
                 ]),
 
-            ParseError::LatticeColumnType { span, lattice, .. } => base
+            ParseError::SemilatticeColumnType { span, semilattice, .. } => base
                 .with_labels(primary_only(*span))
                 .with_notes(vec![format!(
-                    "`{lattice}<T>` needs a numeric or string `T`, or a tuple of such types"
+                    "`{semilattice}<T>` needs a numeric or string `T`, or a tuple of such types"
                 )]),
 
             ParseError::MultipleChoiceDomains { span, .. } => base
@@ -1809,10 +1809,10 @@ impl Diagnostic for ParseError {
                 "first named here",
             )),
 
-            ParseError::LatticeWithChoiceDomain { span, .. } => base
+            ParseError::SemilatticeWithChoiceDomain { span, .. } => base
                 .with_labels(primary_only(*span))
                 .with_notes(vec![
-                    "keep the lattice column or the choice domain, and derive the other \
+                    "keep the semilattice column or the choice domain, and derive the other \
                      merge into a relation of its own"
                         .into(),
                 ]),
@@ -2046,17 +2046,17 @@ mod tests {
         assert!(out.contains("add a `.decl Bar"), "got: {out}");
     }
 
-    /// The note names the lattice the column was declared with, not every
+    /// The note names the semilattice the column was declared with, not every
     /// kind there is.
     #[test]
-    fn lattice_column_type_note_names_the_declared_lattice() {
+    fn semilattice_column_type_note_names_the_declared_semilattice() {
         let (sm, f) = make_sm_with(".decl R(k: int32, v: max<bool>)\n");
         let out = render(
-            ParseError::LatticeColumnType {
+            ParseError::SemilatticeColumnType {
                 span: Span::new(f, 6, 7),
                 relation: "R".into(),
                 column: "v".into(),
-                lattice: Lattice::Max,
+                semilattice: Semilattice::Max,
                 ty: DataType::Bool,
             },
             &sm,

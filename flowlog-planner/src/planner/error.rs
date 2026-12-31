@@ -24,7 +24,7 @@ use crate::catalog::CatalogError;
 pub(crate) enum PlanError {
     /// An aggregate reads `relation`, which its own recursive stratum
     /// derives, at the atom `read_span` covers. An aggregate over a changing
-    /// input has no fixpoint to settle on; only a lattice column may merge
+    /// input has no fixpoint to settle on; only a semilattice column may merge
     /// values across recursion.
     #[error("aggregate reads `{relation}`, which its own recursion derives")]
     AggregateInRecursion {
@@ -33,15 +33,15 @@ pub(crate) enum PlanError {
         rule_span: Span,
     },
 
-    /// A rule reads the lattice value of `relation`, which its own
+    /// A rule reads the semilattice value of `relation`, which its own
     /// recursive stratum derives, at the atom `read_span` covers, and uses
-    /// it at `use_span` outside a lattice column of its head and outside a
+    /// it at `use_span` outside a semilattice column of its head and outside a
     /// comparison, while it may still improve.
     #[error(
-        "lattice value of `{relation}` is used inside its own recursion, where it may still \
+        "semilattice value of `{relation}` is used inside its own recursion, where it may still \
          improve"
     )]
-    LatticeValueUseInRecursion {
+    SemilatticeValueUseInRecursion {
         relation: String,
         read_span: Span,
         use_span: Span,
@@ -49,21 +49,21 @@ pub(crate) enum PlanError {
     },
 
     /// `choice`, a relation with a choice domain declared at
-    /// `choice_span`, and `lattice`, a lattice relation declared at
-    /// `lattice_span`, feed back into one recursion over append or mutable
-    /// input. There the lattice retracts each value it improves on in a
+    /// `choice_span`, and `semilattice`, a semilattice relation declared at
+    /// `semilattice_span`, feed back into one recursion over append or mutable
+    /// input. There the semilattice retracts each value it improves on in a
     /// later round, so the choice's candidates no longer only grow from
     /// round to round, and the round no longer finds the choice a batch run
     /// makes.
     #[error(
-        "relations `{choice}`, which declares a choice domain, and `{lattice}`, which declares \
-         a lattice column, share a recursion over append or mutable input"
+        "relations `{choice}`, which declares a choice domain, and `{semilattice}`, which declares \
+         a semilattice column, share a recursion over append or mutable input"
     )]
-    ChoiceBesideLatticeInChangingRecursion {
+    ChoiceBesideSemilatticeInChangingRecursion {
         choice: String,
         choice_span: Span,
-        lattice: String,
-        lattice_span: Span,
+        semilattice: String,
+        semilattice_span: Span,
     },
 
     /// The rule at `rule_span` plans to a collection whose key or value holds
@@ -107,11 +107,11 @@ impl Diagnostic for PlanError {
                     .with_notes(vec![
                         "an aggregate may read only relations computed before the recursion; \
                          to keep the least or greatest value per key across the recursion, \
-                         declare a lattice column instead: `.decl R(k: T, v: min<U>)`"
+                         declare a semilattice column instead: `.decl R(k: T, v: min<U>)`"
                             .into(),
                     ])
             }
-            PlanError::LatticeValueUseInRecursion {
+            PlanError::SemilatticeValueUseInRecursion {
                 relation,
                 read_span,
                 use_span,
@@ -121,7 +121,7 @@ impl Diagnostic for PlanError {
                     primary_label(*use_span)
                         .map(|l| l.with_message("uses a value that may still improve")),
                     secondary_label(*read_span).map(|l| {
-                        l.with_message(format!("reads the lattice value of `{relation}`"))
+                        l.with_message(format!("reads the semilattice value of `{relation}`"))
                     }),
                     secondary_label(*rule_span).map(|l| l.with_message("in this recursive rule")),
                 ];
@@ -129,27 +129,28 @@ impl Diagnostic for PlanError {
                     .with_message(self.to_string())
                     .with_labels(labels.into_iter().flatten().collect())
                     .with_notes(vec![
-                        "inside its recursion a lattice value may go only into a lattice column \
-                         of the head, declared as in `d: min<T>`, or a comparison; a rule after \
-                         the recursion reads the final value and may use it anywhere"
+                        "inside its recursion a semilattice value may go only into a semilattice \
+                         column of the head, declared as in `d: min<T>`, or a comparison; a rule \
+                         after the recursion reads the final value and may use it anywhere"
                             .into(),
                     ])
             }
-            PlanError::ChoiceBesideLatticeInChangingRecursion {
+            PlanError::ChoiceBesideSemilatticeInChangingRecursion {
                 choice_span,
-                lattice_span,
+                semilattice_span,
                 ..
             } => {
                 let labels = [
                     primary_label(*choice_span).map(|l| l.with_message("declares a choice domain")),
-                    secondary_label(*lattice_span)
-                        .map(|l| l.with_message("declares a lattice column in the same recursion")),
+                    secondary_label(*semilattice_span).map(|l| {
+                        l.with_message("declares a semilattice column in the same recursion")
+                    }),
                 ];
                 CsDiagnostic::error()
                     .with_message(self.to_string())
                     .with_labels(labels.into_iter().flatten().collect())
                     .with_notes(vec![
-                        "a choice may share a recursion with a lattice only over input that \
+                        "a choice may share a recursion with a semilattice only over input that \
                          never changes: derive one of them outside the recursion, or from \
                          static input"
                             .into(),
@@ -176,8 +177,8 @@ impl Diagnostic for PlanError {
     fn is_internal(&self) -> bool {
         match self {
             PlanError::AggregateInRecursion { .. }
-            | PlanError::LatticeValueUseInRecursion { .. }
-            | PlanError::ChoiceBesideLatticeInChangingRecursion { .. }
+            | PlanError::SemilatticeValueUseInRecursion { .. }
+            | PlanError::ChoiceBesideSemilatticeInChangingRecursion { .. }
             | PlanError::RowTooWide { .. } => false,
             PlanError::Internal(_) => true,
             PlanError::Catalog(e) => e.is_internal(),
@@ -231,13 +232,13 @@ mod tests {
         assert_eq!(labels[1].message, "in this recursive rule");
     }
 
-    /// The use of the lattice value gets the primary label; the atom that
+    /// The use of the semilattice value gets the primary label; the atom that
     /// reads it and the enclosing rule get the secondary ones.
     #[test]
-    fn lattice_value_use_in_recursion_labels_the_use_the_read_and_the_rule() {
+    fn semilattice_value_use_in_recursion_labels_the_use_the_read_and_the_rule() {
         let mut sm = SourceMap::new();
         let file = sm.add("test.dl".into(), "S(n, d) :- L(n, d), S(n, _).".into());
-        let err = PlanError::LatticeValueUseInRecursion {
+        let err = PlanError::SemilatticeValueUseInRecursion {
             relation: "L".into(),
             read_span: Span::new(file, 11, 18),
             use_span: Span::new(file, 0, 7),
@@ -247,7 +248,7 @@ mod tests {
         let labels = err.to_diagnostic().labels;
         assert_eq!(labels.len(), 3);
         assert_eq!(labels[0].message, "uses a value that may still improve");
-        assert_eq!(labels[1].message, "reads the lattice value of `L`");
+        assert_eq!(labels[1].message, "reads the semilattice value of `L`");
         assert_eq!(labels[2].message, "in this recursive rule");
     }
 
@@ -267,19 +268,19 @@ mod tests {
         assert_eq!(labels[0].message, "carries 65 variables between two steps");
     }
 
-    /// The choice's declaration gets the primary label and the lattice's
+    /// The choice's declaration gets the primary label and the semilattice's
     /// the secondary one.
     #[test]
-    fn choice_beside_lattice_labels_both_declarations() {
+    fn choice_beside_semilattice_labels_both_declarations() {
         let mut sm = SourceMap::new();
         let source =
             ".decl C(k: int32, v: int32) choice-domain k\n.decl A(k: int32, v: min<int32>)";
         let file = sm.add("test.dl".into(), source.into());
-        let err = PlanError::ChoiceBesideLatticeInChangingRecursion {
+        let err = PlanError::ChoiceBesideSemilatticeInChangingRecursion {
             choice: "C".into(),
             choice_span: Span::new(file, 0, 43),
-            lattice: "A".into(),
-            lattice_span: Span::new(file, 44, 76),
+            semilattice: "A".into(),
+            semilattice_span: Span::new(file, 44, 76),
         };
         assert!(!err.is_internal());
         let labels = err.to_diagnostic().labels;
@@ -287,7 +288,7 @@ mod tests {
         assert_eq!(labels[0].message, "declares a choice domain");
         assert_eq!(
             labels[1].message,
-            "declares a lattice column in the same recursion"
+            "declares a semilattice column in the same recursion"
         );
     }
 }

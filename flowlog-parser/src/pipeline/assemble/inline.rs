@@ -267,8 +267,8 @@ mod tests {
 
     use super::*;
     use crate::DataType;
-    use crate::Lattice;
     use crate::Program;
+    use crate::Semilattice;
     use crate::assert_err;
     use crate::declaration::Relation;
     use crate::test_harness::assembled;
@@ -655,9 +655,9 @@ mod tests {
         assert!(rule.plan_pinned(), "plan_pinned should survive inlining");
     }
 
-    /// A component's declaration keeps its lattice column through inlining.
+    /// A component's declaration keeps its semilattice column through inlining.
     #[test]
-    fn a_component_lattice_survives_inlining() {
+    fn a_component_semilattice_survives_inlining() {
         let src = "
             .comp C {
               .decl D(n: number, d: min<number>)
@@ -671,7 +671,7 @@ mod tests {
             .iter()
             .find(|r| r.raw_name() == "c.D")
             .expect("the component relation is declared");
-        assert_eq!(relation.lattice(), Some((1, Lattice::Min)));
+        assert_eq!(relation.semilattice(), Some((1, Semilattice::Min)));
     }
 
     /// A component's declaration keeps its choice domain through inlining.

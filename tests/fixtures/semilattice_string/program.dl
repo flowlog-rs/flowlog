@@ -1,6 +1,6 @@
 // ============================================================================
-// Suite   : lattice_string
-// Feature : min<string> lattice columns
+// Suite   : semilattice_string
+// Feature : min<string> semilattice columns
 // Covers  : each key keeps its least text, whatever order its rows arrive
 //           in, also when the texts merge around a recursive cycle (issue
 //           #466: the generated crate did not build)

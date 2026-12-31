@@ -13,8 +13,8 @@ use flowlog_common::compute_fp;
 
 use super::Attribute;
 use super::InputSource;
-use super::Lattice;
 use super::OutputSink;
+use super::Semilattice;
 use crate::Lexeme;
 use crate::Node;
 use crate::Rule;
@@ -272,14 +272,17 @@ impl Relation {
         columns.any(|column| column.any_scalar(&BTreeMap::new(), &is_adt))
     }
 
-    /// The first lattice column and its merge, or `None` for a plain
+    /// The first semilattice column and its merge, or `None` for a plain
     /// relation. Validation rejects a relation with more than one.
     #[must_use]
-    pub fn lattice(&self) -> Option<(usize, Lattice)> {
+    pub fn semilattice(&self) -> Option<(usize, Semilattice)> {
         self.attributes
             .iter()
             .enumerate()
-            .find_map(|(position, attr)| attr.lattice().map(|lattice| (position, lattice)))
+            .find_map(|(position, attr)| {
+                attr.semilattice()
+                    .map(|semilattice| (position, semilattice))
+            })
     }
 
     /// The positions of the choice domain's columns, ascending, or `None`
@@ -935,22 +938,22 @@ mod tests {
         );
     }
 
-    // Cases: source, lattice.
+    // Cases: source, semilattice.
     #[rstest]
-    #[case(".decl Dist(n: int32, d: min<int32>)", Some((1, Lattice::Min)))]
-    #[case(".decl Best(s: max<float>, k: symbol)", Some((0, Lattice::Max)))]
+    #[case(".decl Dist(n: int32, d: min<int32>)", Some((1, Semilattice::Min)))]
+    #[case(".decl Best(s: max<float>, k: symbol)", Some((0, Semilattice::Max)))]
     #[case(".decl Plain(n: int32, d: int32)", None)]
-    fn decl_reports_its_lattice_column(
+    fn decl_reports_its_semilattice_column(
         #[case] source: &str,
-        #[case] expected: Option<(usize, Lattice)>,
+        #[case] expected: Option<(usize, Semilattice)>,
     ) {
-        assert_eq!(parse_decl(source).unwrap().lattice(), expected);
+        assert_eq!(parse_decl(source).unwrap().semilattice(), expected);
     }
 
-    /// A lattice column keeps its storage type and renders its merge, and
+    /// A semilattice column keeps its storage type and renders its merge, and
     /// the rendering parses back to the same relation.
     #[test]
-    fn lattice_decl_roundtrips_through_display() {
+    fn semilattice_decl_roundtrips_through_display() {
         let rel = parse_decl(".decl Dist(n: int32, d: min<int32>)").unwrap();
         assert_eq!(rel.attributes()[1].data_type(), &DataType::Int32);
         assert_eq!(rel.to_string(), ".decl dist(n: int32, d: min<int32>)");
@@ -961,7 +964,7 @@ mod tests {
     }
 
     #[test]
-    fn lattice_over_an_unknown_type_is_rejected() {
+    fn semilattice_over_an_unknown_type_is_rejected() {
         assert_err!(
             parse_decl(".decl R(x: min<NoSuchType>)"),
             ParseError::UnknownAttributeType { name, .. } if name == "NoSuchType"

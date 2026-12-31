@@ -554,7 +554,7 @@ mod tests {
     #[case::static_input("static", &[0, 2])]
     #[case::append_input("append", &[0, 2])]
     #[case::mutable_input("mutable", &[0, 2, 1])]
-    fn lattice_input_sort_includes_the_value_only_for_mutable_updates(
+    fn semilattice_input_sort_includes_the_value_only_for_mutable_updates(
         #[case] mutability: &str,
         #[case] expected: &[usize],
     ) {
@@ -654,7 +654,7 @@ mod tests {
     #[case::unchanged(&[0, 1, 2], &[0, 1, 2], &[0, 1, 2], &[0, 2, 1])]
     #[case::adapter(&[0, 2, 1], &[0, 1, 2], &[0, 2, 1], &[0, 2, 1])]
     #[case::aligned(&[0, 2, 1], &[0, 2, 1], &[0, 1, 2], &[0, 1, 2])]
-    fn lattice_seed_adapter_sorts_the_full_row_before_grouping(
+    fn semilattice_seed_adapter_sorts_the_full_row_before_grouping(
         #[case] seed_order: &[usize],
         #[case] collapse_order: &[usize],
         #[case] adapter_sort: &[usize],
