@@ -80,7 +80,10 @@ as in `Held($Cst(d + 1))`. An aggregate that mentions the value would carry
 it on in its answer. A variable assigned from the value stands for its
 expression and goes only where the value may: `t = d + 1` may fill the
 head's lattice column, and may not feed a negated atom. A field taken out
-of a tuple value, as `d` is by `(d, _) = b`, is such a variable.
+of a tuple value, as `d` is by `(d, _) = b`, is such a variable. A variable
+another atom binds is no such variable: `Edge(_, _, t), t = d + 1` compares
+the two, and so does `(d, _) = b, Edge(_, _, d)`, which is accepted where
+the value itself in `Edge`'s column is not.
 
 ```text
 Dist(y, d + w) :- Seen(x, d), Edge(x, y, w).
