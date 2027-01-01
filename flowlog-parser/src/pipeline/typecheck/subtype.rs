@@ -372,7 +372,9 @@ fn check_head(rule: &FlowLogRule, env: &SubtypeEnv, bindings: &Bindings) -> Resu
             // Widening rule only applies when a single value flows
             // through. Multi-factor arithmetic drops subtype identity.
             // Tuple constructs descend field-wise (see `widening_mismatch`).
-            HeadArg::Arith(expr) => widening_mismatch(expr, expected_id, env, bindings)?,
+            // The error is at the head, wherever in it the value is.
+            HeadArg::Arith(expr) => widening_mismatch(expr, expected_id, env, bindings)?
+                .map(|(found, expected_id, _)| (found, expected_id)),
         };
         if let Some((found, expected_id)) = mismatch {
             return Err(ParseError::HeadSubtypeMismatch {
@@ -392,16 +394,17 @@ fn check_head(rule: &FlowLogRule, env: &SubtypeEnv, bindings: &Bindings) -> Resu
 
 /// Returns the `(found, expected)` types of the first value of `expr`
 /// that does not widen into `expected_id`, the declared type of the head
-/// column, variant field or UDF parameter `expr` fills; `None` if every
-/// value widens. A tuple construct flowing into a tuple type descends
-/// field-wise, so nominal field identities (which the erased primitive
-/// pass collapses to bare roots) are still validated.
+/// column, variant field or UDF parameter `expr` fills, and where that
+/// value is written; `None` if every value widens. A tuple construct
+/// flowing into a tuple type descends field-wise, so nominal field
+/// identities (which the erased primitive pass collapses to bare roots)
+/// are still validated, and the value is then a field of the tuple.
 fn widening_mismatch(
     expr: &Arithmetic,
     expected_id: TypeId,
     env: &SubtypeEnv,
     bindings: &Bindings,
-) -> Result<Option<(Vec<TypeId>, TypeId)>, ParseError> {
+) -> Result<Option<(Vec<TypeId>, TypeId, Span)>, ParseError> {
     if let Some(fields) = expr.as_tuple()
         && let Some(field_ids) = env.registry.tuple_field_ids(expected_id)
     {
@@ -416,7 +419,7 @@ fn widening_mismatch(
     if let Some(found) = infer_expr(expr, env, bindings)?
         && !widens(&found, expected_id, env)
     {
-        return Ok(Some((found, expected_id)));
+        return Ok(Some((found, expected_id, expr.span())));
     }
     Ok(None)
 }
@@ -538,7 +541,7 @@ fn check_variant_args(
     let field_ids = variant_field_ids(variant, env)?;
     let typed_args = variant.args().iter().zip(field_ids).enumerate();
     for (index, (arg, &field_id)) in typed_args {
-        if let Some((found, expected_id)) = widening_mismatch(arg, field_id, env, bindings)? {
+        if let Some((found, expected_id, _)) = widening_mismatch(arg, field_id, env, bindings)? {
             return Err(ParseError::VariantFieldSubtype {
                 span: arg.span(),
                 variant: variant.name().to_string(),
@@ -574,10 +577,11 @@ fn check_fn_call_args(
     let reg = env.registry;
     let typed_args = call.args().iter().zip(udf_decl(call, env)?.params());
     for (arg, param) in typed_args {
-        if let Some((found, expected_id)) = widening_mismatch(arg, param.type_id(), env, bindings)?
+        if let Some((found, expected_id, span)) =
+            widening_mismatch(arg, param.type_id(), env, bindings)?
         {
             return Err(ParseError::UdfArgSubtype {
-                span: arg.span(),
+                span,
                 name: call.name().to_string(),
                 param: param.name().to_string(),
                 expected: reg.name_of(expected_id).to_string(),
@@ -973,6 +977,31 @@ mod tests {
                     && param == param_name
                     && expected == param_type
                     && found == value_type
+        );
+    }
+
+    /// A field of a written tuple that does not widen is reported where
+    /// the field is written, with the field's types, so the `as()` the
+    /// error asks for goes around the field and not around the tuple.
+    #[test]
+    fn a_udf_argument_refused_for_a_field_of_a_tuple_is_reported_at_the_field() {
+        let src = "\
+            .type UserId <: number\n\
+            .type Entry = ( u: UserId, n: number )\n\
+            .extern fn score(e: Entry) -> number\n\
+            .decl Plain(x: number)\n\
+            .decl Out(x: number)\n\
+            .input Plain(IO=\"file\", filename=\"Plain.csv\", delimiter=\",\")\n\
+            .output Out\n\
+            Out(score((x, x))) :- Plain(x).\n";
+        let field = u32::try_from(src.find("(x, x)").unwrap() + 1).unwrap();
+        assert_err!(
+            checked(src),
+            ParseError::UdfArgSubtype { span, param, expected, found, .. }
+                if (span.start(), span.end()) == (field, field + 1)
+                    && param == "e"
+                    && expected == "userid"
+                    && found == "int32"
         );
     }
 

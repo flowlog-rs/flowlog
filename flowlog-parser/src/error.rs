@@ -796,7 +796,9 @@ pub enum ParseError {
 
     /// `f(x)` where `x` is of a type that does not widen into the one the
     /// UDF `f` declares for its parameter `param`: a sibling subtype, the
-    /// parent of the parameter's, or another tuple of the same fields.
+    /// parent of the parameter's, or another tuple of the same fields. For
+    /// a tuple written out, `span` and the two types are those of the
+    /// first field that does not widen.
     #[error(
         "UDF `{name}` parameter `{param}` expects `{expected}` but receives `{found}` (use `as(expr, {expected})` to narrow)"
     )]
