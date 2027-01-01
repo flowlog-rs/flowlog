@@ -18,7 +18,9 @@ impl Codegen {
     ///
     /// With `string_intern` set, a string argument resolves from its interned
     /// key to an owned `String`, and a string result is interned back, so the
-    /// user's function sees and returns plain strings either way.
+    /// user's function sees and returns plain strings either way. A string
+    /// inside a tuple or an algebraic data type is not converted: the
+    /// function sees such a value as the generated code stores it.
     ///
     /// Returns an internal error when no `.extern fn` declares `name` or the
     /// call's argument count differs from the declaration's: the typechecker
@@ -151,6 +153,31 @@ mod tests {
         )
         .expect("declared UDF");
         assert_eq!(call.to_string(), expected.to_string());
+    }
+
+    #[test]
+    fn a_string_inside_a_tuple_argument_stays_its_interned_key() {
+        let call = codegen(
+            ".type Tag = (name: string, n: int32)\n.extern fn f(a: Tag) -> Tag\n\
+             .decl R(x: int32)\n.input R\n.output R",
+        )
+        .fncall_to_token(
+            "f",
+            &[value(0)],
+            /* string_intern */ true,
+            &|arg| match arg {
+                KV((false, idx)) => {
+                    let i = Index::from(*idx);
+                    Ok(Binding {
+                        tokens: quote! { v.#i },
+                        is_copy: false,
+                    })
+                }
+                other => Err(CodegenError::internal(format!("unexpected {other:?}"))),
+            },
+        )
+        .expect("declared UDF");
+        assert_eq!(call.to_string(), quote! { udf::f(v.0.clone()) }.to_string());
     }
 
     /// A cast passed to a UDF takes none of the parentheses it carries as

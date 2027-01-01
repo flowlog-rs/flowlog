@@ -4,12 +4,13 @@
 //! bind and check its variables) and a UDF's signature (to check its call
 //! arguments). [`PrimitiveEnv`] holds both as by-name maps built up front, so
 //! no checker re-walks the program's declarations. [`SubtypeEnv`] holds the
-//! column types the subtype pass reads, which keep the names the primitive
-//! types erase.
+//! column types and the UDF declarations the subtype pass reads, which keep
+//! the names the primitive types erase.
 
 use std::collections::HashMap;
 
 use crate::DataType;
+use crate::ExternFn;
 use crate::Program;
 use crate::TypeId;
 use crate::TypeRegistry;
@@ -59,16 +60,20 @@ impl PrimitiveEnv {
 /// Relation name -> its declared column types, by [`TypeId`].
 pub(crate) type DeclTypeIds = HashMap<String, Vec<TypeId>>;
 
-/// Each relation's declared column types, keyed by name, and the registry
-/// that relates those types.
+/// UDF name -> its declaration.
+pub(crate) type UdfDecls<'reg> = HashMap<&'reg str, &'reg ExternFn>;
+
+/// Each relation's declared column types and each UDF's declaration, keyed
+/// by name, and the registry that relates those types.
 pub(crate) struct SubtypeEnv<'reg> {
     pub(crate) decls: DeclTypeIds,
+    pub(crate) udfs: UdfDecls<'reg>,
     pub(crate) registry: &'reg TypeRegistry,
 }
 
 impl<'reg> SubtypeEnv<'reg> {
-    /// Snapshots `program`'s relation column types into the lookup map,
-    /// beside its type registry.
+    /// Snapshots `program`'s relation column types and UDF declarations
+    /// into the lookup maps, beside its type registry.
     #[must_use]
     pub(crate) fn from_program(program: &'reg Program) -> Self {
         let decls: DeclTypeIds = program
@@ -76,8 +81,10 @@ impl<'reg> SubtypeEnv<'reg> {
             .iter()
             .map(|r| (r.name().to_string(), r.attribute_type_ids()))
             .collect();
+        let udfs: UdfDecls = program.udfs().iter().map(|udf| (udf.name(), udf)).collect();
         Self {
             decls,
+            udfs,
             registry: &program.type_registry,
         }
     }

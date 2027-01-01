@@ -1,0 +1,51 @@
+// ============================================================================
+// Suite   : udf_declared_types
+// Feature : extern functions that take and return declared types
+// Covers  : an algebraic data type through a function inside a recursion,
+//           where node 6 holds a sum in one round and `Top` in a later
+//           one; a function of one as a predicate; a tuple in and out,
+//           one function's result as another's argument, and a tuple
+//           result taken apart
+// ============================================================================
+
+.decl Assign(var: int32, c: int32)
+.input Assign(IO="file", filename="Assign.csv", delimiter=",")
+
+.decl Copy(dst: int32, src: int32)
+.input Copy(IO="file", filename="Copy.csv", delimiter=",")
+
+.decl Add(dst: int32, left: int32, right: int32)
+.input Add(IO="file", filename="Add.csv", delimiter=",")
+
+// Constant propagation: a variable holds the one constant that reaches
+// it, or `Top` once two different ones do. A sum is a constant while both
+// of its operands are.
+.type Val = Top {} | Cst { v: int32 }
+.extern semilattice join<Val>
+.extern fn plus(a: Val, b: Val) -> Val
+.decl Value(var: int32, c: join<Val>)
+Value(x, $Cst(c)) :- Assign(x, c).
+Value(x, v) :- Copy(x, y), Value(y, v).
+Value(x, plus(a, b)) :- Add(x, y, z), Value(y, a), Value(z, b).
+.output Value
+
+.extern fn may_be_zero(v: Val) -> bool
+.decl MaybeZero(var: int32)
+MaybeZero(x) :- Value(x, v), may_be_zero(v) = True.
+.output MaybeZero
+
+// The part two assigned variables' ranges share, where they share one.
+.type Range = (lo: int32, hi: int32)
+.extern fn clip(a: Range, b: Range) -> Range
+.extern fn width(r: Range) -> int32
+.decl Span(var: int32, r: Range)
+Span(x, (c, c + 10)) :- Assign(x, c).
+.decl Overlap(x: int32, y: int32, r: Range)
+Overlap(x, y, clip(a, b)) :-
+    Span(x, a), Span(y, b), x < y, width(clip(a, b)) > 0.
+.output Overlap
+
+// Each range cut to `5..15`, where that leaves any of it.
+.decl Cut(var: int32, lo: int32, hi: int32)
+Cut(x, lo, hi) :- Span(x, a), r = clip(a, (5, 15)), (lo, hi) = r, lo < hi.
+.output Cut

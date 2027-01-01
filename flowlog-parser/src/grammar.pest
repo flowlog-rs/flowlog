@@ -272,14 +272,14 @@ semilattice_type = { (min | max | identifier) ~ "<" ~ type_ref ~ ">" }
 extern_fn = {
     ".extern" ~ fn_kw ~ identifier ~
     "(" ~ extern_fn_params? ~ ")" ~
-    "->" ~ data_type
+    "->" ~ type_ref
 }
 
 fn_kw = @{ "fn" ~ word_boundary }
 
 extern_fn_params = { extern_fn_param ~ ("," ~ extern_fn_param)* }
 
-extern_fn_param = { identifier ~ ":" ~ data_type }
+extern_fn_param = { identifier ~ ":" ~ type_ref }
 
 // =============================================================================
 // USER-DEFINED SEMILATTICE DECLARATIONS

@@ -121,6 +121,39 @@ Inside a tuple or an algebraic data type a float is an `OrderedFloat`,
 and under `--str-intern` a string there is a `Symbol`, the runtime's
 types for them.
 
+## A function of a value
+
+What a rule computes from a value of a declared type is an `.extern fn`,
+which takes and returns a declared type as it does a built-in one:
+
+```text
+.extern fn plus(a: Val, b: Val) -> Val
+Value(x, plus(a, b)) :- Add(x, y, z), Value(y, a), Value(z, b).
+```
+
+```rust
+pub fn plus(a: Val, b: Val) -> Val {
+    match (a, b) {
+        (Val::Cst(a), Val::Cst(b)) => Val::Cst(a + b),
+        (Val::Top, _) | (_, Val::Top) => Val::Top,
+    }
+}
+```
+
+An argument is held to its parameter's type as a value is to the type of a
+variant's field: a subtype of it passes, and a sibling subtype, its parent, or
+another tuple of the same fields needs an `as()`. The result is of the type
+the declaration names, as a variable is of its column's, and is held the same
+way where it goes: it fills a column of that type or of its parent. The
+function takes a tuple or an algebraic data type by value, as the table above
+gives it. A tuple it returns is taken apart through a variable, as a column's
+is: `r = clip(a, b), (lo, hi) = r`.
+
+The greatest value below two others, which Flix computes where one lattice
+variable stands in two body atoms, is such a function:
+`R(k, low(a, c)) :- A(k, a), C(k, c).` Its result rises as `a` and `c` do,
+so it may fill `R`'s semilattice column inside their loop.
+
 ## Reading a value inside its loop
 
 Inside the loop that derives it, a semilattice value may still improve, and a

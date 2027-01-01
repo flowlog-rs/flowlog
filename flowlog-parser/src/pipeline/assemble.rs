@@ -240,8 +240,8 @@ impl Assembler {
 
     /// Normalizes and validates the expanded program before folding raw facts.
     fn finish(mut self) -> Result<Program, ParseError> {
-        // Every type first, so that a relation may name one wherever it
-        // is declared.
+        // Every type first, so that a declaration may name one wherever
+        // it is declared.
         let mut type_registry = TypeRegistry::new();
         type_registry.register_all(&self.types)?;
         for relation in &mut self.relations {
@@ -405,6 +405,18 @@ mod tests {
             ParseError::UnknownSemilatticeType { semilattice, name, .. }
                 if semilattice == "join" && name == "Val"
         );
+    }
+
+    #[test]
+    fn an_extern_fn_may_name_a_type_declared_after_it() {
+        let program = assemble(
+            ".extern fn clip(r: Range) -> Range\n.type Range = (lo: int32, hi: int32)\n\
+             .decl A(x: int32)\n.output A\n",
+            FileId::new(0),
+        )
+        .expect("`Range` is declared");
+        let range = DataType::FixedTuple(vec![DataType::Int32, DataType::Int32]);
+        assert_eq!(program.udfs()[0].ret_type(), range);
     }
 
     /// Every call by a built-in's name reaches the built-in, so an
