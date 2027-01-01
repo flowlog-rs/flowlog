@@ -1,0 +1,21 @@
+// ============================================================================
+// Suite   : lattice_tuple_delta
+// Feature : a min<T> lattice column over a tuple type in inc mode
+// Covers  : deleting the edge a node's value came from brings back the
+//           runner-up: first one of the same distance from another node,
+//           then a longer one, which moves the nodes reached through it
+// ============================================================================
+
+.decl Source(node: int32) mutable
+.input Source(IO="command", delimiter=",")
+
+.decl Edge(src: int32, dst: int32, weight: int32) mutable
+.input Edge(IO="command", delimiter=",")
+
+// Each node's shortest distance from the source, with the node its path
+// came from.
+.type Best = (d: int32, pred: int32)
+.decl Dist(node: int32, best: min<Best>)
+Dist(s, (0, s)) :- Source(s).
+Dist(y, (d + w, x)) :- Dist(x, b), (d, _) = b, Edge(x, y, w).
+.output Dist

@@ -882,7 +882,7 @@ pub enum ParseError {
     MultipleLatticeColumns { span: Span, relation: String },
 
     /// A lattice column's type has no order to take the least or greatest
-    /// value in: it must be numeric or a string.
+    /// value in: it must be numeric, a string, or a tuple of such types.
     #[error("lattice column `{column}` of `{relation}` has the unordered type `{ty}`")]
     LatticeColumnType {
         span: Span,
@@ -1784,7 +1784,9 @@ impl Diagnostic for ParseError {
 
             ParseError::LatticeColumnType { span, lattice, .. } => base
                 .with_labels(primary_only(*span))
-                .with_notes(vec![format!("`{lattice}<T>` needs a numeric or string `T`")]),
+                .with_notes(vec![format!(
+                    "`{lattice}<T>` needs a numeric or string `T`, or a tuple of such types"
+                )]),
 
             ParseError::MultipleChoiceDomains { span, .. } => base
                 .with_labels(labels(*span, "a second domain"))
@@ -2060,7 +2062,7 @@ mod tests {
             &sm,
         );
         assert!(
-            out.contains("`max<T>` needs a numeric or string `T`"),
+            out.contains("`max<T>` needs a numeric or string `T`, or a tuple of such types"),
             "got: {out}"
         );
         assert!(!out.contains("min<T>"), "got: {out}");

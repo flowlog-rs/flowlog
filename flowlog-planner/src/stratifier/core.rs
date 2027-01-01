@@ -1283,11 +1283,36 @@ mod tests {
         assert_eq!(&source[use_span.range()], expected_use);
     }
 
+    /// A field taken out of a tuple lattice value is the value still:
+    /// inside its recursion another column of the head may not hold it.
+    #[test]
+    fn a_tuple_lattice_values_field_in_another_head_column_is_rejected() {
+        let source = "\
+            .decl Edge(x: int32, y: int32, w: int32)\n.input Edge\n\
+            .type Best = (d: int32, p: int32)\n\
+            .decl Via(n: int32, b: min<Best>)\n.output Via\n\
+            .decl Seen(n: int32, d: int32)\n.output Seen\n\
+            Via(x, (0, x)) :- Edge(x, _, _).\n\
+            Seen(n, d) :- Via(n, b), (d, _) = b.\n\
+            Via(y, (d + w, x)) :- Seen(x, d), Edge(x, y, w).\n";
+        let err = Stratifier::from_program(&program(source)).expect_err("must be rejected");
+        let PlanError::LatticeValueUseInRecursion {
+            relation, use_span, ..
+        } = &err
+        else {
+            panic!("{err:?}");
+        };
+        assert_eq!(relation, "Via");
+        assert_eq!(&source[use_span.range()], "Seen(n, d)");
+    }
+
     /// Inside its recursion a lattice value may go into a lattice column
     /// of the head or a comparison, an equality with a variable an atom
-    /// binds included, or be ignored. A variable assigned from it stands
-    /// for its expression and goes where the value may. An aggregate or an
-    /// assignment that does not mention it is no use of it.
+    /// binds included, or be ignored. A variable assigned from it, or a
+    /// field taken out of a tuple value, stands for its expression and
+    /// goes where the value may; a field an atom binds too is compared
+    /// with that atom's column. An aggregate or an assignment that does
+    /// not mention it is no use of it.
     // Cases: rules.
     #[rstest]
     #[case::into_its_own_lattice("Near(y, d + w) :- Near(x, d), Edge(x, y, w).")]
@@ -1295,8 +1320,18 @@ mod tests {
         "Cand(y, d + w) :- Near(x, d), Edge(x, y, w).\nNear(n, d) :- Cand(n, d)."
     )]
     #[case::assigned_into_its_own_lattice("Near(y, t) :- Near(x, d), Edge(x, y, _), t = d + 1.")]
+    #[case::a_tuple_field_into_its_own_lattice(
+        ".type Best = (d: int32, p: int32)\n.decl Via(n: int32, b: min<Best>)\n.output Via\n\
+         Via(x, (0, x)) :- Edge(x, _, _).\n\
+         Via(y, (d + w, x)) :- Via(x, b), (d, _) = b, Edge(x, y, w)."
+    )]
     #[case::compared("Near(y, d + w) :- Near(x, d), Edge(x, y, w), d < 100.")]
     #[case::compared_with_a_column("Near(y, d) :- Near(x, d), Edge(x, y, t), t = d + 1.")]
+    #[case::a_tuple_field_compared_with_a_column(
+        ".type Best = (d: int32, p: int32)\n.decl Via(n: int32, b: min<Best>)\n.output Via\n\
+         Via(x, (0, x)) :- Edge(x, _, _).\n\
+         Via(y, (d + w, x)) :- Via(x, b), (d, _) = b, Edge(x, y, w), Edge(_, _, d)."
+    )]
     #[case::beside_an_aggregate(
         "Near(y, d + c) :- Near(x, d), Edge(x, y, _), c = count : Edge(y, _, _)."
     )]

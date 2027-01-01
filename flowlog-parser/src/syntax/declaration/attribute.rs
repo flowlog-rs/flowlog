@@ -31,7 +31,8 @@ use crate::types::TypeRegistry;
 
 /// How a lattice column merges the values a relation's rules derive for one
 /// value of its other columns: the relation keeps only the least or the
-/// greatest.
+/// greatest. Tuples compare field by field, the first deciding and each
+/// later one breaking a tie of those before it.
 ///
 /// Whatever differs by kind is a method here, each one exhaustive match, so
 /// a new kind fails to compile until every method names it.
@@ -52,11 +53,16 @@ impl Lattice {
     }
 
     /// Returns `true` if a column of type `ty` can merge by this kind:
-    /// `min` and `max` pick by `<`, so they take the types it orders.
+    /// `min` and `max` take the types `<` orders, and a tuple whose every
+    /// field they take.
     #[must_use]
     pub(crate) fn admits(self, ty: &DataType) -> bool {
         match self {
-            Self::Min | Self::Max => ty.is_ordered(),
+            Self::Min | Self::Max => {
+                ty.is_ordered()
+                    || matches!(ty, DataType::FixedTuple(fields)
+                        if fields.iter().all(|field| self.admits(field)))
+            }
         }
     }
 }
@@ -369,7 +375,8 @@ mod tests {
         assert_eq!(lattice.to_string(), spelling);
     }
 
-    /// `min` and `max` take the column types `<` orders, and no other.
+    /// `min` and `max` take the column types `<` orders and the tuples
+    /// whose every field, at any depth, is such a type, and no other.
     // Cases: lattice, column type, admitted.
     #[rstest]
     #[case(Lattice::Min, DataType::UInt8, true)]
@@ -377,7 +384,28 @@ mod tests {
     #[case(Lattice::Min, DataType::Bool, false)]
     #[case(Lattice::Max, DataType::Float64, true)]
     #[case(Lattice::Max, DataType::String, true)]
-    #[case(Lattice::Max, DataType::FixedTuple(vec![DataType::Int32]), false)]
+    #[case(Lattice::Max, DataType::FixedTuple(vec![DataType::Int32]), true)]
+    #[case(
+        Lattice::Min,
+        DataType::FixedTuple(vec![
+            DataType::Int32,
+            DataType::FixedTuple(vec![DataType::String, DataType::Float64]),
+        ]),
+        true
+    )]
+    #[case(
+        Lattice::Min,
+        DataType::FixedTuple(vec![DataType::Int32, DataType::Bool]),
+        false
+    )]
+    #[case(
+        Lattice::Max,
+        DataType::FixedTuple(vec![
+            DataType::Int32,
+            DataType::FixedTuple(vec![DataType::Bool]),
+        ]),
+        false
+    )]
     fn a_lattice_admits_only_ordered_columns(
         #[case] lattice: Lattice,
         #[case] ty: DataType,

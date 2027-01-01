@@ -45,8 +45,25 @@ FlowLog follows the same idea: the merge wraps the column's type,
 rules stay plain. The key is every other column, so no separator is
 needed in rules, unlike Flix's `Dist(x; d)`. A later user-defined lattice
 takes the same place, `d: MyLattice<int32>`. A relation has at most one
-lattice column, of a numeric or string type. Strings merge in the order
-`<` compares them: by their text, even under `--str-intern`.
+lattice column, of a numeric or string type, or of a tuple of such types.
+Strings merge in the order `<` compares them: by their text, even under
+`--str-intern`.
+
+A tuple merges field by field: the first field decides, and each later one
+breaks a tie of those before it. So the fields after the first stay with
+the row that wins, which keeps what a plain `min` or `max` drops, such as
+the node a shortest path came from, the least such node when several tie:
+
+```text
+.type Best = (d: int32, pred: int32)
+.decl Dist(n: int32, best: min<Best>)
+Dist(s, (0, s)) :- Source(s).
+Dist(y, (d + w, x)) :- Dist(x, b), (d, _) = b, Edge(x, y, w).
+```
+
+A `max` over `(time, value)` keeps each key's latest value the same way.
+A field of another type, a `bool` or an algebraic data type, is rejected,
+as `<` orders neither.
 
 ## Reading a value inside its loop
 
@@ -62,7 +79,11 @@ round beats; what a pattern in the atom computes from the value counts too,
 as in `Held($Cst(d + 1))`. An aggregate that mentions the value would carry
 it on in its answer. A variable assigned from the value stands for its
 expression and goes only where the value may: `t = d + 1` may fill the
-head's lattice column, and may not feed a negated atom.
+head's lattice column, and may not feed a negated atom. A field taken out
+of a tuple value, as `d` is by `(d, _) = b`, is such a variable. A variable
+another atom binds is no such variable: `Edge(_, _, t), t = d + 1` compares
+the two, and so does `(d, _) = b, Edge(_, _, d)`, which is accepted where
+the value itself in `Edge`'s column is not.
 
 ```text
 Dist(y, d + w) :- Seen(x, d), Edge(x, y, w).
