@@ -166,7 +166,45 @@ where
     I: IntoIterator<Item: Data>,
     L: FnMut(&K, &D, BatchVal<'_, Tr>) -> I + 'static,
 {
-    probe(rows, arranged, name, version, outer, logic)
+    probe::<_, _, _, _, _, _, _, _, timely::container::CapacityContainerBuilder<Vec<_>>>(
+        rows, arranged, name, version, outer, logic,
+    )
+}
+
+/// Looks up rows as [`lookup`] does. The closure sees matches in
+/// `outer` order, then each buffer combines equal outputs at equal times
+/// and emits them in row and time order.
+#[must_use]
+pub fn lookup_consolidated<'scope, Tr, K, D, R, V, I, L>(
+    rows: VecCollection<'scope, Tr::Time, (K, D), R>,
+    arranged: Arranged<'scope, Tr>,
+    name: &str,
+    version: V,
+    outer: Outer,
+    logic: L,
+) -> VecCollection<'scope, Tr::Time, I::Item, R>
+where
+    Tr: TraceReader<Batch: Navigable> + 'static,
+    BatchCursor<Tr>: Cursor<Time = Tr::Time, KeyContainer: BatchContainer<Owned = K>>,
+    K: ExchangeData + Hashable,
+    D: ExchangeData,
+    R: Weight + Multiply<BatchDiff<Tr>, Output = R>,
+    BatchDiff<Tr>: Weight,
+    V: Version<Tr::Time>,
+    I: IntoIterator<Item: Data>,
+    L: FnMut(&K, &D, BatchVal<'_, Tr>) -> I + 'static,
+{
+    probe::<
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        differential_dataflow::consolidation::ConsolidatingContainerBuilder<Vec<_>>,
+    >(rows, arranged, name, version, outer, logic)
 }
 
 /// A [`lookup`] that answers each row with only the values of its key
@@ -206,14 +244,21 @@ where
     I: IntoIterator<Item: Data>,
     L: FnMut(&K, &D, BatchVal<'_, Tr>) -> I + 'static,
 {
-    probe(rows, arranged, name, version, Window { bounds }, logic)
+    probe::<_, _, _, _, _, _, _, _, timely::container::CapacityContainerBuilder<Vec<_>>>(
+        rows,
+        arranged,
+        name,
+        version,
+        Window { bounds },
+        logic,
+    )
 }
 
 /// Answers each of `rows` with the values of its key in `arranged` that
 /// `answers` gives it, in the order `answers` gives, as [`lookup`] and
 /// [`lookup_range`] document.
 #[must_use]
-fn probe<'scope, Tr, K, D, R, V, A, I, L>(
+fn probe<'scope, Tr, K, D, R, V, A, I, L, CB>(
     rows: VecCollection<'scope, Tr::Time, (K, D), R>,
     arranged: Arranged<'scope, Tr>,
     name: &str,
@@ -230,6 +275,9 @@ where
     BatchDiff<Tr>: Weight,
     V: Version<Tr::Time>,
     A: Answers<D, BatchCursor<Tr>> + 'static,
+    CB: timely::container::ContainerBuilder<Container = Vec<(I::Item, Tr::Time, R)>>
+        + timely::container::PushInto<(I::Item, Tr::Time, R)>
+        + 'static,
     I: IntoIterator<Item: Data>,
     L: FnMut(&K, &D, BatchVal<'_, Tr>) -> I + 'static,
 {
@@ -238,7 +286,7 @@ where
     let exchange = Exchange::new(|((key, _), ..): &((K, D), Tr::Time, R)| key.hashed().into());
     let scope = rows.scope();
     rows.inner
-        .binary_frontier(stream, exchange, Pipeline, name, move |_, info| {
+        .binary_frontier::<_, CB, _, _, _, _>(stream, exchange, Pipeline, name, move |_, info| {
             let activator = scope.activator_for(info.address);
             let mut pending = Pending {
                 waiting: Vec::new(),
@@ -262,7 +310,7 @@ where
                     let mut fuel = FUEL;
                     'answer: while let Some(group) = pending.ready.front_mut() {
                         let time = group.capability.time();
-                        let mut session = output.session(&group.capability);
+                        let mut session = output.session_with_builder(&group.capability);
                         cursor.rewind_keys(&storage);
                         let unanswered = &group.rows[group.answered..];
                         // A run stopped within comes first, as long as it was:
@@ -1505,6 +1553,48 @@ mod tests {
                 ((1, 104), 5, 1),
             ]
         );
+    }
+
+    // Cases: outer loop.
+    #[rstest]
+    #[case(Outer::Rows)]
+    #[case(Outer::Values)]
+    fn a_lookup_combines_equal_prefixes_in_its_output_buffer(#[case] outer: Outer) {
+        let output = timely::execute_directly(move |worker| {
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let (mut rows, mut values) = worker.dataflow::<Once, _, _>(|scope| {
+                let (rows, rows_stream) = scope.new_collection::<(u64, u64), diff::Static>();
+                let (values, values_stream) = scope.new_collection::<(u64, u64), diff::Static>();
+                let seen = Rc::clone(&seen);
+                lookup_consolidated(
+                    rows_stream,
+                    arrange(values_stream, "Values"),
+                    "Lookup",
+                    New,
+                    outer,
+                    move |&key, &row, &value| {
+                        Some((
+                            key,
+                            match outer {
+                                Outer::Rows => row,
+                                Outer::Values => value,
+                            },
+                        ))
+                    },
+                )
+                .inspect(move |(answer, ..)| seen.borrow_mut().push(*answer));
+                (rows, values)
+            });
+            for item in [2, 1] {
+                rows.update((10, item), diff::Static);
+                values.update((10, item), diff::Static);
+            }
+            rows.close();
+            values.close();
+            while worker.step() {}
+            seen.take()
+        });
+        assert_eq!(output, [(10, 1), (10, 2)]);
     }
 
     /// A key's answers come out row by row or value by value, as `outer`

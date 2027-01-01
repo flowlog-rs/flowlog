@@ -39,9 +39,69 @@ pub fn join<'scope, Tr1, Tr2, I, L, R1, R2, KC>(
     arranged1: Arranged<'scope, Tr1>,
     arranged2: Arranged<'scope, Tr2>,
     name: &str,
+    result: L,
+) -> VecCollection<'scope, Tr1::Time, I::Item, <R1 as Multiply<R2>>::Output>
+where
+    Tr1: TraceReader<Batch: Navigable> + 'static,
+    Tr2: TraceReader<Batch: Navigable, Time = Tr1::Time> + Clone + 'static,
+    BatchCursor<Tr1>: Cursor<Diff = R1, Time = Tr1::Time, KeyContainer = KC>,
+    BatchCursor<Tr2>: Cursor<Diff = R2, Time = Tr1::Time>,
+    KC: BatchContainer,
+    for<'a> BatchCursor<Tr1>: Cursor<Key<'a> = KC::ReadItem<'a>>,
+    for<'a> BatchCursor<Tr2>: Cursor<Key<'a> = KC::ReadItem<'a>>,
+    R1: Weight + Multiply<R2, Output: Weight>,
+    R2: Weight,
+    I: IntoIterator<Item: Data>,
+    L: FnMut(KC::ReadItem<'_>, BatchVal<'_, Tr1>, BatchVal<'_, Tr2>) -> I + 'static,
+{
+    join_with_builder::<
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        differential_dataflow::consolidation::ConsolidatingContainerBuilder<Vec<_>>,
+    >(arranged1, arranged2, name, result)
+}
+
+/// Joins as [`join`] does, sending rows as buffers fill. Equal rows
+/// remain separate until a downstream operator combines them.
+pub fn join_unconsolidated<'scope, Tr1, Tr2, I, L, R1, R2, KC>(
+    arranged1: Arranged<'scope, Tr1>,
+    arranged2: Arranged<'scope, Tr2>,
+    name: &str,
+    result: L,
+) -> VecCollection<'scope, Tr1::Time, I::Item, <R1 as Multiply<R2>>::Output>
+where
+    Tr1: TraceReader<Batch: Navigable> + 'static,
+    Tr2: TraceReader<Batch: Navigable, Time = Tr1::Time> + Clone + 'static,
+    BatchCursor<Tr1>: Cursor<Diff = R1, Time = Tr1::Time, KeyContainer = KC>,
+    BatchCursor<Tr2>: Cursor<Diff = R2, Time = Tr1::Time>,
+    KC: BatchContainer,
+    for<'a> BatchCursor<Tr1>: Cursor<Key<'a> = KC::ReadItem<'a>>,
+    for<'a> BatchCursor<Tr2>: Cursor<Key<'a> = KC::ReadItem<'a>>,
+    R1: Weight + Multiply<R2, Output: Weight>,
+    R2: Weight,
+    I: IntoIterator<Item: Data>,
+    L: FnMut(KC::ReadItem<'_>, BatchVal<'_, Tr1>, BatchVal<'_, Tr2>) -> I + 'static,
+{
+    join_with_builder::<_, _, _, _, _, _, _, timely::container::CapacityContainerBuilder<Vec<_>>>(
+        arranged1, arranged2, name, result,
+    )
+}
+
+fn join_with_builder<'scope, Tr1, Tr2, I, L, R1, R2, KC, CB>(
+    arranged1: Arranged<'scope, Tr1>,
+    arranged2: Arranged<'scope, Tr2>,
+    name: &str,
     mut result: L,
 ) -> VecCollection<'scope, Tr1::Time, I::Item, <R1 as Multiply<R2>>::Output>
 where
+    CB: timely::container::ContainerBuilder<Container = Vec<(I::Item, Tr1::Time, R1::Output)>>
+        + PushInto<(I::Item, Tr1::Time, R1::Output)>
+        + 'static,
     Tr1: TraceReader<Batch: Navigable> + 'static,
     Tr2: TraceReader<Batch: Navigable, Time = Tr1::Time> + Clone + 'static,
     BatchCursor<Tr1>: Cursor<Diff = R1, Time = Tr1::Time, KeyContainer = KC>,
@@ -66,13 +126,7 @@ where
             .map(move |datum| (datum, time.clone(), weight))
     };
 
-    join_traces::<
-        _,
-        _,
-        _,
-        _,
-        differential_dataflow::consolidation::ConsolidatingContainerBuilder<_>,
-    >(
+    join_traces::<_, _, _, _, CB>(
         arranged1,
         arranged2,
         name,

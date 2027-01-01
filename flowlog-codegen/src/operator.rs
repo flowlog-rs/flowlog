@@ -10,11 +10,14 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+use flowlog_planner::planner::ArithmeticArgument;
 use flowlog_planner::planner::Collection;
+use flowlog_planner::planner::FactorArgument;
 use flowlog_planner::planner::Operation;
 use flowlog_planner::planner::Side;
 use flowlog_planner::planner::StratumPlanner;
 use flowlog_planner::planner::Transformation;
+use flowlog_planner::planner::TransformationArgument;
 use flowlog_profiler::PlanGraph;
 use proc_macro2::Ident;
 use proc_macro2::Span;
@@ -270,5 +273,46 @@ fn keyed_output(output: &Collection, key: TokenStream, value: TokenStream) -> To
         quote! { #key }
     } else {
         quote! { ( #key, #value ) }
+    }
+}
+
+/// Returns the expression `expr` groups, when it is a group alone, else
+/// `expr`.
+#[must_use]
+fn ungrouped(mut expr: &ArithmeticArgument) -> &ArithmeticArgument {
+    while let (FactorArgument::Group(inner), []) = (expr.init(), expr.rest()) {
+        expr = inner;
+    }
+    expr
+}
+
+/// Returns the start of the suffix missing from the output in physical
+/// input order. A computed value does not directly reproduce its operands.
+fn projected_width(
+    keys: &[ArithmeticArgument],
+    values: &[ArithmeticArgument],
+    left_arity: (usize, usize),
+) -> usize {
+    keys.iter()
+        .chain(values)
+        .filter_map(|expr| {
+            let expr = ungrouped(expr);
+            let (FactorArgument::Var(arg), []) = (expr.init(), expr.rest()) else {
+                return None;
+            };
+            Some(input_position(*arg, left_arity) + 1)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Returns the physical position of a column in a map or matching pair.
+fn input_position(column: TransformationArgument, (keys, values): (usize, usize)) -> usize {
+    match column {
+        TransformationArgument::KV((true, i)) | TransformationArgument::Jn((_, true, i)) => i,
+        TransformationArgument::KV((false, i)) | TransformationArgument::Jn((true, false, i)) => {
+            keys + i
+        }
+        TransformationArgument::Jn((false, false, i)) => keys + values + i,
     }
 }

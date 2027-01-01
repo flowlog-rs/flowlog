@@ -13,11 +13,10 @@ use std::sync::Arc;
 
 use flowlog_parser::AdtType;
 use flowlog_parser::DataType;
-use flowlog_planner::planner::ArithmeticArgument;
+use flowlog_parser::Mutability;
 use flowlog_planner::planner::Collection;
 use flowlog_planner::planner::ComparisonExprArgument;
 use flowlog_planner::planner::End;
-use flowlog_planner::planner::FactorArgument;
 use flowlog_planner::planner::Range;
 use flowlog_planner::planner::Side;
 use flowlog_planner::planner::TransformationFlow;
@@ -31,7 +30,9 @@ use quote::quote;
 use super::Operator;
 use super::arranged_input;
 use super::keyed_output;
+use super::projected_width;
 use super::register_arrangement;
+use super::ungrouped;
 use crate::Codegen;
 use crate::CodegenError;
 use crate::expr::param::join_params;
@@ -93,6 +94,25 @@ impl Codegen {
             si,
             ..
         } = operator;
+
+        let consolidate = match output.mutability() {
+            Mutability::Mutable => true,
+            Mutability::Static | Mutability::Append => {
+                let keys = if arrange.is_some() {
+                    flow.key().as_slice()
+                } else {
+                    &[]
+                };
+                let (shared, outer) = left.arity();
+                let width = shared + outer + right.arity().1;
+                projected_width(keys, flow.value(), left.arity()) < width
+            }
+        };
+        let (join_fn, lookup_fn) = if consolidate {
+            (quote!(join), quote!(lookup_consolidated))
+        } else {
+            (quote!(join_unconsolidated), quote!(lookup))
+        };
 
         let (jn_k, jn_lv, jn_rv) = join_params(flow.key(), flow.value(), flow.compares());
         let left_type = self.find_global_type(left.fingerprint())?.clone();
@@ -200,7 +220,7 @@ impl Codegen {
             }
             None => match looked_up {
                 None => quote! {
-                    ::flowlog_runtime::operators::join(
+                    ::flowlog_runtime::operators::#join_fn(
                         #l.clone(),
                         #r.clone(),
                         #literal,
@@ -208,7 +228,7 @@ impl Codegen {
                     )
                 },
                 Some(Side::Left) => quote! {
-                    ::flowlog_runtime::operators::lookup(
+                    ::flowlog_runtime::operators::#lookup_fn(
                         #l.clone(),
                         #r.clone(),
                         #literal,
@@ -218,7 +238,7 @@ impl Codegen {
                     )
                 },
                 Some(Side::Right) => quote! {
-                    ::flowlog_runtime::operators::lookup(
+                    ::flowlog_runtime::operators::#lookup_fn(
                         #r.clone(),
                         #l.clone(),
                         #literal,
@@ -452,16 +472,6 @@ fn range_rows(
     quote! { #input.clone().as_collection(|&(), value| ((), #value)) }
 }
 
-/// Returns the expression `expr` groups, when it is a group alone, else
-/// `expr`.
-#[must_use]
-fn ungrouped(mut expr: &ArithmeticArgument) -> &ArithmeticArgument {
-    while let (FactorArgument::Group(inner), []) = (expr.init(), expr.rest()) {
-        expr = inner;
-    }
-    expr
-}
-
 /// Returns the arrangements of a join's `left` and `right` inputs, or an
 /// internal error when either is not arranged yet.
 fn arranged_inputs(
@@ -545,6 +555,58 @@ mod tests {
                           .decl Live(a: int32) mutable\n\
                           .input Live(IO=\"command\")\n\
                           .decl Out(x: int32, y: int32)\n.output Out\n";
+
+    // Cases: rule, generated operator.
+    #[rstest]
+    #[case::lost("O(a,b) :- L(k,j,a), R(k,j,b).", "join_unconsolidated")]
+    #[case::partial("O(k,a,b) :- L(k,j,a), R(k,j,b).", "join_unconsolidated")]
+    #[case::repeated("O(k,k,a,b) :- L(k,j,a), R(k,j,b).", "join_unconsolidated")]
+    #[case::permuted("O(j,k,a,b) :- L(k,j,a), R(k,j,b).", "join_unconsolidated")]
+    #[case::key_only("O(k,j,a) :- L(k,j,a), S(k,j).", "join_unconsolidated")]
+    #[case::product("O(k,j,a,b,x,y) :- L(k,j,a), R(b,x,y).", "join_unconsolidated")]
+    #[case::filter("O(k,j,a) :- L(k,j,a), R(k,j,b), a > b.", "join")]
+    #[case::sum("O(k,j,a+b) :- L(k,j,a), R(k,j,b).", "join")]
+    #[case::sum_drops_tail("O(k,j,a+1) :- L(k,j,a), R(k,j,b), a > b.", "join")]
+    #[case::outer_swapped("O(k,j,b) :- L(k,j,a), R(k,j,b), a > b.", "join")]
+    #[case::gap("O(k,a) :- L(k,j,a), R(k,j,b), a > b.", "join")]
+    #[case::keys_reordered("O(j,k,a) :- L(k,j,a), R(k,j,b), a > b.", "join")]
+    #[case::full("O(k,j,a,b) :- L(k,j,a), R(k,j,b).", "join_unconsolidated")]
+    #[case::repeated_prefix("O(k,k) :- L(k,j,a), R(k,j,b), a > b.", "join")]
+    #[case::prefix_key("O(k,j) :- L(k,j,a), R(k,j,b), a > b.", "join")]
+    #[case::signed_full("O(k,j,a,b) :- M(k,j,a), R(k,j,b).", "join")]
+    #[case::semijoin("O(a) :- L(k,j,a), S(k,j).", "join_unconsolidated")]
+    #[case::semijoin_prefix("O(k,j) :- L(k,j,a), S(k,j).", "join")]
+    #[case::lookup_semijoin("O(k,j,a) :- L(k,j,a).\nO(j,k,a) :- O(k,j,a), S(k,j).", "lookup")]
+    #[case::lookup_signed(
+        "O(k,j,a) :- M(k,j,a).\nO(j,a,b) :- O(k,j,a), R(k,j,b).",
+        "lookup_consolidated"
+    )]
+    #[case::lookup_prefix(
+        "O(k,j,a) :- L(k,j,a).\nO(k,j,a) :- O(j,k,a), R(k,j,b), a > b.",
+        "lookup_consolidated"
+    )]
+    #[case::mutable("O(a,b) :- M(k,j,a), R(k,j,b).", "join")]
+    #[case::lookup("O(k,j,a) :- L(k,j,a).\nO(j,a,b) :- O(k,j,a), R(k,j,b).", "lookup")]
+    fn joins_and_point_lookups_share_output_consolidation(
+        #[case] rule: &str,
+        #[case] operator: &str,
+    ) {
+        let arity = rule.split_once(" :-").unwrap().0.split(',').count();
+        let fields = (0..arity)
+            .map(|i| format!("x{i}: int32"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let program = format!(
+            ".decl L(k:int32,j:int32,a:int32)\n.input L\n\
+             .decl R(k:int32,j:int32,b:int32)\n.input R\n\
+             .decl S(k:int32,j:int32)\n.input S\n\
+             .decl M(k:int32,j:int32,a:int32) mutable\n.input M(IO=\"command\")\n\
+             .decl O({fields})\n.output O\n{rule}\n"
+        );
+        let generated = dataflow_of(&program);
+        let call = format!(":: operators :: {operator} (");
+        assert!(generated.contains(&call), "{generated}");
+    }
 
     /// A join on no key becomes a range lookup when its comparisons order
     /// one side's values against a settled side's: a static relation, or
