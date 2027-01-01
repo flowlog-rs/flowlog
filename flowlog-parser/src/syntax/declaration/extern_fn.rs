@@ -148,7 +148,9 @@ impl Lexeme for ExternFn {
                         params.push(parse_param(param)?);
                     }
                 }
-                Rule::type_ref => ret_type = Some(child),
+                // A primitive right before the next item's `.` is a bare
+                // `data_type`.
+                Rule::type_ref | Rule::data_type => ret_type = Some(child),
                 _ => {}
             }
         }
@@ -265,6 +267,16 @@ mod tests {
         assert_eq!(ext.params()[1].data_type(), &DataType::Int32);
         assert_eq!(ext.ret_type(), range);
         assert_eq!(Some(ext.ret_type_id()), registry.lookup("Range"));
+    }
+
+    /// A primitive result ends where the next item's `.` begins, with no
+    /// space between them, and does not take that item's word into its
+    /// name.
+    #[test]
+    fn a_primitive_result_ends_at_the_dot_of_the_next_item() {
+        let mut ext: ExternFn = parse_node(Rule::extern_fn, ".extern fn f() -> number.output R");
+        ext.resolve(&TypeRegistry::new()).unwrap();
+        assert_eq!(ext.ret_type(), DataType::Int32);
     }
 
     // Cases: declaration, span of the unknown name.

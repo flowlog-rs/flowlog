@@ -272,7 +272,7 @@ semilattice_type = { (min | max | identifier) ~ "<" ~ type_ref ~ ">" }
 extern_fn = {
     ".extern" ~ fn_kw ~ identifier ~
     "(" ~ extern_fn_params? ~ ")" ~
-    "->" ~ type_ref
+    "->" ~ (primitive_before_item | type_ref)
 }
 
 fn_kw = @{ "fn" ~ word_boundary }
@@ -605,11 +605,11 @@ type_alias_decl = {
 }
 
 // A primitive with the `.` of the next item right after it, as in
-// `.type N = number.output R`. Nothing closes a `.type`'s right side, so
-// only here can an item follow a type with no space between: a type in
-// parentheses or angle brackets takes `symbol.output` as one name, a
-// component's member type. Silent, so that the `data_type` stands where a
-// `type_ref` would.
+// `.type N = number.output R`. Nothing closes the right side of a `.type`
+// or the result of an `.extern fn`, so only there can an item follow a
+// type with no space between: a type in parentheses or angle brackets
+// takes `symbol.output` as one name, a component's member type. Silent, so
+// that the `data_type` stands where a `type_ref` would.
 primitive_before_item = _{ data_type ~ &("." ~ directive_word) }
 
 // The word after the `.` of each item that begins with one, here and in a
