@@ -196,7 +196,7 @@ pub(super) fn prepare_costs<'plan>(
             let sort_columns = match binding {
                 RelationBinding::Dedup { .. } => SortColumns::All,
                 RelationBinding::Choice { .. } if dedup_before_reduction => SortColumns::Physical,
-                RelationBinding::Lattice { .. } | RelationBinding::Choice { .. } => {
+                RelationBinding::Semilattice { .. } | RelationBinding::Choice { .. } => {
                     let mut inputs = binding.input_seed().into_iter().chain(
                         binding
                             .input_contributors()
@@ -1063,7 +1063,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lattice_seed_adapter_and_grouping_have_separate_conversion_costs() {
+    fn a_semilattice_seed_adapter_and_grouping_have_separate_conversion_costs() {
         let (program, plan) = planned(
             ".decl Dist(a:int32,v:min<int32>,b:int32)\n.input Dist\n\
              .decl Cand(a:int32,v:int32,b:int32)\n.input Cand\n\

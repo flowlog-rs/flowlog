@@ -1,6 +1,6 @@
-// Lattice relations in a static loop next to other heads of their own:
+// Semilattice relations in a static loop next to other heads of their own:
 // a fact seed, a plain recursive rule, a mutual recursion, and two
-// lattices in one loop. Every head merges into the lattice column.
+// semilattices in one loop. Every head merges into the semilattice column.
 
 .decl Edge(x: int32, y: int32)
 .input Edge(IO="file", filename="Edge.csv", delimiter=",")
@@ -20,9 +20,9 @@ Path(y, d + 1) :- Path(x, d), Edge(x, y).
 Path(y, d) :- Path(x, d), Jump(x, y).
 .output Path
 
-// Two lattices in mutual recursion: `Near` merges the candidates `Cand`
-// derives from it. `Cand` is a lattice too, as a lattice value reaches no
-// other column inside its recursion.
+// Two semilattices in mutual recursion: `Near` merges the candidates `Cand`
+// derives from it. `Cand` is a semilattice too, as a semilattice value reaches
+// no other column inside its recursion.
 .decl Cand(n: int32, d: min<int32>)
 Cand(1, 0).
 Cand(y, d + 1) :- Near(x, d), Edge(x, y).
@@ -31,7 +31,7 @@ Cand(y, d + 1) :- Near(x, d), Edge(x, y).
 Near(n, d) :- Cand(n, d).
 .output Near
 
-// A `min` and a `max` lattice in one loop, over a DAG so the `max`
+// A `min` and a `max` semilattice in one loop, over a DAG so the `max`
 // converges; `Span` holds both answers of a node as two rows.
 .decl SpanMin(n: int32, d: min<int32>)
 SpanMin(1, 0).

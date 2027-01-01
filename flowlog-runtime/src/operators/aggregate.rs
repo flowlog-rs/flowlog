@@ -191,7 +191,7 @@ where
 
 /// Aggregates arranged matches using the operations the matches' weight
 /// supports, for groups of weight `Rg`: as
-/// [`super::lattice::LatticeStrategy`], over an arrangement built
+/// [`super::semilattice::SemilatticeStrategy`], over an arrangement built
 /// already. A presence aggregate takes presence groups, as it adds each
 /// group's empty accumulation once, as a weight, and never takes it back;
 /// `diff::Mutable` takes groups of any weight. Matches restricted to

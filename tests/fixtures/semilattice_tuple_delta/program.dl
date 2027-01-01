@@ -1,6 +1,6 @@
 // ============================================================================
-// Suite   : lattice_tuple_delta
-// Feature : a min<T> lattice column over a tuple type in inc mode
+// Suite   : semilattice_tuple_delta
+// Feature : a min<T> semilattice column over a tuple type in inc mode
 // Covers  : deleting the edge a node's value came from brings back the
 //           runner-up: first one of the same distance from another node,
 //           then a longer one, which moves the nodes reached through it

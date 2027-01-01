@@ -1,4 +1,4 @@
-# Lattice relations
+# Semilattice relations
 
 ```text
 .decl Dist(n: int32, d: min<int32>)
@@ -6,19 +6,23 @@ Dist(s, 0) :- Source(s).
 Dist(y, d + w) :- Dist(x, d), Edge(x, y, w).
 ```
 
-A lattice column makes the relation hold, per value of its other columns,
+A semilattice column makes the relation hold, per value of its other columns,
 only the least (`min`) or greatest (`max`) value any rule derives. Every
 rule's rows are unioned first, so rules of one relation never disagree. The
 merge is idempotent and monotone, which is what lets it sit inside a loop.
-`sum` and `count` are not lattices and are rejected; the runtime's
-`operators::lattice` would not compile with one either, as it takes only an
+`sum` and `count` are not semilattices and are rejected; the runtime's
+`operators::semilattice` would not compile with one either, as it takes only an
 `Idempotent` merge.
 
-A non-recursive relation may be a lattice too; it is then the plain
+The word is for that merge: one operation, commutative, associative and
+idempotent. A lattice has two such operations, and nothing here uses a
+second.
+
+A non-recursive relation may be a semilattice too; it is then the plain
 "union, then aggregate" that a per-relation aggregate used to mean.
 
 This is the old per-relation reduce, renamed for what it is. Its mutability
-follows [Mutability](../mutability.md#aggregation); in-loop lattices over
+follows [Mutability](../mutability.md#aggregation); in-loop semilattices over
 signed input keep the restrictions described there.
 
 ## Why on the declaration
@@ -43,9 +47,9 @@ order, at the cost of more text for `min` and `max`.
 FlowLog follows the same idea: the merge wraps the column's type,
 `d: min<int32>`, so the declaration says which column merges and how, and
 rules stay plain. The key is every other column, so no separator is
-needed in rules, unlike Flix's `Dist(x; d)`. A later user-defined lattice
-takes the same place, `d: MyLattice<int32>`. A relation has at most one
-lattice column, of a numeric or string type, or of a tuple of such types.
+needed in rules, unlike Flix's `Dist(x; d)`. A later user-defined semilattice
+takes the same place, `d: MySemilattice<int32>`. A relation has at most one
+semilattice column, of a numeric or string type, or of a tuple of such types.
 Strings merge in the order `<` compares them: by their text, even under
 `--str-intern`.
 
@@ -67,19 +71,19 @@ as `<` orders neither.
 
 ## Reading a value inside its loop
 
-Inside the loop that derives it, a lattice value may still improve, and a
+Inside the loop that derives it, a semilattice value may still improve, and a
 static loop retracts nothing: a rule there can read a value a later round
-beats (#600). So in a recursive stratum, the value of a lattice column the
-stratum derives may only go into a lattice column of the rule's head, be
+beats (#600). So in a recursive stratum, the value of a semilattice column the
+stratum derives may only go into a semilattice column of the rule's head, be
 compared, or be ignored with `_`. The stratifier rejects every other use
-(`LatticeValueUseInRecursion`). Another column of the head would keep
-every value the lattice passed through as a row. Another atom of the body,
-even in a lattice column of its own, would match rows on a value a later
+(`SemilatticeValueUseInRecursion`). Another column of the head would keep
+every value the semilattice passed through as a row. Another atom of the body,
+even in a semilattice column of its own, would match rows on a value a later
 round beats; what a pattern in the atom computes from the value counts too,
 as in `Held($Cst(d + 1))`. An aggregate that mentions the value would carry
 it on in its answer. A variable assigned from the value stands for its
 expression and goes only where the value may: `t = d + 1` may fill the
-head's lattice column, and may not feed a negated atom. A field taken out
+head's semilattice column, and may not feed a negated atom. A field taken out
 of a tuple value, as `d` is by `(d, _) = b`, is such a variable. A variable
 another atom binds is no such variable: `Edge(_, _, t), t = d + 1` compares
 the two, and so does `(d, _) = b, Edge(_, _, d)`, which is accepted where
@@ -97,24 +101,24 @@ the read after the fixpoint. It admits the variable in the lattice
 position of another body atom and does not follow it through a `let`;
 FlowLog rejects both, as a shared variable here is an equality join. What
 a rule computes from the value in its head, or tests of it, must keep the
-lattice's order; that is not checked.
+semilattice's order; that is not checked.
 
-## Planner: `Lattice`
+## Planner: `Semilattice`
 
-Nothing of a rule: a rule deriving a lattice relation plans as any other,
+Nothing of a rule: a rule deriving a semilattice relation plans as any other,
 and its head is a plain head, shared like any other. The merge is the
-relation's. Codegen reads the lattice column and its `min` or `max` from
+relation's. Codegen reads the semilattice column and its `min` or `max` from
 the declaration and reduces the union of the relation's heads by it,
 grouped by every other column; inside a loop that reduce is the loop's
 merge, and at its exit it folds the rounds' answers once more. The
-stratifier values a lattice relation as an aggregate over its rows, those
+stratifier values a semilattice relation as an aggregate over its rows, those
 its rules derive and those its input loads (`aggregate_mutability`):
 static over static rows, mutable otherwise.
 
-The runtime's `operators::lattice` takes the paths of an aggregate's
+The runtime's `operators::semilattice` takes the paths of an aggregate's
 evaluation ([Aggregate expressions](aggregate.md#planner-aggregate)) over
 the relation's own rows. Those rows are never arranged by anything else,
-so a mutable lattice arranges them itself and reduces, and a presence one
+so a mutable semilattice arranges them itself and reduces, and a presence one
 lifts each row to a weight, settled or replaced. No group is answered
 without a row.
 
@@ -123,8 +127,8 @@ its head, and no transformation reduces.
 
 ## Open questions
 
-- More than one lattice column, and user-defined lattice types.
+- More than one semilattice column, and user-defined semilattice types.
 - Recursive `count` and `sum` with a monotone meaning (BigDatalog's
-  `mcount`, `msum`), as further lattice kinds if needed.
-- Merging an input-only lattice relation, whose loaded rows now pass as
+  `mcount`, `msum`), as further semilattice kinds if needed.
+- Merging an input-only semilattice relation, whose loaded rows now pass as
   they are.

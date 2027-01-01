@@ -103,7 +103,7 @@ applied to the rule graph, and each SCC is solved to a fixpoint.
 | recursive SCC                         | the most mutable among members and inputs     |
 | `.fact`                               | static                                        |
 | hybrid relation (`.input` and a head) | the more mutable of declared and derived      |
-| lattice or choice relation            | an aggregate over its loaded and derived rows |
+| semilattice or choice relation        | an aggregate over its loaded and derived rows |
 
 Positive constructs are monotone, so their mutability is the upper bound of their
 inputs. This includes semijoins, whether written or introduced by the
@@ -239,7 +239,7 @@ These are facts about the code, and the proof uses each one.
   - a join's output gets `beta([m(left), m(right)], [])`;
   - an antijoin's output gets `beta([m(source)], [m(filter)])`, where
     the filter is the left input;
-  - a lattice relation gets `aggregate_mutability` of the value its
+  - a semilattice relation gets `aggregate_mutability` of the value its
     rules derive, as the merge of their rows.
 
 ### Lemma 1 (producers precede readers)
@@ -640,7 +640,7 @@ Mutable loops at `Product<u32, u16>` lack that total order.
 ### Choice
 
 A choice domain keeps one row per key, its least candidate
-([Choice domains](aggregation/choice.md)), and answers as a lattice
+([Choice domains](aggregation/choice.md)), and answers as a semilattice
 does:
 
 | rows | strategy | answers |
@@ -666,7 +666,7 @@ Batch loops run at `Product<(), u16>`. Timely makes that type `TotalOrder`
 because `()` is `Empty`. At `Ts = u32`, `iterative` gives
 `Product<u32, u16>`, which is only a partial order. That rules out
 `arrange_set` for presence dedup, `threshold_semigroup`, the presence reduce,
-and `operators::lattice_leave`. The bound is on the timestamp, so a new
+and `operators::semilattice_leave`. The bound is on the timestamp, so a new
 diff type cannot fix this. `diff::Static` (PR #354) is still needed for the
 signed multiply and dispatch, but it does not unlock these operators.
 
@@ -708,8 +708,8 @@ What it buys:
   the output meets condition 1 of the multiply lemma without another dedup.
   The **[E8]** experiment observed zero repeat announcements over 200 seeds.
 - **The batch operators apply unchanged.** Presence dedup uses
-  `arrange_set` in both `OnceLoop` and `LexLoop`. In-loop lattices use
-  the presence reduce and `operators::lattice_leave`.
+  `arrange_set` in both `OnceLoop` and `LexLoop`. In-loop semilattices use
+  the presence reduce and `operators::semilattice_leave`.
   A static SCC with `min` compiles and runs as in batch mode.
 
 The [historical TC measurements](#historical-tc-measurements) for **[E8]**
@@ -749,7 +749,7 @@ and never in silence.
   of `N` iterations, before reaching a fixpoint: results may be incomplete
   or wrong" **[E11]**. A warning names each relation still changing; the
   loop's other relations, and every rule that reads the loop, may miss
-  rows as well. They may also be wrong: a lattice value stops short of its
+  rows as well. They may also be wrong: a semilattice value stops short of its
   bound, and a negation keeps the rows a missing row would have removed.
 - **Conservative.** Only the next iteration would tell whether the last
   change was the loop's final one, so a loop that converges in exactly `N`
@@ -891,7 +891,7 @@ Decided so far:
   mutability: a product takes the larger weight. The reduce strategies
   live in `reduce/presence.rs` and `reduce/signed.rs`:
   `diff::Static` folds and settles, `diff::Append` folds and replaces,
-  and `diff::Mutable` reduces; `operators/lattice.rs` and
+  and `diff::Mutable` reduces; `operators/semilattice.rs` and
   `operators/aggregate.rs` are the two entries over them.
 - **Generated code.** Only the inputs name a weight: each EDB's
   `new_collection`, `InputSession` and `Loader` carry its declared one.
@@ -906,7 +906,7 @@ Decided so far:
     earlier stratum, each lifted to the union's weight by `operators::lift`;
   - every keyed collection is arranged once, through `operators::arrange` or
     `operators::arrange_self`, which arrange an append collection as a set;
-  - a lattice relation's merge binds at the weight of its answers
+  - a semilattice relation's merge binds at the weight of its answers
     (`aggregate_mutability` of its union), which for append rows is
     mutable;
   - a recursive stratum takes the value its heads share, which picks the
@@ -916,8 +916,8 @@ Decided so far:
     entered from outside can be static: a prelude result, which a join
     with the signed side reads as `+1`, or an earlier stratum's partial result
     for a head, which the loop's union lifts;
-  - a static loop's lattice leaves through `operators::lattice_leave`, and
-    its relation unions the fold with its other rows outside the loop;
+  - a static loop's semilattice leaves through `operators::semilattice_leave`,
+    and its relation unions the fold with its other rows outside the loop;
   - the reports and the profiler's predictions follow each relation's
     weight.
 - **Times.** `flowlog_runtime::time` names them at two levels. The engine's
@@ -1202,10 +1202,10 @@ step 5.
      arrangement.
    - The antijoin's output weight by its filter's: signed under a filter
      that grows.
-   - Aggregates and lattices: each match or row becomes its key's weight
-     once (an aggregate's fold, a lattice's lift), and a reduce over the
+   - Aggregates and semilattices: each match or row becomes its key's weight
+     once (an aggregate's fold, a semilattice's lift), and a reduce over the
      key's accumulated weight replaces its answer. No in-loop case:
-     inference makes a loop with a lattice over append rows mutable.
+     inference makes a loop with a semilattice over append rows mutable.
    - Driver: the shell refuses `delete` on an append relation, and the
      library engine offers it no `remove_*`.
    - Tests: runtime tests for the set arrangement, each antijoin cell, the

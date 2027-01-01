@@ -1,5 +1,5 @@
 //! Resolves relation names against the declarations: rejects a name
-//! declared twice, a malformed lattice declaration, or a lattice column
+//! declared twice, a malformed semilattice declaration, or a semilattice column
 //! beside a choice domain, attaches each directive to the relation it
 //! names, and rejects a rule, fact, or directive naming an undeclared
 //! relation. Also resolves each `as()` target type name and each variant
@@ -29,7 +29,7 @@ use crate::error::DirectiveKind;
 use crate::error::ParseError;
 
 /// Rejects duplicate names across top-level and component declarations, a
-/// malformed lattice declaration, and a lattice column beside a choice
+/// malformed semilattice declaration, and a semilattice column beside a choice
 /// domain.
 pub(super) fn check_declarations(relations: &[Relation]) -> Result<(), ParseError> {
     let mut spans = HashMap::new();
@@ -41,47 +41,47 @@ pub(super) fn check_declarations(relations: &[Relation]) -> Result<(), ParseErro
                 name: relation.raw_name().to_string(),
             });
         }
-        check_lattice(relation)?;
+        check_semilattice(relation)?;
         check_choice(relation)?;
     }
     Ok(())
 }
 
-/// Rejects a relation with more than one lattice column, or with one whose
-/// type its lattice does not admit.
-fn check_lattice(relation: &Relation) -> Result<(), ParseError> {
-    let mut lattices = relation
+/// Rejects a relation with more than one semilattice column, or with one whose
+/// type its semilattice does not admit.
+fn check_semilattice(relation: &Relation) -> Result<(), ParseError> {
+    let mut semilattices = relation
         .attributes()
         .iter()
-        .filter_map(|attr| attr.lattice().map(|lattice| (attr, lattice)));
-    let Some((first, lattice)) = lattices.next() else {
+        .filter_map(|attr| attr.semilattice().map(|semilattice| (attr, semilattice)));
+    let Some((first, semilattice)) = semilattices.next() else {
         return Ok(());
     };
-    if lattices.next().is_some() {
-        return Err(ParseError::MultipleLatticeColumns {
+    if semilattices.next().is_some() {
+        return Err(ParseError::MultipleSemilatticeColumns {
             span: relation.span(),
             relation: relation.raw_name().to_string(),
         });
     }
     let ty = first.data_type();
-    if !lattice.admits(ty) {
-        return Err(ParseError::LatticeColumnType {
+    if !semilattice.admits(ty) {
+        return Err(ParseError::SemilatticeColumnType {
             span: relation.span(),
             relation: relation.raw_name().to_string(),
             column: first.name().to_string(),
-            lattice,
+            semilattice,
             ty: ty.clone(),
         });
     }
     Ok(())
 }
 
-/// Rejects a relation with both a lattice column and a choice domain: each
+/// Rejects a relation with both a semilattice column and a choice domain: each
 /// merges the relation's rows, and neither order of the two merges is the
 /// evident one.
 fn check_choice(relation: &Relation) -> Result<(), ParseError> {
-    if relation.choice_domain().is_some() && relation.lattice().is_some() {
-        return Err(ParseError::LatticeWithChoiceDomain {
+    if relation.choice_domain().is_some() && relation.semilattice().is_some() {
+        return Err(ParseError::SemilatticeWithChoiceDomain {
             span: relation.span(),
             relation: relation.raw_name().to_string(),
         });
@@ -443,8 +443,8 @@ mod tests {
     use crate::AdtType;
     use crate::Constant;
     use crate::DataType;
-    use crate::Lattice;
     use crate::Rule;
+    use crate::Semilattice;
     use crate::assert_err;
     use crate::ast::Atom;
     use crate::ast::Head;
@@ -458,39 +458,42 @@ mod tests {
     const IO: &str = ".decl In(x: int32) .input In .output R\n";
 
     #[test]
-    fn a_lattice_relation_with_one_ordered_column_is_accepted() {
+    fn a_semilattice_relation_with_one_ordered_column_is_accepted() {
         assembled(&format!("{IO}.decl R(k: symbol, v: max<symbol>)")).unwrap();
     }
 
     #[test]
-    fn two_lattice_columns_are_rejected() {
+    fn two_semilattice_columns_are_rejected() {
         assert_err!(
             assembled(&format!("{IO}.decl R(a: min<int32>, b: max<int32>)")),
-            ParseError::MultipleLatticeColumns { relation, .. } if relation == "R"
+            ParseError::MultipleSemilatticeColumns { relation, .. } if relation == "R"
         );
     }
 
-    /// The error names the column and the lattice it was declared with.
-    // Cases: lattice, column type.
+    /// The error names the column and the semilattice it was declared with.
+    // Cases: semilattice, column type.
     #[rstest]
-    #[case(Lattice::Min, "bool")]
-    #[case(Lattice::Min, "(a: int32, b: bool)")]
-    #[case(Lattice::Max, "bool")]
-    #[case(Lattice::Max, "(a: int32, b: bool)")]
-    fn a_lattice_over_an_unordered_type_is_rejected(#[case] lattice: Lattice, #[case] ty: &str) {
-        let src = format!("{IO}.type T = {ty}\n.decl R(k: int32, v: {lattice}<T>)");
+    #[case(Semilattice::Min, "bool")]
+    #[case(Semilattice::Min, "(a: int32, b: bool)")]
+    #[case(Semilattice::Max, "bool")]
+    #[case(Semilattice::Max, "(a: int32, b: bool)")]
+    fn a_semilattice_over_an_unordered_type_is_rejected(
+        #[case] semilattice: Semilattice,
+        #[case] ty: &str,
+    ) {
+        let src = format!("{IO}.type T = {ty}\n.decl R(k: int32, v: {semilattice}<T>)");
         assert_err!(
             assembled(&src),
-            ParseError::LatticeColumnType { column, lattice: declared, .. }
-                if column == "v" && *declared == lattice
+            ParseError::SemilatticeColumnType { column, semilattice: declared, .. }
+                if column == "v" && *declared == semilattice
         );
     }
 
     #[test]
-    fn a_lattice_column_beside_a_choice_domain_is_rejected() {
+    fn a_semilattice_column_beside_a_choice_domain_is_rejected() {
         assert_err!(
             assembled(&format!("{IO}.decl R(k: int32, v: min<int32>) choice-domain k")),
-            ParseError::LatticeWithChoiceDomain { relation, .. } if relation == "R"
+            ParseError::SemilatticeWithChoiceDomain { relation, .. } if relation == "R"
         );
     }
 

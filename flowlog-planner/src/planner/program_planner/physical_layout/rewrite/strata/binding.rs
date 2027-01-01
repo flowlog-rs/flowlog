@@ -28,7 +28,7 @@ use crate::planner::program_planner::physical_layout::column_order::shown_column
 ///
 /// Inputs must be reconnected before the binding is installed in the plan.
 /// When collapse and output are shared, the exported layout changes too and
-/// its readers must be remapped. Lattice and choice bindings track their
+/// its readers must be remapped. Semilattice and choice bindings track their
 /// merge column and domain columns through the column order. A choice
 /// keeps, of the rows of one key, the least by its other columns in the
 /// order the row holds them, so those keep their relative order: exchanging
@@ -60,7 +60,7 @@ pub(super) fn rewrite(
     }
     match &mut binding {
         RelationBinding::Dedup { .. } => {}
-        RelationBinding::Lattice { merge_index, .. } => {
+        RelationBinding::Semilattice { merge_index, .. } => {
             *merge_index = order.remap_slot(/* is_key */ false, *merge_index)?;
         }
         RelationBinding::Choice { domain, .. } => {
@@ -87,7 +87,7 @@ pub(super) fn rewrite(
             output,
             ..
         }
-        | RelationBinding::Lattice {
+        | RelationBinding::Semilattice {
             collapse,
             flow,
             output,
@@ -196,8 +196,8 @@ pub(super) fn adapt_seed(
 
 #[cfg(test)]
 mod tests {
-    use flowlog_parser::Lattice;
     use flowlog_parser::Mutability;
+    use flowlog_parser::Semilattice;
     use flowlog_parser::test_harness::program;
     use rstest::rstest;
 
@@ -360,16 +360,16 @@ mod tests {
         assert_ne!(first_collapse.fingerprint(), twice.collapse().fingerprint());
     }
 
-    /// A lattice binding of `R` whose collapse is its output, merging on
+    /// A semilattice binding of `R` whose collapse is its output, merging on
     /// the last column, with the columns reordered to `(c, a, b)`.
-    fn reordered_shared_lattice() -> (RelationBinding, u64) {
+    fn reordered_shared_semilattice() -> (RelationBinding, u64) {
         let output = declared_row(Mutability::Static);
         let relation = output.fingerprint();
-        let original = RelationBinding::Lattice {
+        let original = RelationBinding::Semilattice {
             input_seed: None,
             input_contributors: Vec::new(),
             merge_index: 2,
-            lattice: Lattice::Min,
+            semilattice: Semilattice::Min,
             collapse: Arc::clone(&output),
             flow: row_export(&[0, 1, 2]),
             output,
@@ -380,7 +380,7 @@ mod tests {
 
     #[test]
     fn a_shared_collapse_stays_the_export_in_the_new_layout() {
-        let (rewritten, relation) = reordered_shared_lattice();
+        let (rewritten, relation) = reordered_shared_semilattice();
 
         let output = rewritten.output();
         assert!(Arc::ptr_eq(rewritten.collapse(), output));
@@ -396,11 +396,11 @@ mod tests {
     }
 
     #[test]
-    fn a_lattice_merge_column_follows_the_column_order() {
-        let (rewritten, _) = reordered_shared_lattice();
+    fn a_semilattice_merge_column_follows_the_column_order() {
+        let (rewritten, _) = reordered_shared_semilattice();
 
-        let RelationBinding::Lattice { merge_index, .. } = rewritten else {
-            panic!("rewrite must preserve the lattice binding");
+        let RelationBinding::Semilattice { merge_index, .. } = rewritten else {
+            panic!("rewrite must preserve the semilattice binding");
         };
         assert_eq!(merge_index, 0);
     }

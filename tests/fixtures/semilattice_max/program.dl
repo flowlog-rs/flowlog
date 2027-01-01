@@ -1,6 +1,6 @@
 // ════════════════════════════════════════════════════════════════════════════
-// Suite   : lattice_max
-// Feature : max lattice over a joined IDB
+// Suite   : semilattice_max
+// Feature : max semilattice over a joined IDB
 // ════════════════════════════════════════════════════════════════════════════
 
 .decl Edge(src: int32, dst: int32, w: int32)

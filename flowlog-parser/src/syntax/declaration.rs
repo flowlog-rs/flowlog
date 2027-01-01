@@ -1,7 +1,7 @@
 //! Schema-layer declarations parsed from `.dl` source.
 //!
 //! - [`Attribute`]: one `name: type` relation column, and the
-//!   [`Lattice`] merge of a lattice column.
+//!   [`Semilattice`] merge of a semilattice column.
 //! - [`Relation`]: a relation `.decl` with its attributes and I/O config.
 //! - [`Mutability`]: the `static` / `mutable` keyword on a `.decl`.
 //! - [`ExternFn`]: an `.extern fn` signature.
@@ -20,7 +20,7 @@ mod relation;
 mod type_decl;
 
 pub use attribute::Attribute;
-pub use attribute::Lattice;
+pub use attribute::Semilattice;
 pub(crate) use comp::CompDecl;
 pub(crate) use comp::InitDecl;
 pub(crate) use comp::OverrideDecl;

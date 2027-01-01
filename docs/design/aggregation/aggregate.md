@@ -95,7 +95,7 @@ recursive, so long as its aggregates read only relations of earlier strata:
 those are fixed for the whole loop. An aggregate reading a relation of its
 own recursion would change every round and retract its earlier answers, so
 the planner rejects it (`AggregateInRecursion`); a value merged across
-recursion is a lattice column's job.
+recursion is a semilattice column's job.
 
 ## Differences from Soufflé
 
@@ -219,8 +219,8 @@ answers: one row per group, (key..., value); one row without groups
   weight carries the key's count, so the group keeps its answer while
   the key exists and loses it when the key is removed.
   `min`, `max` and `mean` answer nothing for an empty group, so they take
-  no groups. A lattice relation goes through `operators::lattice` instead
-  ([Lattice relations](lattice.md#planner-lattice)).
+  no groups. A semilattice relation goes through `operators::semilattice`
+  instead ([Semilattice relations](semilattice.md#planner-semilattice)).
 - **Canonical form.** Structural: the operator, the target, the matches'
   form and the groups' form, canonical over the order of the value
   columns and of the key pairs. Two aggregates are equal only for the

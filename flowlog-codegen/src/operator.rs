@@ -2,7 +2,7 @@
 //! the runtime operator that computes it, dispatching on the step's shape
 //! to [`map`] for a map, filter or arrangement, [`join`] for a join or an
 //! antijoin, and [`aggregate`] for the reduce of an aggregate's matches;
-//! [`union`] unions a relation's heads, [`lattice`] merges a lattice
+//! [`union`] unions a relation's heads, [`semilattice`] merges a semilattice
 //! relation's, and [`choice`] keeps one row per key of a choice domain.
 //! The closures' pieces come from [`expr`](crate::expr), and the strata
 //! order the operators.
@@ -31,8 +31,8 @@ use crate::ty::time::LoopTime;
 mod aggregate;
 mod choice;
 mod join;
-mod lattice;
 mod map;
+mod semilattice;
 mod union;
 
 /// A planned step's operator as its emitter sees it: its names, where it

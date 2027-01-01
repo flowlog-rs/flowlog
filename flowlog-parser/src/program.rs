@@ -104,12 +104,12 @@ impl Program {
         self.relations.iter().find(|rel| rel.fingerprint() == fp)
     }
 
-    /// Whether the relation of fingerprint `fp` has a lattice column. A
+    /// Whether the relation of fingerprint `fp` has a semilattice column. A
     /// fingerprint of no relation has none.
     #[must_use]
-    pub fn is_lattice(&self, fp: u64) -> bool {
+    pub fn is_semilattice(&self, fp: u64) -> bool {
         self.relation_by_fingerprint(fp)
-            .is_some_and(|rel| rel.lattice().is_some())
+            .is_some_and(|rel| rel.semilattice().is_some())
     }
 
     // --- EDB inputs (file-backed `.input` + inline facts) ---
@@ -361,14 +361,14 @@ mod tests {
         assert!(rules[1].to_string().contains("2"));
     }
 
-    /// A relation is a lattice when one of its columns is declared one; a
+    /// A relation is a semilattice when one of its columns is declared one; a
     /// fingerprint of no relation is not.
     // Cases: relation looked up, expected.
     #[rstest]
-    #[case::lattice_relation(Some("dist"), true)]
+    #[case::semilattice_relation(Some("dist"), true)]
     #[case::plain_relation(Some("edge"), false)]
     #[case::no_relation(None, false)]
-    fn is_lattice_follows_the_declared_column(
+    fn is_semilattice_follows_the_declared_column(
         #[case] relation: Option<&str>,
         #[case] expected: bool,
     ) {
@@ -389,7 +389,7 @@ mod tests {
                 .expect("declared")
                 .fingerprint()
         });
-        assert_eq!(program.is_lattice(fp), expected);
+        assert_eq!(program.is_semilattice(fp), expected);
     }
 
     #[test]

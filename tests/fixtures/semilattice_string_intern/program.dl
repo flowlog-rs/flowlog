@@ -1,6 +1,6 @@
 // ============================================================================
-// Suite   : lattice_string_intern
-// Feature : min<string> lattice columns under --str-intern
+// Suite   : semilattice_string_intern
+// Feature : min<string> semilattice columns under --str-intern
 // Covers  : the merge compares texts, not interned keys: each key's first
 //           row, interned first, is not its least text, so comparing keys
 //           would answer it instead (issue #466: the generated crate

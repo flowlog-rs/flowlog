@@ -448,7 +448,7 @@ mod tests {
     // Cases: an item holding the type `symbol.output`.
     #[rstest]
     #[case::column(".decl R(x: symbol.output)")]
-    #[case::lattice_column(".decl R(x: number, m: min<symbol.output>)")]
+    #[case::semilattice_column(".decl R(x: number, m: min<symbol.output>)")]
     #[case::tuple_field(".type P = (a: symbol.output, b: number)")]
     #[case::cast("R(as(x, symbol.output)) :- K(x).")]
     #[case::component_argument(".init c = C<symbol.output>")]

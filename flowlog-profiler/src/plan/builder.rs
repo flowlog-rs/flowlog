@@ -395,14 +395,14 @@ impl PlanGraph {
         );
     }
 
-    pub fn recursive_pre_leave_lattice_operator(
+    pub fn recursive_pre_leave_semilattice_operator(
         &mut self,
         name: String,
         input_variable_name: String,
         output_variable_name: String,
     ) {
         self.push_recursive_runtime_step(
-            format!("{}: pre-leave lattice", name),
+            format!("{}: pre-leave semilattice", name),
             input_variable_name,
             output_variable_name,
         );
@@ -421,17 +421,17 @@ impl PlanGraph {
         );
     }
 
-    pub fn recursive_post_leave_lattice_operator(
+    pub fn recursive_post_leave_semilattice_operator(
         &mut self,
         name: String,
         input_variable_name: String,
         output_variable_name: String,
     ) {
         self.push_node(
-            format!("{}: post-leave lattice", name),
+            format!("{}: post-leave semilattice", name),
             vec![input_variable_name],
             Some(output_variable_name),
-            steps::POST_LEAVE_STATIC_LATTICE,
+            steps::POST_LEAVE_STATIC_SEMILATTICE,
             None,
         );
     }

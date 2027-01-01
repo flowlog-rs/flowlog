@@ -1,4 +1,4 @@
-// A lattice and an aggregate expression whose other heads have another
+// A semilattice and an aggregate expression whose other heads have another
 // weight, over a static and a mutable input, re-checked per epoch.
 
 .decl Road(x: int32, y: int32)
@@ -11,10 +11,10 @@
 Edge(x, y) :- Road(x, y).
 Edge(x, y) :- Link(x, y).
 
-// A fact seeds a recursive `min` lattice over the edges of both weights:
+// A fact seeds a recursive `min` semilattice over the edges of both weights:
 // the loop is mutable, and an answer retracts when the edge behind it
 // goes. Inserting the edge 3 -> 1 closes a cycle through the source,
-// which the lattice keeps at distance 0.
+// which the semilattice keeps at distance 0.
 .decl Dist(n: int32, d: min<int32>)
 Dist(1, 0).
 Dist(y, d + 1) :- Dist(x, d), Edge(x, y).

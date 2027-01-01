@@ -256,11 +256,11 @@ attributes_decl = { attribute_decl ~ ("," ~ attribute_decl)* }
 // Single attribute with name and type. Type is either a built-in primitive
 // or a `.type`-declared alias name (resolved transitively at parse time).
 // Example: "src: number" or "src: NodeId" where `NodeId` is a `.type` alias.
-// A lattice column wraps its type in the merge, e.g. "dist: min<int32>":
+// A semilattice column wraps its type in the merge, e.g. "dist: min<int32>":
 // the relation keeps only the least (or greatest) value per other columns.
 // Tried first, so an alias named `min` without `<` stays an alias.
-attribute_decl = { attribute_name ~ ":" ~ (lattice_type | type_ref) }
-lattice_type = { (min | max) ~ "<" ~ type_ref ~ ">" }
+attribute_decl = { attribute_name ~ ":" ~ (semilattice_type | type_ref) }
+semilattice_type = { (min | max) ~ "<" ~ type_ref ~ ">" }
 
 // =============================================================================
 // USER-DEFINED EXTERNAL FUNCTION DECLARATIONS

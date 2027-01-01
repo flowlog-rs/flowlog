@@ -1,6 +1,6 @@
 // ============================================================================
-// Suite   : append_lattice_input
-// Feature : a lattice relation loading append rows, fed by static rules
+// Suite   : append_semilattice_input
+// Feature : a semilattice relation loading append rows, fed by static rules
 // Covers  : the loaded rows merge with the derived ones, so the relation
 //           answers as an aggregate over append rows does: a lesser value
 //           loaded later replaces a node's least, a greater one leaves it,

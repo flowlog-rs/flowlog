@@ -80,7 +80,7 @@ pub(super) fn input_adapter_required(choice: &LayoutAssignment, source: Source<'
 }
 
 /// Returns the slots `source` is grouped by, in the order `choice` selects:
-/// every slot, except for a collapse. A lattice collapse groups by all but
+/// every slot, except for a collapse. A semilattice collapse groups by all but
 /// its merged column, a choice collapse by its domain. A reader that takes
 /// a collapse without an adapter is grouped as the collapse is.
 #[must_use]
@@ -98,7 +98,7 @@ pub(super) fn grouping_slots(choice: &LayoutAssignment, source: Source<'_>) -> V
     if let Some(binding) = collapse {
         match binding {
             RelationBinding::Dedup { .. } => {}
-            RelationBinding::Lattice { merge_index, .. } => {
+            RelationBinding::Semilattice { merge_index, .. } => {
                 slots.retain(|slot| slot != merge_index);
             }
             RelationBinding::Choice { domain, .. } => slots.retain(|slot| domain.contains(slot)),
@@ -230,7 +230,7 @@ mod tests {
     /// This private scan metadata distinguishes grouping order from the
     /// physical row format, which a numeric conversion score alone hides.
     #[test]
-    fn lattice_sort_groups_by_other_columns_even_when_the_merge_value_is_first() {
+    fn semilattice_sort_groups_by_other_columns_even_when_the_merge_value_is_first() {
         let (program, plan) = planned(
             ".decl Cand(a:int32,v:int32,b:int32)\n\
              .decl Dist(a:int32,v:min<int32>,b:int32)\n\

@@ -13,7 +13,7 @@
 //! The report is conservative. A loop that changed in its last iteration
 //! may have reached its fixpoint all the same, as only the next iteration
 //! would tell, so its results may be complete. A loop that had not lacks
-//! rows, and what reads it can be wrong outright: a lattice value short of
+//! rows, and what reads it can be wrong outright: a semilattice value short of
 //! its bound, or a row of a negation that a missing row would have removed.
 
 use std::collections::BTreeMap;

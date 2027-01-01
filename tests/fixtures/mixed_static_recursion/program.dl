@@ -23,7 +23,7 @@ Tc(x, z) :- Tc(x, y), Edge(y, z).
 Fanout(x, n) :- Tc(x, _), n = count : { Tc(x, y) }.
 .output Fanout
 
-// Root 1 sits on a cycle; the lattice keeps it at its seed's distance.
+// Root 1 sits on a cycle; the semilattice keeps it at its seed's distance.
 .decl Dist(node: int32, hops: min<int32>)
 Dist(x, 0) :- Root(x).
 Dist(y, d + 1) :- Dist(x, d), Edge(x, y).

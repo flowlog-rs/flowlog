@@ -134,26 +134,26 @@ pub(crate) fn anti_join(filter: Mutability, order: TimeOrder) -> u32 {
 /// weight: Arrange (`arrange_keys`) + Reduce + AsCollection (merge).
 const REPLACE: u32 = ARRANGE + 2 * ONE;
 
-/// Operators from a `diff::Mutable` lattice merge, the group-by reduce
+/// Operators from a `diff::Mutable` semilattice merge, the group-by reduce
 /// pipeline through `reduce_abelian`: Map (row chop) + ArrangeByKey +
 /// Reduce + AsCollection (merge).
-const MUTABLE_LATTICE: u32 = 4 * ONE;
+const MUTABLE_SEMILATTICE: u32 = 4 * ONE;
 
-/// Operators from a `diff::Append` lattice merge: the Lift of its rows to
+/// Operators from a `diff::Append` semilattice merge: the Lift of its rows to
 /// weights, then their replace.
-const APPEND_LATTICE: u32 = ONE + REPLACE;
+const APPEND_SEMILATTICE: u32 = ONE + REPLACE;
 
-/// Operators from a `diff::Static` lattice merge, carrying contributions
+/// Operators from a `diff::Static` semilattice merge, carrying contributions
 /// as weights: Lift + `.threshold_semigroup()` + Lower.
-const STATIC_LATTICE: u32 = ONE + THRESHOLD_TOTAL + ONE;
+const STATIC_SEMILATTICE: u32 = ONE + THRESHOLD_TOTAL + ONE;
 
-/// Operators from the lattice merge of rows of weight `rows`.
+/// Operators from the semilattice merge of rows of weight `rows`.
 #[must_use]
-pub(crate) fn lattice(rows: Mutability) -> u32 {
+pub(crate) fn semilattice(rows: Mutability) -> u32 {
     match rows {
-        Mutability::Static => STATIC_LATTICE,
-        Mutability::Append => APPEND_LATTICE,
-        Mutability::Mutable => MUTABLE_LATTICE,
+        Mutability::Static => STATIC_SEMILATTICE,
+        Mutability::Append => APPEND_SEMILATTICE,
+        Mutability::Mutable => MUTABLE_SEMILATTICE,
     }
 }
 
@@ -195,12 +195,12 @@ pub enum Groups {
     Arranged,
 }
 
-/// Which merge keeps a relation's rows. Both run the lattice pipeline;
-/// a choice's candidate takes the place of the lattice value.
+/// Which merge keeps a relation's rows. Both run the semilattice pipeline;
+/// a choice's candidate takes the place of the semilattice value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Merge {
-    /// The best value of a lattice column per value of the other columns.
-    Lattice,
+    /// The best value of a semilattice column per value of the other columns.
+    Semilattice,
     /// One row per key of a choice domain.
     Choice,
 }
@@ -208,20 +208,20 @@ pub enum Merge {
 impl fmt::Display for Merge {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Merge::Lattice => "lattice",
+            Merge::Semilattice => "semilattice",
             Merge::Choice => "choice",
         })
     }
 }
 
 /// Operators from a `merge` of rows of weight `rows`, at times ordered as
-/// `order`: a lattice merge's, after more for a choice at a partial order.
+/// `order`: a semilattice merge's, after more for a choice at a partial order.
 /// There, at an `EpochLoop`, the choice dedups its rows and maps each to
 /// carry its round.
 #[must_use]
 pub(crate) fn merge(merge: Merge, rows: Mutability, order: TimeOrder) -> u32 {
     let carries_rounds = match merge {
-        Merge::Lattice => false,
+        Merge::Semilattice => false,
         Merge::Choice => order == TimeOrder::Partial,
     };
     let rounds = if carries_rounds {
@@ -229,7 +229,7 @@ pub(crate) fn merge(merge: Merge, rows: Mutability, order: TimeOrder) -> u32 {
     } else {
         0
     };
-    rounds + lattice(rows)
+    rounds + semilattice(rows)
 }
 
 /// Counts the aggregate's operators, including defaults for `groups` only
@@ -256,11 +256,11 @@ pub(crate) fn aggregate(operator: AggregationOperator, answers: Answers, groups:
     reduce + seeded
 }
 
-/// Operators from the post-leave `diff::Static` lattice merge, merging
+/// Operators from the post-leave `diff::Static` semilattice merge, merging
 /// accumulator weights collapsed across iterations: the Leave itself, then
 /// `.consolidate()`, then a Map back. The fold takes the place of the
 /// plain leave, so it counts that operator too.
-pub(crate) const POST_LEAVE_STATIC_LATTICE: u32 = ONE + CONSOLIDATE + ONE;
+pub(crate) const POST_LEAVE_STATIC_SEMILATTICE: u32 = ONE + CONSOLIDATE + ONE;
 
 /// Operators in `gen_size_inspector`, in build order: the batch count
 /// (`inspect_batch`, a single unary) and an incremental engine's probe.
@@ -318,18 +318,21 @@ mod tests {
     #[case(Mutability::Static, 4)]
     #[case(Mutability::Append, 4)]
     #[case(Mutability::Mutable, 4)]
-    fn lattice_operators_follow_the_rows_weight(#[case] rows: Mutability, #[case] expected: u32) {
-        assert_eq!(lattice(rows), expected);
+    fn semilattice_operators_follow_the_rows_weight(
+        #[case] rows: Mutability,
+        #[case] expected: u32,
+    ) {
+        assert_eq!(semilattice(rows), expected);
     }
 
     // Cases: merge, rows weight, order, operators.
     #[rstest]
-    #[case(Merge::Lattice, Mutability::Mutable, TimeOrder::Partial, 4)]
+    #[case(Merge::Semilattice, Mutability::Mutable, TimeOrder::Partial, 4)]
     #[case(Merge::Choice, Mutability::Mutable, TimeOrder::Total, 4)]
     #[case(Merge::Choice, Mutability::Static, TimeOrder::Total, 4)]
     #[case(Merge::Choice, Mutability::Append, TimeOrder::Partial, 7)]
     #[case(Merge::Choice, Mutability::Mutable, TimeOrder::Partial, 9)]
-    fn only_a_choice_at_a_partial_order_carries_rounds_before_its_lattice_merge(
+    fn only_a_choice_at_a_partial_order_carries_rounds_before_its_semilattice_merge(
         #[case] kind: Merge,
         #[case] rows: Mutability,
         #[case] order: TimeOrder,

@@ -107,9 +107,9 @@ pub(super) fn classify(rule: &FlowLogRule) -> Result<Disposition, ParseError> {
     // too, and `const_compare` never calls it constant.)
     //
     // A rule whose head holds a variant stays a rule, though a fact may hold
-    // one. A relation with a lattice column or a choice domain merges its
+    // one. A relation with a semilattice column or a choice domain merges its
     // rules' rows and passes its facts as they are where no rule derives it
-    // (`docs/design/aggregation/lattice.md`, "Open questions"), so a rule
+    // (`docs/design/aggregation/semilattice.md`, "Open questions"), so a rule
     // made a fact leaves that merge. A constant head does leave it, and
     // stays a fact all the same: its relation is an input by that fact, and
     // starts a session with its row. Keeping the variant heads out costs

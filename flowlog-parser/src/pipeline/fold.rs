@@ -254,7 +254,7 @@ mod tests {
         );
     }
 
-    /// A relation with a lattice column merges its rules' rows and not its
+    /// A relation with a semilattice column merges its rules' rows and not its
     /// facts, so a rule that always holds and whose head holds a variant
     /// stays a rule.
     #[test]

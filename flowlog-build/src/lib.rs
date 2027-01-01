@@ -45,7 +45,7 @@
 //! ```
 //!
 //! Every row derived from a stopped loop, in its other relations or in later
-//! rules, may be missing too, and a lattice value or a negation that reads
+//! rules, may be missing too, and a semilattice value or a negation that reads
 //! it may be wrong. The results name their warnings `warnings`,
 //! so no output relation can.
 //!

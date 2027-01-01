@@ -1,7 +1,7 @@
 //! A non-recursive stratum, its static part and its non-static part
 //! apart: a part's prelude, then each of its relations' bindings, the
 //! union of the relation's rule results with its earlier binding, merged
-//! by its lattice column or its choice domain when it has one, outside any
+//! by its semilattice column or its choice domain when it has one, outside any
 //! loop, and mapped into the relation's own layout right where it
 //! collapses.
 
