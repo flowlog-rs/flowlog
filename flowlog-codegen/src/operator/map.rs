@@ -5,7 +5,6 @@
 
 use std::collections::HashMap;
 
-use flowlog_parser::Mutability;
 use flowlog_planner::planner::ArithmeticArgument;
 use flowlog_planner::planner::Collection;
 use flowlog_planner::planner::FactorArgument;
@@ -18,9 +17,7 @@ use proc_macro2::TokenStream;
 use quote::quote;
 
 use super::Operator;
-use super::input_position;
 use super::keyed_output;
-use super::projected_width;
 use super::register_arrangement;
 use crate::Codegen;
 use crate::CodegenError;
@@ -114,7 +111,7 @@ impl Codegen {
             }
         });
 
-        let (map, in_place) = map_operators(input, flow);
+        let (map, in_place) = map_operators(operator.consolidate);
         match pred {
             None if is_alias => Ok(quote! { let #out = #inp.clone(); }),
             Some(p) if is_filter => Ok(quote! {
@@ -210,7 +207,7 @@ impl Codegen {
             }
         });
 
-        let (map, _) = map_operators(input, flow);
+        let (map, _) = map_operators(operator.consolidate);
         let map_stmt = if is_identity {
             quote! { let #out = #inp.clone(); }
         } else {
@@ -276,7 +273,7 @@ impl Codegen {
             }
         });
 
-        let (map, _) = map_operators(input, flow);
+        let (map, _) = map_operators(operator.consolidate);
         let closure_param = kv_closure_param(input, flow);
         let body = flat_map_body_tokens(pred, out_expr);
         let arrange_stmt = register_arrangement(arranged_map, output, &out, arrange.as_deref());
@@ -365,27 +362,13 @@ fn combine_predicates(
     }
 }
 
-/// Selects local consolidation when a presence projection leaves
-/// a varying column in the suffix missing from the output.
-fn map_operators(input: &Collection, flow: &TransformationFlow) -> (TokenStream, TokenStream) {
-    let presence = matches!(input.mutability(), Mutability::Static | Mutability::Append);
-    if presence && drops_varying_suffix(input.arity(), flow) {
+/// Returns the ordinary and in-place maps for the selected output policy.
+fn map_operators(consolidate: bool) -> (TokenStream, TokenStream) {
+    if consolidate {
         (quote!(map_consolidated), quote!(map_in_place_consolidated))
     } else {
         (quote!(map), quote!(map_in_place))
     }
-}
-
-/// Dropping only columns fixed by a constant equality cannot make
-/// distinct input rows equal.
-fn drops_varying_suffix(arity: (usize, usize), flow: &TransformationFlow) -> bool {
-    let width = projected_width(flow.key(), flow.value(), arity);
-    let fixed = flow.constraints().constant_eq_constraints();
-    (width..arity.0 + arity.1).any(|i| {
-        !fixed
-            .iter()
-            .any(|(column, _)| input_position(*column, arity) == i)
-    })
 }
 
 /// Returns `true` if `args` reproduce each of the input row's `row_arity`
@@ -406,9 +389,6 @@ fn is_identity_row_projection(args: &[ArithmeticArgument], row_arity: usize) -> 
 #[cfg(test)]
 mod tests {
     use flowlog_parser::ArithmeticOperator;
-    use flowlog_parser::Constant;
-    use flowlog_parser::DataType;
-    use flowlog_planner::planner::Constraints;
     use rstest::rstest;
 
     use super::*;
@@ -419,46 +399,6 @@ mod tests {
             init: FactorArgument::Var(TransformationArgument::KV((is_key, idx))),
             rest: Vec::new(),
         }
-    }
-
-    // Cases: input arity, projected keys, projected values, fixed column, drops a varying suffix.
-    #[rstest]
-    #[case::reordered((0, 2), vec![], vec![col(false, 1), col(false, 0)], None, false)]
-    #[case::repeated((0, 2), vec![], vec![col(false, 0), col(false, 0)], None, true)]
-    #[case::repeated_suffix((0, 2), vec![], vec![col(false, 1), col(false, 1)], None, false)]
-    #[case::repeated_full((0, 2), vec![], vec![col(false, 0), col(false, 0), col(false, 1)], None, false)]
-    #[case::repeated_key((1, 2), vec![col(true, 0)], vec![col(false, 0), col(true, 0)], None, true)]
-    #[case::gap((1, 2), vec![col(true, 0)], vec![col(false, 1)], None, false)]
-    #[case::permuted_prefix((0, 3), vec![], vec![col(false, 1), col(false, 0)], None, true)]
-    #[case::skipped_first((0, 3), vec![], vec![col(false, 1)], None, true)]
-    #[case::fixed_tail((0, 3), vec![], vec![col(false, 1)], Some((false, 2)), false)]
-    #[case::key_only((1, 1), vec![col(true, 0)], vec![], None, true)]
-    #[case::new_key((1, 1), vec![col(false, 0)], vec![col(true, 0)], None, false)]
-    #[case::fixed((0, 2), vec![col(false, 0)], vec![], Some((false, 1)), false)]
-    fn a_map_drops_a_varying_suffix_regardless_of_output_order(
-        #[case] arity: (usize, usize),
-        #[case] keys: Vec<ArithmeticArgument>,
-        #[case] values: Vec<ArithmeticArgument>,
-        #[case] fixed: Option<(bool, usize)>,
-        #[case] expected: bool,
-    ) {
-        let fixed = fixed
-            .into_iter()
-            .map(|field| {
-                (
-                    TransformationArgument::KV(field),
-                    Constant::new(DataType::Int32, "7"),
-                )
-            })
-            .collect();
-        let flow = TransformationFlow::KVToKV {
-            key: keys.into(),
-            value: values.into(),
-            constraints: Constraints::new(fixed, Vec::new()),
-            compares: Vec::new(),
-        };
-
-        assert_eq!(drops_varying_suffix(arity, &flow), expected);
     }
 
     /// A row column is addressed by position, so its key flag never matters.

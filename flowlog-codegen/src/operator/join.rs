@@ -13,7 +13,6 @@ use std::sync::Arc;
 
 use flowlog_parser::AdtType;
 use flowlog_parser::DataType;
-use flowlog_parser::Mutability;
 use flowlog_planner::planner::Collection;
 use flowlog_planner::planner::ComparisonExprArgument;
 use flowlog_planner::planner::End;
@@ -30,7 +29,6 @@ use quote::quote;
 use super::Operator;
 use super::arranged_input;
 use super::keyed_output;
-use super::projected_width;
 use super::register_arrangement;
 use crate::Codegen;
 use crate::CodegenError;
@@ -94,20 +92,7 @@ impl Codegen {
             ..
         } = operator;
 
-        let consolidate = match output.mutability() {
-            Mutability::Mutable => true,
-            Mutability::Static | Mutability::Append => {
-                let keys = if arrange.is_some() {
-                    flow.key().as_slice()
-                } else {
-                    &[]
-                };
-                let (shared, outer) = left.arity();
-                let width = shared + outer + right.arity().1;
-                projected_width(keys, flow.value(), left.arity()) < width
-            }
-        };
-        let (join_fn, lookup_fn) = if consolidate {
+        let (join_fn, lookup_fn) = if operator.consolidate {
             (quote!(join), quote!(lookup_consolidated))
         } else {
             (quote!(join_unconsolidated), quote!(lookup))

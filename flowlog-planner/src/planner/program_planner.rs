@@ -20,6 +20,7 @@ use crate::planner::Transformation;
 use crate::planner::TransformationArgument;
 use crate::stratifier::Stratifier;
 
+mod consolidation;
 mod physical_layout;
 mod row_order;
 
@@ -43,7 +44,8 @@ pub struct ProgramPlanner {
 impl ProgramPlanner {
     /// Runs the full planner pipeline against `program`: plans its strata,
     /// then rewrites the plan to column orders and join directions that
-    /// cost less sorting. An input or an output then need not hold its
+    /// cost less sorting. Finally, select which projections consolidate
+    /// their output buffers. An input or an output then need not hold its
     /// columns in declared order: see [`Self::input_layout`] and
     /// [`Self::output_layout`]. Rows are also visited in another order,
     /// which can:
@@ -63,7 +65,7 @@ impl ProgramPlanner {
     ///
     /// Returns errors from stratification, rule planning or sharing, and an
     /// internal error when the plan cannot be scored, searched, or
-    /// rewritten.
+    /// rewritten, or a final projection reads a missing column.
     pub fn from_program(
         program: &Program,
         plan_graph: &mut Option<PlanGraph>,
@@ -76,6 +78,7 @@ impl ProgramPlanner {
             plan_graph,
         )
         .map_err(BoxError::from)?;
+        consolidation::plan(&mut plan.strata).map_err(BoxError::from)?;
         // The rewrite moves the columns of what the outputs are read from.
         plan.output_layouts = infer_output_layouts(program, &plan.input_layouts, &plan.strata)
             .map_err(BoxError::from)?;

@@ -94,6 +94,9 @@ pub struct StratumPlanner {
     /// codegen emits the relations in.
     relation_bindings: BTreeMap<u64, RelationBinding>,
 
+    /// Export maps that combine equal updates, keyed by their output.
+    consolidated_exports: HashSet<u64>,
+
     /// Atom fingerprints unioned across every rule's rhs. Computed once at
     /// stratum construction so codegen can tell which transformation inputs
     /// are named atoms without re-walking the rule planners.
@@ -463,6 +466,14 @@ impl StratumPlanner {
         &self.relation_bindings
     }
 
+    /// Returns `true` if the map exporting `binding` from this stratum
+    /// should combine equal updates within each output buffer.
+    #[must_use]
+    pub fn consolidate_export(&self, binding: &RelationBinding) -> bool {
+        self.consolidated_exports
+            .contains(&binding.output().fingerprint())
+    }
+
     /// The bindings of the relations a later stratum has more rules for,
     /// each after its relation's fingerprint, in that fingerprint's order:
     /// each leaves part of its relation's rows, under a fingerprint that is
@@ -537,6 +548,10 @@ impl StratumPlanner {
     #[must_use]
     pub(super) fn rule_planners(&self) -> &[RulePlanner] {
         &self.rule_planners
+    }
+
+    pub(super) fn set_consolidated_exports(&mut self, outputs: HashSet<u64>) {
+        self.consolidated_exports = outputs;
     }
 
     pub(super) fn non_recursive_static_transformations_mut(&mut self) -> &mut Vec<Transformation> {

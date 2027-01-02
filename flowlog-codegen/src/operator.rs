@@ -10,14 +10,11 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use flowlog_planner::planner::ArithmeticArgument;
 use flowlog_planner::planner::Collection;
-use flowlog_planner::planner::FactorArgument;
 use flowlog_planner::planner::Operation;
 use flowlog_planner::planner::Side;
 use flowlog_planner::planner::StratumPlanner;
 use flowlog_planner::planner::Transformation;
-use flowlog_planner::planner::TransformationArgument;
 use flowlog_profiler::PlanGraph;
 use proc_macro2::Ident;
 use proc_macro2::Span;
@@ -54,6 +51,8 @@ struct Operator<'a> {
     /// pairs are streamed; `None` for a join of two arrangements, and for
     /// every other step.
     looked_up: Option<Side>,
+    /// Whether to combine equal updates in each output buffer.
+    consolidate: bool,
     /// The inner time of the loop the step runs in, or `None` outside any
     /// loop, where the step runs at its outer time.
     loop_time: Option<LoopTime>,
@@ -149,6 +148,7 @@ impl Codegen {
             literal: LitStr::new(&name, Span::call_site()),
             arrange: arranges.then(|| format!("Arrange: {output}")),
             looked_up,
+            consolidate: transformation.consolidate_output(),
             name,
             loop_time: in_loop.map(|in_loop| in_loop.time),
             settled: in_loop.map(|in_loop| &in_loop.settled),
@@ -273,36 +273,5 @@ fn keyed_output(output: &Collection, key: TokenStream, value: TokenStream) -> To
         quote! { #key }
     } else {
         quote! { ( #key, #value ) }
-    }
-}
-
-/// Returns the start of the suffix missing from the output in physical
-/// input order. A computed value does not directly reproduce its operands.
-fn projected_width(
-    keys: &[ArithmeticArgument],
-    values: &[ArithmeticArgument],
-    left_arity: (usize, usize),
-) -> usize {
-    keys.iter()
-        .chain(values)
-        .filter_map(|expr| {
-            let expr = expr.ungrouped();
-            let (FactorArgument::Var(arg), []) = (expr.init(), expr.rest()) else {
-                return None;
-            };
-            Some(input_position(*arg, left_arity) + 1)
-        })
-        .max()
-        .unwrap_or(0)
-}
-
-/// Returns the physical position of a column in a map or matching pair.
-fn input_position(column: TransformationArgument, (keys, values): (usize, usize)) -> usize {
-    match column {
-        TransformationArgument::KV((true, i)) | TransformationArgument::Jn((_, true, i)) => i,
-        TransformationArgument::KV((false, i)) | TransformationArgument::Jn((true, false, i)) => {
-            keys + i
-        }
-        TransformationArgument::Jn((false, false, i)) => keys + values + i,
     }
 }
