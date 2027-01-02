@@ -114,12 +114,15 @@ The function sees a value as the generated code stores it:
 |---|---|
 | a number | its Rust type; `f32` or `f64` for a float |
 | `string` | `String`, with and without `--str-intern` |
-| a tuple | a Rust tuple of its fields |
+| a tuple | a Rust tuple of its fields, or the runtime's `RowN` past 12 |
 | an algebraic data type | the generated `enum`, `super::adt::Val` |
 
 Inside a tuple or an algebraic data type a float is an `OrderedFloat`,
 and under `--str-intern` a string there is a `Symbol`, the runtime's
-types for them.
+types for them. A tuple of more than 12 fields, which the standard library
+neither orders nor hashes, is the runtime's `flowlog_runtime::row::RowN`
+for its width `N`, a struct of the same fields in order: `Row13(a, b, ...)`
+builds one of 13, and `.0` reads its first.
 
 ## Reading a value inside its loop
 
