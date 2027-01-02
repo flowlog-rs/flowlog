@@ -8,29 +8,52 @@ use std::collections::BTreeSet;
 use crate::catalog::FactorPos;
 use crate::planner::ArithmeticArgument;
 use crate::planner::CanonicalForm;
+use crate::planner::Collection;
 use crate::planner::FactorArgument;
+use crate::planner::Side;
 use crate::planner::TransformationArgument;
 
-/// The rows at one place of the plan and the order they arrive sorted by.
-/// A coordinate numbers one independent column value; two slots that hold
-/// copies of a value share one.
+/// The columns of a row and their estimated scan order. Copies of one
+/// value share a coordinate, even if they occupy different slots.
 #[derive(Debug, Clone)]
 pub(super) struct SortedRows<O> {
-    /// The coordinate each slot holds; `None` for a constant.
+    /// Each slot holds one coordinate or `None` for a constant.
     pub(super) coordinates: Vec<Option<usize>>,
-    /// The coordinates in the order the rows arrive sorted by, those a
-    /// projection dropped included.
+    /// A scan can still be ordered by a column that a projection drops.
     pub(super) sorted_by: Vec<usize>,
-    /// The source of a copied slot when the caller tracks provenance.
-    /// Layout search records a movable slot here. Other callers use `()`.
+    /// A copied slot keeps its source when column moves are tracked.
     pub(super) origins: Vec<Option<O>>,
 }
 
-/// Returns `rows`, whose columns compute what `form` says, with the columns
-/// that repeat a variable sharing the coordinate of the first, and those
-/// that hold a constant holding none: `P(x, x, 1)` has one independent
-/// column, not three. A copy takes the origin of the column that stands
-/// for it. Returns `None` when no column does either.
+impl SortedRows<()> {
+    /// Assigns independent coordinates from `start` in physical order.
+    #[must_use]
+    pub(super) fn physical(width: usize, start: usize) -> Self {
+        let coordinates = start..start + width;
+        Self {
+            coordinates: coordinates.clone().map(Some).collect(),
+            sorted_by: coordinates.collect(),
+            origins: vec![None; width],
+        }
+    }
+
+    /// Returns the key and value order of an arrangement. Only a form
+    /// with one expression per slot can identify copies and constants.
+    #[must_use]
+    pub(super) fn arranged(input: &Collection, start: usize) -> Self {
+        let (keys, values) = input.arity();
+        let row = Self::physical(keys + values, start);
+        let form = input.canonical();
+        if (form.key().len(), form.value().len()) == (keys, values) {
+            merged_copies(&row, form).unwrap_or(row)
+        } else {
+            row
+        }
+    }
+}
+
+/// Returns the row with repeated variables sharing their first coordinate
+/// and constants holding none. Returns `None` when nothing changes.
 #[must_use]
 pub(super) fn merged_copies<O: Copy>(
     rows: &SortedRows<O>,
@@ -78,17 +101,16 @@ pub(super) fn merged_copies<O: Copy>(
         .filter_map(|&coordinate| replace(coordinate))
         .filter(|&coordinate| seen.insert(coordinate))
         .collect();
-    // A copy is requested where the column that stands for it is: moving
-    // the copy alone would leave the rows where that column puts them.
+    // Moving a copy alone cannot change the order set by its first slot.
     let origin_of = |(slot, coordinate): (usize, &Option<usize>)| {
         let first = coordinate.and_then(|coordinate| {
             rows.coordinates
                 .iter()
                 .position(|&other| other == Some(coordinate))
         });
-        rows.origins[first.unwrap_or(slot)]
+        rows.origins.get(first.unwrap_or(slot)).copied().flatten()
     };
-    let origins = coordinates.iter().enumerate().map(origin_of).collect();
+    let origins: Vec<_> = coordinates.iter().enumerate().map(origin_of).collect();
     Some(SortedRows {
         coordinates,
         sorted_by,
@@ -96,55 +118,56 @@ pub(super) fn merged_copies<O: Copy>(
     })
 }
 
-/// Gives a matching pair shared key coordinates and returns the order
-/// of a scan with `sides[0]` on the outside. Returns `None` when the
-/// inputs disagree on the number of key columns.
+/// Returns the key order followed by the values of `outer` and then the
+/// other side. The matched keys share coordinates in `rows`. Returns
+/// `None` if the inputs cannot share a key.
 #[must_use]
 pub(super) fn join_order<O>(
     rows: &mut [SortedRows<O>],
     arities: &[(usize, usize)],
-    sides: [usize; 2],
+    outer: Side,
 ) -> Option<Vec<usize>> {
     let keys = share_key_coordinates(rows, arities)?;
     let key_order = rows[0].sorted_by.iter().filter(|key| keys.contains(key));
     let mut sorted_by: Vec<usize> = key_order.copied().collect();
+    let sides = match outer {
+        Side::Left => [&rows[0], &rows[1]],
+        Side::Right => [&rows[1], &rows[0]],
+    };
     for side in sides {
-        let others = rows[side]
-            .sorted_by
-            .iter()
-            .filter(|other| !keys.contains(other));
+        let others = side.sorted_by.iter().filter(|other| !keys.contains(other));
         sorted_by.extend(others.copied());
     }
     Some(sorted_by)
 }
 
-/// Gives each key column of the right row, `rows[1]`, the coordinate of the
-/// key column of the left row it is matched with: a matched pair holds one
-/// value. A right key column matched with a constant holds a constant too.
-/// Returns the coordinates of the left key.
+/// Assigns each right key column its matched left coordinate and returns
+/// the left key coordinates. Returns `None` unless both inputs hold keys
+/// of the same width.
 ///
-/// A left key column matched with a constant keeps its coordinate, and two
-/// left key columns matched with copies of one value keep theirs: the
-/// model counts them as independent, which scores no reordering too low.
-///
-/// Returns `None` when the two sides, of `arities`, differ in key width.
+/// The left side keeps its independent columns even when the right key
+/// equates or fixes them. This can overestimate the cost of a reorder.
 #[must_use]
 pub(super) fn share_key_coordinates<O>(
     rows: &mut [SortedRows<O>],
     arities: &[(usize, usize)],
 ) -> Option<BTreeSet<usize>> {
-    let key_width = arities[0].0;
-    if key_width != arities[1].0 {
+    let ([left, right], [(width, _), (other, _)]) = (rows, arities) else {
+        return None;
+    };
+    if width != other {
         return None;
     }
-    let left_keys = &rows[0].coordinates[..key_width];
+    let left_keys = left.coordinates.get(..*width)?;
+    let right_keys = right.coordinates.get(..*width)?;
     let mut replacements: BTreeMap<usize, Option<usize>> = BTreeMap::new();
-    for (&right, &left) in rows[1].coordinates[..key_width].iter().zip(left_keys) {
+    let pairs = right_keys.iter().zip(left_keys);
+    for (&right, &left) in pairs {
         if let Some(right) = right {
             replacements.entry(right).or_insert(left);
         }
     }
-    let keys = left_keys.iter().flatten().copied().collect();
+    let keys: BTreeSet<_> = left_keys.iter().flatten().copied().collect();
 
     let replace = |coordinate: usize| {
         replacements
@@ -152,7 +175,6 @@ pub(super) fn share_key_coordinates<O>(
             .copied()
             .unwrap_or(Some(coordinate))
     };
-    let right = &mut rows[1];
     for coordinate in &mut right.coordinates {
         *coordinate = coordinate.and_then(replace);
     }
@@ -176,8 +198,8 @@ pub(super) fn share_key_coordinates<O>(
 ///
 /// Returns `None` when an expression reads a missing input or slot.
 #[must_use]
-pub(super) fn projected_rows<'a, O: Copy>(
-    expressions: impl Iterator<Item = &'a ArithmeticArgument>,
+pub(super) fn projected_rows<'expr, O: Copy>(
+    expressions: impl Iterator<Item = &'expr ArithmeticArgument>,
     rows: &[SortedRows<O>],
     arities: &[(usize, usize)],
     keeps_right: bool,
@@ -202,7 +224,7 @@ pub(super) fn projected_rows<'a, O: Copy>(
                 let slot = if key {
                     slot
                 } else {
-                    arities.get(side)?.0 + slot
+                    arities.get(side)?.0.checked_add(slot)?
                 };
                 coordinates.push(*row.coordinates.get(slot)?);
                 origins.push(row.origins.get(slot).copied().flatten());
@@ -220,9 +242,8 @@ pub(super) fn projected_rows<'a, O: Copy>(
             | FactorArgument::Group(_)
             | FactorArgument::Tuple { .. }
             | FactorArgument::TupleProj { .. } => {
-                // The model cannot tell how a computed value orders against
-                // the values it is computed from, so it counts as a column
-                // of its own, sorted last.
+                // A computation may change the order of its operands.
+                // A fresh coordinate avoids assuming it preserves them.
                 coordinates.push(Some(*next));
                 origins.push(None);
                 sorted_by.push(*next);
@@ -235,4 +256,60 @@ pub(super) fn projected_rows<'a, O: Copy>(
         sorted_by,
         origins,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    /// The right row holds its key columns, then one other column, 5.
+    // Cases: left key, right key, right row after, its order after, key.
+    #[rstest]
+    #[case::pair(&[Some(0)], &[Some(3)], &[Some(0), Some(5)], &[0, 5], &[0])]
+    #[case::left_constant(&[None], &[Some(3)], &[None, Some(5)], &[5], &[])]
+    #[case::right_constant(&[Some(0)], &[None], &[None, Some(5)], &[5], &[0])]
+    #[case::right_copies(
+        &[Some(0), Some(1)], &[Some(3), Some(3)],
+        &[Some(0), Some(0), Some(5)], &[0, 5], &[0, 1],
+    )]
+    #[case::left_copies(
+        &[Some(0), Some(0)], &[Some(3), Some(4)],
+        &[Some(0), Some(0), Some(5)], &[0, 5], &[0],
+    )]
+    fn a_matched_right_key_column_takes_what_the_left_one_holds(
+        #[case] left: &[Option<usize>],
+        #[case] right: &[Option<usize>],
+        #[case] coordinates: &[Option<usize>],
+        #[case] sorted_by: &[usize],
+        #[case] key: &[usize],
+    ) {
+        let row = |key: &[Option<usize>], other: usize| {
+            let coordinates: Vec<_> = key.iter().copied().chain([Some(other)]).collect();
+            let mut sorted_by: Vec<usize> = coordinates.iter().flatten().copied().collect();
+            sorted_by.dedup();
+            SortedRows::<()> {
+                origins: vec![None; coordinates.len()],
+                coordinates,
+                sorted_by,
+            }
+        };
+        let mut rows = [row(left, 2), row(right, 5)];
+        let arities = [(left.len(), 1), (right.len(), 1)];
+
+        let shared = share_key_coordinates(&mut rows, &arities).unwrap();
+
+        assert_eq!(rows[1].coordinates, coordinates);
+        assert_eq!(rows[1].sorted_by, sorted_by);
+        let actual: Vec<_> = shared.into_iter().collect();
+        assert_eq!(actual, key);
+    }
+
+    #[test]
+    fn keys_of_different_widths_share_nothing() {
+        let mut rows = [SortedRows::physical(2, 0), SortedRows::physical(1, 2)];
+
+        assert_eq!(share_key_coordinates(&mut rows, &[(2, 0), (1, 0)]), None);
+    }
 }

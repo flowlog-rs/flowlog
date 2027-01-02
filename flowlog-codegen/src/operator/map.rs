@@ -363,6 +363,7 @@ fn combine_predicates(
 }
 
 /// Returns the ordinary and in-place maps for the selected output policy.
+#[must_use]
 fn map_operators(consolidate: bool) -> (TokenStream, TokenStream) {
     if consolidate {
         (quote!(map_consolidated), quote!(map_in_place_consolidated))

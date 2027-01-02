@@ -192,10 +192,6 @@ impl Transformation {
         self.consolidate_output
     }
 
-    pub(super) fn set_consolidate_output(&mut self, consolidate: bool) {
-        self.consolidate_output = consolidate;
-    }
-
     /// Returns what this step does and the shapes it reads and writes.
     #[must_use]
     pub fn operation(&self) -> Operation {
@@ -310,6 +306,10 @@ impl Transformation {
 // --- Construction ---
 
 impl Transformation {
+    pub(super) fn set_consolidate_output(&mut self, consolidate: bool) {
+        self.consolidate_output = consolidate;
+    }
+
     /// The map doing `operation` from `input` into `output` through
     /// `flow`.
     ///

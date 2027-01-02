@@ -3,20 +3,21 @@
 //! Arrival order estimates locality within a buffer. No reader relies on it
 //! for correctness.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::slice;
 
 use flowlog_parser::Mutability;
 
 use super::row_order::SortedRows;
 use super::row_order::join_order;
-use super::row_order::merged_copies;
 use super::row_order::projected_rows;
 use crate::planner::ArithmeticArgument;
-use crate::planner::Collection;
 use crate::planner::Operation;
 use crate::planner::PlanError;
 use crate::planner::Range;
+use crate::planner::Side;
 use crate::planner::StratumPlanner;
 use crate::planner::Transformation;
 use crate::planner::TransformationArgument;
@@ -30,7 +31,8 @@ type Streams = HashMap<u64, SortedRows<()>>;
 ///
 /// # Errors
 ///
-/// Returns an internal error when a projection reads a missing column.
+/// Returns an internal error if a projection cannot read its inputs or
+/// the two sides of a join cannot share a key.
 pub(super) fn plan(plan: &mut [StratumPlanner]) -> Result<(), PlanError> {
     let mut streams = Streams::new();
     for stratum in plan {
@@ -41,7 +43,7 @@ pub(super) fn plan(plan: &mut [StratumPlanner]) -> Result<(), PlanError> {
 
         // The same fingerprint can name a different producer inside a
         // loop. Only entering collections carry their order into it.
-        let mut local = stratum
+        let mut local: Streams = stratum
             .recursion_enter_collections()
             .iter()
             .filter_map(|input| {
@@ -52,7 +54,8 @@ pub(super) fn plan(plan: &mut [StratumPlanner]) -> Result<(), PlanError> {
         plan_steps(stratum.recursive_transformations_mut(), &mut local)?;
 
         let mut exports = HashSet::new();
-        for binding in stratum.relation_bindings().values() {
+        let bindings = stratum.relation_bindings().values();
+        for binding in bindings {
             let collapse = binding.collapse();
             let output = binding.output();
             let fp = output.fingerprint();
@@ -63,7 +66,9 @@ pub(super) fn plan(plan: &mut [StratumPlanner]) -> Result<(), PlanError> {
             let flow = binding.flow();
             let export = Projection::map(flow, collapse.arity(), None, collapse.mutability())
                 .ok_or_else(|| {
-                    PlanError::internal(format!("invalid export projection for {output}"))
+                    PlanError::internal(format!(
+                        "export of {output} cannot project {flow} from {collapse}"
+                    ))
                 })?;
             if export.consolidate {
                 exports.insert(fp);
@@ -77,6 +82,11 @@ pub(super) fn plan(plan: &mut [StratumPlanner]) -> Result<(), PlanError> {
 
 /// Carries each output's arrival order to its map readers in this scope.
 /// A join starts a fresh scan over its inputs in their arranged order.
+///
+/// # Errors
+///
+/// Returns an internal error for incompatible join keys or a projection
+/// that cannot read its inputs.
 fn plan_steps(steps: &mut [Transformation], streams: &mut Streams) -> Result<(), PlanError> {
     for step in steps {
         let (left, _) = step.inputs();
@@ -85,9 +95,11 @@ fn plan_steps(steps: &mut [Transformation], streams: &mut Streams) -> Result<(),
         let projection = match step.operation() {
             Operation::RowToRow | Operation::RowToKv | Operation::KvToRow | Operation::KvToKv => {
                 let input = streams.get(&left.fingerprint());
-                Projection::map(flow, left.arity(), input, left.mutability())
+                Projection::map(flow, left.arity(), input, left.mutability()).ok_or_else(|| {
+                    PlanError::internal(format!("cannot project {flow} from {left}"))
+                })?
             }
-            Operation::JoinToRow | Operation::JoinToKv => Projection::join(step),
+            Operation::JoinToRow | Operation::JoinToKv => Projection::join(step)?,
             Operation::AntiJoinToRow
             | Operation::AntiJoinToKv
             | Operation::AggregateToRow
@@ -96,10 +108,7 @@ fn plan_steps(steps: &mut [Transformation], streams: &mut Streams) -> Result<(),
                 streams.remove(&fp);
                 continue;
             }
-        }
-        .ok_or_else(|| {
-            PlanError::internal(format!("projection of {step} reads a missing column"))
-        })?;
+        };
 
         // A range lookup can walk either side first. Until that choice is
         // known, leave its readers on the physical layout estimate.
@@ -116,31 +125,7 @@ fn plan_steps(steps: &mut [Transformation], streams: &mut Streams) -> Result<(),
     Ok(())
 }
 
-impl SortedRows<()> {
-    /// Independent columns in physical order at a fresh scan boundary.
-    fn physical(width: usize, start: usize) -> Self {
-        let coordinates = start..start + width;
-        Self {
-            coordinates: coordinates.clone().map(Some).collect(),
-            sorted_by: coordinates.collect(),
-            origins: vec![None; width],
-        }
-    }
-
-    /// A join sees an arrangement in key and value order, with copies merged.
-    fn arranged(input: &Collection, start: usize) -> Self {
-        let (keys, values) = input.arity();
-        let row = Self::physical(keys + values, start);
-        let form = input.canonical();
-        if (form.key().len(), form.value().len()) == (keys, values) {
-            merged_copies(&row, form).unwrap_or(row)
-        } else {
-            row
-        }
-    }
-}
-
-/// The local decision and the resulting stream, before any arrangement.
+/// The projected stream carries its order to every map that reads it.
 #[derive(Debug)]
 struct Projection {
     rows: SortedRows<()>,
@@ -148,24 +133,36 @@ struct Projection {
 }
 
 impl Projection {
+    /// Returns the order after the map, or `None` for a non-map flow
+    /// or a reference to a missing column.
+    #[must_use]
     fn map(
         flow: &TransformationFlow,
         arity: (usize, usize),
         input: Option<&SortedRows<()>>,
         mutability: Mutability,
     ) -> Option<Self> {
-        let mut row = input
-            .cloned()
-            .unwrap_or_else(|| SortedRows::physical(arity.0 + arity.1, 0));
         let TransformationFlow::KVToKV { constraints, .. } = flow else {
             return None;
         };
-        for (column, _) in constraints.constant_eq_constraints().iter() {
-            let TransformationArgument::KV((key, index)) = *column else {
+        // A filter fixing a column affects only this reader. Other maps
+        // can still observe that column varying on the shared stream.
+        let mut row = match input {
+            Some(row) => Cow::Borrowed(row),
+            None => Cow::Owned(SortedRows::physical(arity.0 + arity.1, 0)),
+        };
+        let fixed = constraints.constant_eq_constraints().as_slice();
+        for &(column, _) in fixed {
+            let TransformationArgument::KV((key, index)) = column else {
                 return None;
             };
-            let slot = if key { index } else { arity.0 + index };
+            let slot = if key {
+                index
+            } else {
+                arity.0.checked_add(index)?
+            };
             if let Some(coordinate) = *row.coordinates.get(slot)? {
+                let row = row.to_mut();
                 row.sorted_by.retain(|&other| other != coordinate);
                 for copy in &mut row.coordinates {
                     if *copy == Some(coordinate) {
@@ -174,14 +171,27 @@ impl Projection {
                 }
             }
         }
-        let order = std::mem::take(&mut row.sorted_by);
-        Self::project(flow, &[row], &[arity], order, mutability)
+        Self::project(
+            flow,
+            slice::from_ref(row.as_ref()),
+            &[arity],
+            &row.sorted_by,
+            mutability,
+        )
     }
 
-    fn join(step: &Transformation) -> Option<Self> {
-        let (left, right) = step.binary_input();
-        let flow = step.flow();
-        let mutability = step.output().mutability();
+    /// Returns the order of the matching pairs after projection.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error if the join lacks two compatible inputs
+    /// or projects a missing column.
+    fn join(step: &Transformation) -> Result<Self, PlanError> {
+        let (left, Some(right)) = step.inputs() else {
+            return Err(PlanError::internal(format!(
+                "join requires two inputs for {step}"
+            )));
+        };
         let arities = [left.arity(), right.arity()];
         let (keys, values) = left.arity();
         let mut inputs = [
@@ -189,15 +199,26 @@ impl Projection {
             SortedRows::arranged(right, keys + values),
         ];
         // The layout rewrite has already exchanged the two sides if needed.
-        let order = join_order(&mut inputs, &arities, [0, 1])?;
-        Self::project(flow, &inputs, &arities, order, mutability)
+        let order = join_order(&mut inputs, &arities, Side::Left).ok_or_else(|| {
+            PlanError::internal(format!(
+                "join requires equal key widths, got {keys} for {left} and {} for {right}",
+                right.arity().0
+            ))
+        })?;
+        let flow = step.flow();
+        Self::project(flow, &inputs, &arities, &order, step.output().mutability()).ok_or_else(
+            || PlanError::internal(format!("cannot project {flow} from {left} and {right}")),
+        )
     }
 
+    /// Returns the order within each output buffer, or `None` if the
+    /// projection reads a missing slot.
+    #[must_use]
     fn project(
         flow: &TransformationFlow,
         inputs: &[SortedRows<()>],
         arities: &[(usize, usize)],
-        mut order: Vec<usize>,
+        order: &[usize],
         mutability: Mutability,
     ) -> Option<Self> {
         let expressions = flow
@@ -205,7 +226,7 @@ impl Projection {
             .iter()
             .chain(flow.value().iter())
             .map(ArithmeticArgument::ungrouped);
-        let mut next = inputs
+        let mut next: usize = inputs
             .iter()
             .flat_map(|row| &row.coordinates)
             .flatten()
@@ -219,26 +240,32 @@ impl Projection {
             Vec::new(),
             &mut next,
         )?;
-        // Only direct copies retain an input coordinate, including its aliases.
+        // Dropping the fastest varying column can put equal outputs next
+        // to each other. Sorting a buffer can then save work downstream.
+        // A computation may still distinguish them, so the sort can cost
+        // more than it saves. Signed joins also combine cancelling updates.
         let consolidate = match mutability {
             Mutability::Mutable => matches!(flow, TransformationFlow::JnToKV { .. }),
             Mutability::Static | Mutability::Append => order
                 .last()
                 .is_some_and(|&last| !rows.coordinates.contains(&Some(last))),
         };
-        // A buffer sort visits the first copy of each output column.
-        // Without it the stream keeps the order of the surviving inputs.
+        // A sort follows output slots. Without a sort only the surviving
+        // input coordinates have a known order, even after a permutation.
+        rows.sorted_by.clear();
         if consolidate {
-            order.clear();
-            for &coordinate in rows.coordinates.iter().flatten() {
-                if !order.contains(&coordinate) {
-                    order.push(coordinate);
+            let slots = rows.coordinates.iter().flatten();
+            for &coordinate in slots {
+                if !rows.sorted_by.contains(&coordinate) {
+                    rows.sorted_by.push(coordinate);
                 }
             }
         } else {
-            order.retain(|&coordinate| rows.coordinates.contains(&Some(coordinate)));
+            let kept = order
+                .iter()
+                .filter(|&&coordinate| rows.coordinates.contains(&Some(coordinate)));
+            rows.sorted_by.extend(kept.copied());
         }
-        rows.sorted_by = order;
         Some(Self { rows, consolidate })
     }
 }
@@ -260,10 +287,16 @@ mod tests {
     use crate::planner::RelationBinding;
     use crate::test_harness::program_planner;
 
-    /// A bare row column `KV((is_key, idx))`.
-    fn col(is_key: bool, idx: usize) -> ArithmeticArgument {
+    fn key(index: usize) -> ArithmeticArgument {
         ArithmeticArgument {
-            init: FactorArgument::Var(TransformationArgument::KV((is_key, idx))),
+            init: FactorArgument::Var(TransformationArgument::KV((true, index))),
+            rest: Vec::new(),
+        }
+    }
+
+    fn value(index: usize) -> ArithmeticArgument {
+        ArithmeticArgument {
+            init: FactorArgument::Var(TransformationArgument::KV((false, index))),
             rest: Vec::new(),
         }
     }
@@ -272,18 +305,18 @@ mod tests {
     /// exercise projections independently of layout selection.
     // Cases: arity, key, value, fixed column, drops a varying suffix.
     #[rstest]
-    #[case::reordered((0, 2), vec![], vec![col(false, 1), col(false, 0)], None, false)]
-    #[case::repeated((0, 2), vec![], vec![col(false, 0), col(false, 0)], None, true)]
-    #[case::repeated_suffix((0, 2), vec![], vec![col(false, 1), col(false, 1)], None, false)]
-    #[case::repeated_full((0, 2), vec![], vec![col(false, 0), col(false, 0), col(false, 1)], None, false)]
-    #[case::repeated_key((1, 2), vec![col(true, 0)], vec![col(false, 0), col(true, 0)], None, true)]
-    #[case::gap((1, 2), vec![col(true, 0)], vec![col(false, 1)], None, false)]
-    #[case::permuted_prefix((0, 3), vec![], vec![col(false, 1), col(false, 0)], None, true)]
-    #[case::skipped_first((0, 3), vec![], vec![col(false, 1)], None, true)]
-    #[case::fixed_tail((0, 3), vec![], vec![col(false, 1)], Some((false, 2)), false)]
-    #[case::key_only((1, 1), vec![col(true, 0)], vec![], None, true)]
-    #[case::new_key((1, 1), vec![col(false, 0)], vec![col(true, 0)], None, false)]
-    #[case::fixed((0, 2), vec![col(false, 0)], vec![], Some((false, 1)), false)]
+    #[case::reordered((0, 2), vec![], vec![value(1), value(0)], None, false)]
+    #[case::repeated((0, 2), vec![], vec![value(0), value(0)], None, true)]
+    #[case::repeated_suffix((0, 2), vec![], vec![value(1), value(1)], None, false)]
+    #[case::repeated_full((0, 2), vec![], vec![value(0), value(0), value(1)], None, false)]
+    #[case::repeated_key((1, 2), vec![key(0)], vec![value(0), key(0)], None, true)]
+    #[case::gap((1, 2), vec![key(0)], vec![value(1)], None, false)]
+    #[case::permuted_prefix((0, 3), vec![], vec![value(1), value(0)], None, true)]
+    #[case::skipped_first((0, 3), vec![], vec![value(1)], None, true)]
+    #[case::fixed_tail((0, 3), vec![], vec![value(1)], Some((false, 2)), false)]
+    #[case::key_only((1, 1), vec![key(0)], vec![], None, true)]
+    #[case::new_key((1, 1), vec![value(0)], vec![key(0)], None, false)]
+    #[case::fixed((0, 2), vec![value(0)], vec![], Some((false, 1)), false)]
     fn a_map_drops_a_varying_suffix_regardless_of_output_order(
         #[case] arity: (usize, usize),
         #[case] keys: Vec<ArithmeticArgument>,
@@ -291,7 +324,7 @@ mod tests {
         #[case] fixed: Option<(bool, usize)>,
         #[case] expected: bool,
     ) {
-        let fixed = fixed
+        let fixed: Vec<_> = fixed
             .into_iter()
             .map(|field| {
                 (
@@ -312,13 +345,10 @@ mod tests {
     }
 
     fn projection(slots: &[usize]) -> TransformationFlow {
+        let values: Vec<_> = slots.iter().copied().map(value).collect();
         TransformationFlow::KVToKV {
             key: Vec::new().into(),
-            value: slots
-                .iter()
-                .map(|&i| col(false, i))
-                .collect::<Vec<_>>()
-                .into(),
+            value: values.into(),
             constraints: Constraints::new(Vec::new(), Vec::new()),
             compares: Vec::new(),
         }
@@ -328,13 +358,13 @@ mod tests {
     /// Supply the final layouts here to test both directions of a reorder.
     // Cases: first projection, next projection, local consolidation at each.
     #[rstest]
-    #[case::keeps_scan_tail(&[2,0,1], &[0,1], [false,false])]
-    #[case::drops_scan_tail(&[2,0,1], &[1,2], [false,true])]
-    #[case::repeated_tail(&[2,0,2,1], &[1,2], [false,false])]
-    #[case::drops_all_copies(&[2,0,2,1], &[1,3], [false,true])]
-    #[case::repeated_after_sort(&[0,1,0], &[1], [true,false])]
-    #[case::sorted_buffer(&[1,0], &[0], [true,true])]
-    #[case::sorted_buffer_keeps_tail(&[1,0], &[1], [true,false])]
+    #[case::keeps_scan_tail(&[2, 0, 1], &[0, 1], [false, false])]
+    #[case::drops_scan_tail(&[2, 0, 1], &[1, 2], [false, true])]
+    #[case::repeated_tail(&[2, 0, 2, 1], &[1, 2], [false, false])]
+    #[case::drops_all_copies(&[2, 0, 2, 1], &[1, 3], [false, true])]
+    #[case::repeated_after_sort(&[0, 1, 0], &[1], [true, false])]
+    #[case::sorted_buffer(&[1, 0], &[0], [true, true])]
+    #[case::sorted_buffer_keeps_tail(&[1, 0], &[1], [true, false])]
     fn maps_follow_the_scan_until_a_buffer_sort(
         #[case] first: &[usize],
         #[case] second: &[usize],
@@ -349,6 +379,54 @@ mod tests {
         )
         .unwrap();
         assert_eq!([before.consolidate, after.consolidate], expected);
+    }
+
+    // Cases: rule, consolidate the join output.
+    #[rstest]
+    #[case::lost("O(a,b) :- L(k,j,a), R(k,j,b).", false)]
+    #[case::repeated("O(k,k,a,b) :- L(k,j,a), R(k,j,b).", false)]
+    #[case::permuted("O(j,k,a,b) :- L(k,j,a), R(k,j,b).", false)]
+    #[case::key_only("O(k,j,a) :- L(k,j,a), S(k,j).", false)]
+    #[case::product("O(k,j,a,b,x,y) :- L(k,j,a), R(b,x,y).", false)]
+    #[case::sum("O(k,j,a+b) :- L(k,j,a), R(k,j,b).", true)]
+    #[case::sum_drops_tail("O(k,j,a+1) :- L(k,j,a), R(k,j,b), a > b.", true)]
+    #[case::outer_swapped("O(k,j,b) :- L(k,j,a), R(k,j,b), a > b.", true)]
+    #[case::gap("O(k,a) :- L(k,j,a), R(k,j,b), a > b.", true)]
+    #[case::keys_reordered("O(j,k,a) :- L(k,j,a), R(k,j,b), a > b.", true)]
+    #[case::full("O(k,j,a,b) :- L(k,j,a), R(k,j,b).", false)]
+    #[case::repeated_prefix("O(k,k) :- L(k,j,a), R(k,j,b), a > b.", true)]
+    #[case::prefix_key("O(k,j) :- L(k,j,a), R(k,j,b), a > b.", true)]
+    #[case::signed_full("O(k,j,a,b) :- M(k,j,a), R(k,j,b).", true)]
+    #[case::semijoin("O(a) :- L(k,j,a), S(k,j).", false)]
+    #[case::semijoin_prefix("O(k,j) :- L(k,j,a), S(k,j).", true)]
+    #[case::recursive_semijoin("O(k,j,a) :- L(k,j,a).\nO(j,k,a) :- O(k,j,a), S(k,j).", false)]
+    #[case::recursive_signed("O(k,j,a) :- M(k,j,a).\nO(j,a,b) :- O(k,j,a), R(k,j,b).", true)]
+    #[case::mutable("O(a,b) :- M(k,j,a), R(k,j,b).", true)]
+    fn join_consolidation_follows_the_final_projection(#[case] rule: &str, #[case] expected: bool) {
+        let arity = rule.split_once(" :-").unwrap().0.split(',').count();
+        let fields: Vec<_> = (0..arity).map(|i| format!("x{i}: int32")).collect();
+        let fields = fields.join(", ");
+        let source = format!(
+            ".decl L(k:int32,j:int32,a:int32)\n.input L\n\
+             .decl R(k:int32,j:int32,b:int32)\n.input R\n\
+             .decl S(k:int32,j:int32)\n.input S\n\
+             .decl M(k:int32,j:int32,a:int32) mutable\n.input M(IO=\"command\")\n\
+             .decl O({fields})\n.output O\n{rule}\n"
+        );
+
+        let plan = ProgramPlanner::from_program(&program(&source), &mut None).unwrap();
+        let decisions: Vec<_> = plan
+            .strata()
+            .iter()
+            .flat_map(|stratum| {
+                stratum
+                    .non_recursive_transformations()
+                    .chain(stratum.recursive_transformations())
+            })
+            .filter(|step| step.operation().is_join())
+            .map(Transformation::consolidate_output)
+            .collect();
+        assert_eq!(decisions, [expected]);
     }
 
     /// The first join walks (k, a, b) and also builds ((a, b), k) for
@@ -388,6 +466,7 @@ mod tests {
         assert_eq!(decisions, [false, true, false]);
     }
 
+    /// A fused map would hide the alias that only one reader fixes.
     #[test]
     fn a_fixed_copy_exposes_the_preceding_scan_column() {
         let first =
@@ -407,10 +486,35 @@ mod tests {
         let result =
             Projection::map(&second, (0, 4), Some(&first.rows), Mutability::Static).unwrap();
         assert!(!result.consolidate);
+        let sibling = Projection::map(
+            &projection(&[1]),
+            (0, 4),
+            Some(&first.rows),
+            Mutability::Static,
+        )
+        .unwrap();
+        assert!(sibling.consolidate);
     }
 
     const SINGLE_MAP: &str = ".decl R(x:int32,y:int32)\n.input R\n\
                                .decl S(x:int32)\n.output S\nS(x) :- R(x,y).";
+
+    /// A valid program cannot reference a column outside its input.
+    #[test]
+    fn a_missing_map_column_is_an_internal_error() {
+        let mut strata = program_planner(SINGLE_MAP).into_strata();
+        let step = &mut strata[0].non_recursive_static_transformations_mut()[0];
+        *step = step.rebuilt(
+            Arc::clone(step.unary_input()),
+            None,
+            Arc::clone(step.output()),
+            projection(&[2]),
+        );
+
+        let error = plan(&mut strata).unwrap_err();
+        assert!(matches!(error, PlanError::Internal(_)));
+        assert!(error.to_string().contains("V2"), "{error}");
+    }
 
     #[test]
     fn an_unchanged_layout_still_selects_consolidation_without_renaming_the_step() {
@@ -422,6 +526,39 @@ mod tests {
         assert!(step.consolidate_output());
         assert_eq!(step.content_fingerprint(), original.content_fingerprint());
         assert_eq!(step.output().fingerprint(), original.output().fingerprint());
+    }
+
+    /// Construct mismatched inputs directly. A valid join has equal key
+    /// widths, including zero for a Cartesian product.
+    #[test]
+    fn incompatible_join_keys_report_both_widths() {
+        let mut strata = program_planner(
+            ".decl L(k:int32,a:int32)\n.input L\n\
+             .decl R(k:int32,b:int32)\n.input R\n\
+             .decl O(a:int32,b:int32)\n.output O\n\
+             O(a,b) :- L(k,a), R(k,b).",
+        )
+        .into_strata();
+        let step = strata[0]
+            .non_recursive_static_transformations_mut()
+            .iter_mut()
+            .find(|step| step.operation().is_join())
+            .unwrap();
+        let (left, right) = step.binary_input();
+        *step = step.rebuilt(
+            Arc::clone(left),
+            Some(Arc::new(right.unkeyed())),
+            Arc::clone(step.output()),
+            step.flow().clone(),
+        );
+
+        let error = plan(&mut strata).unwrap_err();
+        assert!(matches!(error, PlanError::Internal(_)));
+        let message = error.to_string();
+        assert!(
+            message.contains("got 1 for") && message.contains("and 0 for"),
+            "{message}"
+        );
     }
 
     #[test]
@@ -501,13 +638,15 @@ mod tests {
         );
     }
 
-    /// The planner currently produces identity exports. Give a binding a
-    /// wider collapse to exercise the export map independently.
+    /// A wider collapse makes the export drop a column that an identity
+    /// binding keeps. Layout search can remove that export map.
     #[test]
-    fn a_binding_export_records_its_own_decision() {
+    fn an_export_consolidates_only_when_it_drops_a_varying_suffix() {
         let mut strata = program_planner(SINGLE_MAP).into_strata();
         let fp = compute_fp("s");
+        plan(&mut strata).unwrap();
         let stratum = &mut strata[0];
+        assert!(!stratum.consolidate_export(&stratum.relation_bindings()[&fp]));
         let input = Arc::clone(stratum.non_recursive_static_transformations()[0].unary_input());
         let RelationBinding::Dedup {
             input_contributors,

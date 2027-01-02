@@ -31,10 +31,10 @@ use crate::operators::map::map;
 /// An equijoin of two arrangements sharing a common key type, recorded on
 /// the timely operator under the name FlowLog gives the join step.
 ///
-/// `result` extracts an iterator from each matching pair, and its full
-/// contents are emitted with the product of the two input weights, as
-/// [`diff`] multiplies them. Correctness depends heavily on the behavior
-/// of `result`.
+/// Each matching pair contributes the rows of `result` with the product
+/// of the two input weights, as [`diff`] multiplies them. Each output
+/// buffer combines equal rows at equal times.
+#[must_use]
 pub fn join<'scope, Tr1, Tr2, I, L, R1, R2, KC>(
     arranged1: Arranged<'scope, Tr1>,
     arranged2: Arranged<'scope, Tr2>,
@@ -68,6 +68,7 @@ where
 
 /// Joins as [`join`] does, sending rows as buffers fill. Equal rows
 /// remain separate until a downstream operator combines them.
+#[must_use]
 pub fn join_unconsolidated<'scope, Tr1, Tr2, I, L, R1, R2, KC>(
     arranged1: Arranged<'scope, Tr1>,
     arranged2: Arranged<'scope, Tr2>,

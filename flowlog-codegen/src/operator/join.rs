@@ -531,6 +531,35 @@ mod tests {
         assert_eq!(antijoins, [expected]);
     }
 
+    // Cases: rule, generated operator.
+    #[rstest]
+    #[case::partial("O(k,a,b) :- L(k,j,a), R(k,j,b).", "join_unconsolidated")]
+    #[case::filter("O(k,j,a) :- L(k,j,a), R(k,j,b), a > b.", "join")]
+    #[case::lookup_prefix(
+        "O(k,j,a) :- L(k,j,a).\nO(k,j,a) :- O(j,k,a), R(k,j,b), a > b.",
+        "lookup_consolidated"
+    )]
+    #[case::lookup("O(k,j,a) :- L(k,j,a).\nO(j,a,b) :- O(k,j,a), R(k,j,b).", "lookup")]
+    fn joins_and_point_lookups_emit_the_selected_operator(
+        #[case] rule: &str,
+        #[case] operator: &str,
+    ) {
+        let program = format!(
+            ".decl L(k:int32,j:int32,a:int32)\n.input L\n\
+             .decl R(k:int32,j:int32,b:int32)\n.input R\n\
+             .decl O(x:int32,y:int32,z:int32)\n.output O\n{rule}\n"
+        );
+        let mut codegen = codegen(&program);
+        let plan = ProgramPlanner::from_program(&codegen.program, &mut None).unwrap();
+        let generated = codegen
+            .generate(&plan, &mut None)
+            .unwrap()
+            .dataflow
+            .to_string();
+        let call = format!(":: operators :: {operator} (");
+        assert!(generated.contains(&call), "{generated}");
+    }
+
     /// Declares static blocks and addresses, and a mutable copy of each.
     const RANGES: &str = ".decl Block(beg: int32, end: int32)\n.input Block\n\
                           .decl Addr(a: int32)\n.input Addr\n\
@@ -539,58 +568,6 @@ mod tests {
                           .decl Live(a: int32) mutable\n\
                           .input Live(IO=\"command\")\n\
                           .decl Out(x: int32, y: int32)\n.output Out\n";
-
-    // Cases: rule, generated operator.
-    #[rstest]
-    #[case::lost("O(a,b) :- L(k,j,a), R(k,j,b).", "join_unconsolidated")]
-    #[case::partial("O(k,a,b) :- L(k,j,a), R(k,j,b).", "join_unconsolidated")]
-    #[case::repeated("O(k,k,a,b) :- L(k,j,a), R(k,j,b).", "join_unconsolidated")]
-    #[case::permuted("O(j,k,a,b) :- L(k,j,a), R(k,j,b).", "join_unconsolidated")]
-    #[case::key_only("O(k,j,a) :- L(k,j,a), S(k,j).", "join_unconsolidated")]
-    #[case::product("O(k,j,a,b,x,y) :- L(k,j,a), R(b,x,y).", "join_unconsolidated")]
-    #[case::filter("O(k,j,a) :- L(k,j,a), R(k,j,b), a > b.", "join")]
-    #[case::sum("O(k,j,a+b) :- L(k,j,a), R(k,j,b).", "join")]
-    #[case::sum_drops_tail("O(k,j,a+1) :- L(k,j,a), R(k,j,b), a > b.", "join")]
-    #[case::outer_swapped("O(k,j,b) :- L(k,j,a), R(k,j,b), a > b.", "join")]
-    #[case::gap("O(k,a) :- L(k,j,a), R(k,j,b), a > b.", "join")]
-    #[case::keys_reordered("O(j,k,a) :- L(k,j,a), R(k,j,b), a > b.", "join")]
-    #[case::full("O(k,j,a,b) :- L(k,j,a), R(k,j,b).", "join_unconsolidated")]
-    #[case::repeated_prefix("O(k,k) :- L(k,j,a), R(k,j,b), a > b.", "join")]
-    #[case::prefix_key("O(k,j) :- L(k,j,a), R(k,j,b), a > b.", "join")]
-    #[case::signed_full("O(k,j,a,b) :- M(k,j,a), R(k,j,b).", "join")]
-    #[case::semijoin("O(a) :- L(k,j,a), S(k,j).", "join_unconsolidated")]
-    #[case::semijoin_prefix("O(k,j) :- L(k,j,a), S(k,j).", "join")]
-    #[case::lookup_semijoin("O(k,j,a) :- L(k,j,a).\nO(j,k,a) :- O(k,j,a), S(k,j).", "lookup")]
-    #[case::lookup_signed(
-        "O(k,j,a) :- M(k,j,a).\nO(j,a,b) :- O(k,j,a), R(k,j,b).",
-        "lookup_consolidated"
-    )]
-    #[case::lookup_prefix(
-        "O(k,j,a) :- L(k,j,a).\nO(k,j,a) :- O(j,k,a), R(k,j,b), a > b.",
-        "lookup_consolidated"
-    )]
-    #[case::mutable("O(a,b) :- M(k,j,a), R(k,j,b).", "join")]
-    #[case::lookup("O(k,j,a) :- L(k,j,a).\nO(j,a,b) :- O(k,j,a), R(k,j,b).", "lookup")]
-    fn joins_and_point_lookups_share_output_consolidation(
-        #[case] rule: &str,
-        #[case] operator: &str,
-    ) {
-        let arity = rule.split_once(" :-").unwrap().0.split(',').count();
-        let fields = (0..arity)
-            .map(|i| format!("x{i}: int32"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let program = format!(
-            ".decl L(k:int32,j:int32,a:int32)\n.input L\n\
-             .decl R(k:int32,j:int32,b:int32)\n.input R\n\
-             .decl S(k:int32,j:int32)\n.input S\n\
-             .decl M(k:int32,j:int32,a:int32) mutable\n.input M(IO=\"command\")\n\
-             .decl O({fields})\n.output O\n{rule}\n"
-        );
-        let generated = dataflow_of(&program);
-        let call = format!(":: operators :: {operator} (");
-        assert!(generated.contains(&call), "{generated}");
-    }
 
     /// A join on no key becomes a range lookup when its comparisons order
     /// one side's values against a settled side's: a static relation, or

@@ -11,6 +11,7 @@ use super::SortedRows;
 use super::binding::reader_form;
 use super::slots::sorted_rows;
 use crate::planner::Operation;
+use crate::planner::Side;
 use crate::planner::Transformation;
 use crate::planner::program_planner::physical_layout::assignment::LayoutAssignment;
 use crate::planner::program_planner::physical_layout::assignment::StepLocation;
@@ -62,7 +63,8 @@ pub(super) fn step_output_rows(
         | Operation::AntiJoinToRow
         | Operation::AntiJoinToKv => false,
     };
-    for (input, &source) in sources.iter().enumerate() {
+    let numbered = sources.iter().enumerate();
+    for (input, &source) in numbered {
         let arriving = sorted_rows(choice, source, next);
         if input == 0 && answers_unmatched_groups {
             rows.push(arriving);
@@ -79,12 +81,12 @@ pub(super) fn step_output_rows(
             (std::mem::take(&mut rows.first_mut()?.sorted_by), false)
         }
         Operation::JoinToRow | Operation::JoinToKv => {
-            let sides = if choice.is_swapped(location) {
-                [1, 0]
+            let outer = if choice.is_swapped(location) {
+                Side::Right
             } else {
-                [0, 1]
+                Side::Left
             };
-            (join_order(&mut rows, &arities, sides)?, false)
+            (join_order(&mut rows, &arities, outer)?, false)
         }
         Operation::AntiJoinToRow | Operation::AntiJoinToKv => {
             share_key_coordinates(&mut rows, &arities)?;
@@ -116,8 +118,6 @@ pub(super) fn step_output_rows(
 
 #[cfg(test)]
 mod tests {
-    use rstest::rstest;
-
     use super::*;
     use crate::planner::program_planner::physical_layout::selection::Producer;
     use crate::planner::program_planner::physical_layout::selection::cost::prepare_costs;
@@ -210,58 +210,5 @@ mod tests {
         let order = aggregate.analyze(&LayoutAssignment::default()).unwrap();
 
         assert_eq!(order.permutation().unwrap(), [1, 0, 2]);
-    }
-
-    /// The right row holds its key columns, then one other column, 5.
-    // Cases: left key, right key, right row after, its order after, key.
-    #[rstest]
-    #[case::pair(&[Some(0)], &[Some(3)], &[Some(0), Some(5)], &[0, 5], &[0])]
-    #[case::left_constant(&[None], &[Some(3)], &[None, Some(5)], &[5], &[])]
-    #[case::right_constant(&[Some(0)], &[None], &[None, Some(5)], &[5], &[0])]
-    #[case::right_copies(
-        &[Some(0), Some(1)], &[Some(3), Some(3)],
-        &[Some(0), Some(0), Some(5)], &[0, 5], &[0, 1],
-    )]
-    #[case::left_copies(
-        &[Some(0), Some(0)], &[Some(3), Some(4)],
-        &[Some(0), Some(0), Some(5)], &[0, 5], &[0],
-    )]
-    fn a_matched_right_key_column_takes_what_the_left_one_holds(
-        #[case] left: &[Option<usize>],
-        #[case] right: &[Option<usize>],
-        #[case] coordinates: &[Option<usize>],
-        #[case] sorted_by: &[usize],
-        #[case] key: &[usize],
-    ) {
-        let row = |key: &[Option<usize>], other: usize| {
-            let coordinates: Vec<_> = key.iter().copied().chain([Some(other)]).collect();
-            let mut sorted_by: Vec<usize> = coordinates.iter().flatten().copied().collect();
-            sorted_by.dedup();
-            SortedRows {
-                origins: vec![None; coordinates.len()],
-                coordinates,
-                sorted_by,
-            }
-        };
-        let mut rows = [row(left, 2), row(right, 5)];
-        let arities = [(left.len(), 1), (right.len(), 1)];
-
-        let shared = share_key_coordinates(&mut rows, &arities).unwrap();
-
-        assert_eq!(rows[1].coordinates, coordinates);
-        assert_eq!(rows[1].sorted_by, sorted_by);
-        assert_eq!(shared, key.iter().copied().collect());
-    }
-
-    #[test]
-    fn keys_of_different_widths_share_nothing() {
-        let row = |width: usize| SortedRows {
-            coordinates: (0..width).map(Some).collect(),
-            sorted_by: (0..width).collect(),
-            origins: vec![None; width],
-        };
-        let mut rows = [row(2), row(1)];
-
-        assert_eq!(share_key_coordinates(&mut rows, &[(2, 0), (1, 0)]), None);
     }
 }

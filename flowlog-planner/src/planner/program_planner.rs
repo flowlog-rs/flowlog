@@ -44,10 +44,10 @@ pub struct ProgramPlanner {
 impl ProgramPlanner {
     /// Runs the full planner pipeline against `program`: plans its strata,
     /// then rewrites the plan to column orders and join directions that
-    /// cost less sorting. Finally, select which projections consolidate
-    /// their output buffers. An input or an output then need not hold its
-    /// columns in declared order: see [`Self::input_layout`] and
-    /// [`Self::output_layout`]. Rows are also visited in another order,
+    /// cost less sorting. It then selects which projections consolidate
+    /// their output buffers. An input or an output can hold its columns
+    /// in a different order from its declaration. See [`Self::input_layout`]
+    /// and [`Self::output_layout`]. Rows are also visited in another order,
     /// which can:
     ///
     /// - renumber the `ord` of a tuple, of a symbol a rule builds, or of a
@@ -64,8 +64,8 @@ impl ProgramPlanner {
     /// # Errors
     ///
     /// Returns errors from stratification, rule planning or sharing, and an
-    /// internal error when the plan cannot be scored, searched, or
-    /// rewritten, or a final projection reads a missing column.
+    /// internal error if layout search, rewriting or consolidation planning
+    /// encounters a step with incompatible inputs or a missing column.
     pub fn from_program(
         program: &Program,
         plan_graph: &mut Option<PlanGraph>,
