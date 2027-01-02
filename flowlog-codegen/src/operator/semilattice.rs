@@ -177,7 +177,7 @@ fn semilattice_kind(function: &str, merged: &DataType, string_intern: bool) -> T
                 type Column = #column;
 
                 fn join(held: &mut #value, new: &#value) {
-                    udf::#function(held, new);
+                    udf::#function(held, new)
                 }
             }
 
@@ -298,7 +298,7 @@ mod tests {
                         type Column = i64;
 
                         fn join(held: &mut i64, new: &i64) {
-                            udf::gcd(held, new);
+                            udf::gcd(held, new)
                         }
                     }
 
@@ -327,7 +327,7 @@ mod tests {
                     type Column = ::flowlog_runtime::intern::Symbol;
 
                     fn join(held: &mut String, new: &String) {
-                        udf::longest(held, new);
+                        udf::longest(held, new)
                     }
                 }
 
