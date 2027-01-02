@@ -21,6 +21,7 @@ use timely::progress::frontier::AntichainRef;
 pub(crate) use self::absent::lookup_absent;
 pub use self::found::Outer;
 pub use self::found::lookup;
+pub use self::found::lookup_consolidated;
 pub use self::found::lookup_range;
 use crate::time::TotalClock;
 

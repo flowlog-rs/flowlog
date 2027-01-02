@@ -177,11 +177,21 @@ pub struct Transformation {
     right: Option<Arc<Collection>>,
     output: Arc<Collection>,
     flow: TransformationFlow,
+    /// Selected after sharing and layout search, outside the step fingerprint.
+    consolidate_output: bool,
 }
 
 // --- Getters ---
 
 impl Transformation {
+    /// Returns `true` if a map, join or point lookup should combine equal
+    /// updates within each output buffer. A range lookup always uses
+    /// its own output path. No ordering across buffers is implied.
+    #[must_use]
+    pub fn consolidate_output(&self) -> bool {
+        self.consolidate_output
+    }
+
     /// Returns what this step does and the shapes it reads and writes.
     #[must_use]
     pub fn operation(&self) -> Operation {
@@ -296,6 +306,10 @@ impl Transformation {
 // --- Construction ---
 
 impl Transformation {
+    pub(super) fn set_consolidate_output(&mut self, consolidate: bool) {
+        self.consolidate_output = consolidate;
+    }
+
     /// The map doing `operation` from `input` into `output` through
     /// `flow`.
     ///
@@ -320,6 +334,7 @@ impl Transformation {
             right: None,
             output,
             flow,
+            consolidate_output: false,
         })
     }
 
@@ -410,6 +425,7 @@ impl Transformation {
             right,
             output,
             flow: info.flow(),
+            consolidate_output: false,
         })
     }
 
@@ -489,6 +505,7 @@ impl Transformation {
             right,
             output,
             flow,
+            consolidate_output: false,
         };
         rebuilt.output = Arc::new(rebuilt.output.renamed(rebuilt.content_fingerprint()));
         rebuilt
@@ -507,6 +524,7 @@ impl Transformation {
             right: self.right.clone(),
             output: Arc::new(self.output.unkeyed()),
             flow: self.flow.unkeyed(),
+            consolidate_output: false,
         }
     }
 

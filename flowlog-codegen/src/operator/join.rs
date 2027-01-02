@@ -13,11 +13,9 @@ use std::sync::Arc;
 
 use flowlog_parser::AdtType;
 use flowlog_parser::DataType;
-use flowlog_planner::planner::ArithmeticArgument;
 use flowlog_planner::planner::Collection;
 use flowlog_planner::planner::ComparisonExprArgument;
 use flowlog_planner::planner::End;
-use flowlog_planner::planner::FactorArgument;
 use flowlog_planner::planner::Range;
 use flowlog_planner::planner::Side;
 use flowlog_planner::planner::TransformationFlow;
@@ -93,6 +91,12 @@ impl Codegen {
             si,
             ..
         } = operator;
+
+        let (join_fn, lookup_fn) = if operator.consolidate {
+            (quote!(join), quote!(lookup_consolidated))
+        } else {
+            (quote!(join_unconsolidated), quote!(lookup))
+        };
 
         let (jn_k, jn_lv, jn_rv) = join_params(flow.key(), flow.value(), flow.compares());
         let left_type = self.find_global_type(left.fingerprint())?.clone();
@@ -200,7 +204,7 @@ impl Codegen {
             }
             None => match looked_up {
                 None => quote! {
-                    ::flowlog_runtime::operators::join(
+                    ::flowlog_runtime::operators::#join_fn(
                         #l.clone(),
                         #r.clone(),
                         #literal,
@@ -208,7 +212,7 @@ impl Codegen {
                     )
                 },
                 Some(Side::Left) => quote! {
-                    ::flowlog_runtime::operators::lookup(
+                    ::flowlog_runtime::operators::#lookup_fn(
                         #l.clone(),
                         #r.clone(),
                         #literal,
@@ -218,7 +222,7 @@ impl Codegen {
                     )
                 },
                 Some(Side::Right) => quote! {
-                    ::flowlog_runtime::operators::lookup(
+                    ::flowlog_runtime::operators::#lookup_fn(
                         #r.clone(),
                         #l.clone(),
                         #literal,
@@ -311,7 +315,7 @@ impl Codegen {
         // Each expression lands as a call's argument or a row's field,
         // which delimits it, so a group keeps no parentheses there.
         let mut end_tokens = |end: End<'_>| {
-            self.join_arithmetic(ungrouped(end.expr), string_intern, left_type, right_type)
+            self.join_arithmetic(end.expr.ungrouped(), string_intern, left_type, right_type)
         };
         // A point after an excluded lower end is at least the next one,
         // and the greatest integer, which has none, bounds itself: no
@@ -452,16 +456,6 @@ fn range_rows(
     quote! { #input.clone().as_collection(|&(), value| ((), #value)) }
 }
 
-/// Returns the expression `expr` groups, when it is a group alone, else
-/// `expr`.
-#[must_use]
-fn ungrouped(mut expr: &ArithmeticArgument) -> &ArithmeticArgument {
-    while let (FactorArgument::Group(inner), []) = (expr.init(), expr.rest()) {
-        expr = inner;
-    }
-    expr
-}
-
 /// Returns the arrangements of a join's `left` and `right` inputs, or an
 /// internal error when either is not arranged yet.
 fn arranged_inputs(
@@ -535,6 +529,35 @@ mod tests {
             .collect();
 
         assert_eq!(antijoins, [expected]);
+    }
+
+    // Cases: rule, generated operator.
+    #[rstest]
+    #[case::partial("O(k,a,b) :- L(k,j,a), R(k,j,b).", "join_unconsolidated")]
+    #[case::filter("O(k,j,a) :- L(k,j,a), R(k,j,b), a > b.", "join")]
+    #[case::lookup_prefix(
+        "O(k,j,a) :- L(k,j,a).\nO(k,j,a) :- O(j,k,a), R(k,j,b), a > b.",
+        "lookup_consolidated"
+    )]
+    #[case::lookup("O(k,j,a) :- L(k,j,a).\nO(j,a,b) :- O(k,j,a), R(k,j,b).", "lookup")]
+    fn joins_and_point_lookups_emit_the_selected_operator(
+        #[case] rule: &str,
+        #[case] operator: &str,
+    ) {
+        let program = format!(
+            ".decl L(k:int32,j:int32,a:int32)\n.input L\n\
+             .decl R(k:int32,j:int32,b:int32)\n.input R\n\
+             .decl O(x:int32,y:int32,z:int32)\n.output O\n{rule}\n"
+        );
+        let mut codegen = codegen(&program);
+        let plan = ProgramPlanner::from_program(&codegen.program, &mut None).unwrap();
+        let generated = codegen
+            .generate(&plan, &mut None)
+            .unwrap()
+            .dataflow
+            .to_string();
+        let call = format!(":: operators :: {operator} (");
+        assert!(generated.contains(&call), "{generated}");
     }
 
     /// Declares static blocks and addresses, and a mutable copy of each.

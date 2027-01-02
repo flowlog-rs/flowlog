@@ -220,7 +220,11 @@ impl Codegen {
         // the loop.
         let mut export_stmts = Vec::new();
         for binding in &leaving {
-            export_stmts.push(self.gen_binding_export(binding, plan_graph)?);
+            export_stmts.push(self.gen_binding_export(
+                binding,
+                stratum.consolidate_export(binding),
+                plan_graph,
+            )?);
         }
 
         let body = quote! {

@@ -154,6 +154,7 @@ impl Codegen {
     pub(crate) fn gen_binding_export(
         &mut self,
         binding: &RelationBinding,
+        consolidate: bool,
         plan_graph: &mut Option<PlanGraph>,
     ) -> Result<TokenStream, CodegenError> {
         let (collapse, output) = (binding.collapse(), binding.output());
@@ -184,6 +185,7 @@ impl Codegen {
             literal: LitStr::new(&label, Span::call_site()),
             arrange: (keys > 0).then(|| format!("Arrange: {output}")),
             looked_up: None,
+            consolidate,
             name: label,
             loop_time: None,
             settled: None,
@@ -584,7 +586,11 @@ mod tests {
         let mut codegen = codegen(TWO_COLUMNS);
         let plan = ProgramPlanner::from_program(&codegen.program, &mut None).expect("plans");
         let stmts = codegen
-            .gen_binding_export(binding_of(&plan, "s"), &mut None)
+            .gen_binding_export(
+                binding_of(&plan, "s"),
+                /* consolidate */ false,
+                &mut None,
+            )
             .unwrap();
         assert!(stmts.is_empty(), "{stmts}");
     }
@@ -595,7 +601,9 @@ mod tests {
     fn a_reordering_flow_maps_the_collapsed_rows_into_the_relations_layout() {
         let mut codegen = codegen(TWO_COLUMNS);
         let binding = swapped_s(&mut codegen);
-        let stmts = codegen.gen_binding_export(&binding, &mut None).unwrap();
+        let stmts = codegen
+            .gen_binding_export(&binding, /* consolidate */ false, &mut None)
+            .unwrap();
         let expected = quote! {
             let rel_1_s = ::flowlog_runtime::operators::map(
                 t_6418852543848822435.clone(),
@@ -613,7 +621,9 @@ mod tests {
     fn an_export_retypes_the_relation_by_its_flow() {
         let mut codegen = codegen(TWO_COLUMNS);
         let binding = swapped_s(&mut codegen);
-        codegen.gen_binding_export(&binding, &mut None).unwrap();
+        codegen
+            .gen_binding_export(&binding, /* consolidate */ false, &mut None)
+            .unwrap();
         assert_eq!(
             codegen.global_fp_to_type[&compute_fp("s")],
             (Vec::new(), vec![DataType::Int64, DataType::Int32])
@@ -640,7 +650,9 @@ mod tests {
             .expect("R is arranged by its first column for the join");
         let key_first = projection(vec![column(0)], vec![column(1)]);
         let binding = s_binding_with(&mut codegen, &plan, Some(Arc::clone(&keyed)), key_first);
-        let stmts = codegen.gen_binding_export(&binding, &mut None).unwrap();
+        let stmts = codegen
+            .gen_binding_export(&binding, /* consolidate */ false, &mut None)
+            .unwrap();
         let expected = quote! {
             let t_5630250810448206133 = ::flowlog_runtime::operators::map(
                 t_7302686537893854793.clone(),
@@ -668,7 +680,7 @@ mod tests {
         let key_first = projection(vec![column(0)], vec![column(1)]);
         let binding = s_binding_with(&mut codegen, &plan, None, key_first);
         let error = codegen
-            .gen_binding_export(&binding, &mut None)
+            .gen_binding_export(&binding, /* consolidate */ false, &mut None)
             .expect_err("S is held as rows");
         assert!(matches!(&error, CodegenError::Internal(_)));
         assert!(

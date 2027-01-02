@@ -1,0 +1,7 @@
+.decl L(k:int32, j:int32, a:int32) append
+.input L(IO="command", delimiter=",")
+.decl R(k:int32, j:int32, b:int32) append
+.input R(IO="command", delimiter=",")
+.decl Partial(k:int32, a:int32, b:int32)
+Partial(k,a,b) :- L(k,j,a), R(k,j,b).
+.output Partial

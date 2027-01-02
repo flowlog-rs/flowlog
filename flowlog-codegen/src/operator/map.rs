@@ -111,6 +111,7 @@ impl Codegen {
             }
         });
 
+        let (map, in_place) = map_operators(operator.consolidate);
         match pred {
             None if is_alias => Ok(quote! { let #out = #inp.clone(); }),
             Some(p) if is_filter => Ok(quote! {
@@ -121,7 +122,7 @@ impl Codegen {
                 );
             }),
             None if type_preserving => Ok(quote! {
-                let #out = ::flowlog_runtime::operators::map_in_place(
+                let #out = ::flowlog_runtime::operators::#in_place(
                     #inp.clone(),
                     #literal,
                     |row: &mut #row_ty, _, _| {
@@ -133,7 +134,7 @@ impl Codegen {
             pred => {
                 let body = flat_map_body_tokens(pred, out_val);
                 Ok(quote! {
-                    let #out = ::flowlog_runtime::operators::map(
+                    let #out = ::flowlog_runtime::operators::#map(
                         #inp.clone(),
                         #literal,
                         |#row_pat: #row_ty, t, d| { #body },
@@ -206,12 +207,13 @@ impl Codegen {
             }
         });
 
+        let (map, _) = map_operators(operator.consolidate);
         let map_stmt = if is_identity {
             quote! { let #out = #inp.clone(); }
         } else {
             let body = flat_map_body_tokens(pred, out_expr);
             quote! {
-                let #out = ::flowlog_runtime::operators::map(
+                let #out = ::flowlog_runtime::operators::#map(
                     #inp.clone(),
                     #literal,
                     |#row_pat: #row_ty, t, d| { #body },
@@ -271,11 +273,12 @@ impl Codegen {
             }
         });
 
+        let (map, _) = map_operators(operator.consolidate);
         let closure_param = kv_closure_param(input, flow);
         let body = flat_map_body_tokens(pred, out_expr);
         let arrange_stmt = register_arrangement(arranged_map, output, &out, arrange.as_deref());
         Ok(quote! {
-            let #out = ::flowlog_runtime::operators::map(
+            let #out = ::flowlog_runtime::operators::#map(
                 #inp.clone(),
                 #literal,
                 #closure_param { #body },
@@ -356,6 +359,16 @@ fn combine_predicates(
         (Some(constraint), Some(compare)) => Some(quote! { (#constraint) && (#compare) }),
         (Some(one), None) | (None, Some(one)) => Some(one),
         (None, None) => None,
+    }
+}
+
+/// Returns the ordinary and in-place maps for the selected output policy.
+#[must_use]
+fn map_operators(consolidate: bool) -> (TokenStream, TokenStream) {
+    if consolidate {
+        (quote!(map_consolidated), quote!(map_in_place_consolidated))
+    } else {
+        (quote!(map), quote!(map_in_place))
     }
 }
 

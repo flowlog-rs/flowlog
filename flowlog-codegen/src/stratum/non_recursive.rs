@@ -28,7 +28,8 @@ impl Codegen {
     ) -> Result<TokenStream, CodegenError> {
         let steps = stratum.non_recursive_static_transformations();
         let prelude = self.gen_prelude(stratum, steps, plan_graph)?;
-        let bindings = self.gen_bindings(&stratum.static_relation_bindings(), plan_graph)?;
+        let bindings =
+            self.gen_bindings(stratum, &stratum.static_relation_bindings(), plan_graph)?;
         Ok(quote! { #(#prelude)* #(#bindings)* })
     }
 
@@ -42,7 +43,8 @@ impl Codegen {
     ) -> Result<TokenStream, CodegenError> {
         let steps = stratum.non_recursive_non_static_transformations();
         let prelude = self.gen_prelude(stratum, steps, plan_graph)?;
-        let bindings = self.gen_bindings(&stratum.non_static_relation_bindings(), plan_graph)?;
+        let bindings =
+            self.gen_bindings(stratum, &stratum.non_static_relation_bindings(), plan_graph)?;
         Ok(quote! { #(#prelude)* #(#bindings)* })
     }
 
@@ -51,6 +53,7 @@ impl Codegen {
     /// weight until the union lifts it.
     fn gen_bindings(
         &mut self,
+        stratum: &StratumPlanner,
         bindings: &[&RelationBinding],
         plan_graph: &mut Option<PlanGraph>,
     ) -> Result<Vec<TokenStream>, CodegenError> {
@@ -73,7 +76,8 @@ impl Codegen {
             let collapse_ident = self.find_global_ident(binding.collapse().fingerprint());
             let rows =
                 self.gen_relation_binding(&parts, binding, &collapse_ident, None, plan_graph)?;
-            let export = self.gen_binding_export(binding, plan_graph)?;
+            let export =
+                self.gen_binding_export(binding, stratum.consolidate_export(binding), plan_graph)?;
             let output = binding.output();
             self.global_fp_to_mutability
                 .insert(output.fingerprint(), output.mutability());
@@ -139,7 +143,9 @@ mod tests {
             output: Arc::clone(projection.unary_input()),
         };
 
-        codegen.gen_bindings(&[&binding], &mut None).unwrap();
+        codegen
+            .gen_bindings(&plan.strata()[0], &[&binding], &mut None)
+            .unwrap();
 
         assert_eq!(
             codegen.find_global_type(collapse.fingerprint()).unwrap(),

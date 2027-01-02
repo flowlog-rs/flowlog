@@ -51,6 +51,8 @@ struct Operator<'a> {
     /// pairs are streamed; `None` for a join of two arrangements, and for
     /// every other step.
     looked_up: Option<Side>,
+    /// Whether to combine equal updates in each output buffer.
+    consolidate: bool,
     /// The inner time of the loop the step runs in, or `None` outside any
     /// loop, where the step runs at its outer time.
     loop_time: Option<LoopTime>,
@@ -146,6 +148,7 @@ impl Codegen {
             literal: LitStr::new(&name, Span::call_site()),
             arrange: arranges.then(|| format!("Arrange: {output}")),
             looked_up,
+            consolidate: transformation.consolidate_output(),
             name,
             loop_time: in_loop.map(|in_loop| in_loop.time),
             settled: in_loop.map(|in_loop| &in_loop.settled),
