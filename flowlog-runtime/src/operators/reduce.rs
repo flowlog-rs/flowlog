@@ -135,12 +135,12 @@ impl<V, C: Scalar> Reduction<V, C> for Count {
 }
 
 /// A [`Semilattice`] is the reduction that merges a column by it.
-impl<L: Semilattice> Reduction<L::Value, L::Value> for L {
+impl<L: Semilattice> Reduction<L::Column, L::Column> for L {
     type Accumulator = SemilatticeAccumulator<L>;
 
     #[inline]
-    fn contribute(value: &L::Value) -> Self::Accumulator {
-        SemilatticeAccumulator::lift(value.clone())
+    fn contribute(column: &L::Column) -> Self::Accumulator {
+        SemilatticeAccumulator::lift(column.clone())
     }
 }
 

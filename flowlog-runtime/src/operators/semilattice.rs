@@ -270,6 +270,7 @@ mod tests {
 
     impl Semilattice for Union {
         type Value = u8;
+        type Column = u8;
 
         fn join(held: &mut u8, new: &u8) {
             *held |= new;

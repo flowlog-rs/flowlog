@@ -154,23 +154,18 @@ impl Codegen {
 /// evaluates to it. The type is local to the block, as only that one call
 /// names it.
 ///
-/// The function merges values as the column stores them. Under
-/// `string_intern` a string column resolves from its interned key to a
-/// `String` for the call, and the merged string is interned back, so the
-/// function merges plain strings either way, as an `.extern fn` is called
-/// with them.
+/// The function merges values as the column stores them, except a string:
+/// it merges plain strings with and without `string_intern`, as an
+/// `.extern fn` is called with them, and the runtime converts an interned
+/// column's key to its text and an answer back.
 #[must_use]
 fn semilattice_kind(function: &str, merged: &DataType, string_intern: bool) -> TokenStream {
     let function = format_ident!("{function}");
-    let value = internal_column_tokens(merged, string_intern);
-    let join = if string_intern && *merged == DataType::String {
-        quote! {
-            let mut text = ::flowlog_runtime::intern::resolve(*held).to_string();
-            udf::#function(&mut text, &::flowlog_runtime::intern::resolve(*new).to_string());
-            *held = ::flowlog_runtime::intern::intern(&text);
-        }
+    let column = internal_column_tokens(merged, string_intern);
+    let value = if *merged == DataType::String {
+        quote! { String }
     } else {
-        quote! { udf::#function(held, new); }
+        column.clone()
     };
     quote! {
         {
@@ -179,9 +174,10 @@ fn semilattice_kind(function: &str, merged: &DataType, string_intern: bool) -> T
 
             impl ::flowlog_runtime::operators::Semilattice for Merge {
                 type Value = #value;
+                type Column = #column;
 
                 fn join(held: &mut #value, new: &#value) {
-                    #join
+                    udf::#function(held, new);
                 }
             }
 
@@ -299,6 +295,7 @@ mod tests {
 
                     impl ::flowlog_runtime::operators::Semilattice for Merge {
                         type Value = i64;
+                        type Column = i64;
 
                         fn join(held: &mut i64, new: &i64) {
                             udf::gcd(held, new);
@@ -314,9 +311,9 @@ mod tests {
         assert_eq!(tokens.to_string(), expected.to_string());
     }
 
-    /// The user's function merges plain strings: an interned column
-    /// resolves for the call, and the merged string is interned back. Read
-    /// from the kind itself, as the harness's generator does not intern.
+    /// The user's function merges plain strings, which an interned column
+    /// holds by their keys. Read from the kind itself, as the harness's
+    /// generator does not intern.
     #[test]
     fn a_declared_semilattice_merges_an_interned_string_as_text() {
         let kind = semilattice_kind("longest", &DataType::String, /* string_intern */ true);
@@ -326,18 +323,11 @@ mod tests {
                 struct Merge;
 
                 impl ::flowlog_runtime::operators::Semilattice for Merge {
-                    type Value = ::flowlog_runtime::intern::Symbol;
+                    type Value = String;
+                    type Column = ::flowlog_runtime::intern::Symbol;
 
-                    fn join(
-                        held: &mut ::flowlog_runtime::intern::Symbol,
-                        new: &::flowlog_runtime::intern::Symbol
-                    ) {
-                        let mut text = ::flowlog_runtime::intern::resolve(*held).to_string();
-                        udf::longest(
-                            &mut text,
-                            &::flowlog_runtime::intern::resolve(*new).to_string()
-                        );
-                        *held = ::flowlog_runtime::intern::intern(&text);
+                    fn join(held: &mut String, new: &String) {
+                        udf::longest(held, new);
                     }
                 }
 
