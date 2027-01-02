@@ -582,8 +582,10 @@ fn subst_arith(arith: &mut Arithmetic, var: &Variable, value: &Arithmetic) {
         // A field of a tuple the rule itself wrote is that field as
         // written, so every literal sits where its context can give it a
         // type, and a projection the type check accepts is only of a
-        // variable an atom binds. A field past the tuple's width, or under
-        // a cast of another shape, stays for the type check to refuse.
+        // variable an atom binds or of a UDF's result, whose parameters
+        // type the literals in its arguments. A field past the tuple's
+        // width, or under a cast of another shape, stays for the type
+        // check to refuse.
         Factor::TupleProj { tuple, index } => {
             if let Some(field) = written_field(tuple, *index) {
                 *factor = field;

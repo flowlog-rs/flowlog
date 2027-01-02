@@ -1048,11 +1048,11 @@ mod tests {
     #[rstest]
     #[case(
         ".decl R(x: number, y: number) choice-domain Y",
-        ".decl r(x: int32, y: int32) choice-domain y"
+        ".decl r(x: number, y: number) choice-domain y"
     )]
     #[case(
         ".decl R(x: number, y: number, z: number) append choice-domain (z, x)",
-        ".decl r(x: int32, y: int32, z: int32) append choice-domain (x, z)"
+        ".decl r(x: number, y: number, z: number) append choice-domain (x, z)"
     )]
     fn choice_domain_roundtrips_through_display(#[case] source: &str, #[case] rendered: &str) {
         let rel = parse_decl(source).unwrap();

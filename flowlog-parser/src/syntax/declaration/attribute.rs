@@ -256,16 +256,16 @@ impl Lexeme for Attribute {
 }
 
 impl fmt::Display for Attribute {
-    /// Writes the column with its storage type, or with its type name
-    /// while it is unresolved.
+    /// Writes the column with the name of its type.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let ty: &dyn fmt::Display = match &self.primitive_type {
-            Some(primitive_type) => primitive_type,
-            None => &self.type_name,
-        };
+        // A resolved column could be written with its storage type instead,
+        // as a relation's directives are written resolved. The name keeps
+        // two types of one storage apart and parses back, which the storage
+        // type of a tuple does not, at the cost that a rendered relation
+        // does not show how the column is stored.
         match &self.semilattice {
-            Some(semilattice) => write!(f, "{}: {semilattice}<{ty}>", self.name),
-            None => write!(f, "{}: {ty}", self.name),
+            Some(semilattice) => write!(f, "{}: {semilattice}<{}>", self.name, self.type_name),
+            None => write!(f, "{}: {}", self.name, self.type_name),
         }
     }
 }
@@ -347,16 +347,16 @@ mod tests {
         assert_eq!(by_alias, by_name);
     }
 
-    // Cases: source, rendering.
+    /// A column displays the name of its type, before and after the name
+    /// is resolved: `number` stays `number`, not the `int32` it stands for.
     #[rstest]
-    #[case("x: Missing", "x: Missing")]
-    #[case("d: min<Missing>", "d: min<Missing>")]
-    fn display_of_an_unresolved_column_renders_its_type_name(
-        #[case] source: &str,
-        #[case] rendered: &str,
-    ) {
-        let attr: Attribute = parse_node(Rule::attribute_decl, source);
-        assert_eq!(attr.to_string(), rendered);
+    #[case("x: number")]
+    #[case("d: min<number>")]
+    fn a_column_displays_the_name_of_its_type(#[case] source: &str) {
+        let mut attr: Attribute = parse_node(Rule::attribute_decl, source);
+        assert_eq!(attr.to_string(), source);
+        attr.resolve(&TypeRegistry::new()).unwrap();
+        assert_eq!(attr.to_string(), source);
     }
 
     fn int32_id() -> TypeId {

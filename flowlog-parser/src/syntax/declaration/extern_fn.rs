@@ -14,15 +14,28 @@ use crate::Rule;
 use crate::error::ParseError;
 use crate::error::grammar_bug;
 use crate::types::DataType;
+use crate::types::TypeId;
 use crate::types::TypeRegistry;
 
 /// An external (user-defined) scalar function declared with `.extern fn`.
+///
+/// A declaration read from source starts with its types as names only,
+/// and is resolved once those names are looked up. Every function of a
+/// [`Program`](crate::Program) is resolved.
 #[derive(Debug, Clone, Educe)]
 #[educe(PartialEq, Eq)]
 pub struct ExternFn {
     name: String,
     params: Vec<Attribute>,
-    ret_type: DataType,
+    /// The return type as the declaration names it.
+    #[educe(PartialEq(ignore))]
+    ret_type_name: String,
+    #[educe(PartialEq(ignore))]
+    ret_type_span: Span,
+    /// `None` until the declaration is resolved.
+    ret_type: Option<DataType>,
+    /// `None` until the declaration is resolved.
+    ret_type_id: Option<TypeId>,
     #[educe(PartialEq(ignore))]
     span: Span,
 }
@@ -42,11 +55,30 @@ impl ExternFn {
         &self.params
     }
 
-    /// Return type.
+    /// The storage type of the value the function returns.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the declaration is not resolved.
     #[must_use]
     #[inline]
     pub fn ret_type(&self) -> DataType {
-        self.ret_type.clone()
+        self.ret_type
+            .clone()
+            .expect("a program's extern functions have their types resolved")
+    }
+
+    /// Which declared type the function returns. A subtype of it, or another
+    /// tuple of the same fields, is stored the same way and is another type.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the declaration is not resolved.
+    #[must_use]
+    #[inline]
+    pub(crate) fn ret_type_id(&self) -> TypeId {
+        self.ret_type_id
+            .expect("a program's extern functions have their types resolved")
     }
 
     /// Span of the `.extern fn` declaration.
@@ -64,19 +96,36 @@ impl ExternFn {
         self.params.len()
     }
 
-    /// Looks up each parameter's type.
+    /// Resolves the type name of each parameter and of the result in
+    /// `registry`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParseError::UnknownExternFnType`] if `registry` holds no
+    /// type of one of those names.
     pub(crate) fn resolve(&mut self, registry: &TypeRegistry) -> Result<(), ParseError> {
         for param in &mut self.params {
-            // The grammar admits only a built-in type here and every
-            // registry is seeded with them all, so a name it cannot
-            // resolve is not the user's mistake.
-            param.resolve(registry).map_err(|_| {
-                grammar_bug(format!(
-                    "extern fn param type `{}` is not a seeded primitive",
-                    param.type_name()
-                ))
+            // The attribute's own error speaks of a relation's column.
+            param.resolve(registry).map_err(|err| match err {
+                ParseError::UnknownAttributeType { span, name } => {
+                    ParseError::UnknownExternFnType {
+                        span,
+                        function: self.name.clone(),
+                        name,
+                    }
+                }
+                other => other,
             })?;
         }
+        let Some(ret_type_id) = registry.lookup(&self.ret_type_name) else {
+            return Err(ParseError::UnknownExternFnType {
+                span: self.ret_type_span,
+                function: self.name.clone(),
+                name: self.ret_type_name.clone(),
+            });
+        };
+        self.ret_type = Some(registry.root_primitive(ret_type_id));
+        self.ret_type_id = Some(ret_type_id);
         Ok(())
     }
 }
@@ -99,11 +148,9 @@ impl Lexeme for ExternFn {
                         params.push(parse_param(param)?);
                     }
                 }
-                Rule::data_type => {
-                    ret_type = Some(child.text().parse::<DataType>().map_err(|e| {
-                        grammar_bug(format!("invalid return type in extern fn: {e}"))
-                    })?);
-                }
+                // A primitive right before the next item's `.` is a bare
+                // `data_type`.
+                Rule::type_ref | Rule::data_type => ret_type = Some(child),
                 _ => {}
             }
         }
@@ -112,13 +159,17 @@ impl Lexeme for ExternFn {
         Ok(Self {
             name,
             params,
-            ret_type,
+            ret_type_name: ret_type.text().trim().to_string(),
+            ret_type_span: ret_type.span(),
+            ret_type: None,
+            ret_type_id: None,
             span,
         })
     }
 }
 
 impl fmt::Display for ExternFn {
+    /// Writes the declaration with its types as written.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, ".extern fn {}(", self.name)?;
         for (i, attr) in self.params.iter().enumerate() {
@@ -127,7 +178,7 @@ impl fmt::Display for ExternFn {
             }
             attr.fmt(f)?;
         }
-        write!(f, ") -> {}", self.ret_type)
+        write!(f, ") -> {}", self.ret_type_name)
     }
 }
 
@@ -150,6 +201,9 @@ mod tests {
 
     use super::*;
     use crate::FlowLogParser;
+    use crate::assert_err;
+    use crate::declaration::TypeDecl;
+    use crate::test_harness::parse_node;
     use crate::test_harness::parse_pair;
 
     #[rstest]
@@ -188,6 +242,54 @@ mod tests {
         assert_eq!(ext.ret_type(), DataType::Int64);
     }
 
+    /// Resolving looks each type name up: a parameter and the result of a
+    /// declared type get the storage type it stands for.
+    #[test]
+    fn resolve_gives_a_declaration_the_types_its_names_stand_for() {
+        let range: TypeDecl = parse_node(
+            Rule::type_alias_decl,
+            ".type Range = (lo: int32, hi: int32)",
+        );
+        let mut registry = TypeRegistry::new();
+        registry.register_all(&[range]).unwrap();
+        let mut ext: ExternFn = parse_node(
+            Rule::extern_fn,
+            ".extern fn clip(r: Range, by: int32) -> Range",
+        );
+        ext.resolve(&registry).unwrap();
+        let range = DataType::FixedTuple(vec![DataType::Int32, DataType::Int32]);
+        assert_eq!(ext.params()[0].data_type(), &range);
+        assert_eq!(ext.params()[1].data_type(), &DataType::Int32);
+        assert_eq!(ext.ret_type(), range);
+        assert_eq!(Some(ext.ret_type_id()), registry.lookup("Range"));
+    }
+
+    /// A primitive result ends where the next item's `.` begins, with no
+    /// space between them, and does not take that item's word into its
+    /// name.
+    #[test]
+    fn a_primitive_result_ends_at_the_dot_of_the_next_item() {
+        let mut ext: ExternFn = parse_node(Rule::extern_fn, ".extern fn f() -> number.output R");
+        ext.resolve(&TypeRegistry::new()).unwrap();
+        assert_eq!(ext.ret_type(), DataType::Int32);
+    }
+
+    // Cases: declaration, span of the unknown name.
+    #[rstest]
+    #[case::of_a_parameter(".extern fn f(x: Missing) -> int32", (16, 23))]
+    #[case::of_the_result(".extern fn f(x: int32) -> Missing", (26, 33))]
+    fn resolve_of_an_unknown_type_name_is_rejected_at_the_name(
+        #[case] source: &str,
+        #[case] at: (u32, u32),
+    ) {
+        let mut ext: ExternFn = parse_node(Rule::extern_fn, source);
+        assert_err!(
+            ext.resolve(&TypeRegistry::new()),
+            ParseError::UnknownExternFnType { span, function, name }
+                if function == "f" && name == "Missing" && (span.start(), span.end()) == at
+        );
+    }
+
     /// Display round-trips the surface syntax, with and without parameters.
     #[test]
     fn display_round_trips_surface_syntax() {
@@ -197,5 +299,23 @@ mod tests {
         ] {
             assert_eq!(ext(src).to_string(), src);
         }
+    }
+
+    /// A declaration displays the names it is written with, before and
+    /// after they are resolved: the storage type of `Range` is no type a
+    /// declaration can name, and that of `number` is spelled otherwise.
+    #[test]
+    fn a_declaration_displays_its_types_as_written() {
+        let range: TypeDecl = parse_node(
+            Rule::type_alias_decl,
+            ".type Range = (lo: int32, hi: int32)",
+        );
+        let mut registry = TypeRegistry::new();
+        registry.register_all(&[range]).unwrap();
+        let source = ".extern fn clip(r: Range, by: number) -> Range";
+        let mut ext: ExternFn = parse_node(Rule::extern_fn, source);
+        assert_eq!(ext.to_string(), source);
+        ext.resolve(&registry).unwrap();
+        assert_eq!(ext.to_string(), source);
     }
 }

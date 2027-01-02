@@ -358,8 +358,15 @@ fn pin_factor(
             Ok(())
         }
         Factor::Placeholder => Err(grammar_bug("`_` was not named by rule construction")),
-        // Projection's base is a synthesized bound variable: no literals.
-        Factor::TupleProj { .. } => Ok(()),
+        // The tuple read is pinned to its own type, whichever field is
+        // read. A tuple the rule wrote out was taken apart before this
+        // pass, so the literals left under a projection are those in the
+        // arguments of a UDF that returns the tuple.
+        Factor::TupleProj { tuple, .. } => match infer_expr(tuple, bindings, udfs)? {
+            Some(tuple_type) => pin_expr(tuple, &tuple_type, bindings, udfs),
+            // An unbound variable is reported by the range-restriction pass.
+            None => Ok(()),
+        },
         // The value read is of the variant's type, whichever part is read.
         Factor::VariantRead(read) => {
             let adt = read.adt().data_type();
@@ -426,9 +433,10 @@ fn pin_builtin_call(
 // apart, silently, so the program states the width instead. The fields are
 // walked so that the error points at the one without a width. A tuple
 // under a cast is not: the cast gives each field its width. Nor is a
-// projection: substitution leaves a projection only of a variable, or of a
-// written tuple that has no such field or sits under a cast of another
-// shape, and inference refuses both of those.
+// projection: substitution leaves a projection only of a variable or of a
+// UDF's result, whose fields have their widths, or of a written tuple that
+// has no such field or sits under a cast of another shape, and inference
+// refuses both of those.
 fn pin_numbered(
     operand: &mut Arithmetic,
     bindings: &Bindings,
@@ -722,6 +730,35 @@ mod tests {
             ),
             other => panic!("expected Const, got {other:?}"),
         }
+    }
+
+    /// A literal under a field read out of a UDF's result takes the width
+    /// of its parameter, as in any other call: not that of the column the
+    /// field goes to, and not a default.
+    #[test]
+    fn a_literal_in_a_udf_whose_result_is_taken_apart_takes_its_parameters_width() {
+        let src = "\
+            .type Range = ( lo: int8, hi: int8 )\n\
+            .decl Item(x: int8)\n\
+            .decl Low(x: int8)\n\
+            .input Item(IO=\"file\", filename=\"Item.csv\", delimiter=\",\")\n\
+            .output Low\n\
+            .extern fn reach(start: int8, len: int64) -> Range\n\
+            Low(lo) :- Item(x), r = reach(x, 5), (lo, _) = r.\n";
+        let program = checked(src).unwrap();
+        let HeadArg::Arith(low) = &program.rules()[0].head().head_arguments()[0] else {
+            panic!("expected an expression as the head's argument");
+        };
+        let Factor::TupleProj { tuple, .. } = low.init() else {
+            panic!("expected a field read out of a tuple, got {low}");
+        };
+        let Factor::FnCall(call) = tuple.init() else {
+            panic!("expected a UDF call, got {tuple}");
+        };
+        assert_eq!(
+            call.args()[1].init(),
+            &Factor::Const(Constant::new(DataType::Int64, "5"))
+        );
     }
 
     /// Arithmetic on a tuple operand is rejected at type-check (a clean

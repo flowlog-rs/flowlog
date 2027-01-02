@@ -139,6 +139,14 @@ pub enum ParseError {
     #[error("`{name}` is a built-in function and cannot name an extern function")]
     ReservedExternFnName { span: Span, name: String },
 
+    /// `.extern fn f(x: T) -> U` where `T` or `U` is undeclared.
+    #[error("extern function `{function}` references unknown type `{name}`")]
+    UnknownExternFnType {
+        span: Span,
+        function: String,
+        name: String,
+    },
+
     /// Two attributes in one `.decl` share a name (or case-colliding raw names).
     #[error("duplicate attribute `{name}` in relation `{relation}`")]
     DuplicateAttribute {
@@ -786,6 +794,22 @@ pub enum ParseError {
         found: String,
     },
 
+    /// `f(x)` where `x` is of a type that does not widen into the one the
+    /// UDF `f` declares for its parameter `param`: a sibling subtype, the
+    /// parent of the parameter's, or another tuple of the same fields. For
+    /// a tuple written out, `span` and the two types are those of the
+    /// first field that does not widen.
+    #[error(
+        "UDF `{name}` parameter `{param}` expects `{expected}` but receives `{found}` (use `as(expr, {expected})` to narrow)"
+    )]
+    UdfArgSubtype {
+        span: Span,
+        name: String,
+        param: String,
+        expected: String,
+        found: String,
+    },
+
     /// `as(expr, T)` where source and target have different primitive roots.
     #[error("illegal cast: cannot cast `{from}` to `{to}` (different primitive roots)")]
     IllegalCast {
@@ -1100,7 +1124,8 @@ impl Diagnostic for ParseError {
                 )])
             }
 
-            ParseError::UnknownAttributeType { span, name } => base
+            ParseError::UnknownAttributeType { span, name }
+            | ParseError::UnknownExternFnType { span, name, .. } => base
                 .with_labels(primary_only(*span))
                 .with_notes(vec![format!(
                     "either use a built-in primitive or add `.type {name} = ...`"
@@ -1656,6 +1681,12 @@ impl Diagnostic for ParseError {
                 ]),
 
             ParseError::VariantFieldSubtype {
+                span,
+                expected,
+                found,
+                ..
+            }
+            | ParseError::UdfArgSubtype {
                 span,
                 expected,
                 found,
