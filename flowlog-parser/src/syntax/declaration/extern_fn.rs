@@ -169,8 +169,7 @@ impl Lexeme for ExternFn {
 }
 
 impl fmt::Display for ExternFn {
-    /// Writes the declaration with the storage type of each parameter and
-    /// of the result, or with its type name while it is unresolved.
+    /// Writes the declaration with its types as written.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, ".extern fn {}(", self.name)?;
         for (i, attr) in self.params.iter().enumerate() {
@@ -179,11 +178,7 @@ impl fmt::Display for ExternFn {
             }
             attr.fmt(f)?;
         }
-        let ret_type: &dyn fmt::Display = match &self.ret_type {
-            Some(ret_type) => ret_type,
-            None => &self.ret_type_name,
-        };
-        write!(f, ") -> {ret_type}")
+        write!(f, ") -> {}", self.ret_type_name)
     }
 }
 
@@ -306,10 +301,21 @@ mod tests {
         }
     }
 
+    /// A declaration displays the names it is written with, before and
+    /// after they are resolved: the storage type of `Range` is no type a
+    /// declaration can name, and that of `number` is spelled otherwise.
     #[test]
-    fn an_unresolved_declaration_displays_its_types_as_written() {
-        let source = ".extern fn clip(r: Range) -> Range";
-        let ext: ExternFn = parse_node(Rule::extern_fn, source);
+    fn a_declaration_displays_its_types_as_written() {
+        let range: TypeDecl = parse_node(
+            Rule::type_alias_decl,
+            ".type Range = (lo: int32, hi: int32)",
+        );
+        let mut registry = TypeRegistry::new();
+        registry.register_all(&[range]).unwrap();
+        let source = ".extern fn clip(r: Range, by: number) -> Range";
+        let mut ext: ExternFn = parse_node(Rule::extern_fn, source);
+        assert_eq!(ext.to_string(), source);
+        ext.resolve(&registry).unwrap();
         assert_eq!(ext.to_string(), source);
     }
 }
