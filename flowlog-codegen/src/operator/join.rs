@@ -32,7 +32,6 @@ use super::arranged_input;
 use super::keyed_output;
 use super::projected_width;
 use super::register_arrangement;
-use super::ungrouped;
 use crate::Codegen;
 use crate::CodegenError;
 use crate::expr::param::join_params;
@@ -331,7 +330,7 @@ impl Codegen {
         // Each expression lands as a call's argument or a row's field,
         // which delimits it, so a group keeps no parentheses there.
         let mut end_tokens = |end: End<'_>| {
-            self.join_arithmetic(ungrouped(end.expr), string_intern, left_type, right_type)
+            self.join_arithmetic(end.expr.ungrouped(), string_intern, left_type, right_type)
         };
         // A point after an excluded lower end is at least the next one,
         // and the greatest integer, which has none, bounds itself: no

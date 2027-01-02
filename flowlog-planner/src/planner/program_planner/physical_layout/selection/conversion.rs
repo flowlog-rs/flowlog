@@ -24,7 +24,6 @@ use std::collections::BTreeSet;
 use binding::binding_input_rows;
 use binding::contributor_form;
 use binding::export_rows;
-use binding::merged_copies;
 use binding::seed_adapter;
 use slots::input_adapter_required;
 use slots::physical_rows;
@@ -40,6 +39,8 @@ use super::cost::SortSite;
 use crate::planner::RelationBinding;
 use crate::planner::program_planner::physical_layout::assignment::LayoutAssignment;
 use crate::planner::program_planner::physical_layout::assignment::LayoutLocation;
+use crate::planner::program_planner::row_order;
+use crate::planner::program_planner::row_order::merged_copies;
 
 mod binding;
 mod slots;
@@ -49,20 +50,8 @@ mod step;
 // SortedRows
 // =============================================================================
 
-/// The rows at one place of the plan and the order they arrive sorted by.
-/// A coordinate numbers one independent column value; two slots that hold
-/// copies of a value share one.
-#[derive(Debug)]
-struct SortedRows {
-    /// The coordinate each slot holds; `None` for a constant.
-    coordinates: Vec<Option<usize>>,
-    /// The coordinates in the order the rows arrive sorted by, those a
-    /// projection dropped included.
-    sorted_by: Vec<usize>,
-    /// The slot of an input each slot's value is copied from; `None` for a
-    /// computed or constant value and for an input that selects no layout.
-    origins: Vec<Option<LayoutSlot>>,
-}
+/// Layout search tracks the movable slot a value came from.
+type SortedRows = row_order::SortedRows<LayoutSlot>;
 
 /// One slot of the collection whose layout is selected at `location`: a
 /// column's position in that collection as planned, keys before values.

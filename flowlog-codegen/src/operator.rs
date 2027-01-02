@@ -276,16 +276,6 @@ fn keyed_output(output: &Collection, key: TokenStream, value: TokenStream) -> To
     }
 }
 
-/// Returns the expression `expr` groups, when it is a group alone, else
-/// `expr`.
-#[must_use]
-fn ungrouped(mut expr: &ArithmeticArgument) -> &ArithmeticArgument {
-    while let (FactorArgument::Group(inner), []) = (expr.init(), expr.rest()) {
-        expr = inner;
-    }
-    expr
-}
-
 /// Returns the start of the suffix missing from the output in physical
 /// input order. A computed value does not directly reproduce its operands.
 fn projected_width(
@@ -296,7 +286,7 @@ fn projected_width(
     keys.iter()
         .chain(values)
         .filter_map(|expr| {
-            let expr = ungrouped(expr);
+            let expr = expr.ungrouped();
             let (FactorArgument::Var(arg), []) = (expr.init(), expr.rest()) else {
                 return None;
             };

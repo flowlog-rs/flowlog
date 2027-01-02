@@ -5,22 +5,18 @@
 //! collapses the union. Contributors already hold the collapse's columns;
 //! a seed holds the relation's and may need an adapter first.
 
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
-
 use super::super::InputView;
 use super::super::Source;
 use super::SortedRows;
 use super::slots::physical_rows;
 use super::slots::selected_slots;
 use super::slots::sorted_rows;
-use super::step::projected_rows;
-use crate::catalog::FactorPos;
 use crate::planner::RelationBinding;
 use crate::planner::TransformationArgument;
 use crate::planner::canonical::CanonicalForm;
 use crate::planner::program_planner::physical_layout::assignment::LayoutAssignment;
 use crate::planner::program_planner::physical_layout::assignment::LayoutLocation;
+use crate::planner::program_planner::row_order::projected_rows;
 
 /// Returns the rows of input `input` of `binding`'s union as they arrive at
 /// its collapse `target`, read from `source`. Input 0 is the seed when the
@@ -142,73 +138,6 @@ pub(super) fn reader_form<'plan>(source: Source<'plan>) -> Option<&'plan Canonic
     ((form.key().len(), form.value().len()) == reader.arity()).then_some(form)
 }
 
-/// Returns `rows`, whose columns compute what `form` says, with the columns
-/// that repeat a variable sharing the coordinate of the first, and those
-/// that hold a constant holding none: `P(x, x, 1)` has one independent
-/// column, not three. A copy takes the origin of the column that stands
-/// for it. Returns `None` when no column does either.
-#[must_use]
-pub(super) fn merged_copies(rows: &SortedRows, form: &CanonicalForm) -> Option<SortedRows> {
-    // Each coordinate to drop maps to the one that stands for it, or to
-    // `None` for a constant.
-    let mut first_of_variable = BTreeMap::new();
-    let mut replacements = BTreeMap::new();
-    let expressions = form.key().iter().chain(form.value());
-    let columns = rows.coordinates.iter().zip(expressions);
-    for (&coordinate, expression) in columns {
-        let Some(coordinate) = coordinate else {
-            continue;
-        };
-        if let Some(variable) = expression.plain_var() {
-            let first = *first_of_variable.entry(variable).or_insert(coordinate);
-            if first != coordinate {
-                replacements.insert(coordinate, Some(first));
-            }
-        } else if expression.rest().is_empty() && matches!(expression.init(), FactorPos::Const(_)) {
-            replacements.insert(coordinate, None);
-        }
-    }
-    if replacements.is_empty() {
-        return None;
-    }
-
-    let replace = |coordinate| {
-        replacements
-            .get(&coordinate)
-            .copied()
-            .unwrap_or(Some(coordinate))
-    };
-    let coordinates: Vec<Option<usize>> = rows
-        .coordinates
-        .iter()
-        .map(|coordinate| coordinate.and_then(replace))
-        .collect();
-    // A repeated value keeps the place of its first copy in the order.
-    let mut seen = BTreeSet::new();
-    let sorted_by = rows
-        .sorted_by
-        .iter()
-        .filter_map(|&coordinate| replace(coordinate))
-        .filter(|&coordinate| seen.insert(coordinate))
-        .collect();
-    // A copy is requested where the column that stands for it is: moving
-    // the copy alone would leave the rows where that column puts them.
-    let origin_of = |(slot, coordinate): (usize, &Option<usize>)| {
-        let first = coordinate.and_then(|coordinate| {
-            rows.coordinates
-                .iter()
-                .position(|&other| other == Some(coordinate))
-        });
-        rows.origins[first.unwrap_or(slot)]
-    };
-    let origins = coordinates.iter().enumerate().map(origin_of).collect();
-    Some(SortedRows {
-        coordinates,
-        sorted_by,
-        origins,
-    })
-}
-
 /// Returns the rows the output of `binding` holds when it is a collection
 /// of its own, mapped from its collapse `source`, in the order they arrive.
 ///
@@ -222,8 +151,9 @@ pub(super) fn export_rows(
     let mut row = sorted_rows(choice, source, &mut 0);
     let sorted_by = std::mem::take(&mut row.sorted_by);
     let mut next = sorted_by.len();
+    let flow = binding.flow();
     projected_rows(
-        binding.flow(),
+        flow.key().iter().chain(flow.value().iter()),
         &[row],
         &[binding.collapse().arity()],
         /* keeps_right */ false,

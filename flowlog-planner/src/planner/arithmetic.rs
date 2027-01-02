@@ -184,6 +184,16 @@ pub struct ArithmeticArgument {
 }
 
 impl ArithmeticArgument {
+    /// Returns the expression inside any parentheses enclosing it alone.
+    #[must_use]
+    pub fn ungrouped(&self) -> &Self {
+        let mut expr = self;
+        while let (FactorArgument::Group(inner), []) = (expr.init(), expr.rest()) {
+            expr = inner;
+        }
+        expr
+    }
+
     /// `expr` with each column replaced by the slot `column` gives for
     /// it, or `None` when some column has none. Columns are asked for in
     /// source order.

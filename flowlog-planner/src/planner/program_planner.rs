@@ -21,6 +21,7 @@ use crate::planner::TransformationArgument;
 use crate::stratifier::Stratifier;
 
 mod physical_layout;
+mod row_order;
 
 /// Whole-program planning.
 #[derive(Debug)]
