@@ -1,7 +1,7 @@
 //! Semilattice merges: a semilattice relation's rows, keyed by every column but
-//! the semilattice column, merged to one row per key by the relation's `min`
-//! or `max`. Presence rows contribute weights; mutable rows are arranged
-//! for reduction. No group is answered without a row.
+//! the semilattice column, merged to one row per key by the relation's `min`,
+//! `max` or own semilattice. Presence rows contribute weights; mutable
+//! rows are arranged for reduction. No group is answered without a row.
 
 use differential_dataflow::Data;
 use differential_dataflow::ExchangeData;
@@ -24,10 +24,10 @@ use super::reduce::signed::reduce;
 use super::reduce::signed::replace;
 use crate::diff;
 
-/// Merges `rows` by key under `reduction`, an extreme, so a row the
-/// collection holds several times merges as one: `split` produces the
-/// group key and the merged column, `merge` rebuilds a row from a key
-/// and its answer.
+/// Merges `rows` by key under `reduction`, an extreme or a
+/// [`Semilattice`](super::Semilattice), so a row the collection holds
+/// several times merges as one: `split` produces the group key and the
+/// merged column, `merge` rebuilds a row from a key and its answer.
 ///
 /// With `diff::Mutable` and `diff::Append`, each answer is replaced
 /// through insertions and retractions. `diff::Static` cannot retract an
@@ -224,6 +224,7 @@ mod tests {
     use super::*;
     use crate::operators::reduce::Max;
     use crate::operators::reduce::Min;
+    use crate::operators::reduce::Semilattice;
     use crate::time::LexLoop;
 
     /// A merge keeps one answer per key, the extreme of its rows.
@@ -253,6 +254,57 @@ mod tests {
                 input
             });
             for row in [(1, 9), (1, 5), (2, 7)] {
+                input.update(row, weight.clone());
+            }
+            input.close();
+            while worker.step() {}
+            seen.take()
+        });
+        consolidate_updates(&mut actual);
+        assert_eq!(actual, expected);
+    }
+
+    /// Sets of flags, merged to their union.
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct Union;
+
+    impl Semilattice for Union {
+        type Value = u8;
+        type Column = u8;
+
+        fn join(held: &mut u8, new: &u8) {
+            *held |= new;
+        }
+    }
+
+    /// A merge by a semilattice keeps one answer per key, what its
+    /// function merges the key's rows to, a value no row may hold.
+    // Cases: weight, answers.
+    #[rstest]
+    #[case(diff::Static, vec![((1, 0b101), (), diff::Static), ((2, 0b010), (), diff::Static)])]
+    #[case(1_i32, vec![((1, 0b101), (), 1), ((2, 0b010), (), 1)])]
+    fn a_merge_by_a_semilattice_joins_the_rows_per_key<R>(
+        #[case] weight: R,
+        #[case] expected: Vec<((u8, u8), (), R)>,
+    ) where
+        R: SemilatticeStrategy<(), Output = R> + ExchangeData + Sync,
+    {
+        let mut actual = timely::execute_directly(move |worker| {
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let mut input = worker.dataflow::<(), _, _>(|scope| {
+                let (input, rows) = scope.new_collection::<(u8, u8), R>();
+                let seen = Rc::clone(&seen);
+                semilattice(
+                    rows,
+                    "Merge",
+                    Union,
+                    |(key, value)| (key, value),
+                    |key, value| (key, value),
+                )
+                .inspect(move |update| seen.borrow_mut().push(update.clone()));
+                input
+            });
+            for row in [(1, 0b001), (1, 0b100), (2, 0b010)] {
                 input.update(row, weight.clone());
             }
             input.close();

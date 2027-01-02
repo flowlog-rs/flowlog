@@ -145,6 +145,7 @@ fn expand_instance(
             | Item::Output(_)
             | Item::Printsize(_)
             | Item::ExternFn(_)
+            | Item::ExternSemilattice(_)
             | Item::Override(_) => {}
         }
     }
@@ -249,6 +250,7 @@ fn qualify_members(
             }
             Item::Type(_)
             | Item::ExternFn(_)
+            | Item::ExternSemilattice(_)
             | Item::Init(_)
             | Item::Comp(_)
             | Item::Override(_) => {}
@@ -671,7 +673,7 @@ mod tests {
             .iter()
             .find(|r| r.raw_name() == "c.D")
             .expect("the component relation is declared");
-        assert_eq!(relation.semilattice(), Some((1, Semilattice::Min)));
+        assert_eq!(relation.semilattice(), Some((1, &Semilattice::Min)));
     }
 
     /// A component's declaration keeps its choice domain through inlining.

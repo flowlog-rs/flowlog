@@ -20,6 +20,8 @@ use accumulator::MaxAccumulator;
 use accumulator::MeanAccumulator;
 use accumulator::MinAccumulator;
 use accumulator::Scalar;
+pub use accumulator::Semilattice;
+use accumulator::SemilatticeAccumulator;
 use accumulator::SumAccumulator;
 use accumulator::ValueOrd;
 
@@ -129,6 +131,16 @@ impl<V, C: Scalar> Reduction<V, C> for Count {
     #[inline]
     fn contribute(_value: &V) -> Self::Accumulator {
         SumAccumulator::lift(C::ONE)
+    }
+}
+
+/// A [`Semilattice`] is the reduction that merges a column by it.
+impl<L: Semilattice> Reduction<L::Column, L::Column> for L {
+    type Accumulator = SemilatticeAccumulator<L>;
+
+    #[inline]
+    fn contribute(column: &L::Column) -> Self::Accumulator {
+        SemilatticeAccumulator::lift(column.clone())
     }
 }
 

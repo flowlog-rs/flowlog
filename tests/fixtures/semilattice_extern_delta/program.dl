@@ -1,0 +1,23 @@
+// ============================================================================
+// Suite   : semilattice_extern_delta
+// Feature : a semilattice column merged by a semilattice the program declares,
+//           in inc mode
+// Covers  : deleting one of two different constants brings a variable back
+//           from `Top` to the other, and the variables that copy it with it;
+//           deleting the last constant removes their rows
+// ============================================================================
+
+.decl Assign(var: int32, c: int32) mutable
+.input Assign(IO="command", delimiter=",")
+
+.decl Copy(dst: int32, src: int32) mutable
+.input Copy(IO="command", delimiter=",")
+
+// Constant propagation: a variable holds the one constant that reaches
+// it, or `Top` once two different ones do.
+.type Val = Top {} | Cst { v: int32 }
+.extern semilattice join<Val>
+.decl Value(var: int32, c: join<Val>)
+Value(x, $Cst(c)) :- Assign(x, c).
+Value(x, v) :- Copy(x, y), Value(y, v).
+.output Value

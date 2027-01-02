@@ -1,10 +1,10 @@
 //! Resolves relation names against the declarations: rejects a name
-//! declared twice, a malformed semilattice declaration, or a semilattice column
-//! beside a choice domain, attaches each directive to the relation it
-//! names, and rejects a rule, fact, or directive naming an undeclared
-//! relation. Also resolves each `as()` target type name and each variant
-//! constant against the type registry, and replaces the `.` in an
-//! instance-qualified relation name.
+//! declared twice, a malformed semilattice column, one whose semilattice is
+//! undeclared or merges another type, or one beside a choice domain,
+//! attaches each directive to the relation it names, and rejects a rule,
+//! fact, or directive naming an undeclared relation. Also resolves each
+//! `as()` target type name and each variant constant against the type
+//! registry, and replaces the `.` in an instance-qualified relation name.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -16,11 +16,13 @@ use crate::AtomArg;
 use crate::Factor;
 use crate::HeadArg;
 use crate::Predicate;
+use crate::Semilattice;
 use crate::TypeId;
 use crate::TypeRegistry;
 use crate::VariantExpr;
 use crate::ast::CastTarget;
 use crate::ast::FlowLogRule;
+use crate::declaration::ExternSemilattice;
 use crate::declaration::InputDirective;
 use crate::declaration::OutputDirective;
 use crate::declaration::PrintSizeDirective;
@@ -29,9 +31,12 @@ use crate::error::DirectiveKind;
 use crate::error::ParseError;
 
 /// Rejects duplicate names across top-level and component declarations, a
-/// malformed semilattice declaration, and a semilattice column beside a choice
-/// domain.
-pub(super) fn check_declarations(relations: &[Relation]) -> Result<(), ParseError> {
+/// malformed semilattice column, one that does not agree with `semilattices`,
+/// the program's, and one beside a choice domain.
+pub(super) fn check_declarations(
+    relations: &[Relation],
+    semilattices: &[ExternSemilattice],
+) -> Result<(), ParseError> {
     let mut spans = HashMap::new();
     for relation in relations {
         if let Some(prior) = spans.insert(relation.name(), relation.span()) {
@@ -41,15 +46,20 @@ pub(super) fn check_declarations(relations: &[Relation]) -> Result<(), ParseErro
                 name: relation.raw_name().to_string(),
             });
         }
-        check_semilattice(relation)?;
+        check_semilattice(relation, semilattices)?;
         check_choice(relation)?;
     }
     Ok(())
 }
 
-/// Rejects a relation with more than one semilattice column, or with one whose
-/// type its semilattice does not admit.
-fn check_semilattice(relation: &Relation) -> Result<(), ParseError> {
+/// Rejects a relation with more than one semilattice column, with one that
+/// names a semilattice missing from `declared`, or with one whose type its
+/// semilattice does not admit: `min` and `max` by their own rule, one of
+/// `declared` only the type it is declared to merge.
+fn check_semilattice(
+    relation: &Relation,
+    declared: &[ExternSemilattice],
+) -> Result<(), ParseError> {
     let mut semilattices = relation
         .attributes()
         .iter()
@@ -69,11 +79,40 @@ fn check_semilattice(relation: &Relation) -> Result<(), ParseError> {
             span: relation.span(),
             relation: relation.raw_name().to_string(),
             column: first.name().to_string(),
-            semilattice,
+            semilattice: semilattice.clone(),
             ty: ty.clone(),
         });
     }
-    Ok(())
+    match semilattice {
+        Semilattice::Min | Semilattice::Max => Ok(()),
+        Semilattice::Extern(name) => {
+            let Some(declaration) = declared
+                .iter()
+                .find(|declaration| declaration.name() == name)
+            else {
+                return Err(ParseError::UndeclaredSemilattice {
+                    span: relation.span(),
+                    relation: relation.raw_name().to_string(),
+                    column: first.name().to_string(),
+                    name: name.clone(),
+                });
+            };
+            // Compared as a rule compares the types of two columns, by
+            // which declared type each is: the function would run on any
+            // type stored the same way, a sibling subtype's included.
+            if declaration.type_id() != first.type_id() {
+                return Err(ParseError::SemilatticeTypeMismatch {
+                    span: relation.span(),
+                    declared: declaration.span(),
+                    relation: relation.raw_name().to_string(),
+                    column: first.name().to_string(),
+                    ty: first.type_name().to_string(),
+                    merged: declaration.type_name().to_string(),
+                });
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Rejects a relation with both a semilattice column and a choice domain: each
@@ -486,6 +525,58 @@ mod tests {
             assembled(&src),
             ParseError::SemilatticeColumnType { column, semilattice: declared, .. }
                 if column == "v" && *declared == semilattice
+        );
+    }
+
+    /// A column merges by a declared semilattice over the type it is
+    /// declared to merge, named by that type's own name or by an alias.
+    #[rstest]
+    #[case("int32")]
+    #[case("number")]
+    fn a_column_of_its_semilattices_type_is_accepted(#[case] ty: &str) {
+        let src = format!("{IO}.extern semilattice gcd<int32>\n.decl R(k: int32, v: gcd<{ty}>)");
+        assembled(&src).unwrap();
+    }
+
+    #[test]
+    fn a_column_of_an_undeclared_semilattice_is_rejected() {
+        assert_err!(
+            assembled(&format!("{IO}.decl R(k: int32, v: gcd<int32>)")),
+            ParseError::UndeclaredSemilattice { relation, column, name, .. }
+                if relation == "R" && column == "v" && name == "gcd"
+        );
+    }
+
+    /// A type stored as the declared one is another type still, as it is
+    /// in a rule. The error names both types as written and points at the
+    /// declaration.
+    // Cases: types, the declared type, the column's type.
+    #[rstest]
+    #[case::another_primitive("", "int64", "int32")]
+    #[case::a_sibling_subtype(
+        ".type UserId <: int32\n.type ProductId <: int32\n",
+        "UserId",
+        "ProductId"
+    )]
+    #[case::a_subtype_of_it(".type UserId <: int32\n", "int32", "UserId")]
+    #[case::another_tuple_of_the_same_fields(
+        ".type A = (x: int32, y: int32)\n.type B = (lo: int32, hi: int32)\n",
+        "A",
+        "B"
+    )]
+    fn a_column_of_another_type_than_its_semilattices_is_rejected(
+        #[case] types: &str,
+        #[case] declared_type: &str,
+        #[case] column_type: &str,
+    ) {
+        let declaration = format!(".extern semilattice gcd<{declared_type}>");
+        let src = format!("{IO}{types}{declaration}\n.decl R(k: int32, v: gcd<{column_type}>)");
+        assert_err!(
+            assembled(&src),
+            ParseError::SemilatticeTypeMismatch { column, ty, merged, declared, .. }
+                if column == "v"
+                    && (ty.as_str(), merged.as_str()) == (column_type, declared_type)
+                    && src[declared.range()] == declaration
         );
     }
 

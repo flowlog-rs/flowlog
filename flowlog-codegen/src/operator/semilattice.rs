@@ -1,17 +1,22 @@
 //! Semilattice merges: a semilattice relation keeps, per value of its other
-//! columns, the least or greatest value of its semilattice column, as its
-//! binding says. [`Codegen::gen_semilattice_merge`] wraps the union of the
-//! rows its rules derive where a stratum binds that union, outside or
-//! inside a loop; [`Codegen::gen_semilattice_fold`] merges a static loop's
-//! answers once more at its exit, since a static merge keeps every
-//! iteration's answer. Both merge rows as the binding's collapse holds
-//! them, the layout its merge index indexes.
+//! columns, the least or greatest value of its semilattice column, or what the
+//! program's own semilattice merges its values to, as its binding says.
+//! [`Codegen::gen_semilattice_merge`] wraps the union of the rows its rules
+//! derive where a stratum binds that union, outside or inside a loop;
+//! [`Codegen::gen_semilattice_fold`] merges a static loop's answers once more
+//! at its exit, since a static merge keeps every iteration's answer. Both
+//! merge rows as the binding's collapse holds them, the layout its merge
+//! index indexes.
 
+use flowlog_parser::AggregationOperator;
+use flowlog_parser::DataType;
+use flowlog_parser::Semilattice;
 use flowlog_planner::planner::RelationBinding;
 use flowlog_profiler::PlanGraph;
 use flowlog_profiler::with_plan_graph;
 use proc_macro2::Ident;
 use proc_macro2::TokenStream;
+use quote::format_ident;
 use quote::quote;
 
 use crate::Codegen;
@@ -19,6 +24,7 @@ use crate::CodegenError;
 use crate::expr::aggregation::aggregation_kind;
 use crate::expr::aggregation::aggregation_merge;
 use crate::expr::aggregation::aggregation_split;
+use crate::ty::data::internal_column_tokens;
 
 // =============================================================================
 // MergeArgs
@@ -128,16 +134,55 @@ impl Codegen {
                 row.len(),
             )));
         };
+        let string_intern = self.config.str_intern_enabled();
+        let kind = match semilattice {
+            Semilattice::Min => aggregation_kind(AggregationOperator::Min),
+            Semilattice::Max => aggregation_kind(AggregationOperator::Max),
+            Semilattice::Extern(function) => semilattice_kind(function, merged, string_intern),
+        };
         Ok(MergeArgs {
-            kind: aggregation_kind(semilattice.aggregation()),
+            kind,
             split: aggregation_split(row.len(), *merge_index),
-            merge: aggregation_merge(
-                row.len(),
-                *merge_index,
-                merged,
-                self.config.str_intern_enabled(),
-            ),
+            merge: aggregation_merge(row.len(), *merge_index, merged, string_intern),
         })
+    }
+}
+
+/// Returns the reduction argument of a merge by the user's
+/// `udf::<function>` over a column of type `merged`: a block that declares
+/// a unit type, implements the runtime's `Semilattice` for it, and
+/// evaluates to it. The type is local to the block, as only that one call
+/// names it.
+///
+/// The function merges values as the column stores them, except a string:
+/// it merges plain strings with and without `string_intern`, as an
+/// `.extern fn` is called with them, and the runtime converts an interned
+/// column's key to its text and an answer back.
+#[must_use]
+fn semilattice_kind(function: &str, merged: &DataType, string_intern: bool) -> TokenStream {
+    let function = format_ident!("{function}");
+    let column = internal_column_tokens(merged, string_intern);
+    let value = if *merged == DataType::String {
+        quote! { String }
+    } else {
+        column.clone()
+    };
+    quote! {
+        {
+            #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+            struct Merge;
+
+            impl ::flowlog_runtime::operators::Semilattice for Merge {
+                type Value = #value;
+                type Column = #column;
+
+                fn join(held: &mut #value, new: &#value) {
+                    udf::#function(held, new)
+                }
+            }
+
+            Merge
+        }
     }
 }
 
@@ -158,14 +203,27 @@ mod tests {
         Ident::new(name, Span::call_site())
     }
 
-    /// A code generator over `Dist`, a semilattice over the static `Cand`, and
-    /// `Dist`'s binding rebuilt to collapse into its rule result, typed
-    /// `row`, and merge its column `merge_index`.
+    /// A code generator over `Dist`, a `min` semilattice over the static
+    /// `Cand`, and `Dist`'s binding as [`dist_merged_by`] rebuilds it.
     fn dist(merge_index: usize, row: Vec<DataType>) -> (Codegen, RelationBinding) {
-        let mut codegen = codegen(
-            ".decl Cand(n: int32, d: int64)\n.input Cand\n\
-             .decl Dist(n: int32, d: min<int64>)\nDist(n, d) :- Cand(n, d).\n.output Dist\n",
-        );
+        dist_merged_by("", "min", merge_index, row)
+    }
+
+    /// A code generator over `declarations` and `Dist`, a semilattice by
+    /// `semilattice` over the static `Cand`, and `Dist`'s binding rebuilt to
+    /// collapse into its rule result, typed `row`, and merge its column
+    /// `merge_index`.
+    fn dist_merged_by(
+        declarations: &str,
+        semilattice: &str,
+        merge_index: usize,
+        row: Vec<DataType>,
+    ) -> (Codegen, RelationBinding) {
+        let mut codegen = codegen(&format!(
+            "{declarations}.decl Cand(n: int32, d: int64)\n.input Cand\n\
+             .decl Dist(n: int32, d: {semilattice}<int64>)\nDist(n, d) :- Cand(n, d).\n\
+             .output Dist\n",
+        ));
         let plan = ProgramPlanner::from_program(&codegen.program, &mut None).expect("plans");
         let Some(RelationBinding::Semilattice {
             input_seed,
@@ -189,7 +247,7 @@ mod tests {
             input_seed: input_seed.clone(),
             input_contributors: input_contributors.clone(),
             merge_index,
-            semilattice: *semilattice,
+            semilattice: semilattice.clone(),
             collapse,
             flow: flow.clone(),
             output: Arc::clone(output),
@@ -213,6 +271,70 @@ mod tests {
             )
         };
         assert_eq!(tokens.to_string(), expected.to_string());
+    }
+
+    /// A declared semilattice merges by a type of its own, which calls the
+    /// user's function on the column as it is stored.
+    #[test]
+    fn a_declared_semilattice_merges_by_the_users_function() {
+        let (codegen, binding) = dist_merged_by(
+            ".extern semilattice gcd<int64>\n",
+            "gcd",
+            1,
+            vec![DataType::Int32, DataType::Int64],
+        );
+        let tokens = codegen
+            .gen_semilattice_merge(&binding, quote! { rows })
+            .expect("column 1 is in Dist's row");
+        let expected = quote! {
+            ::flowlog_runtime::operators::semilattice(
+                rows, "Merge: Dist",
+                {
+                    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+                    struct Merge;
+
+                    impl ::flowlog_runtime::operators::Semilattice for Merge {
+                        type Value = i64;
+                        type Column = i64;
+
+                        fn join(held: &mut i64, new: &i64) {
+                            udf::gcd(held, new)
+                        }
+                    }
+
+                    Merge
+                },
+                |(x0, x1)| ((x0,), x1),
+                |(k0,), v: i64| (k0, v),
+            )
+        };
+        assert_eq!(tokens.to_string(), expected.to_string());
+    }
+
+    /// The user's function merges plain strings, which an interned column
+    /// holds by their keys. Read from the kind itself, as the harness's
+    /// generator does not intern.
+    #[test]
+    fn a_declared_semilattice_merges_an_interned_string_as_text() {
+        let kind = semilattice_kind("longest", &DataType::String, /* string_intern */ true);
+        let expected = quote! {
+            {
+                #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+                struct Merge;
+
+                impl ::flowlog_runtime::operators::Semilattice for Merge {
+                    type Value = String;
+                    type Column = ::flowlog_runtime::intern::Symbol;
+
+                    fn join(held: &mut String, new: &String) {
+                        udf::longest(held, new)
+                    }
+                }
+
+                Merge
+            }
+        };
+        assert_eq!(kind.to_string(), expected.to_string());
     }
 
     #[test]

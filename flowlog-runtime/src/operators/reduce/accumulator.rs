@@ -13,7 +13,9 @@
 //! FlowLog admits. [`Integer`] is the part of it whose total takes a value
 //! back out exactly, and [`Float`] the part a mean answers in.
 //! [`ValueOrd`] is the order every column type compares in, which the
-//! extremes and a [`ChoiceAccumulator`] run over.
+//! extremes and a [`ChoiceAccumulator`] run over. A [`Semilattice`] is a
+//! merge a program declares by its own function, which a
+//! [`SemilatticeAccumulator`] runs.
 //!
 //! A law that `plus_equals` obeys beyond merging in any order is a trait
 //! of its own, which an operator relying on the law names as a bound:
@@ -33,6 +35,7 @@
 //! negation.
 
 use std::cmp::Ordering;
+use std::fmt::Debug;
 use std::marker::PhantomData;
 
 use differential_dataflow::ExchangeData;
@@ -699,8 +702,101 @@ impl<V: ValueOrd> Accumulator for ChoiceAccumulator<V> {
     }
 }
 
+// =============================================================================
+// Semilattice
+// =============================================================================
+
+/// A merge a program declares, by the function that merges one value into
+/// another: `join` takes `new` into `held`, as Differential Dataflow's
+/// `plus_equals` takes a weight into another.
+///
+/// `join` must merge in any order and grouping, and merging a value into
+/// itself must leave it as it is, so that a row derived twice merges as
+/// one. The laws are not checked; implementing this trait promises them.
+/// No value stands for "no rows": a group without rows has no answer.
+///
+/// The implementing type carries no data and only names the merge. The
+/// supertraits are those the runtime's accumulation over it derives, so
+/// deriving each on the type is all they ask.
+pub trait Semilattice: Clone + Ord + Debug + 'static {
+    /// The type `join` merges.
+    type Value: ExchangeData + From<Self::Column>;
+
+    /// The type of the column the merge runs over: `Value` itself, or the
+    /// key of an interned string where `Value` is its text.
+    type Column: ExchangeData + From<Self::Value>;
+
+    /// Merges `new` into `held`.
+    fn join(held: &mut Self::Value, new: &Self::Value);
+}
+
+/// What the rows of a group merge to under the [`Semilattice`] `L`, held
+/// as the type its function merges: a row's column converts to it as the
+/// row contributes, and only the answer converts back.
+///
+/// Every accumulation is merged from some rows' values, so `is_zero`
+/// stays `false`: Differential Dataflow would otherwise mistake it for an
+/// absent record.
+// The accumulation could hold the column's type instead, each merge
+// converting its operands and its result. Interning is such a conversion,
+// and the interner keeps a string until the process ends: a group of `n`
+// rows whose text grows with each merge would keep all `n` partial
+// results, a quadratic amount of text, where only the last becomes a row.
+// Holding the value drops a partial result at the next merge, at the
+// cost, for an interned string, of a copy of each row's text and a weight
+// the size of a `String` where a key takes 4 bytes. Measured on one
+// thread: a key of 8000 rows that each add a word peaks at 10 MB as text
+// and 277 MB as keys, and a million keys of three rows each, all merging
+// to one text, peak at 209 MB as text and 100 MB as keys.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(bound = "")]
+pub struct SemilatticeAccumulator<L: Semilattice> {
+    value: L::Value,
+}
+
+impl<L: Semilattice> IsZero for SemilatticeAccumulator<L> {
+    #[inline]
+    fn is_zero(&self) -> bool {
+        false
+    }
+}
+
+impl<L: Semilattice> Semigroup for SemilatticeAccumulator<L> {
+    #[inline]
+    fn plus_equals(&mut self, rhs: &Self) {
+        L::join(&mut self.value, &rhs.value);
+    }
+}
+
+impl<L: Semilattice> Idempotent for SemilatticeAccumulator<L> {}
+
+impl<L: Semilattice> SemilatticeAccumulator<L> {
+    /// One row's contribution.
+    #[inline]
+    pub(super) fn lift(column: L::Column) -> Self {
+        Self {
+            value: L::Value::from(column),
+        }
+    }
+}
+
+impl<L: Semilattice> Accumulator for SemilatticeAccumulator<L> {
+    type Value = L::Column;
+
+    #[inline]
+    fn finish(self) -> L::Column {
+        L::Column::from(self.value)
+    }
+
+    #[inline]
+    fn supersedes(&self, current: &Self) -> bool {
+        self != current
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::fmt::Debug;
 
     use rstest::rstest;
@@ -725,6 +821,34 @@ mod tests {
     fn negated<S: Abelian>(mut weight: S) -> S {
         weight.negate();
         weight
+    }
+
+    /// Sets of flags, merged to their union.
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct Union;
+
+    impl Semilattice for Union {
+        type Value = u8;
+        type Column = u8;
+
+        fn join(held: &mut u8, new: &u8) {
+            *held |= new;
+        }
+    }
+
+    /// Lists of words joined by `+`, merged to the sorted list of the
+    /// words of both, over a column of interned strings.
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct Words;
+
+    impl Semilattice for Words {
+        type Value = String;
+        type Column = Symbol;
+
+        fn join(held: &mut String, new: &String) {
+            let words: BTreeSet<&str> = held.split('+').chain(new.split('+')).collect();
+            *held = Vec::from_iter(words).join("+");
+        }
     }
 
     type Mean64<V> = MeanAccumulator<V, OrderedFloat<f64>>;
@@ -784,6 +908,47 @@ mod tests {
             (resolve(least), resolve(greatest)),
             ("accumulator-test-apple", "accumulator-test-zebra")
         );
+    }
+
+    /// A semilattice accumulates by its own function, and a row that
+    /// repeats merges as one.
+    #[test]
+    fn a_semilattice_accumulates_by_its_join() {
+        let parts = [0b001, 0b100, 0b001].map(SemilatticeAccumulator::<Union>::lift);
+        assert_eq!(accumulate(parts).finish(), 0b101);
+    }
+
+    /// Only a merge that changes the answer supersedes it: one that adds
+    /// nothing new restates no answer.
+    #[test]
+    fn a_semilattice_supersedes_only_an_answer_it_changes() {
+        let held = SemilatticeAccumulator::<Union>::lift(0b011);
+        assert!(SemilatticeAccumulator::<Union>::lift(0b111).supersedes(&held));
+        assert!(!SemilatticeAccumulator::<Union>::lift(0b011).supersedes(&held));
+    }
+
+    /// A semilattice over text merges what the keys of an interned column
+    /// stand for, and answers the key of the merged text.
+    #[test]
+    fn a_semilattice_over_text_merges_an_interned_column() {
+        let parts = ["accumulator-test-bee", "accumulator-test-ant"]
+            .map(|word| SemilatticeAccumulator::<Words>::lift(intern(word)));
+        assert_eq!(
+            resolve(accumulate(parts).finish()),
+            "accumulator-test-ant+accumulator-test-bee"
+        );
+    }
+
+    /// Symbols number texts in the order the interner stores them, so a
+    /// partial result the test interns itself, once the answer is out,
+    /// numbers after the answer only if the accumulation did not intern it.
+    #[test]
+    fn a_semilattice_over_text_interns_its_answer_alone() {
+        let parts = ["partial-test-ant", "partial-test-bee", "partial-test-cow"]
+            .map(|word| SemilatticeAccumulator::<Words>::lift(intern(word)));
+        let answer = accumulate(parts).finish();
+        let partial = intern("partial-test-ant+partial-test-bee");
+        assert!(answer.ordinal() < partial.ordinal());
     }
 
     // Cases: rows, the extreme they merge to.

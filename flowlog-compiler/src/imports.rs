@@ -82,7 +82,7 @@ pub(crate) fn gen_imports(config: &Config, program: &Program) -> TokenStream {
         out.push(quote! { mod adt; });
     }
 
-    if !program.udfs().is_empty() {
+    if !program.udfs().is_empty() || !program.semilattices().is_empty() {
         out.push(quote! {
             #[allow(dead_code)]
             mod udf;

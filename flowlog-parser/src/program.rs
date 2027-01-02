@@ -23,6 +23,7 @@ pub use fact::InlineFact;
 
 use crate::ast::FlowLogRule;
 use crate::declaration::ExternFn;
+use crate::declaration::ExternSemilattice;
 use crate::declaration::InputSource;
 use crate::declaration::Mutability;
 use crate::declaration::Relation;
@@ -48,6 +49,8 @@ pub struct Program {
     pub(crate) rules: Vec<FlowLogRule>,
     /// External scalar UDF declarations (`.extern fn`).
     pub(crate) udfs: Vec<ExternFn>,
+    /// Semilattice declarations (`.extern semilattice`).
+    pub(crate) semilattices: Vec<ExternSemilattice>,
     /// Inline ground facts, keyed by canonical relation name.
     pub(crate) facts: HashMap<String, Vec<InlineFact>>,
     /// Type declarations (aliases, subtypes, tuples). Compile-time only;
@@ -67,6 +70,7 @@ impl PartialEq for Program {
             relations,
             rules,
             udfs,
+            semilattices,
             facts,
             type_registry,
             warnings: _,
@@ -74,6 +78,7 @@ impl PartialEq for Program {
         *relations == other.relations
             && *rules == other.rules
             && *udfs == other.udfs
+            && *semilattices == other.semilattices
             && *facts == other.facts
             && *type_registry == other.type_registry
     }
@@ -296,6 +301,13 @@ impl Program {
     #[inline]
     pub fn udfs(&self) -> &[ExternFn] {
         &self.udfs
+    }
+
+    /// Semilattice declarations.
+    #[must_use]
+    #[inline]
+    pub fn semilattices(&self) -> &[ExternSemilattice] {
+        &self.semilattices
     }
 
     // --- Warnings ---

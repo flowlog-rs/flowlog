@@ -1,0 +1,11 @@
+begin
+insert assign @Assign.csv
+insert copy @Copy.csv
+commit
+begin
+delete assign 3,7
+commit
+begin
+delete assign 1,5
+commit
+quit

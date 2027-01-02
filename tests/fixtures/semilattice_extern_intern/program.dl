@@ -1,0 +1,17 @@
+// ============================================================================
+// Suite   : semilattice_extern_intern
+// Feature : a semilattice column over a string merged by a semilattice the
+//           program declares, under --str-intern
+// Covers  : the user's function merges plain strings: the interned column
+//           resolves for the call, and a merged string no row holds is
+//           interned back
+// ============================================================================
+
+.decl Tag(k: int32, tag: string)
+.input Tag(IO="file", filename="Tag.csv", delimiter=",")
+
+// Each key's tags, as one sorted list without repeats.
+.extern semilattice tags<string>
+.decl Tags(k: int32, all: tags<string>)
+Tags(k, t) :- Tag(k, t).
+.output Tags

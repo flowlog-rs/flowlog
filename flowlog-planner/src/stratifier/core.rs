@@ -317,7 +317,8 @@ impl Stratifier {
 
     /// Rejects a rule that uses the semilattice value of a relation its own
     /// recursive stratum derives anywhere but a semilattice column of its head
-    /// or a comparison. The value may still improve, and a static loop
+    /// or a comparison. A variable of a pattern that stands in the value's
+    /// place is the value too. The value may still improve, and a static loop
     /// keeps what the rule derived from one a later round beats (issue #600).
     fn reject_semilattice_value_uses_in_recursion(&self) -> Result<(), PlanError> {
         let program_rules = self.program.rules();
@@ -342,11 +343,14 @@ impl Stratifier {
                     let Some(read_column) = semilattice_column(fp) else {
                         continue;
                     };
-                    let Some(AtomArg::Var(value)) = read.arguments().get(read_column) else {
-                        continue;
+                    let values = match read.arguments().get(read_column) {
+                        Some(AtomArg::Var(value)) => vec![value],
+                        Some(AtomArg::Pattern(pattern)) => pattern.vars(),
+                        Some(AtomArg::Const(_) | AtomArg::Placeholder) | None => continue,
                     };
-                    let use_span =
-                        semilattice_value_use(rule, value, read_at, read_column, head_semilattice);
+                    let use_span = values.into_iter().find_map(|value| {
+                        semilattice_value_use(rule, value, read_at, read_column, head_semilattice)
+                    });
                     if let Some(use_span) = use_span {
                         return Err(PlanError::SemilatticeValueUseInRecursion {
                             relation: read.raw_name().to_string(),
@@ -1310,13 +1314,39 @@ mod tests {
         assert_eq!(&source[use_span.range()], "Seen(n, d)");
     }
 
+    /// A field a pattern takes out of a variant semilattice value is the
+    /// value still: inside its recursion another column of the head may not
+    /// hold it.
+    #[test]
+    fn a_variant_semilattice_values_field_in_another_head_column_is_rejected() {
+        let source = "\
+            .decl Edge(x: int32, y: int32, w: int32)\n.input Edge\n\
+            .type Val = Top {} | Cst { v: int32 }\n\
+            .extern semilattice join<Val>\n\
+            .decl Value(n: int32, c: join<Val>)\n.output Value\n\
+            .decl Seen(n: int32, c: int32)\n.output Seen\n\
+            Value(x, $Cst(0)) :- Edge(x, _, _).\n\
+            Seen(n, c) :- Value(n, $Cst(c)).\n\
+            Value(y, $Cst(c + w)) :- Seen(x, c), Edge(x, y, w).\n";
+        let err = Stratifier::from_program(&program(source)).expect_err("must be rejected");
+        let PlanError::SemilatticeValueUseInRecursion {
+            relation, use_span, ..
+        } = &err
+        else {
+            panic!("{err:?}");
+        };
+        assert_eq!(relation, "Value");
+        assert_eq!(&source[use_span.range()], "Seen(n, c)");
+    }
+
     /// Inside its recursion a semilattice value may go into a semilattice
     /// column of the head or a comparison, an equality with a variable an atom
     /// binds included, or be ignored. A variable assigned from it, or a field
     /// taken out of a tuple value, stands for its expression and goes where the
     /// value may; a field an atom binds too is compared with that atom's
-    /// column. An aggregate or an assignment that does not mention it is no use
-    /// of it.
+    /// column. A variable of a pattern in the value's place goes where the
+    /// value may. An aggregate or an assignment that does not mention it is no
+    /// use of it.
     // Cases: rules.
     #[rstest]
     #[case::into_its_own_semilattice("Near(y, d + w) :- Near(x, d), Edge(x, y, w).")]
@@ -1330,6 +1360,12 @@ mod tests {
         ".type Best = (d: int32, p: int32)\n.decl Via(n: int32, b: min<Best>)\n.output Via\n\
          Via(x, (0, x)) :- Edge(x, _, _).\n\
          Via(y, (d + w, x)) :- Via(x, b), (d, _) = b, Edge(x, y, w)."
+    )]
+    #[case::a_variant_field_into_its_own_semilattice(
+        ".type Val = Top {} | Cst { v: int32 }\n.extern semilattice join<Val>\n\
+         .decl Value(n: int32, c: join<Val>)\n.output Value\n\
+         Value(x, $Cst(0)) :- Edge(x, _, _).\n\
+         Value(y, $Cst(c + w)) :- Value(x, $Cst(c)), Edge(x, y, w)."
     )]
     #[case::compared("Near(y, d + w) :- Near(x, d), Edge(x, y, w), d < 100.")]
     #[case::compared_with_a_column("Near(y, d) :- Near(x, d), Edge(x, y, t), t = d + 1.")]

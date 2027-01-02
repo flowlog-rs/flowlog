@@ -49,8 +49,8 @@ pub struct Cli {
     pub str_intern: bool,
 
     /// Path to a Rust source file containing UDF implementations.
-    /// Functions declared with `.extern fn` in the Datalog
-    /// program must be defined in this file.
+    /// Functions declared with `.extern fn` or `.extern semilattice` in
+    /// the Datalog program must be defined in this file.
     #[arg(long, value_name = "PATH")]
     pub udf_file: Option<String>,
 

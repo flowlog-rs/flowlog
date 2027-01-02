@@ -54,8 +54,9 @@ pub(crate) fn assemble(pipeline: &Pipeline) -> io::Result<String> {
             ),
         )
     };
+    let program = &pipeline.program;
     let udf_mod = gen_udf_mod(
-        !pipeline.program.udfs().is_empty(),
+        !program.udfs().is_empty() || !program.semilattices().is_empty(),
         config.udf_file().map(Path::new),
     )?;
 
@@ -90,22 +91,23 @@ pub(crate) fn assemble(pipeline: &Pipeline) -> io::Result<String> {
     }))
 }
 
-/// Returns `#[path = "..."] mod udf;` when the program declares `.extern fn`,
-/// pointing at the user-supplied UDF source file, and nothing otherwise. The generated code calls
-/// UDFs as `udf::<name>(..)`, so this module sits as a sibling of the
-/// engine inside `__flowlog_gen`.
+/// Returns `#[path = "..."] mod udf;` when the program declares an
+/// `.extern`, a function or a semilattice, pointing at the user-supplied
+/// UDF source file, and nothing otherwise. The generated code calls both
+/// as `udf::<name>(..)`, so this module sits as a sibling of the engine
+/// inside `__flowlog_gen`.
 ///
 /// `#[path]` (rather than inlining the source) is deliberate: it preserves
 /// the user's file and line numbers in compiler errors.
-fn gen_udf_mod(has_udfs: bool, udf_file: Option<&Path>) -> io::Result<TokenStream> {
-    if !has_udfs {
+fn gen_udf_mod(has_externs: bool, udf_file: Option<&Path>) -> io::Result<TokenStream> {
+    if !has_externs {
         return Ok(quote! {});
     }
 
     let path = udf_file.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "program uses `.extern fn` but no UDF file was configured; \
+            "program declares an `.extern` but no UDF file was configured; \
              call `Builder::udf_file(..)` with the path to your UDF impls",
         )
     })?;

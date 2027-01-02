@@ -86,6 +86,30 @@ impl Symbol {
     }
 }
 
+impl From<String> for Symbol {
+    /// Returns the symbol of `text`, as [`intern`] does.
+    ///
+    /// # Panics
+    ///
+    /// Where [`intern`] does.
+    #[inline]
+    fn from(text: String) -> Self {
+        intern(&text)
+    }
+}
+
+impl From<Symbol> for String {
+    /// Returns a copy of the text [`resolve`] reads under `key`.
+    ///
+    /// # Panics
+    ///
+    /// Where [`resolve`] does.
+    #[inline]
+    fn from(key: Symbol) -> Self {
+        resolve(key).to_owned()
+    }
+}
+
 // =============================================================================
 // Shared interner and per-thread caches
 // =============================================================================
@@ -405,6 +429,13 @@ mod tests {
     #[test]
     fn resolve_returns_the_interned_text() {
         assert_eq!(resolve(intern("roundtrip")), "roundtrip");
+    }
+
+    #[test]
+    fn a_text_converts_to_its_symbol_and_back() {
+        let key = Symbol::from("converted".to_owned());
+        assert_eq!(key, intern("converted"));
+        assert_eq!(String::from(key), "converted");
     }
 
     #[test]
