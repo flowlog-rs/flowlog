@@ -904,15 +904,16 @@ mod tests {
     }
 
     /// The program whose UDFs `rank`, `half` and `total` take a `UserId`,
-    /// a number and a `Pair`, and whose `mint` and `pair` return a `UserId`
-    /// and a `Pair`, with `rule` over `Users`, `Products`, `Plain`, `Pairs`
-    /// and `Twins`.
+    /// a number and a `Pair`, whose `mint` and `pair` return a `UserId` and
+    /// a `Pair`, and whose `Owner` holds a `UserId`, with `rule` over
+    /// `Users`, `Products`, `Plain`, `Pairs`, `Twins`, `Owners` and `Out`.
     fn ranks_with(rule: &str) -> String {
         format!(
             ".type UserId <: number\n\
              .type ProductId <: number\n\
              .type Pair = ( a: number, b: number )\n\
              .type Twin = ( a: number, b: number )\n\
+             .type Owner = User {{ u: UserId }}\n\
              .extern fn rank(u: UserId) -> number\n\
              .extern fn half(x: number) -> number\n\
              .extern fn total(p: Pair) -> number\n\
@@ -923,6 +924,7 @@ mod tests {
              .decl Plain(x: number)\n\
              .decl Pairs(p: Pair)\n\
              .decl Twins(t: Twin)\n\
+             .decl Owners(o: Owner)\n\
              .decl Out(x: number)\n\
              .input Users(IO=\"file\", filename=\"Users.csv\", delimiter=\",\")\n\
              .input Products(IO=\"file\", filename=\"Products.csv\", delimiter=\",\")\n\
@@ -1009,6 +1011,9 @@ mod tests {
     #[rstest]
     #[case::a_column_of_its_type("Users(mint(x)) :- Plain(x).")]
     #[case::a_column_of_its_parent("Out(mint(x)) :- Plain(x).")]
+    #[case::a_variant_field_of_its_type("Owners($User(mint(x))) :- Plain(x).")]
+    #[case::compared_with_its_type("Out(x) :- Plain(x), Users(u), mint(x) = u.")]
+    #[case::as_the_extreme_of_an_aggregate("Users(m) :- m = max mint(x) : { Plain(x) }.")]
     fn a_udf_result_has_the_type_its_declaration_names(#[case] rule: &str) {
         checked(&ranks_with(rule)).unwrap();
     }
@@ -1022,6 +1027,10 @@ mod tests {
         "Twins(pair(x)) :- Plain(x).",
         ("twin", "pair")
     )]
+    #[case::as_the_extreme_of_an_aggregate(
+        "Products(m) :- m = min mint(x) : { Plain(x) }.",
+        ("productid", "userid")
+    )]
     fn a_udf_result_refuses_a_column_of_another_type(
         #[case] rule: &str,
         #[case] (column_type, result_type): (&str, &str),
@@ -1030,6 +1039,26 @@ mod tests {
             checked(&ranks_with(rule)),
             ParseError::HeadSubtypeMismatch { col: 0, expected, found, .. }
                 if expected == column_type && found == result_type
+        );
+    }
+
+    #[test]
+    fn a_udf_result_refuses_a_variant_field_of_another_type() {
+        let src = ranks_with("Owners($User(half(x))) :- Plain(x).");
+        assert_err!(
+            checked(&src),
+            ParseError::VariantFieldSubtype { variant, index: 0, expected, found, .. }
+                if variant == "User" && expected == "userid" && found == "int32"
+        );
+    }
+
+    #[test]
+    fn a_udf_result_refuses_a_comparison_with_a_sibling_subtype() {
+        let src = ranks_with("Out(x) :- Plain(x), Products(p), mint(x) = p.");
+        assert_err!(
+            checked(&src),
+            ParseError::ComparisonSubtypeMismatch { left_ty, right_ty, .. }
+                if left_ty == "userid" && right_ty == "productid"
         );
     }
 
